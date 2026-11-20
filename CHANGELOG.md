@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with inf/NaN gradients is discarded with `torch.where`, so mixed-precision
   (fp16) training no longer calls `found_inf.item()` every step.
   `CombinedOptimizer` opts in only when all its sub-optimizers do.
+  The unified external aero recipe builds its AdamW fused when its parameters
+  are on CUDA, so its Muon + AdamW optimizer takes this path under fp16.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
