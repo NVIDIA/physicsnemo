@@ -20,7 +20,7 @@ brackets and adapts it to a new family of designs:
 | Dataset | Designs | Mesh | Source and license |
 | --- | --- | --- | --- |
 | DeepJEB | 2,138 generated brackets | 10-node tetrahedra | [Hugging Face](https://huggingface.co/datasets/KAIST-SmartDesignLab/DeepJEB), ODC-By 1.0 |
-| SimJEB | 381 human-designed brackets | 4-node tetrahedra | [Harvard Dataverse](https://doi.org/10.7910/DVN/XFUWJG), ODC-By 1.0 according to the dataset's README, description and paper (the license field of the Dataverse record says CC0 1.0) |
+| SimJEB | 381 human-designed brackets | 4-node tetrahedra | [Harvard Dataverse](https://doi.org/10.7910/DVN/XFUWJG), CC0 1.0 |
 
 SimJEB's CAD files, which this example does not download, are licensed by GrabCAD
 for non-commercial use.
@@ -28,10 +28,11 @@ for non-commercial use.
 Both datasets solve the GE jet engine bracket problem with the same material
 (Ti-6Al-4V, E = 113.8 GPa, ν = 0.342) and the same four load cases: vertical,
 horizontal and diagonal forces and a torsional moment at the clevis, with the four
-bolt holes clamped. Their interfaces differ slightly: every DeepJEB design shares
-one interface, 1-3% larger than SimJEB's with the pin 2 mm higher, while the
-SimJEB interfaces vary by about 10% between designs. The OptiStruct results give
-the displacement and the von Mises stress at every node.
+bolt holes clamped. Their interfaces differ slightly: every DeepJEB design has the
+bolt holes and the clevis pin at the same positions, on a bolt pattern 1-3% larger
+than the common SimJEB pattern and with the pin 2 mm higher, while about 10% of
+the SimJEB designs place them differently. The OptiStruct results give the
+displacement and the von Mises stress at every node.
 
 Splits (`splits/`): DeepJEB uses the dataset authors' "latent" split, 1,933
 training and 205 test designs, with a seeded 10% of the training designs held out
