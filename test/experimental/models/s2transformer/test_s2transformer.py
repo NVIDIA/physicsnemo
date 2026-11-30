@@ -24,6 +24,7 @@ frozen configurations against outputs stored in ``data/``.
 from __future__ import annotations
 
 import json
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -39,6 +40,13 @@ from physicsnemo.experimental.models.s2transformer import (  # noqa: E402
     S2ProcessorConfig,
     S2ResamplingConfig,
     S2Transformer,
+)
+from physicsnemo.experimental.models.s2transformer.layers import (  # noqa: E402
+    MLP,
+    DropPath,
+)
+from physicsnemo.experimental.models.s2transformer.s2transformer import (  # noqa: E402
+    _SpectralPositionEmbedding,
 )
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -366,6 +374,149 @@ def test_asymmetric_grid_types_checkpoint_roundtrip(tmp_path):
         model.state_dict().values(), reloaded.state_dict().values()
     ):
         assert torch.equal(original, restored)
+
+
+def _lg_processor_model(**overrides) -> S2Transformer:
+    """Equal-shape model whose boundary grids (equiangular) differ from the processor's."""
+    return _tiny_model(sht_grid_type="legendre-gauss", **overrides)
+
+
+def test_grid_type_mismatch_with_equal_shapes_warns_and_keeps_legacy_behavior():
+    with pytest.warns(UserWarning, match="convert_grid_types"):
+        model = _lg_processor_model()
+    # Legacy behavior: equal shapes and channels -> no encoder/decoder.
+    assert model.convert_grid_types is False
+    assert model.use_encoder is False and model.use_decoder is False
+
+
+def test_matching_grid_types_do_not_warn():
+    with warnings.catch_warnings():
+        # Only our warning is an error; unrelated library warnings are ignored.
+        warnings.filterwarnings("error", message=".*convert_grid_types.*")
+        _tiny_model()
+
+
+def test_convert_grid_types_activates_encoder_and_decoder():
+    torch.manual_seed(0)
+    model = _lg_processor_model(convert_grid_types=True).eval()
+    assert model.use_encoder and model.use_decoder
+    assert not isinstance(model.encoder, torch.nn.Identity)
+    assert not isinstance(model.decoder, torch.nn.Identity)
+
+    x = torch.randn(1, 8, 16, 32)
+    with torch.no_grad():
+        y = model(x)
+    assert y.shape == (1, 8, 16, 32)
+    assert torch.isfinite(y).all()
+
+
+def test_convert_grid_types_checkpoint_roundtrip(tmp_path):
+    model = _lg_processor_model(convert_grid_types=True)
+    assert model._args["__args__"]["convert_grid_types"] is True
+
+    ckpt = tmp_path / "s2transformer_convert_grids.mdlus"
+    model.save(str(ckpt))
+    reloaded = S2Transformer.from_checkpoint(str(ckpt))
+
+    assert reloaded.convert_grid_types is True
+    assert reloaded.state_dict().keys() == model.state_dict().keys()
+
+
+def test_checkpoint_without_convert_grid_types_loads_with_legacy_architecture(tmp_path):
+    """Checkpoints saved before the flag existed must rebuild the same architecture."""
+    with pytest.warns(UserWarning, match="convert_grid_types"):
+        model = _lg_processor_model()
+    current = tmp_path / "current.mdlus"
+    model.save(str(current))
+
+    old = tmp_path / "old.mdlus"
+    with zipfile.ZipFile(current) as src, zipfile.ZipFile(old, "w") as dst:
+        for item in src.namelist():
+            data = src.read(item)
+            if item == "args.json":
+                args = json.loads(data)
+                args["__args__"].pop("convert_grid_types")
+                data = json.dumps(args).encode()
+            dst.writestr(item, data)
+
+    with pytest.warns(UserWarning, match="convert_grid_types"):
+        reloaded = S2Transformer.from_checkpoint(str(old))
+    assert reloaded.convert_grid_types is False
+    assert reloaded.state_dict().keys() == model.state_dict().keys()
+
+
+def _resized_output_model(**overrides) -> S2Transformer:
+    return _tiny_model(
+        inp_grid_type="equiangular",
+        out_grid_type="equiangular",
+        inp_shape=(8, 16),
+        out_shape=(9, 16),
+        latent_shape=(8, 16),
+        in_channels=4,
+        out_channels=2,
+        processor=S2ProcessorConfig(
+            embed_dim=4,
+            num_layers=1,
+            num_heads=1,
+            attention_mode="global",
+            attn_optimized_kernel=False,
+            normalization="layer_norm",
+        ),
+        pos_embed=S2PosEmbedConfig(kind="none"),
+        **overrides,
+    )
+
+
+def test_big_skip_resamples_skip_branch_onto_resized_output():
+    torch.manual_seed(0)
+    model = _resized_output_model(big_skip=True).eval()
+    assert model._skip_needs_resample
+
+    x = torch.randn(1, 4, 8, 16)
+    with torch.no_grad():
+        y = model(x)
+    assert y.shape == (1, 2, 9, 16)
+    assert torch.isfinite(y).all()
+
+
+def test_big_skip_with_equal_shapes_adds_no_resampling():
+    model = _tiny_model(big_skip=True)
+    assert model._skip_needs_resample is False
+    assert not hasattr(model, "residual_resample")
+
+
+# -----------------------------------------------------------------------------
+# Helper layers: shape validation (MOD-005)
+# -----------------------------------------------------------------------------
+
+
+def test_mlp_rejects_wrong_input_shape():
+    nchw = MLP(in_features=4, hidden_features=8, out_features=2)
+    assert nchw(torch.randn(2, 4, 3, 5)).shape == (2, 2, 3, 5)
+    for bad in (torch.randn(2, 3, 3, 5), torch.randn(4, 3, 5)):
+        with pytest.raises(ValueError, match="Expected tensor of shape"):
+            nchw(bad)
+
+    traditional = MLP(in_features=4, out_features=2, input_format="traditional")
+    assert traditional(torch.randn(2, 7, 4)).shape == (2, 7, 2)
+    for bad in (torch.randn(2, 7, 3), torch.randn(4)):
+        with pytest.raises(ValueError, match="Expected tensor of shape"):
+            traditional(bad)
+
+
+def test_drop_path_rejects_scalar_input():
+    # The check runs before the (torch.compile-d) drop_path kernel is reached.
+    layer = DropPath(0.1).eval()
+    with pytest.raises(ValueError, match="Expected tensor of shape"):
+        layer(torch.tensor(1.0))
+
+
+def test_spectral_position_embedding_rejects_wrong_input_shape():
+    layer = _SpectralPositionEmbedding((8, 16), 4, "equiangular")
+    assert layer(torch.randn(2, 4, 8, 16)).shape == (2, 4, 8, 16)
+    for shape in [(2, 3, 8, 16), (2, 4, 9, 16), (4, 8, 16)]:
+        with pytest.raises(ValueError, match="Expected tensor x of shape"):
+            layer(torch.randn(*shape))
 
 
 def test_qk_positional_embedding_checkpoint_roundtrip(tmp_path):

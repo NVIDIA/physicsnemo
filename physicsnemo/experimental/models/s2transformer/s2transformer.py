@@ -41,6 +41,7 @@ from this module is instantiated (see :func:`physicsnemo.core.version_check`).
 """
 
 import math
+import warnings
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -188,6 +189,10 @@ class S2AttEncoder(nn.Module):
     pos_embed_max_degree : int, optional, default=None
         Maximum spherical-harmonic degree of the owned positional embedding
         (only used when the encoder bottlenecks).
+    convert_grid_types : bool, optional, default=False
+        If ``True`` the encoder also resamples when ``grid_in != grid_out`` even
+        though the grid shapes are equal. If ``False`` (legacy behavior) equal
+        shapes mean a pointwise lift only, whatever the grid types.
 
     Forward
     -------
@@ -215,6 +220,7 @@ class S2AttEncoder(nn.Module):
         attn_optimized_kernel: bool,
         attn_dim: Optional[int] = None,
         pos_embed_max_degree: Optional[int] = None,
+        convert_grid_types: bool = False,
     ):
         super().__init__()
         self.inp_shape = tuple(inp_shape)
@@ -224,8 +230,11 @@ class S2AttEncoder(nn.Module):
         # The cross-resolution attention (and its bilinear-downsample residual
         # base) only exist when the encoder actually changes resolution. When
         # inp_shape == out_shape there is nothing to downsample, so the encoder
-        # degenerates to the pointwise lift.
-        self._needs_resample = inp_shape != out_shape
+        # degenerates to the pointwise lift, unless convert_grid_types is set
+        # and the grid types differ (then the data are resampled between them).
+        self._needs_resample = tuple(inp_shape) != tuple(out_shape) or (
+            bool(convert_grid_types) and grid_in != grid_out
+        )
 
         # Channel width at which the (expensive, full-resolution) cross-attention
         # runs. ``None`` -> out_chans (no bottleneck). When set smaller, the lift
@@ -393,6 +402,10 @@ class S2AttDecoder(nn.Module):
         ``None`` means no bottleneck (``in_chans``).
     pos_embed_max_degree : int, optional, default=None
         Maximum spherical-harmonic degree for the query positional embedding.
+    convert_grid_types : bool, optional, default=False
+        If ``True`` the decoder also resamples when ``grid_in != grid_out`` even
+        though the grid shapes are equal. If ``False`` (legacy behavior) equal
+        shapes mean a pointwise projection only, whatever the grid types.
 
     Forward
     -------
@@ -421,13 +434,16 @@ class S2AttDecoder(nn.Module):
         upsample_sht: bool = False,
         attn_dim: Optional[int] = None,
         pos_embed_max_degree: Optional[int] = None,
+        convert_grid_types: bool = False,
     ):
         super().__init__()
         self.inp_shape = tuple(inp_shape)
         self.out_shape = tuple(out_shape)
         self.in_chans = int(in_chans)
         self.out_chans = int(out_chans)
-        self._needs_resample = inp_shape != out_shape
+        self._needs_resample = tuple(inp_shape) != tuple(out_shape) or (
+            bool(convert_grid_types) and grid_in != grid_out
+        )
         # Channel width at which the (full-resolution) attention query runs.
         # ``None`` -> in_chans (no bottleneck). When set smaller, a cheap 1x1 conv
         # at the LATENT grid reduces in_chans -> attn_dim before the attnup, and
@@ -560,6 +576,17 @@ class _SpectralPositionEmbedding(nn.Module):
         Quadrature grid type.
     max_degree : int, optional, default=None
         Maximum spherical-harmonic degree to spread the channels over.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Tensor of shape :math:`(B, C, h, w)` where ``C`` is ``num_chans`` and
+        :math:`(h, w)` is ``grid_shape``.
+
+    Outputs
+    -------
+    torch.Tensor
+        ``x`` plus the positional embedding, of shape :math:`(B, C, h, w)`.
     """
 
     def __init__(
@@ -571,6 +598,8 @@ class _SpectralPositionEmbedding(nn.Module):
     ):
         super().__init__()
         H, W = int(grid_shape[0]), int(grid_shape[1])
+        self.grid_shape = (H, W)
+        self.num_chans = int(num_chans)
         isht = th.InverseRealSHT(nlat=H, nlon=W, grid=grid)
 
         # Build the list of (l, m) harmonics assigned to each channel.
@@ -621,8 +650,12 @@ class _SpectralPositionEmbedding(nn.Module):
             )
         self.register_buffer("position_embeddings", pos_embed.float(), persistent=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: Float[torch.Tensor, "batch channels lat lon"]
+    ) -> Float[torch.Tensor, "batch channels lat lon"]:
         r"""Add the (broadcast) positional embedding to ``x``."""
+        if not torch.compiler.is_compiling():
+            _check_bchw(x, self.num_chans, self.grid_shape)
         return x + self.position_embeddings
 
 
@@ -1025,7 +1058,9 @@ class S2Transformer(Module):
     grid (``scale_factor=1`` or ``latent_shape=inp_shape``) and
     ``in_channels == embed_dim`` (and likewise ``embed_dim == out_channels`` for
     the output side), the encoder/decoder collapse to ``nn.Identity()`` and the
-    processor runs directly on the input at full resolution. Note that whenever
+    processor runs directly on the input at full resolution. This holds whatever
+    the grid types are, unless ``convert_grid_types=True`` (a warning is emitted
+    when the grid types differ and the shapes match). Note that whenever
     the encoder is active, spherical attention requires ``num_heads | in_channels``.
 
     Hyper-parameters are grouped into small dataclasses
@@ -1058,7 +1093,10 @@ class S2Transformer(Module):
     channel_names : list of str, optional, default=None
         Optional channel names (metadata only).
     big_skip : bool, optional, default=False
-        Whether to add a learned 1x1 residual from the input to the output.
+        Whether to add a learned 1x1 residual from the input to the output. When
+        the output grid shape differs from the input grid shape (or, with
+        ``convert_grid_types=True``, the grid types differ), the residual is
+        resampled onto the output grid before it is added.
     bias : bool, optional, default=True
         Whether the linear projections use a bias.
     checkpointing_level : int, optional, default=0
@@ -1087,6 +1125,15 @@ class S2Transformer(Module):
     out_grid_type : str, optional, default=None
         Quadrature grid type of the output grid. ``None`` preserves legacy
         behavior by using ``model_grid_type``.
+    convert_grid_types : bool, optional, default=False
+        Whether the encoder and decoder convert between grid types when the grid
+        shapes are equal. By default (legacy behavior) equal shapes mean no
+        spatial conversion, so data on ``inp_grid_type`` are passed to a
+        processor that assumes ``sht_grid_type`` (and likewise on the output
+        side). Set to ``True`` to resample between the grid types instead; this
+        activates the encoder and/or decoder, adds parameters, and therefore
+        changes the state dict. A warning is emitted when the grid types differ,
+        the shapes match, and this flag is ``False``.
 
     Forward
     -------
@@ -1106,6 +1153,7 @@ class S2Transformer(Module):
     ...     S2Transformer,
     ... )
     >>> model = S2Transformer(
+    ...     sht_grid_type="equiangular",
     ...     inp_shape=(16, 32),
     ...     out_shape=(16, 32),
     ...     in_channels=4,
@@ -1187,6 +1235,7 @@ class S2Transformer(Module):
         pos_embed: Union[S2PosEmbedConfig, dict, None] = None,
         inp_grid_type: Optional[str] = None,
         out_grid_type: Optional[str] = None,
+        convert_grid_types: bool = False,
     ):
         super().__init__(meta=MetaData())
 
@@ -1252,12 +1301,44 @@ class S2Transformer(Module):
         # count changes between the input/output grids and the processor (latent)
         # grid. When both match, they collapse to nn.Identity() and the processor
         # runs directly on the input.
-        self.use_encoder = (tuple(self.inp_shape) != (self.h, self.w)) or (
-            self.in_channels != self.embed_dim
+        # With ``convert_grid_types`` a difference between the boundary grid type
+        # and the processor grid type also activates them, so equal-shape data
+        # are resampled between the grid types.
+        self.convert_grid_types = bool(convert_grid_types)
+        enc_grid_mismatch = self.inp_grid_type != self.sht_grid_type
+        dec_grid_mismatch = self.sht_grid_type != self.out_grid_type
+        self.use_encoder = (
+            (tuple(self.inp_shape) != (self.h, self.w))
+            or (self.in_channels != self.embed_dim)
+            or (self.convert_grid_types and enc_grid_mismatch)
         )
-        self.use_decoder = (tuple(self.out_shape) != (self.h, self.w)) or (
-            self.embed_dim != self.out_channels
+        self.use_decoder = (
+            (tuple(self.out_shape) != (self.h, self.w))
+            or (self.embed_dim != self.out_channels)
+            or (self.convert_grid_types and dec_grid_mismatch)
         )
+        if not self.convert_grid_types:
+            mismatches = []
+            if enc_grid_mismatch and tuple(self.inp_shape) == (self.h, self.w):
+                mismatches.append(
+                    f"input grid type '{self.inp_grid_type}' vs processor grid "
+                    f"type '{self.sht_grid_type}'"
+                )
+            if dec_grid_mismatch and tuple(self.out_shape) == (self.h, self.w):
+                mismatches.append(
+                    f"processor grid type '{self.sht_grid_type}' vs output grid "
+                    f"type '{self.out_grid_type}'"
+                )
+            if mismatches:
+                warnings.warn(
+                    "S2Transformer: grid types differ while the grid shapes match ("
+                    + "; ".join(mismatches)
+                    + "). The data are passed through without conversion (legacy "
+                    "behavior). Set convert_grid_types=True to resample between "
+                    "the grid types.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         if self.use_encoder and self.inp_shape[1] % self.w != 0:
             raise ValueError(
                 f"S2Transformer: latent longitude w={self.w} must divide "
@@ -1285,6 +1366,7 @@ class S2Transformer(Module):
                 qk_norm=proc.qk_norm,
                 bias=bias,
                 attn_optimized_kernel=proc.attn_optimized_kernel,
+                convert_grid_types=self.convert_grid_types,
             )
         else:
             self.encoder = nn.Identity()
@@ -1308,6 +1390,7 @@ class S2Transformer(Module):
                 bias=bias,
                 attn_optimized_kernel=proc.attn_optimized_kernel,
                 upsample_sht=self.resampling.upsample_sht,
+                convert_grid_types=self.convert_grid_types,
             )
         else:
             self.decoder = nn.Identity()
@@ -1395,6 +1478,21 @@ class S2Transformer(Module):
             )
             scale = math.sqrt(0.5 / max(1, self.in_channels))
             nn.init.normal_(self.residual_transform.weight, mean=0.0, std=scale)
+            # The skip branch lives on the input grid; resample it onto the output
+            # grid when the shape differs (otherwise the final addition fails), or
+            # when only the grid type differs and convert_grid_types is set
+            # (same rule as the encoder and decoder, so default state dicts and
+            # behavior are unchanged).
+            self._skip_needs_resample = tuple(self.inp_shape) != tuple(
+                self.out_shape
+            ) or (self.convert_grid_types and self.inp_grid_type != self.out_grid_type)
+            if self._skip_needs_resample:
+                self.residual_resample = th.ResampleS2(
+                    *self.inp_shape,
+                    *self.out_shape,
+                    grid_in=self.inp_grid_type,
+                    grid_out=self.out_grid_type,
+                )
 
         # Store JSON-serialisable (dict) forms of the config groups so that
         # Module.save() (which json-dumps __args__) round-trips; from_checkpoint
@@ -1501,5 +1599,11 @@ class S2Transformer(Module):
             x = self.decode(x)
 
         if self.big_skip:
-            x = x + self.residual_transform(residual)
+            # Project channels first (cheaper), then move the skip onto the output
+            # grid; both steps are linear so the order does not change the result.
+            skip = self.residual_transform(residual)
+            if self._skip_needs_resample:
+                with amp.autocast(device_type=skip.device.type, enabled=False):
+                    skip = self.residual_resample(skip.float()).to(x.dtype)
+            x = x + skip
         return x

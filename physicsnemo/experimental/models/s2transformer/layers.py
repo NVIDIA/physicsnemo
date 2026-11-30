@@ -22,17 +22,18 @@ package at import or run time.
 """
 
 import math
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float
 from torch.utils.checkpoint import checkpoint
 
 
 @torch.compile(fullgraph=False)
 def drop_path(
-    x: torch.Tensor, drop_prob: float = 0.0, training: bool = False
-) -> torch.Tensor:
+    x: Float[torch.Tensor, "batch ..."], drop_prob: float = 0.0, training: bool = False
+) -> Float[torch.Tensor, "batch ..."]:
     r"""Drop paths (stochastic depth) per sample, used in residual blocks.
 
     Parameters
@@ -66,18 +67,50 @@ class DropPath(nn.Module):
     ----------
     drop_prob : float, optional, default=None
         Probability of dropping the residual path for a given sample.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Input tensor of shape :math:`(B, ...)` with a leading batch dimension and
+        any number of trailing dimensions.
+
+    Outputs
+    -------
+    torch.Tensor
+        Tensor of the same shape :math:`(B, ...)` as ``x``. In training mode each
+        sample is zeroed with probability ``drop_prob`` and the others are
+        rescaled by :math:`1 / (1 - \text{drop\_prob})`; in evaluation mode the
+        input is returned unchanged.
     """
 
     def __init__(self, drop_prob: Optional[float] = None):
         super().__init__()
         self.drop_prob = drop_prob
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: Float[torch.Tensor, "batch ..."]
+    ) -> Float[torch.Tensor, "batch ..."]:
+        if not torch.compiler.is_compiling():
+            if x.ndim < 1:
+                raise ValueError(
+                    "Expected tensor of shape (B, ...) but got tensor of shape "
+                    f"{tuple(x.shape)}"
+                )
         return drop_path(x, self.drop_prob, self.training)
 
 
 class MLP(nn.Module):
     r"""Two-layer channel-first (NCHW) or ``traditional`` linear MLP.
+
+    The ``act_layer`` argument is a constructor that is called with no arguments
+    and must return the activation module:
+
+    .. code-block:: python
+
+        def act_layer() -> torch.nn.Module:
+            '''Activation constructor signature (``nn.GELU`` is the default).'''
+            ...
+            return activation_module
 
     Parameters
     ----------
@@ -87,8 +120,8 @@ class MLP(nn.Module):
         Number of hidden channels/features. Defaults to ``in_features``.
     out_features : int, optional, default=None
         Number of output channels/features. Defaults to ``in_features``.
-    act_layer : nn.Module, optional, default=nn.GELU
-        Activation layer constructor.
+    act_layer : Callable[[], nn.Module], optional, default=nn.GELU
+        Activation layer constructor taking no arguments; see the code block above.
     output_bias : bool, optional, default=True
         Whether the output projection uses a bias.
     input_format : str, optional, default="nchw"
@@ -103,6 +136,21 @@ class MLP(nn.Module):
         Whether to apply activation checkpointing to the forward pass.
     gain : float, optional, default=1.0
         Gain used to scale the variance of the output-projection weights.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Input tensor. For ``input_format="nchw"`` of shape
+        :math:`(B, C_{in}, H, W)`; for ``input_format="traditional"`` of shape
+        :math:`(..., C_{in})` with at least two dimensions, where
+        :math:`C_{in}` is ``in_features``.
+
+    Outputs
+    -------
+    torch.Tensor
+        Tensor with the same layout as the input and ``out_features`` channels:
+        :math:`(B, C_{out}, H, W)` for ``"nchw"`` or :math:`(..., C_{out})` for
+        ``"traditional"``.
     """
 
     def __init__(
@@ -120,6 +168,8 @@ class MLP(nn.Module):
     ):
         super().__init__()
         self.checkpointing = checkpointing
+        self.in_features = in_features
+        self.input_format = input_format
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
 
@@ -162,8 +212,38 @@ class MLP(nn.Module):
         self.fwd = nn.Sequential(fc1, act, drop, fc2, drop)
 
     @torch.compiler.disable(recursive=False)
-    def _checkpoint_forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _checkpoint_forward(
+        self,
+        x: Union[
+            Float[torch.Tensor, "batch in_features height width"],
+            Float[torch.Tensor, "... in_features"],
+        ],
+    ) -> Union[
+        Float[torch.Tensor, "batch out_features height width"],
+        Float[torch.Tensor, "... out_features"],
+    ]:
         return checkpoint(self.fwd, x, use_reentrant=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: Union[
+            Float[torch.Tensor, "batch in_features height width"],
+            Float[torch.Tensor, "... in_features"],
+        ],
+    ) -> Union[
+        Float[torch.Tensor, "batch out_features height width"],
+        Float[torch.Tensor, "... out_features"],
+    ]:
+        if not torch.compiler.is_compiling():
+            if self.input_format == "nchw":
+                if x.ndim != 4 or x.shape[1] != self.in_features:
+                    raise ValueError(
+                        f"Expected tensor of shape (B, {self.in_features}, H, W) "
+                        f"but got tensor of shape {tuple(x.shape)}"
+                    )
+            elif x.ndim < 2 or x.shape[-1] != self.in_features:
+                raise ValueError(
+                    f"Expected tensor of shape (..., {self.in_features}) "
+                    f"but got tensor of shape {tuple(x.shape)}"
+                )
         return self._checkpoint_forward(x) if self.checkpointing else self.fwd(x)
