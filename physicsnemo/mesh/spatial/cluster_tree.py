@@ -86,6 +86,8 @@ logger = logging.getLogger("mesh.spatial.cluster_tree")
 _MORTON_BALANCE = 4
 #: Warp refuses arrays of this many elements or more, and its thread ids are int32.
 _WARP_MAX_ELEMENTS = 2**31
+#: torch's CUDA sort refuses this many elements or more.
+_CUDA_SORT_MAX_ELEMENTS = 2**31
 
 _LOGGED: set[tuple[str, ...]] = set()
 
@@ -1749,6 +1751,10 @@ class ClusterTree(TensorClass):
                 if target_tree is source_tree
                 else _traversal_tables(target_tree)
             )
+            ### The dtype of a sum of the squared gaps, in this autocast state.
+            sum_dtype = (
+                torch.maximum(box_T[:0, :0], box_S[:0, :0]).pow(2).sum(dim=0).dtype
+            )
 
             for depth in range(max_iters):
                 ### ``numel()`` is a shape query (Python int), not a sync.
@@ -1763,14 +1769,20 @@ class ClusterTree(TensorClass):
                 ### Combined opening criterion: minimum AABB-to-AABB gap.
                 # For each dimension, the gap is the positive distance
                 # between the two boxes (zero if they overlap).
-                gap = torch.clamp(
+                sq = torch.clamp(
                     torch.maximum(
                         bT[:n_dims] - bS[n_dims : 2 * n_dims],
                         bS[:n_dims] - bT[n_dims : 2 * n_dims],
                     ),
                     min=0,
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                ### The squares summed axis by axis in the precision the sum
+                ### accumulates in, then rounded to its dtype: the reduction
+                ### kernel's order of the axes changes with the number of
+                ### pairs, and a tie rounded the other way changes the plan.
+                min_dist_sq = functools.reduce(
+                    torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
+                ).to(sum_dtype)
 
                 diam_sq_T = bT[2 * n_dims + 1]
                 diam_sq_S = bS[2 * n_dims + 1]
@@ -2170,10 +2182,13 @@ class ClusterTree(TensorClass):
             entry. The torch walk synchronizes with the host once per tree
             level. ``"warp"`` walks in two Warp kernels, one thread per target
             and root, with one synchronization, on CPU or CUDA, for 2-D and
-            3-D trees with floating-point boxes, and raises where it cannot (a
-            tree more than about 95 levels deep, or a stream of ``2**31``
-            entries or more). ``None`` picks Warp for CUDA targets where it
-            can walk, and torch otherwise.
+            3-D trees with floating-point boxes, taking the targets in as few
+            ranges as keep each of its arrays under ``2**31`` entries, and
+            raises where it cannot (a tree more than about 95 levels deep, or
+            one target with ``2**31`` entries or more). ``None`` picks Warp for
+            CUDA targets where it can walk, and torch otherwise. The torch
+            walk raises on CUDA when its far pairs or leaf hits reach
+            ``2**31``, which torch cannot sort.
         count_only : bool, optional, default=False
             Return only each target's numbers of near and far entries, without
             making the plan; their cumulative sums are the offsets of each
@@ -2290,7 +2305,7 @@ class ClusterTree(TensorClass):
                 if validate and not is_tracing():
                     plan.validate()
                 return plan
-            reason = "a walk is too deep for its stack or a stream has 2**31 entries"
+            reason = "a walk is too deep for its stack or a target has 2**31 entries"
             if implementation == "warp":
                 raise ValueError(f"the Warp walk cannot run: {reason}")
             _log_once(
@@ -2320,6 +2335,8 @@ class ClusterTree(TensorClass):
             leaf_s_list: list[torch.Tensor] = []
             leaf_validity_list: list[torch.Tensor] = []
 
+            ### The dtype of a sum of the squares, in this autocast state.
+            sum_dtype = box[:0, :0].pow(2).sum(dim=0).dtype
             n_levels = max(1, int(self.n_sources).bit_length())
             max_iters = n_levels + 4 + 64
             depth = 0
@@ -2332,10 +2349,17 @@ class ClusterTree(TensorClass):
                 if root_rows is not None:
                     column = root_rows[active_k % n_roots] * n_targets + column
                 p = points.index_select(1, column)
-                gap = torch.clamp(
+                sq = torch.clamp(
                     torch.maximum(p - bS[n_dims : 2 * n_dims], bS[:n_dims] - p), min=0
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                ### The squares summed axis by axis in the precision the sum
+                ### accumulates in, then rounded to its dtype, as the Warp walk
+                ### sums them: the reduction kernel's order of the axes changes
+                ### with the number of entries, and a tie rounded the other way
+                ### changes the plan.
+                min_dist_sq = functools.reduce(
+                    torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
+                ).to(sum_dtype)
                 ### ``>`` is False for a NaN box or point, so such a pair is
                 ### opened down to the leaves and lands in the exact stream.
                 is_far = min_dist_sq * theta_sq > bS[2 * n_dims + 1]
@@ -2385,6 +2409,12 @@ class ClusterTree(TensorClass):
                     leaf_counts.sum(),
                 ]
             ).tolist()
+            if device.type == "cuda" and max(n_far, n_leaf) >= _CUDA_SORT_MAX_ELEMENTS:
+                raise ValueError(
+                    f"the torch point walk of {n_targets} targets has {n_far} far "
+                    f"pairs and {n_leaf} leaf hits to sort, which torch cannot sort on "
+                    "CUDA from 2**31 entries: walk fewer targets at a time"
+                )
             far_k, far_s = _compact_deferred(
                 far_k_list,
                 far_s_list,
