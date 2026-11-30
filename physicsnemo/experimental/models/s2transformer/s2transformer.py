@@ -1074,8 +1074,10 @@ class S2Transformer(Module):
         Backward-compatible quadrature grid type of the input/output grids.
         Used for either side when ``inp_grid_type`` or ``out_grid_type`` is
         omitted.
-    sht_grid_type : str, optional, default="legendre-gauss"
-        Quadrature grid type of the internal (processor) grid.
+    sht_grid_type : str, optional, default=None
+        Quadrature grid type of the internal (processor) grid. ``None`` uses
+        ``model_grid_type``, so by default the processor grid type matches the
+        input and output grid types.
     inp_shape : tuple of int, optional, default=(721, 1440)
         Input grid shape :math:`(H_{in}, W_{in})`.
     out_shape : tuple of int, optional, default=(721, 1440)
@@ -1153,7 +1155,6 @@ class S2Transformer(Module):
     ...     S2Transformer,
     ... )
     >>> model = S2Transformer(
-    ...     sht_grid_type="equiangular",
     ...     inp_shape=(16, 32),
     ...     out_shape=(16, 32),
     ...     in_channels=4,
@@ -1219,7 +1220,7 @@ class S2Transformer(Module):
     def __init__(
         self,
         model_grid_type: str = "equiangular",
-        sht_grid_type: str = "legendre-gauss",
+        sht_grid_type: Optional[str] = None,
         inp_shape: Tuple[int, int] = (721, 1440),
         out_shape: Tuple[int, int] = (721, 1440),
         in_channels: int = 27,
@@ -1275,7 +1276,7 @@ class S2Transformer(Module):
         # explicit in the signature so PhysicsNeMo's Module constructor capture
         # serializes them into checkpoints.
         self.model_grid_type = model_grid_type
-        self.sht_grid_type = sht_grid_type
+        self.sht_grid_type = model_grid_type if sht_grid_type is None else sht_grid_type
         self.inp_grid_type = model_grid_type if inp_grid_type is None else inp_grid_type
         self.out_grid_type = model_grid_type if out_grid_type is None else out_grid_type
 
@@ -1438,7 +1439,7 @@ class S2Transformer(Module):
             self.pos_embed_cfg.kind,
             (self.h, self.w),
             first_in_ch,
-            sht_grid_type,
+            self.sht_grid_type,
             max_degree=self.pos_embed_cfg.max_degree,
         )
 
@@ -1450,7 +1451,7 @@ class S2Transformer(Module):
             [
                 SphericalTransformerBlock(
                     in_shape=(self.h, self.w),
-                    grid=sht_grid_type,
+                    grid=self.sht_grid_type,
                     in_chans=_block_in_ch(i),
                     out_chans=_block_out_ch(i),
                     num_heads=int(proc.num_heads),

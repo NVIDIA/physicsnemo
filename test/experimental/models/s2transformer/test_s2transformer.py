@@ -167,7 +167,7 @@ def test_constructor_attributes(config):
             big_skip=False,
             checkpointing_level=0,
             model_grid_type="equiangular",
-            sht_grid_type="legendre-gauss",
+            sht_grid_type="equiangular",
             inp_grid_type="equiangular",
             out_grid_type="equiangular",
             pos_embed_application="input",
@@ -387,6 +387,37 @@ def test_grid_type_mismatch_with_equal_shapes_warns_and_keeps_legacy_behavior():
     # Legacy behavior: equal shapes and channels -> no encoder/decoder.
     assert model.convert_grid_types is False
     assert model.use_encoder is False and model.use_decoder is False
+
+
+@pytest.mark.parametrize("grid", ["equiangular", "legendre-gauss"])
+def test_processor_grid_type_defaults_to_model_grid_type(grid):
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*convert_grid_types.*")
+        model = _tiny_model(model_grid_type=grid, sht_grid_type=None)
+    assert model.sht_grid_type == grid
+    assert model.inp_grid_type == model.out_grid_type == grid
+
+
+def test_default_processor_grid_type_checkpoint_roundtrip(tmp_path):
+    model = _tiny_model(model_grid_type="legendre-gauss", sht_grid_type=None)
+    ckpt = tmp_path / "s2transformer_default_sht.mdlus"
+    model.save(str(ckpt))
+    reloaded = S2Transformer.from_checkpoint(str(ckpt))
+    assert reloaded.sht_grid_type == "legendre-gauss"
+    assert reloaded.state_dict().keys() == model.state_dict().keys()
+
+
+def test_explicit_processor_grid_type_is_kept_when_loading_older_checkpoints(tmp_path):
+    """Saved checkpoints record sht_grid_type, so the new default cannot change them."""
+    # explicit legendre-gauss processor on equiangular data (warns about the mismatch)
+    with pytest.warns(UserWarning, match="convert_grid_types"):
+        model = _lg_processor_model()
+    assert model._args["__args__"]["sht_grid_type"] == "legendre-gauss"
+    ckpt = tmp_path / "s2transformer_explicit_sht.mdlus"
+    model.save(str(ckpt))
+    with pytest.warns(UserWarning, match="convert_grid_types"):
+        reloaded = S2Transformer.from_checkpoint(str(ckpt))
+    assert reloaded.sht_grid_type == "legendre-gauss"
 
 
 def test_matching_grid_types_do_not_warn():
