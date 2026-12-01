@@ -39,14 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
-- The `physicsnemo.models.flare.FLARE` and
-  `physicsnemo.models.flare.FLAREPlusPlus` models and the `physicsnemo.nn.FLARE`
-  layer are deprecated and will be removed in the 27.3 release; constructing
-  them emits a `FutureWarning`. Use the experimental
-  `physicsnemo.experimental.models.flarev2.FLAREv2` / `FLAREPlusPlusv2` models
-  (layers: `physicsnemo.experimental.nn.FLAREv2` / `FLAREPlusPlusv2`) for new
-  training. Existing checkpoints still load.
-
 ### Removed
 
 ### Fixed

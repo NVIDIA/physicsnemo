@@ -17,7 +17,7 @@
 r"""Experimental FLAREv2 and FLAREPlusPlusv2 (FLARE++) models.
 
 Standalone pre-norm transformers with FLAREv2 and FLARE++ attention mixers.
-They succeed the deprecated :class:`physicsnemo.models.flare.FLARE` and
+They succeed :class:`physicsnemo.models.flare.FLARE` and
 :class:`physicsnemo.models.flare.FLAREPlusPlus` models; their checkpoints do
 not load into these models.
 """

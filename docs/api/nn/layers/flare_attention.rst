@@ -11,11 +11,9 @@ use either PyTorch scaled dot-product attention or Transformer Engine by setting
 For details of the method, see the `FLARE paper
 <https://arxiv.org/abs/2508.12594>`__.
 
-The :class:`~physicsnemo.nn.FLARE` layer is deprecated and will be removed in
-the 27.3 release; constructing it emits a ``FutureWarning``. Use the
-experimental :class:`~physicsnemo.experimental.nn.FLAREv2` or
-:class:`~physicsnemo.experimental.nn.FLAREPlusPlusv2` layers (see below) for
-new training.
+The experimental :class:`~physicsnemo.experimental.nn.FLAREv2` and
+:class:`~physicsnemo.experimental.nn.FLAREPlusPlusv2` layers (see below) are
+the successors of this layer.
 
 .. autoclass:: physicsnemo.nn.module.flare_attention.FLARE
    :show-inheritance:

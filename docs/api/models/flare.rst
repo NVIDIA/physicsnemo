@@ -16,14 +16,11 @@ attention mechanism is also available to GeoTransolver through its
 ``"GALE_FPP"`` backend. See the `FLARE++ paper
 <https://arxiv.org/abs/2608.11519>`__ for the dynamic-routing formulation.
 
-The :class:`~physicsnemo.models.flare.FLARE` and
-:class:`~physicsnemo.models.flare.FLAREPlusPlus` models are deprecated and will
-be removed in the 27.3 release; constructing them emits a ``FutureWarning``.
-Existing checkpoints still load. Use the experimental
+The experimental
 :class:`~physicsnemo.experimental.models.flarev2.FLAREv2` and
 :class:`~physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2` models (see
-below) for new training; checkpoints of the original models do not load into
-them.
+below) are the successors of these models; checkpoints of the original models
+do not load into them.
 
 Activation Checkpointing
 ------------------------
