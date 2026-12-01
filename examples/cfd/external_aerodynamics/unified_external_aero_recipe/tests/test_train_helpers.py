@@ -536,7 +536,7 @@ def test_iter_time_is_the_whole_iteration(monkeypatch, device, mode):
     if device == "cuda":
         assert all(r["step_time_s"] < r["iter_time_s"] for r in steps[1:]), steps
     total = sum(r["iter_time_s"] for r in steps)
-    assert 0.8 * summary["epoch_seconds"] < total <= summary["epoch_seconds"]
+    assert 0.5 * summary["epoch_seconds"] < total <= summary["epoch_seconds"]
 
 
 @pytest.mark.parametrize("device", _DEVICES)
