@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  writes DrivAerML surface predictions at their original position, not
+  centered at the origin. The dataset config stores each case's `CenterMesh`
+  center, and inference adds it back after the `L_ref` scaling.
 
 ### Security
 
