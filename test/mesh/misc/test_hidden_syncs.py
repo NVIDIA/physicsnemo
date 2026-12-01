@@ -274,8 +274,10 @@ def test_union_find_never_waits_for_the_device():
     vectorized_connected_components(pairs, 1000)  # warm-up: builds the kernels
     assert _count_cuda_syncs(lambda: vectorized_connected_components(pairs, 1000)) == 0
     torch.cuda._sleep(10**8)
+    slept = torch.cuda.Event()
+    slept.record()
     vectorized_connected_components(pairs, 1000)
-    assert not torch.cuda.current_stream().query()
+    assert not slept.query()  # the work queued before the call still runs
 
 
 @requires_cuda
