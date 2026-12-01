@@ -24,10 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one transfer.
 - Adds experimental `FLAREv2` and `FLAREPlusPlusv2` models
   (`physicsnemo.experimental.models.flarev2`) and layers
-  (`physicsnemo.experimental.nn`), the successors of FLARE and FLARE++. The
-  external aerodynamics recipe's `flare_{surface,volume}` configs now use
-  `FLAREv2`, and new `flare_plus_plus_{surface,volume}` configs use
-  `FLAREPlusPlusv2`.
+  (`physicsnemo.experimental.nn`), the successors of FLARE and FLARE++. New
+  `flarev2_{surface,volume}` and `flare_plus_plus_v2_{surface,volume}` configs
+  in the external aerodynamics recipe, and `flarev2` and `flare_plus_plus_v2`
+  model configs in the darcy example, build them; the existing `flare_*` and
+  `flare` configs still build `FLARE`.
 
 ### Changed
 

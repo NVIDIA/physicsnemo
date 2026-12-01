@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 defaults:
-  - model: transolver   # transolver | flare | geotransolver | geotransolver_fa
+  - model: transolver   # transolver | flare | flarev2 | flare_plus_plus_v2 | geotransolver | geotransolver_fa
   - _self_
 
 hydra:

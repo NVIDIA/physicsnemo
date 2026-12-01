@@ -81,7 +81,10 @@ supported. ``use_te=True`` runs the linear layers, norms (fused
 ``LayerNormMLP`` / ``LayerNormLinear``) and attention on Transformer Engine.
 With ``use_te=False``, both models accept token-sharded
 :class:`~physicsnemo.domain_parallel.ShardTensor` inputs (domain parallelism);
-the output keeps the token sharding.
+the output keeps the token sharding. The external aerodynamics recipe has
+``flarev2_{surface,volume}`` and ``flare_plus_plus_v2_{surface,volume}`` model
+configs for them, and the darcy example has ``flarev2`` and
+``flare_plus_plus_v2``.
 
 The latent queries and gate logits are trained without weight decay:
 ``model.no_weight_decay()`` returns their fully qualified parameter names, and

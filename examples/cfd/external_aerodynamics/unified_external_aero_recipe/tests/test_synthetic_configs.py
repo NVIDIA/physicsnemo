@@ -123,7 +123,8 @@ def _compose_train_cfg(
         ("geotransolver_volume_highlift", "highlift_volume", True),
         ("transolver_volume", "drivaer_ml_volume", True),
         ("flare_volume", "drivaer_ml_volume", True),
-        ("flare_plus_plus_volume", "drivaer_ml_volume", True),
+        ("flarev2_volume", "drivaer_ml_volume", True),
+        ("flare_plus_plus_v2_volume", "drivaer_ml_volume", True),
         ("domino_volume", "drivaer_ml_volume", True),
     ],
 )
@@ -307,6 +308,12 @@ _MODEL_SHRINK_OVERRIDES: dict[str, dict] = {
         "slice_num": 16,
         "n_head": 2,
     },
+    "FLARE": {
+        "n_layers": 2,
+        "n_hidden": 32,
+        "slice_num": 16,
+        "n_head": 2,
+    },
     "FLAREv2": {
         "n_layers": 2,
         "n_hidden": 32,
@@ -422,15 +429,19 @@ _TENSOR_INPUT_RECIPES: list[_RecipeSpec] = [
     _RecipeSpec("flare_surface", "flare_surface", "drivaer_ml_surface", "surface", []),
     _RecipeSpec("flare_volume", "flare_volume", "drivaer_ml_volume", "volume", []),
     _RecipeSpec(
-        "flare_plus_plus_surface",
-        "flare_plus_plus_surface",
+        "flarev2_surface", "flarev2_surface", "drivaer_ml_surface", "surface", []
+    ),
+    _RecipeSpec("flarev2_volume", "flarev2_volume", "drivaer_ml_volume", "volume", []),
+    _RecipeSpec(
+        "flare_plus_plus_v2_surface",
+        "flare_plus_plus_v2_surface",
         "drivaer_ml_surface",
         "surface",
         [],
     ),
     _RecipeSpec(
-        "flare_plus_plus_volume",
-        "flare_plus_plus_volume",
+        "flare_plus_plus_v2_volume",
+        "flare_plus_plus_v2_volume",
         "drivaer_ml_volume",
         "volume",
         [],
