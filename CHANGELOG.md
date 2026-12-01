@@ -43,10 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 
 - `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
-  favour of
+  favor of
   `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
   which also gives moments and runs on a `physicsnemo.mesh` surface on any
-  device.
+  device. It still works and warns.
 
 ### Removed
 

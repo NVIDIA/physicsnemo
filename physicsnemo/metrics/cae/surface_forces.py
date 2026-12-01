@@ -18,7 +18,7 @@ r"""Aerodynamic force and moment coefficients of a 3-D surface mesh.
 
 With the outward unit normal :math:`\mathbf{n}` and the traction coefficient
 :math:`\mathbf{t} = -C_p\,\mathbf{n} + \mathbf{C}_f` on the body,
-:meth:`physicsnemo.mesh.Mesh.integrate` gives
+:meth:`physicsnemo.mesh.mesh.Mesh.integrate` gives
 
 .. math::
     \mathbf{C}_F = \frac{1}{A_\text{ref}} \int_S \mathbf{t}\,dA,
@@ -69,7 +69,7 @@ def _drag_lift_side_axes(
 
 def surface_force_moment_coefficients(
     surface: "Mesh",
-    pressure_coeff: Float[torch.Tensor, " n_cells"],
+    pressure_coeff: Float[torch.Tensor, "n_cells ..."],
     shear_coeff: Float[torch.Tensor, "n_cells 3"],
     *,
     flow_direction: Float[torch.Tensor, "3"],
@@ -87,7 +87,7 @@ def surface_force_moment_coefficients(
     result stays on the device, with no host sync. ``surface``,
     ``moment_center``, ``reference_area`` and ``reference_length`` share one
     length unit: to integrate a non-dimensional surface in physical units,
-    scale it first with :meth:`physicsnemo.mesh.Mesh.scale`.
+    scale it first with :meth:`physicsnemo.mesh.mesh.Mesh.scale`.
 
     Parameters
     ----------

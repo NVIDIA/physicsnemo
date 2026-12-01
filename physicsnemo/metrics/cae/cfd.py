@@ -97,6 +97,7 @@ if PV_AVAILABLE:
         Deprecated: use
         :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
         with ``normal_sign=-1`` and ``shear_sign=-1`` for the conventions of this function.
+        It takes ``p`` and ``wss`` divided by the dynamic pressure, on a ``Mesh``.
 
         Computes force coefficients for a given mesh. Output includes the pressure and skin
         friction components. Can be used to compute lift and drag.
