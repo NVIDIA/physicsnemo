@@ -28,10 +28,11 @@ import torch
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import scale_measures
 from physicsnemo.metrics.cae.surface_forces import (
-    COEFFICIENT_NAMES,
     _drag_lift_side_axes,
     surface_force_moment_coefficients,
 )
+
+COEFFICIENT_NAMES = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
 
 
 def _closed_tetrahedron() -> Mesh:
@@ -60,8 +61,8 @@ _COMMON = dict(
 
 def _coefficients(surface, cp, cf, **kwargs) -> dict[str, float]:
     result = surface_force_moment_coefficients(surface, cp, cf, **{**_COMMON, **kwargs})
-    assert result.shape == (len(COEFFICIENT_NAMES),)
-    return dict(zip(COEFFICIENT_NAMES, result.tolist()))
+    assert set(result.keys()) == set(COEFFICIENT_NAMES) and result.batch_size == ()
+    return {name: result[name].item() for name in COEFFICIENT_NAMES}
 
 
 def test_uniform_pressure_on_closed_surface_is_zero_load():
@@ -165,27 +166,6 @@ def test_reference_area_and_length_scale_the_coefficients():
         assert scaled[name] == pytest.approx(base[name] / factor, rel=1e-5, abs=1e-7)
 
 
-def test_length_scale_is_applied_exactly_after_integration():
-    """Integrating in mesh units and scaling the force by L**2 and the moment by
-    L**3 matches the surface rescaled by L, on a weighted subsample with an offset
-    moment center given in the rescaled frame."""
-    torch.manual_seed(0)
-    full = _closed_tetrahedron()
-    surface = full.slice_cells(torch.tensor([0, 1, 3]))
-    scale_measures(surface, full.n_cells / surface.n_cells)
-    cp, cf = torch.randn(surface.n_cells), torch.randn(surface.n_cells, 3)
-    center = torch.tensor([0.4, -1.1, 0.7])
-    for length_scale in (0.37, 3.0, 25.0):
-        unscaled = _coefficients(
-            surface, cp, cf, moment_center=center, length_scale=length_scale
-        )
-        rescaled = _coefficients(
-            surface.scale(length_scale), cp, cf, moment_center=center
-        )
-        for name in COEFFICIENT_NAMES:
-            assert unscaled[name] == pytest.approx(rescaled[name], rel=1e-5, abs=1e-6)
-
-
 def test_subsampled_surface_with_effective_measures_recovers_full_drag():
     """Effective measures make the integral over kept cells estimate the full one."""
     full = _closed_tetrahedron()
@@ -257,6 +237,16 @@ def test_drag_lift_side_axes_up_parallel_to_flow():
     torch.testing.assert_close(frame[0], flow / 3**0.5)
 
 
+def test_drag_lift_side_axes_of_small_vectors():
+    """The axes do not depend on the magnitude of the flow and up vectors."""
+    for scale in (1e-12, 1.0, 1e12):
+        frame = _drag_lift_side_axes(
+            scale * torch.tensor([3.0, 0.0, 4.0]), scale * torch.tensor([0.0, 0.0, 1.0])
+        )
+        torch.testing.assert_close(frame @ frame.T, torch.eye(3), atol=1e-6, rtol=0)
+        torch.testing.assert_close(frame[0], torch.tensor([0.6, 0.0, 0.8]))
+
+
 def test_no_host_sync():
     """The function runs on the meta device, which fails on any read of a value."""
     tet = _closed_tetrahedron()
@@ -270,4 +260,4 @@ def test_no_host_sync():
         torch.zeros(4, 3, device="meta"),
         **{**_COMMON, **zeros, "moment_center": torch.zeros(3, device="meta")},
     )
-    assert result.shape == (6,) and result.device.type == "meta"
+    assert all(value.device.type == "meta" for value in result.values())

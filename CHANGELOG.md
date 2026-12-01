@@ -39,11 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per step), so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
-- Unified external aero recipe: force coefficients are integrated in the
-  sample's units and scaled afterwards, instead of on a rescaled copy of the
-  vehicle mesh. This avoids an error on surfaces without cached cell areas.
 
 ### Deprecated
+
+- `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
+  favour of
+  `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+  which also gives moments and runs on a `physicsnemo.mesh` surface on any
+  device.
 
 ### Removed
 

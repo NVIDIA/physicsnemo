@@ -59,9 +59,7 @@ Conventions and assumptions:
   positive scale factor cancels in the relative error).
 - **Geometry scale.** Pipeline geometry is non-dimensionalized by
   ``L_ref`` (coordinates divided by ``L_ref``). Pass ``length_scale =
-  L_ref`` to get physical-scale coefficients: the integral is taken in the
-  sample's own units and the force scaled by ``L_ref**2``, the moment by
-  ``L_ref**3``, which is exact and recomputes no geometry. Areas and moment
+  L_ref`` to integrate on a physical-scale surface; areas and moment
   arms are translation-invariant, so the lost ``CenterMesh`` offset does
   not affect forces (and only shifts the moment reference for moments).
 - **Subsampled surfaces.** Cell subsampling, by the reader's
@@ -102,10 +100,11 @@ from utils import by_source_fields
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.metrics.cae.surface_forces import (
-    COEFFICIENT_NAMES,
-    surface_force_moment_coefficients,
-)
+from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
+
+### Coefficient keys returned by :func:`force_moment_coefficients`, in a
+### stable order so callers can build tables / accumulators against them.
+COEFFICIENT_NAMES: tuple[str, ...] = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
 
 ### Conventions a dataset YAML declares for its stored surface (see the
 ### module docstring): where the cell normals point, and which side the wall
@@ -197,10 +196,9 @@ def force_moment_coefficients(
             frame as the mesh.
         reference_area: :math:`A_\text{ref}` in physical units.
         reference_length: :math:`L_\text{ref}` for the moment coefficient.
-        length_scale: The length unit of the mesh geometry: the force is
-            scaled by its square and the moment by its cube after
-            integration (pass the pipeline's ``L_ref`` to recover
-            physical-scale coefficients from non-dimensionalized coordinates).
+        length_scale: Factor applied to the mesh geometry before
+            integration (pass the pipeline's ``L_ref`` to recover a
+            physical-scale surface from non-dimensionalized coordinates).
         surface_normals_point: Where the cell normals of ``vehicle`` point:
             ``"outward"`` (out of the body) or ``"inward"``.
         wall_shear_acts_on: Which side ``shear_coeff`` acts on: ``"body"``
@@ -211,8 +209,9 @@ def force_moment_coefficients(
         ``{name: float}`` for each of :data:`COEFFICIENT_NAMES`
         (``CD``, ``CL``, ``CS``, ``CMR``, ``CMP``, ``CMY``).
     """
+    mesh = vehicle.scale(length_scale) if length_scale != 1.0 else vehicle
     coefficients = surface_force_moment_coefficients(
-        vehicle,
+        mesh,
         pressure_coeff,
         shear_coeff,
         flow_direction=flow_direction,
@@ -220,12 +219,12 @@ def force_moment_coefficients(
         moment_center=moment_center,
         reference_area=reference_area,
         reference_length=reference_length,
-        length_scale=length_scale,
         normal_sign=normal_sign(surface_normals_point),
         shear_sign=friction_sign(wall_shear_acts_on),
     )
     ### Batched D2H: one .tolist() for all six coefficients.
-    return dict(zip(COEFFICIENT_NAMES, coefficients.tolist()))
+    values = torch.stack([coefficients[name] for name in COEFFICIENT_NAMES])
+    return dict(zip(COEFFICIENT_NAMES, values.tolist()))
 
 
 def surface_force_fields(

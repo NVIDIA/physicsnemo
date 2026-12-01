@@ -33,40 +33,38 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 from jaxtyping import Float
+from tensordict import TensorDict
 
 if TYPE_CHECKING:
     from physicsnemo.mesh import Mesh
-
-### Order of `surface_force_moment_coefficients`'s result: the force along the
-### drag, lift and side axes, then the moment about drag, side and lift (roll,
-### pitch, yaw).
-COEFFICIENT_NAMES: tuple[str, ...] = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
 
 
 def _drag_lift_side_axes(
     flow_direction: Float[torch.Tensor, "3"],
     up_direction: Float[torch.Tensor, "3"],
-    eps: float = 1e-8,
 ) -> Float[torch.Tensor, "3 3"]:
-    """Rows: drag along the flow, lift along the part of up orthogonal to it (or
+    r"""Rows: drag along the flow, lift along the part of up orthogonal to it (or
     the world axis least aligned with the flow), and side = lift x drag.
 
     An up within :math:`\sqrt{\epsilon}` radians of the flow, with
     :math:`\epsilon` the dtype's machine epsilon, counts as parallel: the
     rounding of the orthogonalization is about :math:`\epsilon`, so a smaller
-    remainder has no direction.
+    remainder has no direction. Norms are offset by the dtype's smallest normal
+    number, which only guards a zero vector.
     """
-    drag = flow_direction / (flow_direction.norm() + eps)
-    up = up_direction / (up_direction.norm() + eps)
+    finfo = torch.finfo(flow_direction.dtype)
+    tiny = finfo.tiny
+    drag = flow_direction / (flow_direction.norm() + tiny)
+    up = up_direction / (up_direction.norm() + tiny)
     ### A 1-element index gathers on the device; a 0-d index would sync.
     world = torch.eye(3, dtype=drag.dtype, device=drag.device)
     surrogate = world[drag.abs().argmin(0, keepdim=True)][0]
     lift = up - (up @ drag) * drag
-    parallel = lift.norm() < torch.finfo(drag.dtype).eps ** 0.5
+    parallel = lift.norm() < finfo.eps**0.5
     lift = torch.where(parallel, surrogate - (surrogate @ drag) * drag, lift)
-    lift = lift / (lift.norm() + eps)
+    lift = lift / (lift.norm() + tiny)
     side = torch.linalg.cross(lift, drag)
-    return torch.stack([drag, lift, side / (side.norm() + eps)])
+    return torch.stack([drag, lift, side / (side.norm() + tiny)])
 
 
 def surface_force_moment_coefficients(
@@ -81,13 +79,15 @@ def surface_force_moment_coefficients(
     reference_length: float,
     normal_sign: Literal[1, -1],
     shear_sign: Literal[1, -1],
-    length_scale: float = 1.0,
-) -> Float[torch.Tensor, "6"]:
+) -> TensorDict:
     r"""Integrate per-cell :math:`C_p` and :math:`C_f` into force and moment coefficients.
 
     3-D triangulated surfaces only. The integral uses the cells' effective
     measures, so a reweighted cell subsample estimates the full surface. The
-    result stays on the device, with no host sync.
+    result stays on the device, with no host sync. ``surface``,
+    ``moment_center``, ``reference_area`` and ``reference_length`` share one
+    length unit: to integrate a non-dimensional surface in physical units,
+    scale it first with :meth:`physicsnemo.mesh.Mesh.scale`.
 
     Parameters
     ----------
@@ -100,9 +100,9 @@ def surface_force_moment_coefficients(
     flow_direction, up_direction : torch.Tensor
         Freestream velocity and "up" reference, each of shape :math:`(3,)`.
     moment_center : torch.Tensor
-        Moment reference point of shape :math:`(3,)`, in physical units.
+        Moment reference point of shape :math:`(3,)`.
     reference_area, reference_length : float
-        :math:`A_\text{ref}` and :math:`L_\text{ref}`, in physical units.
+        :math:`A_\text{ref}` and :math:`L_\text{ref}`.
     normal_sign : {1, -1}
         ``1`` if the cell normals point out of the body, ``-1`` if they point
         into it. Required, since stored surfaces differ and a wrong sign
@@ -111,15 +111,13 @@ def surface_force_moment_coefficients(
         ``1`` if ``shear_coeff`` is the stress the fluid exerts on the body,
         ``-1`` if it is the stress the wall exerts on the fluid (as OpenFOAM's
         ``wallShearStress``). Required, as ``normal_sign`` is.
-    length_scale : float, default 1.0
-        Physical length of one mesh unit. The integrals are taken in mesh units,
-        then the force is scaled by ``length_scale**2`` and the moment by
-        ``length_scale**3``.
 
     Returns
     -------
-    torch.Tensor
-        Shape :math:`(6,)`, ordered as :data:`COEFFICIENT_NAMES`.
+    TensorDict
+        0-d tensors keyed ``CD``, ``CL`` and ``CS`` (force along the drag, lift
+        and side axes) and ``CMR``, ``CMP`` and ``CMY`` (roll, pitch and yaw
+        moment, about the drag, side and lift axes).
 
     Examples
     --------
@@ -143,8 +141,7 @@ def surface_force_moment_coefficients(
     ...     normal_sign=1,
     ...     shear_sign=1,
     ... )
-    >>> drag = coefficients[COEFFICIENT_NAMES.index("CD")]
-    >>> torch.allclose(drag, 0.01 * body.cell_areas.sum())
+    >>> torch.allclose(coefficients["CD"], 0.01 * body.cell_areas.sum())
     True
     """
     if surface.n_spatial_dims != 3 or surface.n_manifold_dims != 2:
@@ -161,15 +158,16 @@ def surface_force_moment_coefficients(
     cf = shear_coeff.to(device=device, dtype=dtype).reshape(cp.shape[0], 3)
     traction = -cp * normals + shear_sign * cf  # (C, 3), force per area / q_inf
 
-    ### Areas scale by length_scale**2 and moment arms by length_scale.
-    force = surface.integrate(traction, data_source="cells") * length_scale**2
-    arm = surface.cell_centroids - moment_center.to(device, dtype) / length_scale
+    force = surface.integrate(traction, data_source="cells")
+    arm = surface.cell_centroids - moment_center.to(device, dtype)
     moment = surface.integrate(torch.linalg.cross(arm, traction), data_source="cells")
     c_f = force / reference_area
-    c_m = moment * length_scale**3 / (reference_area * reference_length)
+    c_m = moment / (reference_area * reference_length)
 
     axes = _drag_lift_side_axes(  # (3, 3)
         flow_direction.to(device, dtype), up_direction.to(device, dtype)
     )
-    ### Moments in COEFFICIENT_NAMES order: roll (drag), pitch (side), yaw (lift).
-    return torch.cat([axes @ c_f, axes[[0, 2, 1]] @ c_m])
+    ### Moments about drag (roll), side (pitch) and lift (yaw).
+    values = torch.cat([axes @ c_f, axes[[0, 2, 1]] @ c_m]).unbind()
+    names = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
+    return TensorDict(dict(zip(names, values)), batch_size=[])

@@ -32,11 +32,9 @@ import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
 from datasets import apply_model_config, load_dataset_config
 from omegaconf import OmegaConf
-from tensordict import TensorDict
 
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.mesh.calculus.measure import scale_measures
 from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
 
 
@@ -59,7 +57,6 @@ _COMMON = dict(
     moment_center=torch.zeros(3),
     reference_area=1.0,
     reference_length=1.0,
-    length_scale=1.0,
 )
 
 
@@ -94,7 +91,8 @@ def test_conventions_must_be_spelled_right():
     ],
 )
 def test_conventions_map_to_the_library_signs(normals, wall_shear, signs):
-    """The YAML conventions select the library function's normal and shear signs."""
+    """The YAML conventions select the library function's normal and shear signs,
+    and ``length_scale`` scales the vehicle before the integral."""
     torch.manual_seed(0)
     vehicle = _closed_tetrahedron()
     cp, cf = torch.randn(vehicle.n_cells), torch.randn(vehicle.n_cells, 3)
@@ -103,13 +101,14 @@ def test_conventions_map_to_the_library_signs(normals, wall_shear, signs):
         cp,
         cf,
         **_COMMON,
+        length_scale=3.0,
         surface_normals_point=normals,
         wall_shear_acts_on=wall_shear,
     )
     expected = surface_force_moment_coefficients(
-        vehicle, cp, cf, **_COMMON, normal_sign=signs[0], shear_sign=signs[1]
+        vehicle.scale(3.0), cp, cf, **_COMMON, normal_sign=signs[0], shear_sign=signs[1]
     )
-    assert ours == dict(zip(forces.COEFFICIENT_NAMES, expected.tolist()))
+    assert ours == {name: expected[name].item() for name in forces.COEFFICIENT_NAMES}
 
 
 ### ---------------------------------------------------------------------------
@@ -275,67 +274,6 @@ def test_flip_with_dataset_override_keeps_the_coefficients():
         assert ours[name] == pytest.approx(reference[name], abs=1e-5)
     ### Without the override the pressure part, and so CD, would change.
     assert undeclared["CD"] != pytest.approx(reference["CD"], abs=1e-3)
-
-
-def test_collapsed_slivers_without_cached_areas_integrate():
-    """A sliver cell whose float32 vertices collapse under a translation keeps a nonzero
-    effective measure but has zero area once the surface is rebuilt from its arrays,
-    without its cached areas. Through ForceContext, with the geometry in units of L_ref,
-    the surface integrates, and the slivers' tiny measures leave the coefficients of
-    the same surface without them."""
-    torch.manual_seed(0)
-    tet = _closed_tetrahedron()
-    base = torch.tensor([[0.25, 0.1, 0.1], [-0.5, 0.2, -0.3]])
-    sliver_points = torch.cat(
-        [base, base + torch.tensor([1e-6, 0.0, 0.0]), base + torch.tensor([0, 0.3, 0])]
-    )
-    vehicle = Mesh(
-        points=torch.cat([tet.points, sliver_points]),
-        cells=torch.cat([tet.cells, torch.tensor([[4, 6, 8], [5, 7, 9]])]),
-    )
-    scale_measures(vehicle, 3.0)  # explicit measures, as a reader's subsample sets
-    assert bool((vehicle.cell_areas[-2:] > 0).all())
-    vehicle = vehicle.translate(torch.tensor([1000.0, 0.0, 0.0]))
-    n = vehicle.n_cells
-    domain = DomainMesh(
-        interior=Mesh(points=torch.randn(n, 3)),
-        boundaries={"vehicle": vehicle},
-        global_data={
-            "U_inf": torch.tensor([30.0, 4.0, 2.0]),
-            "L_ref": torch.tensor(7.0),
-        },
-    )
-    rebuilt = Mesh(
-        points=vehicle.points,
-        cells=vehicle.cells,
-        cell_data=vehicle.cell_data,
-    )
-    domain = DomainMesh(
-        interior=domain.interior,
-        boundaries={"vehicle": rebuilt},
-        global_data=domain.global_data,
-    )
-    assert bool((rebuilt.cell_areas[-2:] == 0).all())
-    assert bool((rebuilt.cell_data["_effective_measure"][-2:] != 0).all())
-
-    ctx = forces.ForceContext.from_config(
-        _force_cfg(moment_center=[7000.0, 3.5, 0.0]),
-        {"p": "pressure", "t": "stress"},
-        "cpu",
-    )
-    td = TensorDict({"p": torch.randn(n), "t": torch.randn(n, 3)}, batch_size=[n])
-    with_slivers, _ = ctx.coefficients(domain, td, td, normalizer=None)
-    kept = torch.arange(tet.n_cells)
-    without = DomainMesh(
-        interior=Mesh(points=domain.interior.points[kept]),
-        boundaries={"vehicle": rebuilt.slice_cells(kept)},
-        global_data=domain.global_data,
-    )
-    without_slivers, _ = ctx.coefficients(without, td[kept], td[kept], normalizer=None)
-    for key in forces.COEFFICIENT_NAMES:
-        assert with_slivers[key] == pytest.approx(
-            without_slivers[key], rel=1e-6, abs=1e-6
-        ), key
 
 
 ### ---------------------------------------------------------------------------

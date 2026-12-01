@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import importlib
+import warnings
 from typing import List, Tuple, Union
 
 import numpy as np
@@ -93,6 +94,10 @@ if PV_AVAILABLE:
         force_direction: np.ndarray = np.array([1, 0, 0]),
     ):
         """
+        Deprecated: use
+        :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+        with ``normal_sign=-1`` and ``shear_sign=-1`` for the conventions of this function.
+
         Computes force coefficients for a given mesh. Output includes the pressure and skin
         friction components. Can be used to compute lift and drag.
         For drag, use the `force_direction` as the direction of the motion,
@@ -123,7 +128,20 @@ if PV_AVAILABLE:
             Computed pressure force coefficient
         c_f: float
             Computed skin friction coefficient
+
+        See Also:
+        ---------
+        physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients
+            Force and moment coefficients of a ``physicsnemo.mesh.Mesh`` surface,
+            on any device.
         """
+        warnings.warn(
+            "`compute_force_coefficients` is deprecated and will be removed in a future "
+            "release. Use `physicsnemo.metrics.cae.surface_forces."
+            "surface_force_moment_coefficients` instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
         # Compute coefficients
         c_p = coeff * np.sum(np.dot(normals, force_direction) * area * p)

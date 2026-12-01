@@ -403,3 +403,7 @@ CAE Metrics
 .. automodule:: physicsnemo.metrics.cae.surface_forces
     :members:
     :show-inheritance:
+
+.. seealso::
+    ``physicsnemo.metrics.cae.cfd.compute_force_coefficients``, the deprecated
+    numpy version, which projects the force on one direction.
