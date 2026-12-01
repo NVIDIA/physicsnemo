@@ -17,6 +17,7 @@
 """Optimizer utilities for PhysicsNeMo."""
 
 from physicsnemo.optim.combined_optimizer import CombinedOptimizer
+from physicsnemo.optim.lr_scheduler import LinearWarmupCosineLR
 from physicsnemo.optim.muon import Muon
 
-__all__ = ["CombinedOptimizer", "Muon"]
+__all__ = ["CombinedOptimizer", "LinearWarmupCosineLR", "Muon"]

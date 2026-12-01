@@ -15,11 +15,11 @@
 # limitations under the License.
 
 # A 5-epoch linear warmup to training.optimizer.lr, then a cosine to min_lr at
-# the last epoch (src/optimization.py). The first epoch trains at lr / 5 and
-# the last at min_lr, at any training.num_epochs above the warmup. total_steps
-# counts scheduler steps: epochs under the default `scheduler_update_mode:
-# epoch`, optimizer updates under `step`. A resume whose total_steps,
-# warmup_steps or min_lr differ from the checkpoint's raises. Select it with
+# the last epoch. The first epoch trains at lr / 5 and the last at min_lr, at
+# any training.num_epochs above the warmup. total_steps counts scheduler steps:
+# epochs under the default `scheduler_update_mode: epoch`, optimizer updates
+# under `step`. A resume whose total_steps, warmup_steps or min_lr differ from
+# the checkpoint's raises. Select it with
 # `scheduler@training.scheduler=linear_warmup_cosine` on the CLI.
 #
 # warmup_cosine.yaml is OneCycleLR's form of the same idea, not this schedule:
@@ -27,7 +27,7 @@
 # first five of 500 epochs, against 0.2, 0.4, 0.6, 0.8 and 1.0 here) and its
 # floor is lr / 375 (1e-6 at lr 3.75e-4, 8e-6 at 3e-3) where this one ends at
 # 1e-6 for every lr.
-_target_: optimization.WarmupCosine
+_target_: physicsnemo.optim.LinearWarmupCosineLR
 total_steps: ${training.num_epochs}
 warmup_steps: 5
 min_lr: 1.0e-6

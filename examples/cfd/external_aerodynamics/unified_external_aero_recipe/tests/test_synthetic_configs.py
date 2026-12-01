@@ -71,6 +71,7 @@ from utils import field_dim, resolve_field_weights
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+from physicsnemo.optim import LinearWarmupCosineLR
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -190,6 +191,25 @@ def test_isla_schedule_warms_up_then_decays(model: str) -> None:
     assert lrs[4] == pytest.approx(peak, rel=1e-9)
     assert lrs[-1] == pytest.approx(1e-6, rel=1e-9)
     assert all(a >= b for a, b in zip(lrs[4:], lrs[5:]))
+
+
+def test_linear_warmup_cosine_selected_from_the_scheduler_group() -> None:
+    """`scheduler@training.scheduler=linear_warmup_cosine` builds the schedule over
+    ``training.num_epochs``, starting at the peak learning rate / 5."""
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(
+            config_name="train",
+            overrides=["scheduler@training.scheduler=linear_warmup_cosine"],
+        )
+    lr = cfg.training.optimizer.lr
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=lr)
+    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    assert isinstance(scheduler, LinearWarmupCosineLR)
+    assert scheduler.total_steps == cfg.training.num_epochs
+    assert (scheduler.warmup_steps, scheduler.min_lr) == (5, 1e-6)
+    assert scheduler.get_last_lr() == pytest.approx([lr / 5], rel=1e-12)
 
 
 @pytest.mark.parametrize("config_name", ["train", "infer"])

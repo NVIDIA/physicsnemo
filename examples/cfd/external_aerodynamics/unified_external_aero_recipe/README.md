@@ -620,12 +620,12 @@ ISLA learning rate of 3.75e-4). Its default `pct_start: 0.01` assumes about
 length, set `training.scheduler.pct_start=<5/num_epochs>`. Under
 `scheduler_update_mode: step`, also set `training.scheduler.total_steps` to
 the number of optimizer updates.
-`linear_warmup_cosine` is a 5-epoch linear warmup to the peak learning rate,
-then a cosine to a fixed `min_lr` (1e-6) at the last epoch, for any
-`training.num_epochs` above the warmup (`src/optimization.py`). It refuses to
-resume from a checkpoint planned with another `total_steps`, `warmup_steps`
-or `min_lr`. Under `scheduler_update_mode: step`, set its `total_steps` to the
-number of optimizer updates too.
+`linear_warmup_cosine` is `physicsnemo.optim.LinearWarmupCosineLR`: a
+5-epoch linear warmup to the peak learning rate, then a cosine to a fixed
+`min_lr` (1e-6) at the last epoch, for any `training.num_epochs` above the
+warmup. It refuses to resume from a checkpoint planned with another
+`total_steps`, `warmup_steps` or `min_lr`. Under `scheduler_update_mode:
+step`, set its `total_steps` to the number of optimizer updates too.
 Pick one on the CLI (`scheduler@training.scheduler=warmup_cosine`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
