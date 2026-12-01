@@ -951,13 +951,16 @@ class ProjLayer(nn.Module):
         The number of embedding channels for final projection.
     layernorm_backend : Literal["apex", "torch"], optional, default="torch"
         The layer normalization implementation.
+    condition_embed_dim : int, optional
+        Input dimension of the adaptive modulation. If ``None``, defaults to ``hidden_size``.
+        Should match the output dimension of the conditioning embedder.
 
     Forward
     -------
     x : torch.Tensor
         Input tensor of shape :math:`(B, L, D)`.
     c : torch.Tensor
-        Conditioning tensor of shape :math:`(B, D)`.
+        Conditioning tensor of shape :math:`(B, D_c)`, where :math:`D_c` is ``condition_embed_dim``.
 
     Outputs
     -------
@@ -970,6 +973,7 @@ class ProjLayer(nn.Module):
         hidden_size: int,
         emb_channels: int,
         layernorm_backend: Literal["apex", "torch"] = "torch",
+        condition_embed_dim: Optional[int] = None,
     ):
         super().__init__()
         if layernorm_backend == "apex" and not APEX_AVAILABLE:
@@ -981,8 +985,11 @@ class ProjLayer(nn.Module):
             hidden_size, layernorm_backend, elementwise_affine=False, eps=1e-6
         )
         self.output_projection = nn.Linear(hidden_size, emb_channels, bias=True)
+        modulation_input_dim = (
+            hidden_size if condition_embed_dim is None else condition_embed_dim
+        )
         self.adaptive_modulation = nn.Sequential(
-            nn.SiLU(), nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+            nn.SiLU(), nn.Linear(modulation_input_dim, 2 * hidden_size, bias=True)
         )
         self.modulation = lambda x, scale, shift: (
             x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
@@ -991,7 +998,7 @@ class ProjLayer(nn.Module):
     def forward(
         self,
         x: Float[torch.Tensor, "batch sequence hidden_size"],
-        c: Float[torch.Tensor, "batch hidden_size"],
+        c: Float[torch.Tensor, "batch condition_embed_dim"],
     ) -> Float[torch.Tensor, "batch sequence emb_channels"]:
         shift, scale = self.adaptive_modulation(c).chunk(2, dim=1)
         modulated_output = self.modulation(self.proj_layer_norm(x), scale, shift)
@@ -1227,13 +1234,16 @@ class ProjReshape2DDetokenizer(DetokenizerModuleBase):
         The size of the transformer latent space to project from.
     layernorm_backend : Literal["apex", "torch"], optional, default="torch"
         The layer normalization implementation.
+    condition_embed_dim : int, optional
+        Dimension of the conditioning tensor. If ``None``, defaults to ``hidden_size``.
+        Should match the output dimension of the conditioning embedder.
 
     Forward
     -------
     x_tokens : torch.Tensor
         Token sequence of shape :math:`(B, L, D_{in})`.
     c : torch.Tensor
-        Conditioning tensor of shape :math:`(B, D)`.
+        Conditioning tensor of shape :math:`(B, D_c)`, where :math:`D_c` is ``condition_embed_dim``.
 
     Outputs
     -------
@@ -1248,6 +1258,7 @@ class ProjReshape2DDetokenizer(DetokenizerModuleBase):
         out_channels: int,
         hidden_size: int,
         layernorm_backend: Literal["apex", "torch"] = "torch",
+        condition_embed_dim: Optional[int] = None,
     ):
         super().__init__()
         self.input_size = input_size
@@ -1262,6 +1273,7 @@ class ProjReshape2DDetokenizer(DetokenizerModuleBase):
             hidden_size=self.hidden_size,
             emb_channels=self.patch_size[0] * self.patch_size[1] * self.out_channels,
             layernorm_backend=layernorm_backend,
+            condition_embed_dim=condition_embed_dim,
         )
 
     def initialize_weights(self):
@@ -1275,7 +1287,7 @@ class ProjReshape2DDetokenizer(DetokenizerModuleBase):
     def forward(
         self,
         x_tokens: Float[torch.Tensor, "batch sequence hidden_size"],
-        c: Float[torch.Tensor, "batch hidden_size"],
+        c: Float[torch.Tensor, "batch condition_embed_dim"],
     ) -> Float[torch.Tensor, "batch out_channels height width"]:
         # Project tokens to per-patch pixel embeddings
         x = self.proj_layer(x_tokens, c)  # (B, L, p0*p1*C_out)
@@ -1344,13 +1356,16 @@ class ConvDetokenizer(DetokenizerModuleBase):
         Number of feature maps in intermediate conv layers.
     conv_kernel : int, optional, default=3
         Spatial kernel size (same-padding is applied).
+    condition_embed_dim : int, optional
+        Dimension of the conditioning tensor. If ``None``, defaults to ``hidden_size``.
+        Should match the output dimension of the conditioning embedder.
 
     Forward
     -------
     x_tokens : torch.Tensor
         Token sequence of shape :math:`(B, L, D_{in})`.
     c : torch.Tensor
-        Conditioning tensor of shape :math:`(B, D)`.
+        Conditioning tensor of shape :math:`(B, D_c)`, where :math:`D_c` is ``condition_embed_dim``.
 
     Outputs
     -------
@@ -1368,6 +1383,7 @@ class ConvDetokenizer(DetokenizerModuleBase):
         conv_layers: int = 2,
         conv_hidden: int = 64,
         conv_kernel: int = 3,
+        condition_embed_dim: Optional[int] = None,
     ):
         super().__init__()
         self.proj = ProjReshape2DDetokenizer(
@@ -1376,6 +1392,7 @@ class ConvDetokenizer(DetokenizerModuleBase):
             out_channels=out_channels,
             hidden_size=hidden_size,
             layernorm_backend=layernorm_backend,
+            condition_embed_dim=condition_embed_dim,
         )
         if conv_layers < 1:
             raise ValueError(f"conv_layers must be >= 1; got {conv_layers}")
@@ -1413,7 +1430,7 @@ class ConvDetokenizer(DetokenizerModuleBase):
     def forward(
         self,
         x_tokens: Float[torch.Tensor, "batch sequence hidden_size"],
-        c: Float[torch.Tensor, "batch hidden_size"],
+        c: Float[torch.Tensor, "batch condition_embed_dim"],
     ) -> Float[torch.Tensor, "batch out_channels height width"]:
         img = self.proj(x_tokens, c)
         return img + self.conv_head(img)

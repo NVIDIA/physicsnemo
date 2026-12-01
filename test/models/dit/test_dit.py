@@ -189,6 +189,50 @@ def test_dit_constructor(device):
     assert output.shape == (batch_size, out_channels, *input_size)
 
 
+@pytest.mark.parametrize("detokenizer", ["proj_reshape_2d", "proj_reshape_2d_conv"])
+@pytest.mark.parametrize(
+    "conditioning_embedder, conditioning_embedder_kwargs, condition_embed_dim",
+    [
+        ("dit", {}, 64),
+        ("edm", {"emb_channels": 256, "noise_channels": 64}, 256),
+        ("zero", {}, 0),
+    ],
+)
+def test_dit_detokenizer_uses_conditioning_embedder_dim(
+    device,
+    detokenizer,
+    conditioning_embedder,
+    conditioning_embedder_kwargs,
+    condition_embed_dim,
+):
+    """The detokenizer's adaptive modulation takes the conditioning embedder's output
+    dimension, like the DiT blocks, for every built-in conditioning embedder."""
+    model = DiT(
+        input_size=(16, 16),
+        patch_size=4,
+        in_channels=3,
+        out_channels=2,
+        hidden_size=64,
+        depth=1,
+        num_heads=4,
+        conditioning_embedder=conditioning_embedder,
+        conditioning_embedder_kwargs=conditioning_embedder_kwargs,
+        detokenizer=detokenizer,
+    ).to(device)
+
+    proj_detokenizer = (
+        model.detokenizer.proj
+        if detokenizer == "proj_reshape_2d_conv"
+        else model.detokenizer
+    )
+    modulation = proj_detokenizer.proj_layer.adaptive_modulation[-1]
+    assert modulation.in_features == condition_embed_dim
+
+    x = torch.randn(2, 3, 16, 16, device=device)
+    t = torch.rand(2, device=device)
+    assert model(x, t).shape == (2, 2, 16, 16)
+
+
 def test_dit_rope_disables_pos_embed_and_warns(device):
     """Selecting the RoPE NATTEN backend forces pos_embed='none' on the patch
     tokenizer and warns if a conflicting value was explicitly requested.
