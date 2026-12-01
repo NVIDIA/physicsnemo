@@ -891,7 +891,14 @@ The manifest has train and test splits only (`full_*`, `scarce_train`,
 varies per case, so `geotransolver_volume_airfrans` and
 `transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
 and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
-speed in place.
+speed in place. Inference writes this standardized `U_inf_mag` with its
+predictions, and `U_inf` keeps the physical speed. To score a run on the test
+split:
+
+```bash
+python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    run_id=<run_id> train_split=full_train infer_split=full_test
+```
 
 ### Dataset config anatomy
 
