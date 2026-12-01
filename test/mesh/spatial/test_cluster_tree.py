@@ -1739,6 +1739,30 @@ def test_warp_build_non_default_cuda_stream():
     assert not _tree_differences(forest, baseline)
 
 
+@pytest.mark.cuda
+def test_node_areas_and_means_of_a_large_tree_repeat_on_cuda():
+    """A tree's node areas and node means are the same in every bit build after
+    build on CUDA, at a size where ATen's own scan of the sorted areas is not
+    (pytorch/pytorch#75240): a million points in one tree and in three, areas
+    spread over decades."""
+    n = 1_000_000
+    points = _points(n, 3, "cuda", seed=71)
+    areas = (2.0 * _points(n, 1, "cuda", seed=72)[:, 0]).exp()
+    groups = torch.arange(n, device="cuda") % 3
+
+    def build():
+        tree = ClusterTree.from_points(points, leaf_size=4, areas=areas)
+        forest, _ = ClusterTree.from_point_groups(
+            points, groups, n_groups=3, leaf_size=4, areas=areas
+        )
+        centroid = tree.compute_source_aggregates(points, areas).node_centroid
+        return tree.node_total_area, forest.node_total_area, centroid
+
+    first = build()
+    for _ in range(4):
+        assert all(map(_bitwise, build(), first))
+
+
 def test_importing_the_package_registers_no_warp_tree_kernels():
     """The Warp modules are imported on first use, not with the package."""
     import subprocess

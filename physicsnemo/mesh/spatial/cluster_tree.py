@@ -78,6 +78,7 @@ from physicsnemo.mesh.spatial._lbvh import (
 )
 from physicsnemo.mesh.spatial._ragged import _ragged_arange
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
+from physicsnemo.mesh.utilities._scan import group_prefix_sums
 from physicsnemo.utils._tracing import is_tracing
 
 logger = logging.getLogger("mesh.spatial.cluster_tree")
@@ -1015,9 +1016,7 @@ class ClusterTree(TensorClass):
         node_count = topo.node_count
         range_start = topo.range_start[:node_count]
         range_count = topo.range_count[:node_count]
-        area_prefix = F.pad(
-            torch.cumsum(areas.detach()[sorted_order].double(), dim=0), (1, 0)
-        )
+        area_prefix = group_prefix_sums(areas.detach()[sorted_order].double())
         total_area = (
             area_prefix[range_start + range_count] - area_prefix[range_start]
         ).to(dtype)
@@ -1227,15 +1226,9 @@ class ClusterTree(TensorClass):
         if areas is None:
             total_area = topo.range_count.to(dtype)
         else:
-            sorted_areas = areas.detach()[order].double()
-            area_prefix = sorted_areas.new_zeros(n_points + built.root_ids.shape[0])
-            end = 0
-            for i, count in enumerate(c for c in built.tree_items if c):
-                at = end + i + 1
-                torch.cumsum(
-                    sorted_areas[end : end + count], 0, out=area_prefix[at : at + count]
-                )
-                end += count
+            area_prefix = group_prefix_sums(
+                areas.detach()[order].double(), [c for c in built.tree_items if c]
+            )
             nonempty = (tree_counts > 0).long()
             starts = topo.range_start + (nonempty.cumsum(0) - nonempty)[built.node_tree]
             total_area = (
@@ -1492,9 +1485,12 @@ class ClusterTree(TensorClass):
         # median ~2 % relative error and p99 ~100 % wrong.  Lifting the
         # cumsum to fp64 brings this back to fp32 epsilon (~1e-7) and adds
         # <1 % wall-clock to the training step (cumsum is ~2.3x slower in
-        # fp64, but cumsum is a tiny fraction of step time).  CUDA fp32
-        # cumsum is also non-deterministic across runs (pytorch#75240);
-        # fp64 cumsum is much less affected.
+        # fp64, but cumsum is a tiny fraction of step time).  ATen's CUDA
+        # scan of a 1-D float tensor is not repeatable across runs, in fp64
+        # too (pytorch#75240), so the areas take ``group_prefix_sums``.
+        # ATen's scan along the innermost dimension of the packed table (two
+        # or more rows) repeats; a ``(1, N)`` table, from 1-D points with no
+        # ``source_data``, takes the 1-D scan and does not.
         #
         # The centroid numerators and every ``source_data`` leaf share one
         # packed ``(N, F)`` prefix sum, scanned feature-major: on CUDA,
@@ -1514,9 +1510,10 @@ class ClusterTree(TensorClass):
         weighted_64 = (packed * sorted_areas.unsqueeze(-1)).double()
 
         ### Leading-zero padding makes ``prefix[:, i]`` the sum of the first
-        ### ``i`` elements, so subtraction gives the half-open range sum.
+        ### ``i`` elements, so subtraction gives the half-open range sum. (ATen's
+        ### scan of the table repeats on CUDA when it has two or more rows.)
         prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F, N + 1)
-        area_prefix = F.pad(torch.cumsum(sorted_areas.double(), dim=0), (1, 0))
+        area_prefix = group_prefix_sums(sorted_areas.double())
 
         starts = self.node_range_start
         ends = starts + self.node_range_count
