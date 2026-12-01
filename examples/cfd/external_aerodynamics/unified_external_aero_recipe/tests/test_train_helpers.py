@@ -45,6 +45,7 @@ this module's tensorboard skip guard.)
 
 from __future__ import annotations
 
+import gc
 import os
 import socket
 from datetime import timedelta
@@ -362,6 +363,15 @@ _DEVICES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _gc_freeze_per_test(monkeypatch):
+    """Each test starts with no mode's survivors frozen, and leaves none of
+    this process's objects frozen for the tests after it."""
+    monkeypatch.setattr(train, "_gc_frozen_modes", set())
+    yield
+    gc.unfreeze()
+
+
 class _HeldLogger(NonBlockingLogger):
     """A :class:`NonBlockingLogger` whose copies land only when it is flushed
     with a wait, as if the GPU ran behind for the whole epoch."""
@@ -501,6 +511,43 @@ def test_epoch_end_drains_records_still_in_flight(monkeypatch, device, mode):
     loader = [{"k": float(k)} for k in range(7)]
     records, expected = _run_test_epoch(monkeypatch, loader, device, mode=mode)
     _check_steps(records, expected, mode, 7)
+
+
+def test_gc_survivors_are_frozen_once_per_mode(monkeypatch):
+    """Train and val each run one full collection and freeze the survivors,
+    after step ``_GC_FREEZE_STEPS`` of their first epoch that long; no later
+    epoch touches the garbage collector."""
+    events = []
+    for name in ("collect", "freeze"):
+        monkeypatch.setattr(train.gc, name, lambda _name=name: events.append(_name))
+    n = train._GC_FREEZE_STEPS
+
+    class Loader:
+        """``n_steps`` batches, each recorded in ``events`` as it is taken."""
+
+        def __init__(self, n_steps):
+            self.n_steps = n_steps
+
+        def __len__(self):
+            return self.n_steps
+
+        def __iter__(self):
+            for k in range(self.n_steps):
+                events.append(k)
+                yield {"k": float(k)}
+
+    def epoch(mode, n_steps):
+        events.clear()
+        _run_test_epoch(monkeypatch, Loader(n_steps), "cpu", mode=mode)
+        return list(events)
+
+    assert epoch("train", n - 1) == list(range(n - 1))
+    frozen = [*range(n), "collect", "freeze", n, n + 1]
+    assert epoch("train", n + 2) == frozen
+    assert epoch("train", n + 2) == list(range(n + 2))
+    assert epoch("val", n + 2) == frozen
+    assert epoch("val", n + 2) == list(range(n + 2))
+    assert epoch("train", n + 2) == list(range(n + 2))
 
 
 def test_profile_stop_drains_its_records(monkeypatch):

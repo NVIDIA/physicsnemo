@@ -33,6 +33,7 @@ Usage::
     python src/train.py benchmark_io=true +training.benchmark_max_steps=20
 """
 
+import gc
 import math
 import os
 import time
@@ -88,6 +89,12 @@ from physicsnemo.utils.profiling import Profiler, profile
 ### batch loop after this many steps. Keeps profiling traces short enough
 ### to be useful without changing the rest of the training contract.
 _PROFILE_MAX_STEPS = 10
+
+### Once per process, train and val each freeze the garbage collector's
+### survivors after this many steps of an epoch (see `_run_epoch`), by which
+### time any compiled graphs for that mode exist.
+_GC_FREEZE_STEPS = 8
+_gc_frozen_modes: set[str] = set()
 
 
 ### ---------------------------------------------------------------------------
@@ -538,6 +545,19 @@ def _run_epoch(
             if counts is not None:
                 values["metric_counts"] = counts
             step_logger.log(values, i, step_dt, mem_gb, lr)
+
+            ### A training process can hold over a million long-lived Python
+            ### objects, and every full garbage collection scans them all: up
+            ### to a second on one rank, which under DDP every rank waits for.
+            ### So once this mode's graphs exist, collect and move every object
+            ### alive now out of the collector's reach. Reference counting
+            ### still frees a frozen object. A reference cycle through an
+            ### object alive here, and what only that cycle references, stays
+            ### once garbage. This runs once per mode and process.
+            if n_local == _GC_FREEZE_STEPS and mode not in _gc_frozen_modes:
+                _gc_frozen_modes.add(mode)
+                gc.collect()
+                gc.freeze()
 
             if cfg.profile and i >= _PROFILE_MAX_STEPS:
                 break
