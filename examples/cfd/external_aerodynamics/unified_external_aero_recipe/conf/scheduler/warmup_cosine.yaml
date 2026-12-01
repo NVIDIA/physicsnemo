@@ -23,9 +23,9 @@
 _target_: torch.optim.lr_scheduler.OneCycleLR
 # Read by train.py, not passed to OneCycleLR: step after every optimizer
 # update, as OneCycleLR is designed for. train.py fills steps_per_epoch with the
-# number of updates per epoch, or 1 under update_mode: epoch. Stepped once per
-# epoch, OneCycleLR raises ZeroDivisionError when pct_start * num_epochs is
-# exactly 1 (100 epochs here), and has no warmup below that.
+# number of updates per epoch, or 1 under update_mode: epoch. It drops a
+# warmup of one step or less, on which OneCycleLR would raise
+# ZeroDivisionError.
 update_mode: step
 max_lr: ${training.optimizer.lr}
 # null: epochs * steps_per_epoch. A value here sets the length instead.

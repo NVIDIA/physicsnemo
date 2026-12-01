@@ -618,9 +618,8 @@ its length from the train loader, so it fits any `training.num_epochs`.
 `step_lr` is StepLR with `step_size: 100` and `gamma: 0.1`, stepped once per
 epoch. Each schedule's `update_mode` (`step` or `epoch`) sets how often it
 steps, and `training.scheduler_update_mode=step` or `=epoch` forces one for
-any schedule. Stepped once per epoch, OneCycleLR raises `ZeroDivisionError`
-when `pct_start` times `training.num_epochs` is exactly 1, and has no warmup
-below that. A checkpoint keeps its schedule's length in updates, so resume
+any schedule. A warmup of one step or less becomes none, since OneCycleLR
+raises `ZeroDivisionError` on a one-step warmup. A checkpoint keeps its schedule's length in updates, so resume
 on the same number of GPUs. Resume a `warmup_cosine` run trained before it
 stepped per update with `training.scheduler_update_mode=epoch`, and a StepLR
 run with `scheduler@training.scheduler=step_lr`.
