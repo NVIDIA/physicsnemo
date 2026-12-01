@@ -39,6 +39,7 @@ from metrics import DEFAULT_METRICS, MetricCalculator, resolve_metrics
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from utils import (
+    build_muon_optimizer,
     get_autocast_context,
     make_jsonl_logger,
     recursive_to_device,
@@ -283,3 +284,93 @@ def test_resolve_dict():
     assert resolve_dict(cfg, "a") == {"b": 1}
     assert resolve_dict(cfg, "empty") is None  # empty -> None
     assert resolve_dict(cfg, "missing") is None
+
+
+### ---------------------------------------------------------------------------
+### build_muon_optimizer
+### ---------------------------------------------------------------------------
+
+
+_OPT_CFG = OmegaConf.create(
+    {"training": {"optimizer": {"lr": 1e-3, "weight_decay": 0.05}}}
+)
+
+
+def _adamw_groups(opt):
+    """Return the AdamW parameter groups of a (combined) optimizer."""
+    if isinstance(opt, torch.optim.AdamW):
+        return opt.param_groups
+    (adamw,) = [o for o in opt.optimizers if isinstance(o, torch.optim.AdamW)]
+    return adamw.param_groups
+
+
+def _muon_param_ids(opt):
+    return {
+        id(p)
+        for o in getattr(opt, "optimizers", [opt])
+        if not isinstance(o, torch.optim.AdamW)
+        for g in o.param_groups
+        for p in g["params"]
+    }
+
+
+def test_build_muon_optimizer_excludes_no_weight_decay_params():
+    """FLAREv2's no_weight_decay() params land in a wd=0 AdamW group, not Muon."""
+    from physicsnemo.experimental.models.flarev2 import FLAREv2
+
+    model = FLAREv2(
+        functional_dim=2,
+        out_dim=1,
+        embedding_dim=3,
+        n_layers=1,
+        n_hidden=16,
+        n_head=2,
+        slice_num=4,
+    )
+    names = model.no_weight_decay()
+    assert names
+    params = dict(model.named_parameters())
+    no_decay_ids = {id(params[n]) for n in names}
+
+    opt = build_muon_optimizer(model, _OPT_CFG)
+
+    zero = [g for g in _adamw_groups(opt) if g["weight_decay"] == 0.0]
+    assert len(zero) == 1
+    assert {id(p) for p in zero[0]["params"]} == no_decay_ids
+    assert not no_decay_ids & _muon_param_ids(opt)
+    # Every parameter is optimized once; all others keep the configured decay.
+    all_groups = [g for o in opt.optimizers for g in o.param_groups]
+    seen = [id(p) for g in all_groups for p in g["params"]]
+    assert sorted(seen) == sorted(id(p) for p in model.parameters())
+    for g in all_groups:
+        if g is not zero[0]:
+            assert g["weight_decay"] == 0.05
+
+
+def test_build_muon_optimizer_without_no_weight_decay_is_unchanged():
+    """A model without no_weight_decay() gets one Muon and one AdamW group."""
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.LayerNorm(8))
+
+    opt = build_muon_optimizer(model, _OPT_CFG)
+
+    muon, adamw = opt.optimizers
+    assert len(muon.param_groups) == len(adamw.param_groups) == 1
+    assert [id(p) for p in muon.param_groups[0]["params"]] == [id(model[0].weight)]
+    assert [id(p) for p in adamw.param_groups[0]["params"]] == [
+        id(model[0].bias),
+        id(model[1].weight),
+        id(model[1].bias),
+    ]
+    assert muon.param_groups[0]["weight_decay"] == 0.05
+    assert adamw.param_groups[0]["weight_decay"] == 0.05
+
+
+def test_build_muon_optimizer_rejects_unknown_no_weight_decay_names():
+    """A no_weight_decay() name that is not a parameter fails fast."""
+
+    class _Model(torch.nn.Linear):
+        def no_weight_decay(self):
+            return {"latent_q"}
+
+    with pytest.raises(ValueError, match="latent_q"):
+        build_muon_optimizer(_Model(4, 4), _OPT_CFG)

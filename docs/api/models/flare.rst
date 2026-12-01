@@ -83,8 +83,10 @@ With ``use_te=False``, both models accept token-sharded
 :class:`~physicsnemo.domain_parallel.ShardTensor` inputs (domain parallelism);
 the output keeps the token sharding.
 
-The latent queries and gate logits should be trained without weight decay:
-``model.no_weight_decay()`` returns their fully qualified parameter names.
+The latent queries and gate logits are trained without weight decay:
+``model.no_weight_decay()`` returns their fully qualified parameter names, and
+the optimizer builders of the external aerodynamics recipe and the darcy
+example put these parameters in a parameter group with ``weight_decay=0``.
 
 .. code-block:: python
 
