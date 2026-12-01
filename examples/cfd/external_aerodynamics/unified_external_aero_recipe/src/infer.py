@@ -82,6 +82,7 @@ from typing import Any
 
 import hydra
 import torch
+import torch.distributed as dist
 from datasets import (
     apply_model_config,
     build_dataloaders,
@@ -395,6 +396,51 @@ def _allreduce_sums(
     )
 
 
+def _check_summary_in_range(
+    averages: dict[str, float],
+    minima: dict[str, float],
+    maxima: dict[str, float],
+    count: int,
+    device: torch.device | str,
+) -> None:
+    """Refuse a summary that lies outside the range of its own per-sample values.
+
+    Every summary metric is the mean of per-sample values, so it must fall
+    between the smallest and largest per-sample value seen on any rank (up to
+    float roundoff). The per-rank extrema are reduced with ``MIN`` / ``MAX``
+    collectives. A mean outside that range can only come from the aggregation
+    (a miscounted or mis-reduced sum), never from the model, so this raises
+    rather than write a wrong number that looks like a measurement. A NaN mean
+    (a NaN sample) has no range to check and passes through unchanged.
+
+    ``averages`` must hold the same keys on every rank: it is computed from
+    already-reduced sums.
+    """
+    if count == 0:
+        return
+    keys = sorted(averages)
+    lo = fused_all_reduce(
+        {k: torch.tensor(minima[k]) for k in keys}, op=dist.ReduceOp.MIN, device=device
+    )
+    hi = fused_all_reduce(
+        {k: torch.tensor(maxima[k]) for k in keys}, op=dist.ReduceOp.MAX, device=device
+    )
+    bad = []
+    for k in keys:
+        lo_k, hi_k, mean_k = lo[k].item(), hi[k].item(), averages[k]
+        tol = 1e-5 * max(abs(lo_k), abs(hi_k))
+        if not math.isnan(mean_k) and not (lo_k - tol <= mean_k <= hi_k + tol):
+            bad.append(
+                f"{k}: summary {mean_k:.6g} outside per-sample range "
+                f"[{lo_k:.6g}, {hi_k:.6g}]"
+            )
+    if bad:
+        raise RuntimeError(
+            "Inference summary is inconsistent with its own per-sample metrics "
+            f"(count={count}); refusing to write it. " + "; ".join(bad)
+        )
+
+
 ### ---------------------------------------------------------------------------
 ### Driver
 ### ---------------------------------------------------------------------------
@@ -627,6 +673,10 @@ def main(cfg: DictConfig) -> None:
     ### when world_size exceeds the split size). ForceAccumulator does the
     ### same for the force sums.
     totals: dict[str, float] = {k: 0.0 for k in metric_calculator.expected_keys()}
+    ### Per-key running extrema of the per-sample metrics, for
+    ### `_check_summary_in_range`.
+    minima: dict[str, float] = {k: math.inf for k in totals}
+    maxima: dict[str, float] = {k: -math.inf for k in totals}
     valid = dict.fromkeys(totals, 0.0)
     count = 0
     sampling_cap = cfg.get("sampling_resolution", None)
@@ -660,6 +710,8 @@ def main(cfg: DictConfig) -> None:
             if not (metric_calculator.mask_nonfinite_targets and math.isnan(v)):
                 totals[k] += v
                 valid[k] += 1
+                minima[k] = min(minima[k], v)
+                maxima[k] = max(maxima[k], v)
         count += 1
 
         pred_pts = _to_pointwise(pred_td, output_type)
@@ -764,6 +816,11 @@ def main(cfg: DictConfig) -> None:
         k: math.nan if count and not valid[k] else totals[k] / max(valid[k], 1)
         for k in sorted(totals)
     }
+    ### A key no sample scored (masked targets, or a component the data
+    ### lacks) has no range to check.
+    _check_summary_in_range(
+        {k: v for k, v in averages.items() if valid[k]}, minima, maxima, count, device
+    )
     if is_rank0:
         table = tabulate(
             [[k, f"{v:.6f}"] for k, v in averages.items()],
