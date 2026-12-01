@@ -262,7 +262,7 @@ def test_vertex_manifold_check_synchronizations_are_bounded():
     mesh = MESHES["tetrahedra"]("cuda")
     assert _check_3d_vertex_manifold(mesh)  # also caches the adjacency
     # The remaining syncs come from boolean masks and the result
-    assert _count_cuda_syncs(lambda: _check_3d_vertex_manifold(mesh)) <= 10
+    assert _count_cuda_syncs(lambda: _check_3d_vertex_manifold(mesh)) <= 6
 
 
 @requires_cuda
