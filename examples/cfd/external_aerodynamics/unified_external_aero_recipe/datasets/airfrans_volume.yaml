@@ -50,13 +50,13 @@ pipeline:
       fields:
         # Mean and population std of nut [m^2/s] over every full_train point.
         nut: {type: scalar, mean: 8.0e-4, std: 2.9e-3}
-    # The freestream speed spans 31 to 94 m/s, so models read it standardized
-    # by its mean and population std over the full_train cases [m/s].
-    - _target_: ${dp:StandardizeGlobalLeaf}
-      field: U_inf_mag
-      output_field: U_inf_mag_std
-      mean: 62.116
-      std: 17.914
+    # The freestream speed spans 31 to 94 m/s, so it is standardized in place
+    # by its mean and population std over the full_train cases [m/s]. The
+    # freestream scales above and in inference come from U_inf, not U_inf_mag.
+    - _target_: ${dp:NormalizeMeshFields}
+      association: global_data
+      fields:
+        U_inf_mag: {type: scalar, mean: 62.116, std: 17.914}
 
 targets:
   velocity: vector

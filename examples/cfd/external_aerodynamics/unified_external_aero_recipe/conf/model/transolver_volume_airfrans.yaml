@@ -31,7 +31,7 @@ forward_kwargs:
   fx:
     source:
       - global_data.U_inf_dir
-      - global_data.U_inf_mag_std
+      - global_data.U_inf_mag
 
 model:
-  functional_dim: 4       # fx = U_inf_dir (3) + U_inf_mag_std (1)
+  functional_dim: 4       # fx = U_inf_dir (3) + U_inf_mag (1, standardized)

@@ -22,7 +22,8 @@ Here, you're able to train (and run inference with) the following models:
 
 We currently support the following datasets:
 - DrivaerML
-- [AirfRANS](https://airfrans.readthedocs.io), after a conversion (see [AirfRANS](#airfrans))
+- [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
+  `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
 
 Support for these datasets is coming imminently, with pre-processing support from
 PhysicsNeMo-Curator:
@@ -865,7 +866,9 @@ need Triton.
 [AirfRANS](https://airfrans.readthedocs.io) (Bonnet et al., 2022) holds
 1,000 two-dimensional incompressible RANS solutions around NACA airfoils,
 under the Open Database License. Download it with the `airfrans` package or
-from its documentation, then convert its `Dataset` folder into case files:
+from its documentation. The recipe ships no AirfRANS data, and needs no outside
+pre-processing: `tools/convert_airfrans.py` turns your download's `Dataset`
+folder into the recipe's case files.
 
 ```bash
 python tools/convert_airfrans.py <download>/Dataset <out_dir>
@@ -886,8 +889,9 @@ python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
 The manifest has train and test splits only (`full_*`, `scarce_train`,
 `reynolds_*` and `aoa_*`), so `val_split` names a test split. The speed
 varies per case, so `geotransolver_volume_airfrans` and
-`transolver_volume_airfrans` read the unit freestream direction and the
-standardized speed (`U_inf_dir`, `U_inf_mag_std`) instead of `U_inf`.
+`transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
+and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
+speed in place.
 
 ### Dataset config anatomy
 

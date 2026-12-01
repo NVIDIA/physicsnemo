@@ -31,7 +31,7 @@ defaults:
 forward_kwargs:
   global_embedding:
     - global_data.U_inf_dir
-    - global_data.U_inf_mag_std
+    - global_data.U_inf_mag
 
 model:
-  global_dim: 4           # U_inf_dir (3) + U_inf_mag_std (1)
+  global_dim: 4           # U_inf_dir (3) + U_inf_mag (1, standardized)

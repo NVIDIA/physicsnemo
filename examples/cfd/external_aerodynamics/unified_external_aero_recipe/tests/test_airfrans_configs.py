@@ -26,12 +26,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import hydra
+import infer
 import pytest
 import torch
 from collate import build_collate_fn
-from datasets import apply_model_config, build_dataset, load_dataset_config
-from domain_transforms import StandardizeGlobalLeaf
+from datasets import (
+    apply_model_config,
+    build_dataset,
+    find_normalizer,
+    load_dataset_config,
+)
 from hydra import compose, initialize_config_dir
+from nondim import NonDimensionalizeByMetadata
 from omegaconf import OmegaConf
 
 from physicsnemo.datapipes.protocols import DatasetBase
@@ -138,13 +144,15 @@ def test_the_interior_draw_is_uniform_and_the_curves_stay_whole(case_root):
     finally:
         DatasetBase.close(draw)
         DatasetBase.close(whole)
-    ### The velocity and pressure are scaled by the freestream.
+    ### The velocity and pressure are scaled by the freestream, which stays in
+    ### physical units. The domain-level speed is standardized in place.
     u = ref.global_data["U_inf"]
+    torch.testing.assert_close(u, torch.tensor([29.0, 3.0, 0.0]))
     assert ref.interior.point_data["velocity"].norm(dim=1).mean() == pytest.approx(
         1.0, abs=0.1
     )
     torch.testing.assert_close(
-        ref.global_data["U_inf_mag_std"].reshape(()), (u.norm() - 62.116) / 17.914
+        ref.global_data["U_inf_mag"].reshape(()), (u.norm() - 62.116) / 17.914
     )
 
 
@@ -185,18 +193,24 @@ def test_baselines_read_the_direction_and_the_standardized_speed(model, case_roo
     assert out.shape == (1, K, 5)
 
 
-def test_standardize_global_leaf_keeps_the_source_and_refuses_overwrites():
-    """The source leaf stays, the domain-level leaf is written, and an
-    existing output leaf is refused."""
-    mesh = Mesh(points=torch.zeros(1, 3))
-    domain = DomainMesh(
-        interior=mesh, boundaries={}, global_data={"U_inf_mag": torch.tensor(50.0)}
+def test_inference_returns_the_targets_to_physical_units(case_root):
+    """The speed is standardized in place, and inference's redimensionalization,
+    which takes the freestream scales from ``U_inf``, recovers the stored targets."""
+    ds = _dataset(case_root, 10**6)
+    try:
+        sample = ds[0][0]
+        normalizer = find_normalizer([ds])
+    finally:
+        DatasetBase.close(ds)
+    cfg = load_dataset_config(_RECIPE_ROOT / "datasets" / "airfrans_volume.yaml")
+    field_types = infer.build_redim_field_types(cfg)
+    out = infer.redimensionalize(
+        sample.interior.point_data.select(*TARGETS),
+        normalizer=normalizer,
+        nondim=NonDimensionalizeByMetadata(fields=field_types),
+        field_types=field_types,
+        global_data=sample.global_data,
     )
-    t = StandardizeGlobalLeaf("U_inf_mag", "U_inf_mag_std", mean=40.0, std=4.0)
-    out = t.apply_to_domain(domain)
-    assert out.global_data["U_inf_mag"] == 50.0
-    assert out.global_data["U_inf_mag_std"] == 2.5
-    with pytest.raises(ValueError, match="already has"):
-        t.apply_to_domain(out)
-    with pytest.raises(ValueError, match="positive"):
-        StandardizeGlobalLeaf("U_inf_mag", "x", mean=0.0, std=0.0)
+    stored = DomainMesh.load(case_root / CASE / f"{CASE}.pdmsh").interior.point_data
+    for name in TARGETS:
+        torch.testing.assert_close(out[name], stored[name][_rows(sample)])
