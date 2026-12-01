@@ -92,9 +92,12 @@ def test_flareppv2_norm_modules():
     mixer = FLAREPlusPlusv2(dim=32, heads=4)
     assert mixer.q0_norm.weight is not None
     assert mixer.k_norm.weight is not None
-    for norm in (mixer.k0_norm, mixer.v0_norm, mixer.q_fixed_norm):
+    for norm in (mixer.k0_norm, mixer.q_fixed_norm):
         assert isinstance(norm, nn.RMSNorm) and norm.weight is None
-    assert mixer.v0_proj is None
+    assert mixer.v0_proj is None and mixer.v0_norm is None
+    unshared = FLAREPlusPlusv2(dim=32, heads=4, share_k0_v0=False)
+    assert unshared.v0_proj is not None
+    assert isinstance(unshared.v0_norm, nn.RMSNorm) and unshared.v0_norm.weight is None
     off = FLAREPlusPlusv2(dim=32, heads=4, k_norm=False, q_fixed_norm=False)
     assert isinstance(off.k_norm, nn.Identity)
     assert isinstance(off.q_fixed_norm, nn.Identity)

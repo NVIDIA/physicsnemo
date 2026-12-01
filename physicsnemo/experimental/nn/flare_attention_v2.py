@@ -529,12 +529,14 @@ class FLAREPlusPlusv2(_FLAREMixerBase):
 
         self.q0_norm = norm(True, True)
         self.k0_norm = norm(True, False)
-        self.v0_norm = norm(True, False)
         self.k_norm = norm(k_norm, True)
         self.q_fixed_norm = norm(q_fixed_norm, False)
 
         self.k0_proj = _identity_noise_linear(dim, use_te)
+        # Unshared synthesis values need their own projection and norm; when
+        # shared, the (already normalized) k0 doubles as v0.
         self.v0_proj = None if self.share_k0_v0 else _identity_noise_linear(dim, use_te)
+        self.v0_norm = None if self.share_k0_v0 else norm(True, False)
         self.k_proj = _identity_noise_linear(dim, use_te)
         self.v_proj = _identity_noise_linear(dim, use_te)
         self.out_proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
