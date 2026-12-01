@@ -17,11 +17,12 @@
 """FLAREv2 and FLAREPlusPlusv2 (FLARE++) attention layers.
 
 :class:`FLAREv2` and :class:`FLAREPlusPlusv2` are token mixers with cost linear
-in the number of tokens. Their attention passes run on the shared kernels
-below: ``F.scaled_dot_product_attention`` on ``(B, H, S, D)`` tensors, which
-also dispatches to :class:`~physicsnemo.domain_parallel.ShardTensor` for
-token-sharded inputs, or a Transformer Engine ``DotProductAttention`` module on
-``(B, S, H, D)`` tensors when ``use_te=True``.
+in the number of tokens. Their attention passes run on the FLARE kernels of
+:mod:`physicsnemo.nn.module.flare_attention`: ``F.scaled_dot_product_attention``
+on ``(B, H, S, D)`` tensors, which also dispatches to
+:class:`~physicsnemo.domain_parallel.ShardTensor` for token-sharded inputs, or a
+Transformer Engine ``DotProductAttention`` module on ``(B, S, H, D)`` tensors
+when ``use_te=True``.
 """
 
 from __future__ import annotations
@@ -30,79 +31,20 @@ import math
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
 
 from physicsnemo.core.version_check import OptionalImport
+from physicsnemo.nn.module.flare_attention import (
+    _flare_attention,
+    _flare_attention_te,
+    _flare_gather_scatter,
+    _flare_gather_scatter_te,
+    _make_flare_attn_fn,
+)
 from physicsnemo.nn.module.physics_attention import _project_input
 
 te = OptionalImport("transformer_engine.pytorch")
-
-
-# ---------------------------------------------------------------------------
-# Attention kernels (SDPA: (B, H, S, D); Transformer Engine: (B, S, H, D))
-# ---------------------------------------------------------------------------
-
-
-def _flare_attention(
-    q: Float[torch.Tensor, "B H S_q D"],
-    k: Float[torch.Tensor, "B H S_kv D"],
-    v: Float[torch.Tensor, "B H S_kv D"],
-    scale: float,
-) -> Float[torch.Tensor, "B H S_q D"]:
-    r"""One scaled dot-product attention pass on ``(B, H, S, D)`` tensors."""
-    return F.scaled_dot_product_attention(q, k, v, scale=scale)
-
-
-def _flare_attention_te(
-    q: Float[torch.Tensor, "B S_q H D"],
-    k: Float[torch.Tensor, "B S_kv H D"],
-    v: Float[torch.Tensor, "B S_kv H D"],
-    attn_fn: nn.Module,
-    heads: int,
-) -> Float[torch.Tensor, "B S_q H D"]:
-    r"""One attention pass through a Transformer Engine ``DotProductAttention``.
-
-    ``attn_fn`` must be configured with ``qkv_format="bshd"`` and
-    ``attention_type="cross"`` (query and key sequence lengths differ). It
-    returns the heads flattened, so the output is reshaped back to ``bshd``.
-
-    The inputs are made contiguous first: TE's fused (bf16/fp16) backends
-    assume dense ``bshd`` memory and silently read the wrong elements from
-    strided views such as the batch-expanded, head-transposed latent queries.
-    """
-    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    return rearrange(attn_fn(q, k, v), "b s (h d) -> b s h d", h=heads)
-
-
-def _flare_gather_scatter(
-    q: Float[torch.Tensor, "B H M D"],
-    k: Float[torch.Tensor, "B H N D"],
-    v: Float[torch.Tensor, "B H N D"],
-    scale: float,
-) -> Float[torch.Tensor, "B H N D"]:
-    r"""FLARE two-pass kernel: ``M`` queries gather from ``N`` tokens, then scatter back.
-
-    .. math::
-
-        Z = \mathrm{softmax}(Q K^\top s) V, \qquad
-        Y = \mathrm{softmax}(K Q^\top s) Z.
-    """
-    z = _flare_attention(q, k, v, scale)
-    return _flare_attention(k, q, z, scale)
-
-
-def _flare_gather_scatter_te(
-    q: Float[torch.Tensor, "B M H D"],
-    k: Float[torch.Tensor, "B N H D"],
-    v: Float[torch.Tensor, "B N H D"],
-    attn_fn: nn.Module,
-    heads: int,
-) -> Float[torch.Tensor, "B N H D"]:
-    r"""Same as :func:`_flare_gather_scatter` on the Transformer Engine backend."""
-    z = _flare_attention_te(q, k, v, attn_fn, heads)
-    return _flare_attention_te(k, q, z, attn_fn, heads)
 
 
 # ---------------------------------------------------------------------------
@@ -200,20 +142,6 @@ class _FLAREMixerBase(nn.Module):
     dim_head: int
     scale: float
     use_te: bool
-
-    def _make_attn_fn(self) -> nn.Module:
-        # Both FLARE passes are cross-attention (query and token sequence
-        # lengths differ). Dropout lives in out_dropout, so TE and PyTorch use
-        # the same dropout site.
-        return te.DotProductAttention(
-            num_attention_heads=self.heads,
-            kv_channels=self.dim_head,
-            attention_dropout=0.0,
-            attn_mask_type="no_mask",
-            attention_type="cross",
-            qkv_format="bshd",
-            softmax_scale=self.scale,
-        )
 
     def _tokens(self, x: torch.Tensor, proj: nn.Module) -> torch.Tensor:
         r"""Project ``(B, N, C)`` tokens and split heads into the backend layout."""
@@ -362,7 +290,7 @@ class FLAREv2(_FLAREMixerBase):
         self.out_proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
         self.out_dropout = nn.Dropout(dropout)
         if use_te:
-            self.attn_fn = self._make_attn_fn()
+            self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
 
     def no_weight_decay(self) -> set[str]:
         r"""Names of this module's parameters to train without weight decay.
@@ -542,7 +470,7 @@ class FLAREPlusPlusv2(_FLAREMixerBase):
         self.out_proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
         self.out_dropout = nn.Dropout(dropout)
         if use_te:
-            self.attn_fn = self._make_attn_fn()
+            self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
 
     def no_weight_decay(self) -> set[str]:
         r"""Names of this module's parameters to train without weight decay.
