@@ -175,8 +175,15 @@ class NonBlockingLogger:
             Positional arguments passed on to ``log_fn`` as they are, such as
             the step number.
         **kwargs : Any
-            Keyword arguments passed on to ``log_fn`` as they are.
+            Keyword arguments passed on to ``log_fn`` as they are. With
+            ``device_time``, ``device_seconds`` is taken, and passing it
+            raises a ``ValueError``.
         """
+        if self.device_time and "device_seconds" in kwargs:
+            raise ValueError(
+                "With device_time=True, NonBlockingLogger passes log_fn its own "
+                "device_seconds, so log() cannot take one."
+            )
         keys, scalar_keys, scalars = [], [], []
         for key, value in _leaves(values):
             keys.append(key)

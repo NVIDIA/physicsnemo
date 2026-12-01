@@ -250,6 +250,19 @@ def test_device_time_is_none_without_a_cuda_event():
     assert calls == [({"loss": 0.5}, (0,), {})]
 
 
+def test_device_time_rejects_a_callers_device_seconds():
+    """With ``device_time``, :meth:`log` raises rather than overwrite a
+    caller's ``device_seconds``. By default, it passes one on as it is."""
+    calls, log_fn = _recorder()
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        with pytest.raises(ValueError, match="device_seconds"):
+            logger.log({"loss": torch.tensor(0.5)}, 0, device_seconds=1.0)
+    assert calls == []
+    with NonBlockingLogger(log_fn) as logger:
+        logger.log({"loss": torch.tensor(0.5)}, 0, device_seconds=1.0)
+    assert calls == [({"loss": 0.5}, (0,), {"device_seconds": 1.0})]
+
+
 @requires_cuda
 def test_device_time_times_the_stream_between_calls(monkeypatch):
     """With ``device_time``, each call's ``device_seconds`` is the stream's
