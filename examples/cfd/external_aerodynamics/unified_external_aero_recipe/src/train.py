@@ -55,6 +55,7 @@ from output_normalize import (
     resolve_output_layout,
 )
 from tabulate import tabulate
+from tensorboard.compat.proto.summary_pb2 import Summary
 from tensordict import TensorDict
 from torch.amp import GradScaler
 from torch.utils.tensorboard import SummaryWriter
@@ -246,6 +247,28 @@ def _log_to_tensorboard(
         writer.add_scalar(f"{tag_prefix}/{k}", v, global_step=global_step)
 
 
+def _log_step_to_tensorboard(
+    writer: SummaryWriter | None,
+    values: Mapping[str, float],
+    global_step: int,
+) -> None:
+    """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event.
+
+    The event file holds what an ``add_scalar`` call per tag writes (the same
+    tags, values and step, in the mapping's order) in one record with one wall
+    time, where ``add_scalar`` writes a record per tag. The writer's thread
+    opens, appends to and closes the event file for each record, behind a queue
+    of ten, so a step's record per tag made the training loop wait for the
+    file system. No-op when *writer* is ``None``.
+    """
+    if writer is None:
+        return
+    summary = Summary(
+        value=[Summary.Value(tag=k, simple_value=float(v)) for k, v in values.items()]
+    )
+    writer.file_writer.add_summary(summary, global_step)
+
+
 ### ---------------------------------------------------------------------------
 ### Forward pass
 ### ---------------------------------------------------------------------------
@@ -426,18 +449,20 @@ def _run_epoch(
         if is_rank0:
             if is_train:
                 global_step = epoch * num_steps + i
-                if writer is not None:
-                    ### Tags: iteration/loss/... and iteration/metrics/...
-                    _log_to_tensorboard(writer, step_losses, "iteration", global_step)
-                    _log_to_tensorboard(
-                        writer, step_metrics, "iteration/metrics", global_step
-                    )
-                    for tag, value in (
-                        ("lr", lr),
-                        ("performance/mem_gb", mem_gb),
-                        ("performance/step_time_s", step_dt),
-                    ):
-                        writer.add_scalar(f"iteration/{tag}", value, global_step)
+                ### Tags: iteration/loss/... and iteration/metrics/...
+                _log_step_to_tensorboard(
+                    writer,
+                    {
+                        **{f"iteration/{k}": v for k, v in step_losses.items()},
+                        **{
+                            f"iteration/metrics/{k}": v for k, v in step_metrics.items()
+                        },
+                        "iteration/lr": lr,
+                        "iteration/performance/mem_gb": mem_gb,
+                        "iteration/performance/step_time_s": step_dt,
+                    },
+                    global_step,
+                )
                 if log_jsonl is not None:
                     log_jsonl(
                         {

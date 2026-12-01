@@ -513,14 +513,85 @@ def test_profile_stop_drains_its_records(monkeypatch):
     assert steps == list(range(train._PROFILE_MAX_STEPS + 1))
 
 
+def _scalar_recorder(monkeypatch) -> tuple[SimpleNamespace, list]:
+    """A stand-in TensorBoard writer and the list of ``(tag, value, global_step)``
+    it is given: a step's record (``train._log_step_to_tensorboard``) and the
+    epoch's scalars (``add_scalar``)."""
+    scalars = []
+    monkeypatch.setattr(
+        train,
+        "_log_step_to_tensorboard",
+        lambda writer, values, global_step: scalars.extend(
+            (tag, value, global_step) for tag, value in values.items()
+        ),
+    )
+    writer = SimpleNamespace(
+        add_scalar=lambda tag, value, global_step: scalars.append(
+            (tag, value, global_step)
+        )
+    )
+    return writer, scalars
+
+
+def test_step_record_holds_what_add_scalar_per_tag_writes(tmp_path):
+    """A step's scalars in one event (``_log_step_to_tensorboard``) read back as
+    the per-tag ``add_scalar`` calls do: the same tags in the same order, and per
+    tag the same steps and float32 values, bit for bit. The file has one event
+    per step, with every value of the step."""
+    from tensorboard.backend.event_processing.event_accumulator import (
+        EventAccumulator,
+    )
+    from tensorboard.backend.event_processing.event_file_loader import (
+        EventFileLoader,
+    )
+    from torch.utils.tensorboard import SummaryWriter
+
+    records = [
+        {
+            "iteration/loss/pressure": 0.1 * (step + 1),
+            "iteration/loss/total": 1e-30 if step == 2 else float(step) / 3,
+            "iteration/metrics/metrics/pressure_l2": float("nan") if step == 1 else 0.7,
+            "iteration/lr": 1.125e-3 * 0.5**step,
+            "iteration/performance/mem_gb": 0,  # off CUDA, an int
+            "iteration/performance/step_time_s": 0.8123456789 + step,
+        }
+        for step in range(5)
+    ]
+    per_tag, batched = SummaryWriter(tmp_path / "a"), SummaryWriter(tmp_path / "b")
+    for step, values in enumerate(records):
+        for tag, value in values.items():
+            per_tag.add_scalar(tag, value, 100 + step)
+        train._log_step_to_tensorboard(batched, values, 100 + step)
+    train._log_step_to_tensorboard(None, records[0], 0)  # no writer: a no-op
+    per_tag.close()
+    batched.close()
+
+    def read(run: str) -> dict[str, list[tuple[int, bytes]]]:
+        events = EventAccumulator(str(tmp_path / run)).Reload()
+        return {
+            tag: [
+                (e.step, torch.tensor(e.value, dtype=torch.float32).numpy().tobytes())
+                for e in events.Scalars(tag)
+            ]
+            for tag in events.Tags()["scalars"]
+        }
+
+    old, new = read("a"), read("b")
+    assert list(new) == list(old) == list(records[0])
+    assert new == old
+    assert [step for step, _ in new["iteration/lr"]] == [100, 101, 102, 103, 104]
+
+    (path,) = (tmp_path / "b").glob("events.out.tfevents.*")
+    summaries = [e for e in EventFileLoader(str(path)).Load() if e.HasField("summary")]
+    assert [len(e.summary.value) for e in summaries] == [len(records[0])] * 5
+    assert [e.step for e in summaries] == [100, 101, 102, 103, 104]
+
+
 def test_error_does_not_wait_for_records_in_flight(monkeypatch):
     """When a step raises, the error propagates, and the epoch does not wait
     for the records still in flight (here, all of them) to log them."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append((tag, global_step))
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
 
     class Loader:
         """Five batches, then an error."""
@@ -541,12 +612,7 @@ def test_lr_is_read_at_its_own_step(monkeypatch):
     """A record logged late carries the lr right after its own step's
     scheduler step, not the lr when it is logged."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append(
-            (tag, value, global_step)
-        )
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
     loader = [{"k": float(k)} for k in range(7)]
     _run_test_epoch(monkeypatch, loader, "cpu", mode="train", writer=writer)
     lrs = [(step, value) for tag, value, step in scalars if tag == "iteration/lr"]
