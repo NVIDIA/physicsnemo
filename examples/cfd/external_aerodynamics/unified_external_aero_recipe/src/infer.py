@@ -52,10 +52,10 @@ Caveats:
   numbers logged during training.  Physical, actionable quantities come
   from the re-dimensionalized fields written to disk and the integrated
   force / moment coefficients (CD/CL/...), not from the metric tables.
-- When a dataset stores the per-sample ``CenterMesh`` center in
-  ``global_data.center`` (the DrivAerML surface config does),
-  ``rescale_geometry=true`` restores both physical scale and translation.
-  Datasets without that metadata remain centered at the origin.
+- ``rescale_geometry=true`` restores physical scale and position: it
+  multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
+  center stored in ``global_data.center``. A dataset that does not store
+  the center stays centered at the origin.  Field values are unaffected.
 - Inference runs at whatever ``sampling_resolution`` allows (default:
   effectively the full mesh).  Very large volume meshes may need a
   smaller cap to fit in memory.  Chunked / windowed inference is
@@ -309,7 +309,7 @@ def attach_and_save(
     When *rescale_geometry* is set, every mesh in the domain is first
     scaled by ``L_ref`` when available and then translated by the
     physical-coordinate center in ``global_data.center`` when available.
-    This inverts the DrivAerML surface pipeline's center-then-scale order:
+    This inverts the dataset pipelines' center-then-scale order:
     ``x* = (x - center) / L_ref``. Geometry transforms leave
     ordinary ``point_data`` untouched; effective measures follow the geometry.
 

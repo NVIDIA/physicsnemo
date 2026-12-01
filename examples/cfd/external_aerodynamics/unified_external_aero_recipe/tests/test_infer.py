@@ -28,16 +28,19 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import hydra
 import infer
 import pytest
 import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
+from datasets import _maybe_inject_targets, _resolve_transform_paths
 from nondim import NonDimensionalizeByMetadata, freestream_scales
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
-from physicsnemo.mesh import DomainMesh
+from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 
 _RECIPE = Path(__file__).resolve().parent.parent
 _DATASETS = _RECIPE / "datasets"
@@ -75,23 +78,85 @@ def test_build_redim_field_types_surface():
     }
 
 
-def test_drivaer_ml_surface_stores_physical_center():
-    """DrivAerML records the pre-nondimensionalization center for inference."""
-    ds_yaml = infer.load_dataset_config(_DATASETS / "drivaer_ml_surface.yaml")
-    transforms = list(ds_yaml.pipeline.transforms)
-    center_index = next(
-        i
-        for i, transform in enumerate(transforms)
-        if str(transform._target_).endswith(".CenterMesh")
-    )
-    nondim_index = next(
-        i
-        for i, transform in enumerate(transforms)
-        if str(transform._target_).endswith(".NonDimensionalizeByMetadata")
-    )
+def _off_origin_raw_case(ds_yaml) -> tuple[Mesh | DomainMesh, torch.Tensor]:
+    """A raw case for *ds_yaml*'s transforms, away from the origin.
 
-    assert transforms[center_index].store_center_as == "center"
-    assert center_index < nondim_index
+    Returns the case and its vehicle points in metres.
+    """
+    nondim = next(
+        t
+        for t in ds_yaml.pipeline.transforms
+        if str(t._target_).endswith(".NonDimensionalizeByMetadata")
+    )
+    sphere = sphere_icosahedral.load(subdivisions=2)
+    vehicle_points = sphere.points * 2.0 + torch.tensor([1.5, -0.3, 0.7])
+    n = sphere.n_cells if nondim.association == "cell_data" else sphere.n_points
+    fields = {
+        name: torch.randn(n, 3) if ftype in ("stress", "velocity") else torch.randn(n)
+        for name, ftype in nondim.fields.items()
+    }
+    global_data = {
+        "U_inf": torch.tensor([38.89, 0.0, 0.0]),
+        "rho_inf": torch.tensor(1.205),
+        "p_inf": torch.tensor(0.0),
+        "T_inf": torch.tensor(288.0),
+        "nu": torch.tensor(1.5e-5),
+        "L_ref": torch.tensor(5.0),
+        "TimeValue": torch.tensor(0.0),
+    }
+    if nondim.association == "cell_data":
+        mesh = Mesh(
+            points=vehicle_points,
+            cells=sphere.cells,
+            cell_data=fields,
+            global_data=global_data,
+        )
+        return mesh, vehicle_points
+    vehicle = Mesh(points=vehicle_points, cells=sphere.cells)
+    domain = DomainMesh(
+        interior=Mesh(points=vehicle_points * 1.5, point_data=fields),
+        boundaries={"vehicle": vehicle, "stl_geometry": vehicle},
+        global_data=global_data,
+    )
+    return domain, vehicle_points
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        "drivaer_ml_surface",
+        "drivaer_ml_volume",
+        "highlift_surface",
+        "shift_suv_estate_surface",
+        "shift_suv_fastback_surface",
+    ],
+)
+def test_rescale_geometry_restores_the_input_position(tmp_path, dataset):
+    """A case run through its dataset's transforms saves at its input position."""
+    ds_yaml = infer.load_dataset_config(_DATASETS / f"{dataset}.yaml")
+    targets = OmegaConf.to_container(ds_yaml.targets)
+    transforms = [
+        hydra.utils.instantiate(
+            _maybe_inject_targets(_resolve_transform_paths(t, _RECIPE), list(targets))
+        )
+        for t in OmegaConf.merge(
+            ds_yaml, {"sampling_resolution": 10**8}
+        ).pipeline.transforms
+    ]
+    torch.manual_seed(0)
+    sample, vehicle_points = _off_origin_raw_case(ds_yaml)
+    for transform in transforms:  # as MeshDataset applies them
+        if isinstance(sample, DomainMesh):
+            sample = transform.apply_to_domain(sample)
+        else:
+            sample = transform(sample)
+    phys = sample.interior.point_data.select(*targets)
+    out_path = tmp_path / "sample.pdmsh"
+
+    infer.attach_and_save(sample, phys, phys, targets, out_path, rescale_geometry=True)
+
+    saved = DomainMesh.load(str(out_path)).boundaries["vehicle"].points
+    torch.testing.assert_close(saved, vehicle_points, atol=1e-5, rtol=0.0)
 
 
 def test_build_redim_field_types_volume():

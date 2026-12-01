@@ -469,10 +469,9 @@ ${output_dir}/${run_id}/
 - **Physical units**: written fields are re-dimensionalized
   (`redimensionalize=true`, default) by inverting normalization then
   non-dimensionalization; `rescale_geometry=true` additionally restores
-  physical-scale coordinates and, when the dataset records its
-  `CenterMesh` center (as DrivAerML surface does), the original physical
-  translation. Datasets without that metadata remain centered at the
-  origin.
+  physical scale and position, adding back the `CenterMesh` center that
+  the dataset stores in `global_data.center` (a dataset that does not
+  store it stays centered at the origin).
 - **Force / moment coefficients** (surface cases): integrates the
   predicted and reference surface traction over
   the `vehicle` boundary into `CD`/`CL`/`CS` (drag/lift/side) and

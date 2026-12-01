@@ -80,11 +80,10 @@ output_dir: inference
 # for datasets that declare neither transform (fields already physical).
 redimensionalize: true
 
-# Best-effort physical geometry: multiply coordinates by L_ref, then add a
-# stored global_data.center when the dataset provides one. The DrivAerML
-# surface config records this physical-coordinate CenterMesh center; datasets
-# without it remain centered at the origin. Field values are unaffected.
-# Off by default.
+# Restore physical scale and position: multiply coordinates by L_ref, then
+# add back the CenterMesh center stored in global_data.center. A dataset that
+# does not store the center stays centered at the origin. Field values are
+# unaffected. Off by default.
 rescale_geometry: false
 
 # -- Runtime ----------------------------------------------------------------

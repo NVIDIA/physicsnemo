@@ -58,9 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
 - Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
-  writes DrivAerML surface predictions at their original position, not
-  centered at the origin. The dataset config stores each case's `CenterMesh`
-  center, and inference adds it back after the `L_ref` scaling.
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
 
 ### Security
 
