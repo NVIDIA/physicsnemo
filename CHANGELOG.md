@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
-  The unified external aero recipe now computes its force coefficients with it.
+  The unified external aero recipe now computes its force coefficients with it,
+  so a NaN in any cell gives NaN coefficients where it used to skip that cell.
 
 ### Changed
 

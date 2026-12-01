@@ -25,7 +25,7 @@ integrated over the vehicle by
 :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
 which documents the traction, the integrals and the (drag, lift, side) axes of
 the returned ``CD``, ``CL``, ``CS``, ``CMR``, ``CMP`` and ``CMY``. This module
-maps the dataset's declared conventions to its signs.
+passes it the conventions that the dataset declares.
 
 Conventions and assumptions:
 
@@ -88,7 +88,7 @@ Conventions and assumptions:
 
 import warnings
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, get_args
 
 import torch
 from forward_kwargs import walk_path
@@ -100,65 +100,15 @@ from utils import by_source_fields
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
+from physicsnemo.metrics.cae.surface_forces import (
+    NormalsOrientation,
+    WallShearSide,
+    surface_force_moment_coefficients,
+)
 
 ### Coefficient keys returned by :func:`force_moment_coefficients`, in a
 ### stable order so callers can build tables / accumulators against them.
 COEFFICIENT_NAMES: tuple[str, ...] = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
-
-### Conventions a dataset YAML declares for its stored surface (see the
-### module docstring): where the cell normals point, and which side the wall
-### shear stress acts on.
-NormalsOrientation = Literal["outward", "inward"]
-WallShearSide = Literal["body", "fluid"]
-
-
-def _convention_sign(value: str, *, positive: str, negative: str, key: str) -> int:
-    """Return ``1`` or ``-1`` for a declared convention, or raise."""
-    if value == positive:
-        return 1
-    if value == negative:
-        return -1
-    raise ValueError(f"{key} must be {positive!r} or {negative!r}, got {value!r}.")
-
-
-def normal_sign(surface_normals_point: str) -> int:
-    """Sign that turns the stored cell normals into outward normals.
-
-    Args:
-        surface_normals_point: ``"outward"`` or ``"inward"``.
-
-    Returns:
-        ``1`` for ``"outward"`` and ``-1`` for ``"inward"``.
-
-    Raises:
-        ValueError: If ``surface_normals_point`` is neither value.
-    """
-    return _convention_sign(
-        surface_normals_point,
-        positive="outward",
-        negative="inward",
-        key="surface_normals_point",
-    )
-
-
-def friction_sign(wall_shear_acts_on: str) -> int:
-    """Sign of the wall shear stress in the traction on the body.
-
-    Args:
-        wall_shear_acts_on: ``"body"`` if the wall shear stress is the stress
-            the fluid exerts on the body, ``"fluid"`` if it is the stress the
-            wall exerts on the fluid (OpenFOAM's ``wallShearStress``).
-
-    Returns:
-        ``1`` for ``"body"`` and ``-1`` for ``"fluid"``.
-
-    Raises:
-        ValueError: If ``wall_shear_acts_on`` is neither value.
-    """
-    return _convention_sign(
-        wall_shear_acts_on, positive="body", negative="fluid", key="wall_shear_acts_on"
-    )
 
 
 def force_moment_coefficients(
@@ -219,8 +169,8 @@ def force_moment_coefficients(
         moment_center=moment_center,
         reference_area=reference_area,
         reference_length=reference_length,
-        normal_sign=normal_sign(surface_normals_point),
-        shear_sign=friction_sign(wall_shear_acts_on),
+        surface_normals_point=surface_normals_point,
+        wall_shear_acts_on=wall_shear_acts_on,
     )
     ### Batched D2H: one .tolist() for all six coefficients.
     values = torch.stack([coefficients[name] for name in COEFFICIENT_NAMES])
@@ -278,8 +228,14 @@ class ForceContext:
 
     def __post_init__(self) -> None:
         ### Fail at setup, not on the first sample, for a misspelled value.
-        normal_sign(self.surface_normals_point)
-        friction_sign(self.wall_shear_acts_on)
+        for key, allowed in (
+            ("surface_normals_point", get_args(NormalsOrientation)),
+            ("wall_shear_acts_on", get_args(WallShearSide)),
+        ):
+            if getattr(self, key) not in allowed:
+                raise ValueError(
+                    f"{key} must be one of {allowed}, got {getattr(self, key)!r}."
+                )
 
     @classmethod
     def from_config(

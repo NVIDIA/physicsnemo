@@ -29,7 +29,7 @@ With the outward unit normal :math:`\mathbf{n}` and the traction coefficient
 which are projected on the drag, lift and side axes.
 """
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 import torch
 from jaxtyping import Float
@@ -37,6 +37,9 @@ from tensordict import TensorDict
 
 if TYPE_CHECKING:
     from physicsnemo.mesh import Mesh
+
+NormalsOrientation = Literal["outward", "inward"]
+WallShearSide = Literal["body", "fluid"]
 
 
 def _drag_lift_side_axes(
@@ -77,14 +80,15 @@ def surface_force_moment_coefficients(
     moment_center: Float[torch.Tensor, "3"],
     reference_area: float,
     reference_length: float,
-    normal_sign: Literal[1, -1],
-    shear_sign: Literal[1, -1],
+    surface_normals_point: NormalsOrientation,
+    wall_shear_acts_on: WallShearSide,
 ) -> TensorDict:
     r"""Integrate per-cell :math:`C_p` and :math:`C_f` into force and moment coefficients.
 
     3-D triangulated surfaces only. The integral uses the cells' effective
-    measures, so a reweighted cell subsample estimates the full surface. The
-    result stays on the device, with no host sync. ``surface``,
+    measures, so a reweighted cell subsample estimates the full surface. A NaN
+    in any cell makes every coefficient NaN. The result stays on the device,
+    with no host sync. ``surface``,
     ``moment_center``, ``reference_area`` and ``reference_length`` share one
     length unit: to integrate a non-dimensional surface in physical units,
     scale it first with :meth:`physicsnemo.mesh.mesh.Mesh.scale`.
@@ -103,14 +107,15 @@ def surface_force_moment_coefficients(
         Moment reference point of shape :math:`(3,)`.
     reference_area, reference_length : float
         :math:`A_\text{ref}` and :math:`L_\text{ref}`.
-    normal_sign : {1, -1}
-        ``1`` if the cell normals point out of the body, ``-1`` if they point
-        into it. Required, since stored surfaces differ and a wrong sign
-        reverses the pressure force without changing the field errors.
-    shear_sign : {1, -1}
-        ``1`` if ``shear_coeff`` is the stress the fluid exerts on the body,
-        ``-1`` if it is the stress the wall exerts on the fluid (as OpenFOAM's
-        ``wallShearStress``). Required, as ``normal_sign`` is.
+    surface_normals_point : {"outward", "inward"}
+        Where the cell normals point: out of the body or into it. Required,
+        since stored surfaces differ and the wrong one reverses the pressure
+        force without changing the field errors.
+    wall_shear_acts_on : {"body", "fluid"}
+        ``"body"`` if ``shear_coeff`` is the stress the fluid exerts on the
+        body, ``"fluid"`` if it is the stress the wall exerts on the fluid (as
+        OpenFOAM's ``wallShearStress``). Required, as
+        ``surface_normals_point`` is.
 
     Returns
     -------
@@ -138,8 +143,8 @@ def surface_force_moment_coefficients(
     ...     moment_center=torch.zeros(3),
     ...     reference_area=1.0,
     ...     reference_length=1.0,
-    ...     normal_sign=1,
-    ...     shear_sign=1,
+    ...     surface_normals_point="outward",
+    ...     wall_shear_acts_on="body",
     ... )
     >>> torch.allclose(coefficients["CD"], 0.01 * body.cell_areas.sum())
     True
@@ -149,18 +154,26 @@ def surface_force_moment_coefficients(
             f"Expected a triangulated surface in 3-D, got {surface.n_manifold_dims=} "
             f"and {surface.n_spatial_dims=}."
         )
-    if normal_sign not in (1, -1) or shear_sign not in (1, -1):
-        raise ValueError(f"Signs must be 1 or -1, got {normal_sign=}, {shear_sign=}.")
+    for name, value, allowed in (
+        ("surface_normals_point", surface_normals_point, get_args(NormalsOrientation)),
+        ("wall_shear_acts_on", wall_shear_acts_on, get_args(WallShearSide)),
+    ):
+        if value not in allowed:
+            raise ValueError(f"{name} must be one of {allowed}, got {value!r}.")
     dtype, device = surface.points.dtype, surface.points.device
+    normal_sign = 1 if surface_normals_point == "outward" else -1
+    shear_sign = 1 if wall_shear_acts_on == "body" else -1
 
     normals = normal_sign * surface.cell_normals  # (C, 3), out of the body
     cp = pressure_coeff.to(device=device, dtype=dtype).reshape(-1, 1)  # (C, 1)
     cf = shear_coeff.to(device=device, dtype=dtype).reshape(cp.shape[0], 3)
     traction = -cp * normals + shear_sign * cf  # (C, 3), force per area / q_inf
 
-    force = surface.integrate(traction, data_source="cells")
+    force = surface.integrate(traction, data_source="cells", nan_policy="propagate")
     arm = surface.cell_centroids - moment_center.to(device, dtype)
-    moment = surface.integrate(torch.linalg.cross(arm, traction), data_source="cells")
+    moment = surface.integrate(
+        torch.linalg.cross(arm, traction), data_source="cells", nan_policy="propagate"
+    )
     c_f = force / reference_area
     c_m = moment / (reference_area * reference_length)
 

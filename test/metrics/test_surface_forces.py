@@ -22,6 +22,8 @@ shear gives a force of the shear times the total area, and a non-uniform
 pressure and an offset moment center pin every sign convention.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -55,8 +57,8 @@ _COMMON = dict(
     moment_center=torch.zeros(3),
     reference_area=1.0,
     reference_length=1.0,
-    normal_sign=1,
-    shear_sign=1,
+    surface_normals_point="outward",
+    wall_shear_acts_on="body",
 )
 
 
@@ -92,18 +94,21 @@ def test_shear_on_the_fluid_gives_the_opposite_friction_force():
     n = surface.n_cells
     area = float(surface.cell_areas.sum())
     cf_on_fluid = torch.tensor([[-2.0, 0.0, 0.0]]).repeat(n, 1)
-    res = _coefficients(surface, torch.zeros(n), cf_on_fluid, shear_sign=-1)
+    res = _coefficients(
+        surface, torch.zeros(n), cf_on_fluid, wall_shear_acts_on="fluid"
+    )
     assert res["CD"] == pytest.approx(2.0 * area, abs=1e-3)
     assert abs(res["CL"]) < 1e-4 and abs(res["CS"]) < 1e-4
 
     ### The pressure force does not depend on the shear side.
     cp = torch.arange(n, dtype=torch.float32)
     on_body = _coefficients(surface, cp, torch.zeros(n, 3))
-    assert _coefficients(surface, cp, torch.zeros(n, 3), shear_sign=-1) == on_body
+    on_fluid = _coefficients(surface, cp, torch.zeros(n, 3), wall_shear_acts_on="fluid")
+    assert on_fluid == on_body
 
 
 def test_inward_normals_declared_give_the_outward_result():
-    """A surface wound inward integrates like its outward twin with normal_sign=-1."""
+    """A surface wound inward integrates like its outward twin once declared."""
     outward = _closed_tetrahedron()
     ### Swapping two vertices of every face reverses the winding.
     inward = Mesh(points=outward.points, cells=outward.cells[:, [0, 2, 1]])
@@ -111,7 +116,7 @@ def test_inward_normals_declared_give_the_outward_result():
     cp = torch.arange(1, n + 1, dtype=torch.float32)
     cf = torch.tensor([[2.0, -1.0, 0.5]]).repeat(n, 1)
     reference = _coefficients(outward, cp, cf)
-    declared = _coefficients(inward, cp, cf, normal_sign=-1)
+    declared = _coefficients(inward, cp, cf, surface_normals_point="inward")
     undeclared = _coefficients(inward, cp, cf)
     friction = _coefficients(outward, torch.zeros(n), cf)
     ### This pins the sign of the pressure force itself: for Cp = [1, 2, 3, 4]
@@ -184,15 +189,14 @@ def test_subsampled_surface_with_effective_measures_recovers_full_drag():
     )
 
 
-def test_rejects_non_surfaces_and_bad_signs():
-    """Only triangulated 3-D surfaces and signs of +1 or -1 are accepted."""
+def test_rejects_non_surfaces_and_misspelled_conventions():
+    """Only triangulated 3-D surfaces and the named conventions are accepted."""
     surface = _closed_tetrahedron()
     n = surface.n_cells
     cp, cf = torch.zeros(n), torch.zeros(n, 3)
-    with pytest.raises(ValueError, match="Signs"):
-        _coefficients(surface, cp, cf, shear_sign=0)
-    with pytest.raises(ValueError, match="Signs"):
-        _coefficients(surface, cp, cf, normal_sign=2)
+    for key, bad in (("wall_shear_acts_on", "wall"), ("surface_normals_point", "in")):
+        with pytest.raises(ValueError, match=key):
+            _coefficients(surface, cp, cf, **{key: bad})
     curve = Mesh(
         points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
         cells=torch.tensor([[0, 1], [1, 2]]),
@@ -201,20 +205,27 @@ def test_rejects_non_surfaces_and_bad_signs():
         _coefficients(curve, torch.zeros(2), torch.zeros(2, 3))
 
 
-def test_signs_are_required():
+def test_conventions_are_required():
     """Each caller states its normal orientation and shear side."""
     surface = _closed_tetrahedron()
     n = surface.n_cells
-    common = {
-        k: v for k, v in _COMMON.items() if k not in ("normal_sign", "shear_sign")
-    }
-    for missing in ("normal_sign", "shear_sign"):
-        given = {"normal_sign": 1, "shear_sign": 1}
+    conventions = {"surface_normals_point": "outward", "wall_shear_acts_on": "body"}
+    common = {k: v for k, v in _COMMON.items() if k not in conventions}
+    for missing in conventions:
+        given = dict(conventions)
         del given[missing]
         with pytest.raises(TypeError, match=missing):
             surface_force_moment_coefficients(
                 surface, torch.zeros(n), torch.zeros(n, 3), **common, **given
             )
+
+
+def test_a_nan_cell_makes_every_coefficient_nan():
+    """A missing value is not left out of the integral, which would bias it."""
+    surface = _closed_tetrahedron()
+    cp = torch.tensor([0.0, float("nan"), 0.0, 0.0])
+    res = _coefficients(surface, cp, torch.ones(4, 3))
+    assert all(math.isnan(value) for value in res.values())
 
 
 def test_drag_lift_side_axes_orthonormal_and_right_handed():

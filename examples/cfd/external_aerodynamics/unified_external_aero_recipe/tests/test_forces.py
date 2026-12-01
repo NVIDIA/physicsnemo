@@ -81,18 +81,11 @@ def test_conventions_must_be_spelled_right():
             )
 
 
-@pytest.mark.parametrize(
-    ("normals", "wall_shear", "signs"),
-    [
-        ("outward", "body", (1, 1)),
-        ("inward", "body", (-1, 1)),
-        ("outward", "fluid", (1, -1)),
-        ("inward", "fluid", (-1, -1)),
-    ],
-)
-def test_conventions_map_to_the_library_signs(normals, wall_shear, signs):
-    """The YAML conventions select the library function's normal and shear signs,
-    and ``length_scale`` scales the vehicle before the integral."""
+@pytest.mark.parametrize("normals", ["outward", "inward"])
+@pytest.mark.parametrize("wall_shear", ["body", "fluid"])
+def test_conventions_and_length_scale_reach_the_library(normals, wall_shear):
+    """The YAML conventions reach the library function, and ``length_scale``
+    scales the vehicle before the integral."""
     torch.manual_seed(0)
     vehicle = _closed_tetrahedron()
     cp, cf = torch.randn(vehicle.n_cells), torch.randn(vehicle.n_cells, 3)
@@ -106,7 +99,12 @@ def test_conventions_map_to_the_library_signs(normals, wall_shear, signs):
         wall_shear_acts_on=wall_shear,
     )
     expected = surface_force_moment_coefficients(
-        vehicle.scale(3.0), cp, cf, **_COMMON, normal_sign=signs[0], shear_sign=signs[1]
+        vehicle.scale(3.0),
+        cp,
+        cf,
+        **_COMMON,
+        surface_normals_point=normals,
+        wall_shear_acts_on=wall_shear,
     )
     assert ours == {name: expected[name].item() for name in forces.COEFFICIENT_NAMES}
 
