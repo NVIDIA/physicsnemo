@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On CUDA, `ClusterTree.find_point_interaction_pairs` and
+  `find_dual_interaction_pairs` now give the same plan however many pairs a
+  walk has. Large point walks now stay on Warp instead of falling back to a
+  torch walk that fails to sort them.
 - `split_nonmanifold_edges` measures each copy of a triangle at the same angle
   around its edges, so it drops a reversed copy of a face on every platform.
   On macOS it could split the face's edges instead.
@@ -63,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
 
 ### Security
 
