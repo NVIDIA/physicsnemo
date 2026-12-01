@@ -22,6 +22,7 @@ Here, you're able to train (and run inference with) the following models:
 
 We currently support the following datasets:
 - DrivaerML
+- [AirfRANS](https://airfrans.readthedocs.io), after a conversion (see [AirfRANS](#airfrans))
 
 Support for these datasets is coming imminently, with pre-processing support from
 PhysicsNeMo-Curator:
@@ -744,6 +745,12 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume \
     compile=false training.num_epochs=200 sampling_resolution=100000
 
+# AirfRANS (convert the download first; see the AirfRANS section below)
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
@@ -852,6 +859,35 @@ coefficients keep their sign. All three use the `warmup_cosine` schedule,
 a learning rate of 3.75e-4, and `compile: false` with the model's own
 per-block compile (`model.compile_blocks: true`). Its fast paths on CUDA
 need Triton.
+
+### AirfRANS
+
+[AirfRANS](https://airfrans.readthedocs.io) (Bonnet et al., 2022) holds
+1,000 two-dimensional incompressible RANS solutions around NACA airfoils,
+under the Open Database License. Download it with the `airfrans` package or
+from its documentation, then convert its `Dataset` folder into case files:
+
+```bash
+python tools/convert_airfrans.py <download>/Dataset <out_dir>
+```
+
+Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh` in the
+plane `z = 0`: the solution points with `velocity`, `pressure`, `nut`, `sdf`
+and `sdf_normals`, the `airfoil` and `freestream` curves, and the case's
+freestream values in `global_data`. The converter copies `manifest.json`
+beside the cases. Set `airfrans: <out_dir>` in `datasets/dataset_paths.yaml`
+and train with a model's AirfRANS config:
+
+```bash
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+```
+
+The manifest has train and test splits only (`full_*`, `scarce_train`,
+`reynolds_*` and `aoa_*`), so `val_split` names a test split. The speed
+varies per case, so `geotransolver_volume_airfrans` and
+`transolver_volume_airfrans` read the unit freestream direction and the
+standardized speed (`U_inf_dir`, `U_inf_mag_std`) instead of `U_inf`.
 
 ### Dataset config anatomy
 
