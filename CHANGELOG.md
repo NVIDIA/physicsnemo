@@ -31,9 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
 - Unified external aero recipe: training freezes the garbage collector's
-  survivors once per process after the first few train and val steps, so later
-  full collections skip the long-lived objects and no longer stall every DDP
-  rank.
+  survivors once, after the first epoch, so later full collections skip the
+  long-lived objects and no longer stall every DDP rank.
 
 ### Deprecated
 

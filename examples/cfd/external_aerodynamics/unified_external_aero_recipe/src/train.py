@@ -90,15 +90,6 @@ from physicsnemo.utils.profiling import Profiler, profile
 ### to be useful without changing the rest of the training contract.
 _PROFILE_MAX_STEPS = 10
 
-### Once per process, train and val each freeze the garbage collector's
-### survivors after this many steps of an epoch (see `_run_epoch`). Dynamo
-### compiles a mode's graphs on its first step, and with automatic dynamic
-### shapes it recompiles once when a new shape first appears, so a few steps
-### in, that mode's graphs exist. A graph compiled later costs only speed: its
-### objects stay tracked, and full collections scan them.
-_GC_FREEZE_STEPS = 8
-_gc_frozen_modes: set[str] = set()
-
 
 ### ---------------------------------------------------------------------------
 ### Config
@@ -548,19 +539,6 @@ def _run_epoch(
             if counts is not None:
                 values["metric_counts"] = counts
             step_logger.log(values, i, step_dt, mem_gb, lr)
-
-            ### A training process can hold over a million long-lived Python
-            ### objects, and every full garbage collection scans them all: up
-            ### to a second on one rank, which under DDP every rank waits for.
-            ### So once this mode's graphs exist, collect and move every object
-            ### alive now out of the collector's reach. Reference counting
-            ### still frees a frozen object. A reference cycle through an
-            ### object alive here, and what only that cycle references, stays
-            ### once garbage. This runs once per mode and process.
-            if n_local == _GC_FREEZE_STEPS and mode not in _gc_frozen_modes:
-                _gc_frozen_modes.add(mode)
-                gc.collect()
-                gc.freeze()
 
             if cfg.profile and i >= _PROFILE_MAX_STEPS:
                 break
@@ -1066,6 +1044,15 @@ def main(cfg: DictConfig) -> None:
                 val_writer=val_writer,
                 log_jsonl=log_jsonl,
             )
+
+            ### A training process can hold over a million long-lived Python
+            ### objects, and every full collection scans them all, stalling
+            ### every DDP rank. After the first epoch, collect once and freeze
+            ### the survivors, so later collections skip them. A reference
+            ### cycle through a frozen object is never collected.
+            if epoch == loaded_epoch:
+                gc.collect()
+                gc.freeze()
 
             if is_rank0:
                 all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))
