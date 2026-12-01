@@ -24,8 +24,8 @@ for decoder layers.
 Muon
 ----
 
-:class:`Muon` is :class:`torch.optim.Muon` with the Newton-Schulz orthogonalization
-batched across parameters of the same shape, and an optional CUDA-graph step
+:class:`Muon` is :class:`torch.optim.Muon` with the Newton-Schulz orthogonalization,
+that is batched across parameters of the same shape, and has an optional CUDA-graph step
 (``cuda_graph=True``).
 
 .. autoclass:: physicsnemo.optim.Muon
