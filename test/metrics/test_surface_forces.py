@@ -31,6 +31,7 @@ from physicsnemo.metrics.cae.surface_forces import (
     _drag_lift_side_axes,
     surface_force_moment_coefficients,
 )
+from test.mesh.mesh.test_slicing_sync import _cuda_sync_budget
 
 COEFFICIENT_NAMES = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
 
@@ -261,3 +262,34 @@ def test_no_host_sync():
         **{**_COMMON, **zeros, "moment_center": torch.zeros(3, device="meta")},
     )
     assert all(value.device.type == "meta" for value in result.values())
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required to detect synchronizations"
+)
+def test_no_cuda_sync():
+    """No CUDA synchronization, also while the mesh computes its geometry.
+
+    The meta device catches reads of values, not blocking copies to the device.
+    """
+    tet = _closed_tetrahedron()
+    common = {k: v.cuda() if torch.is_tensor(v) else v for k, v in _COMMON.items()}
+    cp, cf = torch.ones(4, device="cuda"), torch.ones(4, 3, device="cuda")
+    fresh = [Mesh(points=tet.points.cuda(), cells=tet.cells.cuda()) for _ in range(2)]
+    surface_force_moment_coefficients(fresh[0], cp, cf, **common)  # load the kernels
+    torch.cuda.synchronize()
+    with _cuda_sync_budget(0):
+        surface_force_moment_coefficients(fresh[1], cp, cf, **common)
+
+
+def test_computes_in_the_surface_dtype():
+    """A float64 surface gives float64 coefficients, from float32 inputs too."""
+    tet = _closed_tetrahedron()
+    surface = Mesh(points=tet.points.double(), cells=tet.cells)
+    cf = torch.tensor([[2.0, 0.0, 0.0]]).repeat(surface.n_cells, 1)
+    result = surface_force_moment_coefficients(
+        surface, torch.zeros(surface.n_cells), cf, **_COMMON
+    )
+    assert all(value.dtype == torch.float64 for value in result.values())
+    torch.testing.assert_close(result["CD"], 2.0 * surface.cell_areas.sum())

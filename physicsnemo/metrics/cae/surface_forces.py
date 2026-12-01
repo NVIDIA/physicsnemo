@@ -167,7 +167,10 @@ def surface_force_moment_coefficients(
     axes = _drag_lift_side_axes(  # (3, 3)
         flow_direction.to(device, dtype), up_direction.to(device, dtype)
     )
-    ### Moments about drag (roll), side (pitch) and lift (yaw).
-    values = torch.cat([axes @ c_f, axes[[0, 2, 1]] @ c_m]).unbind()
-    names = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
-    return TensorDict(dict(zip(names, values)), batch_size=[])
+    ### Unbind rather than index with a Python list, whose copy to the device syncs.
+    cd, cl, cs = (axes @ c_f).unbind()
+    roll, yaw, pitch = (axes @ c_m).unbind()  # about drag, lift and side
+    return TensorDict(
+        {"CD": cd, "CL": cl, "CS": cs, "CMR": roll, "CMP": pitch, "CMY": yaw},
+        batch_size=[],
+    )
