@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Under tracing the plain tensor is a `FakeTensor` and was not promoted to
   `Replicate`, so compiling FLARE on domain-parallel inputs failed with
   `'FakeTensor' object has no attribute '_spec'`.
+- `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
+  `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
+  does, or runs attention with replicated queries. Results are unchanged.
 
 ### Security
 
