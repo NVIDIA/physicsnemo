@@ -84,12 +84,14 @@ class NonBlockingLogger:
         process group.
     device_time : bool, optional
         If ``True``, ``log_fn`` also gets ``device_seconds=``, the time on the
-        current CUDA stream since the previous :meth:`log` call (or since
-        entering the ``with`` block), such as a training step's time on the
-        device. It is read once the call's copy has landed, so it adds no
-        wait. It is ``None`` for a call without a CUDA copy, and for the first
-        call outside a ``with`` block. By default ``False``, which passes no
-        ``device_seconds``.
+        current CUDA stream since the previous :meth:`log` call with a CUDA
+        copy (or since entering the ``with`` block), idle gaps included, such
+        as a training step's time. It is read once the call's copy has landed,
+        so it adds no wait. It is ``None`` for a call without a CUDA copy, and
+        for the first call outside a ``with`` block. Every call must log values
+        on the CUDA device that was current on entering the ``with`` block, and
+        on a machine with CUDA, entering the block creates a CUDA context. By
+        default ``False``, which passes no ``device_seconds``.
 
     Notes
     -----
@@ -228,10 +230,13 @@ class NonBlockingLogger:
         """
         while self._pending:
             record = self._pending[0]
-            if record.landed is not None and not record.landed.query():
-                if not wait:
-                    return
-                record.landed.synchronize()
+            ### With device_time, the start event too, which may sit on another
+            ### stream than the copy.
+            for event in (record.landed, record.start):
+                if event is not None and not event.query():
+                    if not wait:
+                        return
+                    event.synchronize()
             self._pending.popleft()
             numbers = dict(zip(record.packed, record.host.tolist()))
             values: dict[str, Any] = {}
@@ -242,7 +247,7 @@ class NonBlockingLogger:
                 node[key[-1]] = numbers[key] if key in numbers else {}
             kwargs = record.kwargs
             if self.device_time:
-                ### start precedes landed on the stream, so both have completed.
+                ### Both events have completed (see above).
                 seconds = None
                 if record.start is not None:
                     seconds = record.start.elapsed_time(record.landed) / 1e3

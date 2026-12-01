@@ -270,6 +270,8 @@ def test_device_time_times_the_stream_between_calls(monkeypatch):
             for step in range(3):
                 torch.cuda._sleep(cycles * (step + 1))
                 logger.log({"loss": torch.full((), 0.5, device="cuda")}, step)
+            while len(calls) < 3:  # each time is read without a wait
+                logger.flush(wait=False)
         finally:
             torch.cuda.set_sync_debug_mode(previous)
         assert waits == []

@@ -26,10 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CUDA stream since the previous `log` call, as `device_seconds`. It reads the
   time once that call's copy has landed, so it times each training step on the
   GPU without a host sync.
-- Unified external aero recipe: training logs add `iter_time_s`, each step's
-  time on the GPU's stream, the learning rate, and per epoch `epoch_seconds` and
-  the peak GPU memory `peak_memory_gib`, so models' cost can be compared from
-  the logs.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
 
 ### Changed
 
