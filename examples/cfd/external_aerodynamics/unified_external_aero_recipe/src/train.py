@@ -91,8 +91,11 @@ from physicsnemo.utils.profiling import Profiler, profile
 _PROFILE_MAX_STEPS = 10
 
 ### Once per process, train and val each freeze the garbage collector's
-### survivors after this many steps of an epoch (see `_run_epoch`), by which
-### time any compiled graphs for that mode exist.
+### survivors after this many steps of an epoch (see `_run_epoch`). Dynamo
+### compiles a mode's graphs on its first step, and with automatic dynamic
+### shapes it recompiles once when a new shape first appears, so a few steps
+### in, that mode's graphs exist. A graph compiled later costs only speed: its
+### objects stay tracked, and full collections scan them.
 _GC_FREEZE_STEPS = 8
 _gc_frozen_modes: set[str] = set()
 
