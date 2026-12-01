@@ -44,7 +44,6 @@ import torch.nn.functional as F
 
 from physicsnemo.mesh.spatial.bvh import _MORTON_SPREAD_STEPS
 from physicsnemo.mesh.spatial.cluster_tree import ClusterTree
-from physicsnemo.mesh.utilities._scan import group_prefix_sums
 from physicsnemo.utils._tracing import is_tracing
 
 logger = logging.getLogger(__name__)
@@ -159,14 +158,13 @@ def forest_tables(
     parts = [points[cells], normals[cells]]
     if vecs is not None:
         parts.append(vecs[cells].flatten(1))
-    weighted = (torch.cat(parts, dim=1) * sorted_w.unsqueeze(-1)).double()
+    weighted = torch.cat([torch.cat(parts, dim=1) * sorted_w.unsqueeze(-1), sorted_w.unsqueeze(-1)], dim=1).double()
     trees_h = [k for k in range(n_face) if cells_per_h[k]]
     c_bounds, a = [0], 0
     for k in trees_h:
         a += cells_per_h[k]
         c_bounds.append(a)
-    ### Each tree's scans after its leading zero, the table's written in place.
-    area_prefix = group_prefix_sums(sorted_w.double(), [cells_per_h[k] for k in trees_h])
+    ### Each tree's scan of the table after its leading zero, written in place.
     prefix = weighted.new_zeros(weighted.shape[1], n + len(trees_h))
     for t in range(len(trees_h)):
         a, b = c_bounds[t], c_bounds[t + 1]
@@ -174,10 +172,11 @@ def forest_tables(
     ordinal = torch.cumsum(cells_per > 0, 0) - 1
     starts = range_start + ordinal[tree]
     ends = starts + range_count
-    total_64 = area_prefix[ends] - area_prefix[starts]
+    sums = prefix[:, ends] - prefix[:, starts]
+    total_64 = sums[-1]
     nonzero_total = total_64 != 0
     safe_64 = total_64.where(nonzero_total, 1)
-    means = ((prefix[:, ends] - prefix[:, starts]) / safe_64).where(nonzero_total, 0).t()
+    means = (sums[:-1] / safe_64).where(nonzero_total, 0).t()
     data_dtype = normals.dtype
     center = means[:, :d].to(points.dtype).contiguous()
     mean_n = means[:, d : 2 * d].to(data_dtype).contiguous()

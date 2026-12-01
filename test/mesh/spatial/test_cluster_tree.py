@@ -1833,9 +1833,11 @@ def test_node_areas_and_means_of_a_large_tree_repeat_on_cuda():
     """A tree's node areas and node means are the same in every bit build after
     build on CUDA, at a size where ATen's own scan of the sorted areas is not
     (pytorch/pytorch#75240): a million points in one tree and in three, areas
-    spread over decades."""
+    spread over decades, and a million points on a line, whose aggregates with
+    no source data scan one coordinate and the areas."""
     n = 1_000_000
     points = _points(n, 3, "cuda", seed=71)
+    line = points[:, :1].contiguous()
     areas = (2.0 * _points(n, 1, "cuda", seed=72)[:, 0]).exp()
     groups = torch.arange(n, device="cuda") % 3
 
@@ -1845,7 +1847,9 @@ def test_node_areas_and_means_of_a_large_tree_repeat_on_cuda():
             points, groups, n_groups=3, leaf_size=4, areas=areas
         )
         centroid = tree.compute_source_aggregates(points, areas).node_centroid
-        return tree.node_total_area, forest.node_total_area, centroid
+        line_tree = ClusterTree.from_points(line, leaf_size=4, areas=areas)
+        on_line = line_tree.compute_source_aggregates(line, areas).node_centroid
+        return tree.node_total_area, forest.node_total_area, centroid, on_line
 
     first = build()
     for _ in range(4):

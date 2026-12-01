@@ -1502,10 +1502,9 @@ class ClusterTree(TensorClass):
         # <1 % wall-clock to the training step (cumsum is ~2.3x slower in
         # fp64, but cumsum is a tiny fraction of step time).  ATen's CUDA
         # scan of a 1-D float tensor is not repeatable across runs, in fp64
-        # too (pytorch#75240), so the areas take ``group_prefix_sums``.
-        # ATen's scan along the innermost dimension of the packed table (two
-        # or more rows) repeats; a ``(1, N)`` table, from 1-D points with no
-        # ``source_data``, takes the 1-D scan and does not.
+        # too (pytorch#75240), but its scan of the packed ``(N, F)`` table
+        # below repeats once the table has two or more columns, so the areas
+        # ride in it as its last column.
         #
         # The centroid numerators and every ``source_data`` leaf share one
         # packed ``(N, F)`` prefix sum, scanned feature-major: on CUDA,
@@ -1521,22 +1520,23 @@ class ClusterTree(TensorClass):
         if source_data is not None:
             data_flat, layout = source_data[self.sorted_source_order].pack()
             packed = torch.cat([sorted_points, data_flat], dim=1)
-        # Both the numerator and denominator must use the call-time weights.
-        weighted_64 = (packed * sorted_areas.unsqueeze(-1)).double()
+        # Both the numerator and the denominator, the table's last column,
+        # must use the call-time weights.
+        weighted = packed * sorted_areas.unsqueeze(-1)
+        weighted_64 = torch.cat([weighted, sorted_areas.unsqueeze(-1)], dim=1).double()
 
         ### Leading-zero padding makes ``prefix[:, i]`` the sum of the first
-        ### ``i`` elements, so subtraction gives the half-open range sum. (ATen's
-        ### scan of the table repeats on CUDA when it has two or more rows.)
-        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F, N + 1)
-        area_prefix = group_prefix_sums(sorted_areas.double())
+        ### ``i`` elements, so subtraction gives the half-open range sum.
+        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F + 1, N + 1)
 
         starts = self.node_range_start
         ends = starts + self.node_range_count
-        node_total_area_64 = area_prefix[ends] - area_prefix[starts]
+        sums = prefix[:, ends] - prefix[:, starts]
+        node_total_area_64 = sums[-1]
         nonzero_total = node_total_area_64 != 0
         safe_areas_64 = node_total_area_64.where(nonzero_total, 1)
         with record_function("cluster_tree::node_means"):
-            node_means = (prefix[:, ends] - prefix[:, starts]) / safe_areas_64
+            node_means = sums[:-1] / safe_areas_64
             node_means = node_means.where(nonzero_total, 0).t()  # (n_nodes, F)
 
         centroid_buf = node_means[:, :D].to(dtype)

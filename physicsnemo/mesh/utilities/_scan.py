@@ -82,10 +82,11 @@ def group_prefix_sums(
     a range of a group sums to a difference of two entries.
 
     The bits repeat run to run. On CPU ATen's scan is serial, and each group takes
-    its own. ATen's CUDA scan of a 1-D float tensor is not repeatable
-    (pytorch/pytorch#75240; float64 too: 80 to 100 distinct results in 100 scans
-    of 200,000 values on a GB300), and a range sum cast to float32 then differs in a
-    few nodes per million. So on CUDA the groups take the doubling scan
+    its own. ATen's CUDA scan of a 1-D float tensor is not repeatable unless
+    ``torch.use_deterministic_algorithms(True)`` is set (pytorch/pytorch#75240;
+    float64 too: 80 to 100 distinct results in 100 scans of 200,000 values on a
+    GB300), and a range sum cast to float32 then differs in a few nodes per
+    million. So on CUDA the groups take the doubling scan
     (:func:`_cumsum`), where each group's sums are those of the group scanned
     alone. That scan has no backward: an ``x`` that requires a gradient keeps
     ATen's scan on CUDA too.

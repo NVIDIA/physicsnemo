@@ -116,7 +116,7 @@ def test_group_prefix_sums_are_each_group_s_own_scan(device):
             group_prefix_sums(x, sizes)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.cuda
 def test_group_prefix_sums_does_not_wait_for_the_device():
     """Several groups on CUDA: no host sync (the sizes' copy and the groups'
     index need none)."""

@@ -42,9 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walk has. Large point walks now stay on Warp instead of falling back to a
   torch walk that fails to sort them.
 - `ClusterTree` builds, `compute_source_aggregates` and ISLA's forest build now
-  give the same node areas, and centroids of 2-D and 3-D points, in every bit,
-  run to run, on CUDA. Their area prefix sums used ATen's CUDA scan, which is
-  not repeatable for 1-D float tensors.
+  give the same node areas and centroids in every bit, run to run, on CUDA.
+  Their area prefix sums used ATen's CUDA scan, which is not repeatable for 1-D
+  float tensors.
 - `split_nonmanifold_edges` measures each copy of a triangle at the same angle
   around its edges, so it drops a reversed copy of a face on every platform.
   On macOS it could split the face's edges instead.
