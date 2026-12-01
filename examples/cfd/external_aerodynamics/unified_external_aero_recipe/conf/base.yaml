@@ -49,9 +49,9 @@ training:
   scheduler_update_mode: "epoch"
   # An exponential moving average of the weights, updated after every optimizer
   # step (average = decay * average + (1 - decay) * weights; for example 0.9999),
-  # or null for none. Validation and each checkpoint's model file use the
-  # averages; the training checkpoint keeps the weights trained on and their
-  # averages, so a resume continues both.
+  # or null for none. Validation reads the averages, and so does infer.py when
+  # given the same value. Each checkpoint saves them in a file of their own; the
+  # model's file keeps the trained weights.
   ema_decay: null
   optimizer:
     weight_decay: 1.0e-4

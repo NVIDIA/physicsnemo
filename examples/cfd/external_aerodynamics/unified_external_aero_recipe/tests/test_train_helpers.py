@@ -458,7 +458,9 @@ def _run_test_epoch(
         scheduler=scheduler,
         writer=writer,
         log_jsonl=records.append,
-        ema=None if ema_decay is None else train.WeightEMA(model, ema_decay),
+        ema=None
+        if ema_decay is None
+        else train.ExponentialMovingAverage(model, ema_decay),
     )
     return records, expected
 
@@ -744,7 +746,7 @@ def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
     for decay in (None, 0.9):
         model, optimizer, scheduler, after = _ema_setup()
         start = [p.detach().clone() for p in model.parameters()]
-        ema = None if decay is None else train.WeightEMA(model, decay)
+        ema = None if decay is None else train.ExponentialMovingAverage(model, decay)
         _ema_epoch(monkeypatch, model, "train", range(5), ema, optimizer, scheduler)
         weights.append(after)
     assert all(
@@ -755,7 +757,7 @@ def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
     hand = [s.double() for s in start]
     for step in after:
         hand = [0.9 * h + 0.1 * w.double() for h, w in zip(hand, step)]
-    for got, want in zip(ema.averages, hand, strict=True):
+    for got, want in zip(ema.buffers(), hand, strict=True):
         torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-7)
 
 
@@ -763,48 +765,52 @@ def test_validation_reads_the_averages_and_leaves_the_weights(monkeypatch):
     """``val_epoch`` with an EMA runs every forward on the averages, and the model
     holds its own weights again after it, bitwise."""
     model, optimizer, scheduler, _ = _ema_setup()
-    ema = train.WeightEMA(model, 0.5)
+    ema = train.ExponentialMovingAverage(model, 0.5)
     _ema_epoch(monkeypatch, model, "train", range(3), ema, optimizer, scheduler)
-    weight, average = model.weight.detach().clone(), ema.averages[0].clone()
+    weight, average = model.weight.detach().clone(), ema.average_0.clone()
     assert not torch.equal(weight, average)
     seen = _ema_epoch(monkeypatch, model, "val", range(2), ema)
     assert all(torch.equal(w, average) for w in seen) and len(seen) == 2
     assert torch.equal(model.weight, weight)
-    assert torch.equal(ema.averages[0], average)
+    assert torch.equal(ema.average_0, average)
 
 
 def test_a_resume_continues_the_ema_exactly(monkeypatch, tmp_path):
     """Three steps, a checkpoint, a resume into a fresh model and three more steps
     are six steps straight, bitwise: the weights, the averages and the optimizer.
-    The checkpoint's model file holds the averages, its training state the weights
-    and the averages; a resume without ``ema_decay`` refuses it."""
+    The model's file holds the trained weights, the EMA's file the averages. A
+    resume without ``ema_decay`` continues the trained weights, and one with
+    ``ema_decay`` from a run saved without an EMA raises."""
     model, optimizer, scheduler, _ = _ema_setup()
-    ema = train.WeightEMA(model, 0.9)
+    ema = train.ExponentialMovingAverage(model, 0.9)
     _ema_epoch(monkeypatch, model, "train", range(6), ema, optimizer, scheduler)
 
     first, opt1, sch1, _ = _ema_setup()
-    ema1 = train.WeightEMA(first, 0.9)
+    ema1 = train.ExponentialMovingAverage(first, 0.9)
     _ema_epoch(monkeypatch, first, "train", range(3), ema1, opt1, sch1)
-    path = str(tmp_path / "checkpoints")
-    args = dict(path=path, optimizer=opt1, scheduler=sch1, scaler=None, models=first)
-    train._save_checkpoint(args, 1, ema1)
-    saved = torch.load(tmp_path / "checkpoints" / "Linear.0.1.pt")
-    assert all(torch.equal(saved[n], a) for n, a in zip(ema1.names, ema1.averages))
-    state = torch.load(tmp_path / "checkpoints" / "checkpoint.0.1.pt")["metadata"]
-    assert all(
-        torch.equal(state["ema"]["weights"][n], p) for n, p in first.named_parameters()
-    )
+    path = tmp_path / "checkpoints"
+    args = dict(path=path, optimizer=opt1, scheduler=sch1, scaler=None)
+    train.save_checkpoint(**args, models=[first, ema1], epoch=1)
+    saved = torch.load(path / "Linear.0.1.pt")
+    assert all(torch.equal(saved[n], p) for n, p in first.named_parameters())
 
     resumed, opt2, sch2, _ = _ema_setup(seed=1)
-    args = dict(path=path, optimizer=opt2, scheduler=sch2, scaler=None, models=resumed)
-    epoch, ema2 = train._load_checkpoint(args, "cpu", 0.9)
-    assert epoch == 1
+    ema2 = train.ExponentialMovingAverage(resumed, 0.9)
+    args = dict(path=path, optimizer=opt2, scheduler=sch2, scaler=None)
+    assert train.load_checkpoint(**args, models=[resumed, ema2]) == 1
     _ema_epoch(monkeypatch, resumed, "train", range(3, 6), ema2, opt2, sch2)
     for a, b in zip(model.parameters(), resumed.parameters(), strict=True):
         assert torch.equal(a, b)
-    for a, b in zip(ema.averages, ema2.averages, strict=True):
+    for a, b in zip(ema.buffers(), ema2.buffers(), strict=True):
         assert torch.equal(a, b)
     s, r = optimizer.state_dict()["state"], opt2.state_dict()["state"]
     assert all(torch.equal(s[i]["momentum_buffer"], r[i]["momentum_buffer"]) for i in s)
-    with pytest.raises(ValueError, match="resume it with the same ema_decay"):
-        train._load_checkpoint(args, "cpu", None)
+
+    plain = _ema_setup(seed=1)[0]
+    train.load_checkpoint(path=path, models=plain)
+    assert all(
+        torch.equal(a, b) for a, b in zip(plain.parameters(), first.parameters())
+    )
+    train.save_checkpoint(path=path, models=plain, optimizer=opt2, epoch=2)
+    with pytest.raises(FileNotFoundError, match="ExponentialMovingAverage"):
+        train.load_checkpoint(path=path, models=[plain, ema2])

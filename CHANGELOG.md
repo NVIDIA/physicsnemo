@@ -22,9 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
-- Unified external aero recipe: training can keep an exponential moving average
-  of the weights (`training.ema_decay`, off by default). Validation and each
-  checkpoint's model file use the averages, and a resume continues them.
+- Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
+  weights that checkpoints as a file of its own next to the model's. The
+  unified external aero recipe uses it for `training.ema_decay`, off by default.
 
 ### Changed
 

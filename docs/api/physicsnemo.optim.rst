@@ -21,3 +21,17 @@ for decoder layers.
     :show-inheritance:
     :special-members: __init__
 
+
+ExponentialMovingAverage
+------------------------
+
+The :class:`ExponentialMovingAverage` keeps an exponential moving average of a model's
+parameters, updated after each optimizer step by one foreach lerp without a host sync.
+Validation can run on the averages inside :meth:`~ExponentialMovingAverage.swapped`.
+Passed next to the model to :func:`~physicsnemo.utils.checkpoint.save_checkpoint`, the
+averages are saved as a file of their own, and the model's file keeps the trained weights.
+
+.. autoclass:: physicsnemo.optim.ExponentialMovingAverage
+    :members:
+    :show-inheritance:
+    :special-members: __init__

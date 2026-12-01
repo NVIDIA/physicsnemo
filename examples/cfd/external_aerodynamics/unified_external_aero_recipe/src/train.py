@@ -48,7 +48,6 @@ from jaxtyping import Float
 from loss import LossCalculator
 from metrics import MetricCalculator, resolve_metrics
 from omegaconf import DictConfig, OmegaConf
-from optimization import WeightEMA
 from output_normalize import (
     IOType,
     normalize_output_to_tensordict,
@@ -77,6 +76,7 @@ from physicsnemo.datapipes import DataLoader
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import sync_module_over_mesh
 from physicsnemo.mesh import MESH_FIELD_ASSOCIATIONS, DomainMesh, Mesh
+from physicsnemo.optim import ExponentialMovingAverage
 from physicsnemo.utils import load_checkpoint, save_checkpoint
 from physicsnemo.utils.logging import (
     NonBlockingLogger,
@@ -353,7 +353,7 @@ def _run_epoch(
     scaler: GradScaler | None = None,
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
-    ema: WeightEMA | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -604,7 +604,7 @@ def train_epoch(
     target_config: dict[str, FieldType],
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
-    ema: WeightEMA | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -643,7 +643,7 @@ def val_epoch(
     target_config: dict[str, FieldType],
     val_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
-    ema: WeightEMA | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one validation epoch (delegates to :func:`_run_epoch` in val mode),
     with the model holding the EMA of its weights when ``ema`` is given."""
@@ -663,41 +663,6 @@ def val_epoch(
             writer=val_writer,
             log_jsonl=log_jsonl,
         )
-
-
-def _load_checkpoint(
-    ckpt_args: dict[str, Any], device: Any, ema_decay: float | None
-) -> tuple[int, WeightEMA | None]:
-    """``load_checkpoint``, and the EMA of the weights when ``ema_decay`` is set:
-    resumed from the checkpoint's EMA state (which restores the weights trained on,
-    since its model file holds the averages), else started at the weights."""
-    metadata: dict[str, Any] = {}
-    epoch = load_checkpoint(device=device, metadata_dict=metadata, **ckpt_args)
-    if ema_decay is None:
-        if "ema" in metadata:
-            raise ValueError(
-                "the checkpoint was trained with training.ema_decay set (its model file"
-                " holds the averages): resume it with the same ema_decay"
-            )
-        return epoch, None
-    ema = WeightEMA(ckpt_args["models"], ema_decay)
-    if "ema" in metadata:
-        ema.load_state_dict(metadata["ema"])
-    return epoch, ema
-
-
-def _save_checkpoint(
-    ckpt_args: dict[str, Any], epoch: int, ema: WeightEMA | None
-) -> None:
-    """``save_checkpoint``; with an EMA of the weights, the model file holds the
-    averages (what validation and inference read) and the training state the
-    weights trained on and their averages (``_load_checkpoint``)."""
-    if ema is None:
-        save_checkpoint(**ckpt_args, epoch=epoch)
-        return
-    state = ema.state_dict()
-    with ema.swapped():
-        save_checkpoint(**ckpt_args, epoch=epoch, metadata={"ema": state})
 
 
 ### ---------------------------------------------------------------------------
@@ -1030,16 +995,18 @@ def main(cfg: DictConfig) -> None:
         f"Model contract: input_type={cfg.input_type}, output_type={output_type}"
     )
 
+    ### The EMA of the weights (`training.ema_decay`) is checkpointed as a file
+    ### of its own; the model's file keeps the trained weights.
+    ema_decay = cfg.training.get("ema_decay", None)
+    ema = None if ema_decay is None else ExponentialMovingAverage(model, ema_decay)
     ckpt_args = {
         "path": os.path.join(checkpoint_dir, cfg.run_id, "checkpoints"),
         "optimizer": optimizer,
         "scheduler": scheduler,
         "scaler": scaler,
-        "models": model,
+        "models": model if ema is None else [model, ema],
     }
-    loaded_epoch, ema = _load_checkpoint(
-        ckpt_args, device, cfg.training.get("ema_decay", None)
-    )
+    loaded_epoch = load_checkpoint(device=device, **ckpt_args)
 
     if cfg.compile:
         if domain_parallel_mesh is not None:
@@ -1121,7 +1088,7 @@ def main(cfg: DictConfig) -> None:
 
             is_last_epoch = epoch + 1 == num_epochs
             if (epoch % cfg.training.save_interval == 0 or is_last_epoch) and is_rank0:
-                _save_checkpoint(ckpt_args, epoch + 1, ema)
+                save_checkpoint(**ckpt_args, epoch=epoch + 1)
                 if normalizer is not None:
                     norm_path = os.path.join(ckpt_args["path"], "norm_stats.pt")
                     torch.save(normalizer.stats, norm_path)

@@ -437,10 +437,11 @@ mixed precision (float16/bfloat16), `torch.compile`, and NVIDIA
 profiling.
 
 `training.ema_decay` (default `null`, off) keeps an exponential moving
-average of the weights, for example `training.ema_decay=0.9999`.
-Validation runs on the averages and each checkpoint's model file holds
-them, so inference reads the averaged model. A resume continues both the
-weights and the averages, and raises if `ema_decay` is unset.
+average of the weights with `physicsnemo.optim.ExponentialMovingAverage`,
+for example `training.ema_decay=0.9999`. Validation runs on the averages.
+Each checkpoint saves them in a file of their own, next to the model's
+file, which keeps the trained weights. A resume continues both, and
+`infer.py` scores the averages when given the same `training.ema_decay`.
 
 ### Infer
 
