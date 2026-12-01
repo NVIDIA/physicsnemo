@@ -130,7 +130,8 @@ class LinearWarmupCosineLR(torch.optim.lr_scheduler.LRScheduler):
             or not 0 <= warmup_steps < total_steps
         ):
             raise ValueError(
-                f"warmup_steps must be an integer in [0, total_steps); got {warmup_steps!r}"
+                f"warmup_steps must be an integer in [0, total_steps={total_steps}); "
+                f"got {warmup_steps!r}"
             )
         if not math.isfinite(min_lr) or min_lr < 0:
             raise ValueError(f"min_lr must be finite and nonnegative; got {min_lr!r}")
@@ -159,6 +160,12 @@ class LinearWarmupCosineLR(torch.optim.lr_scheduler.LRScheduler):
             k: state_dict.get(k) for k in ("total_steps", "warmup_steps", "min_lr")
         }
         configured = {k: getattr(self, k) for k in saved}
+        if all(v is None for v in saved.values()):
+            raise ValueError(
+                f"{type(self).__name__}: the checkpoint's schedule was saved by "
+                f"another scheduler; resume with the run's own scheduler, or start "
+                f"a new run"
+            )
         if saved != configured:
             raise ValueError(
                 f"{type(self).__name__}: the checkpoint's schedule {saved} differs from "
