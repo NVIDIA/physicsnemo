@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- The unified external aero recipe reads a config key set to `null`, such as
+  `+training.field_weights=null`, as unset. It raised a `ValueError` before.
 
 ### Security
 

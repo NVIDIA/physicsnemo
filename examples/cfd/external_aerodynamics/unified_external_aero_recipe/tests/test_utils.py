@@ -278,8 +278,18 @@ def test_get_autocast_context_rejects_unknown_precision():
 
 
 def test_resolve_dict():
-    """A populated key -> a plain dict; an empty or missing key -> None."""
-    cfg = OmegaConf.create({"a": {"b": 1}, "empty": {}})
+    """A populated key -> a plain dict; an empty, null or missing key -> None."""
+    cfg = OmegaConf.create(
+        {
+            "a": {"b": 1},
+            "empty": {},
+            "null": None,
+            "task": None,
+            "sets": "${oc.select:task.sets,null}",  # interpolation resolving to null
+        }
+    )
     assert resolve_dict(cfg, "a") == {"b": 1}
     assert resolve_dict(cfg, "empty") is None  # empty -> None
+    assert resolve_dict(cfg, "null") is None
+    assert resolve_dict(cfg, "sets") is None
     assert resolve_dict(cfg, "missing") is None
