@@ -25,7 +25,7 @@ from itertools import combinations
 
 import torch
 
-from physicsnemo.utils._index_tuple_ops import unique_rows
+from physicsnemo.utils._index_tuple_ops import unique_index_tuples
 from physicsnemo.utils._small_linalg import small_det
 
 __all__ = [
@@ -94,30 +94,14 @@ def _sub_simplices(cells, sub_size):
     return subs.reshape(-1, sub_size), owner
 
 
-# Vertex-id packing bound: rows pack into one int64 when every id fits in
-# floor(63 / row_width) bits, which makes `unique` a 1D sort instead of a
-# lexicographic row sort (the mesher's hottest operation).
+# Rows of vertex ids pack into one int64 key whenever they fit, which makes
+# `unique` a 1D sort instead of a row sort (the mesher's hottest operation).
 def _unique_rows(rows):
-    """`unique_rows` with a packed-int64 fast path for small ids."""
-    n, w = rows.shape
-    bits = 63 // w
-    if n > 0 and rows.max() < (1 << bits):
-        packed = rows[:, 0].to(torch.int64)
-        for i in range(1, w):
-            packed = (packed << bits) | rows[:, i]
-        uniq_p, inverse, counts = torch.unique(
-            packed, return_inverse=True, return_counts=True
-        )
-        # Recover representative rows for the unique keys.
-        first = torch.zeros_like(uniq_p, dtype=torch.int64).scatter_reduce_(
-            0,
-            inverse,
-            torch.arange(n, device=rows.device),
-            reduce="amin",
-            include_self=False,
-        )
-        return rows[first], inverse, counts
-    return unique_rows(rows, return_inverse=True, return_counts=True)
+    """`unique_index_tuples` of vertex-id rows, with inverse and counts."""
+    index_bound = int(rows.max()) + 1 if rows.shape[0] > 0 else 1
+    return unique_index_tuples(
+        rows, index_bound, return_inverse=True, return_counts=True
+    )
 
 
 def facet_census(cells):
