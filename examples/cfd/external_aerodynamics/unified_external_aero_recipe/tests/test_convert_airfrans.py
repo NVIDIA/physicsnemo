@@ -106,6 +106,30 @@ def converted(tmp_path_factory) -> Path:
     return out
 
 
+def test_a_stopped_save_leaves_no_finished_case(converted, monkeypatch):
+    """A save that stops midway leaves only a ``.partial`` folder, so the next
+    run converts the case again instead of taking it as finished."""
+    import shutil
+
+    case = next(iter(CASES))
+    dst = converted / case / f"{case}.pdmsh"
+    raw = converted.parent / "Dataset"
+    shutil.rmtree(dst)
+
+    def stopped_save(self, path):
+        Path(path).mkdir(parents=True)
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(DomainMesh, "save", stopped_save)
+        with pytest.raises(OSError, match="disk full"):
+            convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+    assert not dst.exists()
+    convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+    assert dst.is_dir()
+    assert not dst.with_name(dst.name + ".partial").exists()
+
+
 def test_manifest_is_copied(converted):
     """The split manifest lands beside the converted cases."""
     manifest = json.loads((converted / "manifest.json").read_text())

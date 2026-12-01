@@ -180,7 +180,13 @@ def main(argv: list[str] | None = None) -> None:
         if dst.exists() and not args.overwrite:
             continue
         dst.parent.mkdir(exist_ok=True)
-        convert_case(case_dir).save(dst)
+        ### Save beside dst, then rename, so that a run stopped mid-save leaves
+        ### no case that a later run would take as finished.
+        partial = dst.with_name(dst.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        convert_case(case_dir).save(partial)
+        shutil.rmtree(dst, ignore_errors=True)
+        partial.rename(dst)
         print(f"[{i}/{len(cases)}] {dst}", flush=True)
     shutil.copyfile(args.dataset / "manifest.json", args.out / "manifest.json")
 
