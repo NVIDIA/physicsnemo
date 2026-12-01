@@ -47,9 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `Mesh.scale` with a scalar factor transfers effective cell measures
-  analytically (`|factor| ** n_manifold_dims`) instead of validating degenerate
-  cells, removing a host-device sync per call on GPU meshes.
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a
