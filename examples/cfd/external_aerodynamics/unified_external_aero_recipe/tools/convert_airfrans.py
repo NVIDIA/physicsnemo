@@ -60,26 +60,40 @@ import torch
 
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.io import from_pyvista
+from physicsnemo.mesh.projections import embed, project
 from physicsnemo.mesh.spatial.sdf import sdf_normals, signed_distance_field
 
 NU = 1.56e-5  # kinematic viscosity of air in the AirfRANS solutions [m^2/s]
 CHORD = 1.0  # airfoil chord [m]
 
 
-def read_curve(path: Path, clockwise: bool) -> Mesh:
+def read_plane(path: Path, manifold_dim: int) -> Mesh:
+    """A ``.vtu`` or ``.vtp`` file as a float32 mesh of its ``(x, y)`` coordinates.
+
+    The release's solutions lie in the plane ``z = 0.5``. This reads them as the
+    GLOBE AirfRANS reader (``examples/cfd/external_aerodynamics/globe``) does.
+    """
+    ### The recipe reads point values, so the release's cell data is dropped.
+    mesh = from_pyvista(
+        pv.read(path), manifold_dim=manifold_dim, warn_on_lost_data=False
+    )
+    return project(mesh.to(torch.float32), keep_dims=[0, 1])
+
+
+def read_curve(path: Path, normals_outward: bool) -> Mesh:
     """A ``.vtp`` polyline as line cells in the plane ``z = 0``, without fields.
 
-    The library's normal of a 2-D segment points to the left of its direction,
-    so the cells are wound to put the fluid on the left: clockwise about the
-    airfoil and counterclockwise along the far field.
+    The cells are wound so that the library's 2-D cell normals point into the
+    fluid: outward from the airfoil and inward from the far field.
     """
-    curve = from_pyvista(pv.read(path), manifold_dim=1, warn_on_lost_data=False)
-    points = curve.points.float() * torch.tensor([1.0, 1.0, 0.0])
-    a, b = points[curve.cells].unbind(1)
-    ### Twice the signed area enclosed by the segments: positive if counterclockwise.
-    counterclockwise = bool((a[:, 0] * b[:, 1] - b[:, 0] * a[:, 1]).sum() > 0)
-    cells = curve.cells if counterclockwise != clockwise else curve.cells.flip(1)
-    return Mesh(points=points, cells=cells)
+    curve = read_plane(path, manifold_dim=1)
+    ### Divergence theorem: the integral of x . n along a closed curve is twice
+    ### its enclosed area, which is positive if the normals point outward.
+    outward = bool(
+        (curve.cell_centroids * curve.cell_normals).sum(-1) @ curve.cell_areas > 0
+    )
+    cells = curve.cells if outward == normals_outward else curve.cells.flip(1)
+    return embed(Mesh(points=curve.points, cells=cells), 3)
 
 
 def distance_to(curve: Mesh, points: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,20 +128,18 @@ def convert_case(case_dir: Path) -> DomainMesh:
     """Read one AirfRANS case folder into a ``DomainMesh``."""
     case = case_dir.name
     speed, aoa = (float(v) for v in case.split("_")[2:4])
-    volume = pv.read(case_dir / f"{case}_internal.vtu")
-    airfoil = read_curve(case_dir / f"{case}_aerofoil.vtp", clockwise=True)
-    freestream = read_curve(case_dir / f"{case}_freestream.vtp", clockwise=False)
+    volume = embed(read_plane(case_dir / f"{case}_internal.vtu", manifold_dim=0), 3)
+    airfoil = read_curve(case_dir / f"{case}_aerofoil.vtp", normals_outward=True)
+    freestream = read_curve(case_dir / f"{case}_freestream.vtp", normals_outward=False)
 
-    points = torch.as_tensor(volume.points, dtype=torch.float32)
-    points = points * torch.tensor([1.0, 1.0, 0.0])
-    sdf, normals = distance_to(airfoil, points)
+    sdf, normals = distance_to(airfoil, volume.points)
     stored = volume.point_data
     interior = Mesh(
-        points=points,
+        points=volume.points,
         point_data={
-            "velocity": torch.as_tensor(stored["U"]).float(),
-            "pressure": torch.as_tensor(stored["p"]).float(),
-            "nut": torch.as_tensor(stored["nut"]).float(),
+            "velocity": stored["U"],
+            "pressure": stored["p"],
+            "nut": stored["nut"],
             "sdf": sdf,
             "sdf_normals": normals,
         },
