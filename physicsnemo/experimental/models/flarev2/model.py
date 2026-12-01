@@ -252,9 +252,9 @@ class _FLAREBackbone(Module):
     def initialize_weights(self) -> None:
         r"""Truncated-normal (std 0.02) linear weights, zero biases, unit norms.
 
-        Linear layers flagged ``_skip_weight_init`` (the mixers' identity-plus-
-        noise projections) and the mixers' latent parameters keep their own
-        initialization.
+        After this generic initialization, each block's mixer re-initializes
+        its own parameters (latent queries, gate logits and identity-plus-noise
+        K/V projections) with its ``reset_parameters()``.
 
         Parameters
         ----------
@@ -265,6 +265,8 @@ class _FLAREBackbone(Module):
         None
         """
         self.apply(self._init_weights)
+        for block in self.blocks:
+            block.mixer.reset_parameters()
 
     def _init_weights(self, m: nn.Module) -> None:
         r"""Initialize one module's parameters in place (used by ``self.apply``).
@@ -274,7 +276,7 @@ class _FLAREBackbone(Module):
         m : nn.Module
             Module to initialize. Linear weights get truncated-normal
             (std 0.02) values and zero biases; norm weights get ones and zero
-            biases. Linear layers flagged ``_skip_weight_init`` are skipped.
+            biases.
 
         Returns
         -------
@@ -286,8 +288,6 @@ class _FLAREBackbone(Module):
             linear_layers += (te.Linear,)
             norm_layers += (te.LayerNorm, te.RMSNorm)
         if isinstance(m, linear_layers):
-            if getattr(m, "_skip_weight_init", False):
-                return
             nn.init.trunc_normal_(m.weight, std=0.02)
             if m.bias is not None:
                 nn.init.zeros_(m.bias)

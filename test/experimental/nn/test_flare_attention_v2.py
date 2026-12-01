@@ -105,18 +105,32 @@ def test_flareppv2_norm_modules():
 
 @pytest.mark.parametrize("name", list(_MIXERS))
 def test_identity_plus_noise_init(name):
-    """K/V projections start at identity plus small noise with zero bias."""
+    """K/V projections start at identity plus small noise with zero bias.
+
+    ``reset_parameters()`` restores this init (and the latents) after the
+    parameters have been overwritten.
+    """
     cls, kwargs = _MIXERS[name]
     torch.manual_seed(0)
     mixer = cls(dim=64, heads=4, **kwargs)
     projections = _projections(mixer)
     assert projections
-    for proj in projections:
-        noise = proj.weight - torch.eye(64)
-        assert noise.abs().max() < 0.15
-        assert 0.015 < noise.std() < 0.025
-        assert torch.all(proj.bias == 0)
-        assert proj._skip_weight_init
+    for reset in (False, True):
+        if reset:
+            with torch.no_grad():
+                for param in mixer.parameters():
+                    param.zero_()
+            mixer.reset_parameters()
+        for proj in projections:
+            noise = proj.weight - torch.eye(64)
+            assert noise.abs().max() < 0.15
+            assert 0.015 < noise.std() < 0.025
+            assert torch.all(proj.bias == 0)
+        for pname, param in mixer.named_parameters():
+            if pname.startswith("latent"):
+                assert 0.015 < param.std() < 0.025, pname
+        if hasattr(mixer, "gate_logit"):
+            torch.testing.assert_close(mixer.gate_logit, torch.full((4,), 0.25))
 
 
 def test_latent_init_and_shapes():
@@ -315,7 +329,7 @@ def test_use_te_matches_pytorch(device, name, use_rmsnorm):
     mixer = cls(**common, use_te=True, **kwargs).to(device)
     assert mixer.use_te and isinstance(mixer.attn_fn, te.DotProductAttention)
     for proj in _projections(mixer):
-        assert isinstance(proj, te.Linear) and proj._skip_weight_init
+        assert isinstance(proj, te.Linear)
         noise = proj.weight.detach() - torch.eye(64, device=device)
         assert noise.abs().max() < 0.15
 

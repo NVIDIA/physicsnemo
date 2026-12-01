@@ -106,24 +106,28 @@ def _head_norm(
     return nn.LayerNorm(dim_head, elementwise_affine=elementwise_affine)
 
 
-def _identity_noise_linear(dim: int, use_te: bool = False) -> nn.Module:
-    r"""``Linear(dim, dim)`` initialized to identity plus small noise, zero bias.
+def _linear(dim: int, use_te: bool = False) -> nn.Module:
+    r"""``Linear(dim, dim)``: ``nn.Linear``, or Transformer Engine ``Linear``."""
+    return te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
+
+
+def _init_identity_noise(proj: nn.Module) -> None:
+    r"""Initialize a square linear layer to identity plus small noise, zero bias.
 
     The weight is :math:`I + \epsilon` with :math:`\epsilon \sim
     \mathcal{N}_{[-2, 2]}(0, 0.02^2)` (truncated normal), so the projection
-    starts close to the identity map. The layer (``nn.Linear``, or
-    Transformer Engine ``Linear`` with ``use_te=True``) is flagged with
-    ``_skip_weight_init`` so model-level weight initializers leave it untouched.
+    starts close to the identity map.
     """
-    proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
     with torch.no_grad():
         nn.init.trunc_normal_(proj.weight, mean=0.0, std=0.02, a=-2.0, b=2.0)
         proj.weight.add_(
-            torch.eye(dim, dtype=proj.weight.dtype, device=proj.weight.device)
+            torch.eye(
+                proj.weight.shape[0],
+                dtype=proj.weight.dtype,
+                device=proj.weight.device,
+            )
         )
         proj.bias.zero_()
-    proj._skip_weight_init = True  # type: ignore[attr-defined]
-    return proj
 
 
 def _init_latents(latents: nn.Parameter) -> None:
@@ -272,7 +276,6 @@ class FLAREv2(_FLAREMixerBase):
         self.use_te = use_te
 
         self.latent_q = nn.Parameter(torch.empty(heads, n_global_queries, dim_head))
-        _init_latents(self.latent_q)
 
         def norm() -> nn.Module:
             return _head_norm(
@@ -285,12 +288,34 @@ class FLAREv2(_FLAREMixerBase):
 
         self.q_norm = norm()
         self.k_norm = norm()
-        self.k_proj = _identity_noise_linear(dim, use_te)
-        self.v_proj = _identity_noise_linear(dim, use_te)
-        self.out_proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
+        self.k_proj = _linear(dim, use_te)
+        self.v_proj = _linear(dim, use_te)
+        self.out_proj = _linear(dim, use_te)
         self.out_dropout = nn.Dropout(dropout)
         if use_te:
             self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        r"""Initialize the latent queries and the K/V projections.
+
+        Latent queries are drawn from :math:`\mathcal{N}(0, 0.02^2)`; the K/V
+        projections are set to identity plus small truncated-normal noise
+        (std 0.02) with zero bias. The output projection and norms are left
+        unchanged. Model-level initializers call this after their generic
+        weight initialization.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        None
+        """
+        _init_latents(self.latent_q)
+        _init_identity_noise(self.k_proj)
+        _init_identity_noise(self.v_proj)
 
     def no_weight_decay(self) -> set[str]:
         r"""Names of this module's parameters to train without weight decay.
@@ -345,8 +370,8 @@ class FLAREPlusPlusv2(_FLAREMixerBase):
     3. Gather/scatter as in FLAREv2, with keys :math:`K = x W_K` (normalized when
        ``k_norm=True``) and values :math:`V = x W_V`.
 
-    All projections are ``dim x dim`` linear maps initialized to identity plus
-    small noise; the attention scale is :math:`s = D^{-1/2}`.
+    All K/V projections are ``dim x dim`` linear maps initialized to identity
+    plus small noise; the attention scale is :math:`s = D^{-1/2}`.
 
     See the `FLARE++ paper <https://arxiv.org/abs/2608.11519>`_.
 
@@ -436,15 +461,14 @@ class FLAREPlusPlusv2(_FLAREMixerBase):
         self.dim_head = dim_head
         self.n_global_queries = n_global_queries
         self.share_k0_v0 = bool(share_k0_v0)
+        self.gate_logit_init = float(gate_logit_init)
         self.scale = dim_head**-0.5
         self.use_te = use_te
 
         shape = (heads, n_global_queries, dim_head)
         self.latent_q0 = nn.Parameter(torch.empty(shape))
-        _init_latents(self.latent_q0)
         self.latent_q_fixed = nn.Parameter(torch.empty(shape))
-        _init_latents(self.latent_q_fixed)
-        self.gate_logit = nn.Parameter(torch.full((heads,), float(gate_logit_init)))
+        self.gate_logit = nn.Parameter(torch.empty(heads))
 
         def norm(enabled: bool, affine: bool) -> nn.Module:
             return _head_norm(
@@ -460,17 +484,45 @@ class FLAREPlusPlusv2(_FLAREMixerBase):
         self.k_norm = norm(k_norm, True)
         self.q_fixed_norm = norm(q_fixed_norm, False)
 
-        self.k0_proj = _identity_noise_linear(dim, use_te)
+        self.k0_proj = _linear(dim, use_te)
         # Unshared synthesis values need their own projection and norm; when
         # shared, the (already normalized) k0 doubles as v0.
-        self.v0_proj = None if self.share_k0_v0 else _identity_noise_linear(dim, use_te)
+        self.v0_proj = None if self.share_k0_v0 else _linear(dim, use_te)
         self.v0_norm = None if self.share_k0_v0 else norm(True, False)
-        self.k_proj = _identity_noise_linear(dim, use_te)
-        self.v_proj = _identity_noise_linear(dim, use_te)
-        self.out_proj = te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
+        self.k_proj = _linear(dim, use_te)
+        self.v_proj = _linear(dim, use_te)
+        self.out_proj = _linear(dim, use_te)
         self.out_dropout = nn.Dropout(dropout)
         if use_te:
             self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        r"""Initialize the latent queries, gate logits and K/V projections.
+
+        The seeds and fixed queries are drawn from :math:`\mathcal{N}(0,
+        0.02^2)`, every gate logit is set to ``gate_logit_init``, and the
+        :math:`K_0`, :math:`V_0` (if unshared), :math:`K` and :math:`V`
+        projections are set to identity plus small truncated-normal noise
+        (std 0.02) with zero bias. The output projection and norms are left
+        unchanged. Model-level initializers call this after their generic
+        weight initialization.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        None
+        """
+        _init_latents(self.latent_q0)
+        _init_latents(self.latent_q_fixed)
+        with torch.no_grad():
+            self.gate_logit.fill_(self.gate_logit_init)
+        for proj in (self.k0_proj, self.v0_proj, self.k_proj, self.v_proj):
+            if proj is not None:
+                _init_identity_noise(proj)
 
     def no_weight_decay(self) -> set[str]:
         r"""Names of this module's parameters to train without weight decay.
