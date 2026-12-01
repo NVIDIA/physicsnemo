@@ -211,7 +211,7 @@ geometric embeddings.
 | Output | Pressure (1) + wall shear stress (3) = 4 channels |
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
-| Scheduler | 5-epoch linear warmup, then cosine to 1e-6 at the last epoch (`linear_warmup_cosine`) |
+| Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`) |
 | Precision | bfloat16 (float16/float32 also supported) |
 | Batch size | 1 |
 
@@ -539,8 +539,7 @@ unified_external_aero_recipe/
     infer.yaml                 # the inference entry point (companion)
     scheduler/                 # learning-rate schedules (Hydra group)
       step_lr.yaml
-      warmup_cosine.yaml
-      linear_warmup_cosine.yaml  # the default
+      warmup_cosine.yaml       # the default
     model/                     # model templates (Hydra group)
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
@@ -581,7 +580,7 @@ unified_external_aero_recipe/
 ```yaml
 defaults:
   - base
-  - scheduler@training.scheduler: linear_warmup_cosine  # conf/scheduler/linear_warmup_cosine.yaml
+  - scheduler@training.scheduler: warmup_cosine   # conf/scheduler/warmup_cosine.yaml
   - _self_
   - model: geotransolver_volume
 
@@ -611,21 +610,17 @@ training:
 ```
 
 The schedule is the `scheduler` config group in `conf/scheduler/`.
-`step_lr` is StepLR with `step_size: 100` and `gamma: 0.1`.
-`warmup_cosine` is OneCycleLR's form: a half-cosine warmup to the peak over
-the first 5 of 500 epochs, then a cosine decay to the peak / 375 (1e-6 at the
-ISLA learning rate of 3.75e-4). Its default `pct_start: 0.01` assumes about
-500 epochs:
-`training.num_epochs=100` raises, and fewer epochs get no warmup. For another
-length, set `training.scheduler.pct_start=<5/num_epochs>`. Under
-`scheduler_update_mode: step`, also set `training.scheduler.total_steps` to
-the number of optimizer updates.
-`linear_warmup_cosine` (the default) is `physicsnemo.optim.LinearWarmupCosineLR`: a
-5-epoch linear warmup to the peak learning rate, then a cosine to a fixed
-`min_lr` (1e-6) at the last epoch, for any `training.num_epochs` above the
-warmup. It refuses to resume from a checkpoint planned with another
-`total_steps`, `warmup_steps` or `min_lr`. Under `scheduler_update_mode:
-step`, set its `total_steps` to the number of optimizer updates too.
+`warmup_cosine` (the default) is torch's OneCycleLR: a half-cosine warmup to
+the peak learning rate over the first 1% of the run, then a half-cosine decay
+to the peak / 375 (1e-6 at the ISLA learning rate of 3.75e-4). It steps after
+every optimizer update, as OneCycleLR is designed for, and `train.py` sets
+its length from the train loader, so it fits any `training.num_epochs`.
+`step_lr` is StepLR with `step_size: 100` and `gamma: 0.1`, stepped once per
+epoch. Each schedule's `update_mode` (`step` or `epoch`) sets how often it
+steps, and `training.scheduler_update_mode=step` or `=epoch` forces one for
+any schedule. Stepped once per epoch, OneCycleLR raises `ZeroDivisionError`
+when `pct_start` times `training.num_epochs` is exactly 1, and has no warmup
+below that.
 Pick one on the CLI (`scheduler@training.scheduler=step_lr`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
@@ -687,7 +682,7 @@ Notes on the composition:
 Canonical CLI invocations for every named recipe the recipe ships with.
 Those that set `training.scheduler.step_size` or `gamma` keep StepLR with
 `scheduler@training.scheduler=step_lr`, and SMART selects it in its model
-templates. Every other recipe trains with the default `linear_warmup_cosine`.
+templates. Every other recipe trains with the default `warmup_cosine`.
 
 ```bash
 # Default (GeoTransolver + DrivAerML volume)

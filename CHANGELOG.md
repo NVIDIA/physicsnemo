@@ -22,10 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
-- `physicsnemo.optim.LinearWarmupCosineLR` warms up linearly to each group's
-  peak learning rate, then follows a cosine to a fixed `min_lr`, and refuses to
-  resume from another plan. The unified external aero recipe selects it with
-  `scheduler@training.scheduler=linear_warmup_cosine`.
 
 ### Changed
 
@@ -34,11 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per step), so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
-- Unified external aero recipe: every model without its own schedule now
-  trains with a linear warmup and then a cosine over `training.num_epochs`
-  (`linear_warmup_cosine`) in place of StepLR. Add
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
   `scheduler@training.scheduler=step_lr` to keep StepLR, as the SMART configs
-  do, and to resume older runs.
+  do, or to resume older runs.
 
 ### Deprecated
 

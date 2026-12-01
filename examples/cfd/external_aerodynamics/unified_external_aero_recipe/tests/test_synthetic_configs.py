@@ -67,12 +67,11 @@ from loss import LossCalculator
 from omegaconf import DictConfig, OmegaConf
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
 from tensordict import TensorDict
-from utils import field_dim, resolve_field_weights
+from utils import field_dim, resolve_field_weights, resolve_scheduler
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
-from physicsnemo.optim import LinearWarmupCosineLR
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -149,27 +148,41 @@ _MODEL_NAMES = sorted(p.stem for p in (_RECIPE_ROOT / "conf" / "model").glob("*.
 ### conf/scheduler/step_lr.yaml.
 _STEP_LR = {
     "_target_": "torch.optim.lr_scheduler.StepLR",
+    "update_mode": "epoch",
     "step_size": 100,
     "gamma": 0.1,
 }
+### Optimizer updates per epoch, for schedules stepped after every update.
+_UPDATES = 7
+
+
+def _build_scheduler(
+    cfg: DictConfig,
+) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
+    """Build cfg's schedule over a one-parameter optimizer, as train.py does."""
+    resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
+    opt = torch.optim.SGD(
+        [torch.nn.Parameter(torch.zeros(1))], lr=cfg.training.optimizer.lr
+    )
+    return opt, hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
 
 
 @pytest.mark.parametrize(
     "model", [m for m in _MODEL_NAMES if not m.startswith(("isla", "smart"))]
 )
-def test_model_configs_default_to_linear_warmup_cosine(model: str) -> None:
-    """Every model config without its own schedule trains with
-    `linear_warmup_cosine`: a 5-epoch warmup to its own learning rate, then a
-    cosine to 1e-6 at its last epoch."""
+def test_model_configs_default_to_warmup_cosine_per_update(model: str) -> None:
+    """Every model config without its own schedule trains with `warmup_cosine`,
+    torch's OneCycleLR, stepped after every optimizer update over the whole run,
+    starting at its own learning rate / 5."""
     dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
     cfg = _compose_train_cfg(model, dataset)
-    lr = cfg.training.optimizer.lr
-    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=lr)
-    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
-    assert isinstance(scheduler, LinearWarmupCosineLR)
-    assert scheduler.total_steps == cfg.training.num_epochs
-    assert (scheduler.warmup_steps, scheduler.min_lr) == (5, 1e-6)
-    assert scheduler.get_last_lr() == pytest.approx([lr / 5], rel=1e-12)
+    opt, scheduler = _build_scheduler(cfg)
+    assert isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR)
+    assert cfg.training.scheduler_update_mode == "step"
+    assert scheduler.total_steps == cfg.training.num_epochs * _UPDATES
+    assert opt.param_groups[0]["lr"] == pytest.approx(
+        cfg.training.optimizer.lr / 5, rel=1e-12
+    )
 
 
 def test_readme_step_lr_override_keeps_step_lr() -> None:
@@ -200,6 +213,8 @@ def test_smart_keeps_its_step_lr(model: str) -> None:
     dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
     cfg = _compose_train_cfg(model, dataset)
     assert cfg.training.scheduler == expected
+    resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
+    assert cfg.training.scheduler_update_mode == "epoch"
     cfg = _compose_train_cfg(
         model, dataset, overrides=["training.scheduler.gamma=0.25"]
     )
@@ -208,44 +223,60 @@ def test_smart_keeps_its_step_lr(model: str) -> None:
 
 @pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if m.startswith("isla")])
 def test_isla_schedule_warms_up_then_decays(model: str) -> None:
-    """`warmup_cosine` at the defaults: 0.2 of the peak at the first epoch, the
-    peak at the fifth, 1e-6 at the last, one step per epoch."""
+    """`warmup_cosine` at the defaults, stepped after every update: 0.2 of the
+    peak at the first update, the peak once 1% of the run is done, 1e-6 at the
+    last update."""
     dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
     cfg = _compose_train_cfg(model, dataset)
-    assert cfg.training.scheduler_update_mode == "epoch"
     peak = cfg.training.optimizer.lr
     assert peak == 3.75e-4
-    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=peak)
-    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    opt, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == "step"
+    total = cfg.training.num_epochs * _UPDATES
     lrs = []
-    for _ in range(cfg.training.num_epochs):
+    for _ in range(total):
         lrs.append(opt.param_groups[0]["lr"])
         opt.step()
         scheduler.step()
+    top = round(0.01 * total) - 1
     assert lrs[0] == pytest.approx(0.2 * peak, rel=1e-9)
-    assert max(range(len(lrs)), key=lrs.__getitem__) == 4
-    assert lrs[4] == pytest.approx(peak, rel=1e-9)
+    assert max(range(total), key=lrs.__getitem__) == top
+    assert lrs[top] == pytest.approx(peak, rel=1e-9)
     assert lrs[-1] == pytest.approx(1e-6, rel=1e-9)
-    assert all(a >= b for a, b in zip(lrs[4:], lrs[5:]))
+    assert all(a >= b for a, b in zip(lrs[top:], lrs[top + 1 :]))
 
 
-def test_linear_warmup_cosine_selected_from_the_scheduler_group() -> None:
-    """`scheduler@training.scheduler=linear_warmup_cosine` builds the schedule over
-    ``training.num_epochs``, starting at the peak learning rate / 5."""
-    with initialize_config_dir(
-        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
-    ):
-        cfg = compose(
-            config_name="train",
-            overrides=["scheduler@training.scheduler=linear_warmup_cosine"],
-        )
-    lr = cfg.training.optimizer.lr
-    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=lr)
-    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
-    assert isinstance(scheduler, LinearWarmupCosineLR)
-    assert scheduler.total_steps == cfg.training.num_epochs
-    assert (scheduler.warmup_steps, scheduler.min_lr) == (5, 1e-6)
-    assert scheduler.get_last_lr() == pytest.approx([lr / 5], rel=1e-12)
+@pytest.mark.parametrize(
+    ("override", "mode", "total"),
+    [(None, "step", 100 * _UPDATES), ("epoch", "epoch", 101)],
+)
+def test_scheduler_update_mode_overrides_the_schedule(
+    override: str | None, mode: str, total: int
+) -> None:
+    """`training.scheduler_update_mode` forces a mode on any schedule, and the
+    step count follows it. Stepped per update, a 100-epoch OneCycleLR builds."""
+    epochs = 100 if override is None else 101
+    overrides = [f"training.num_epochs={epochs}"]
+    if override is not None:
+        overrides.append(f"training.scheduler_update_mode={override}")
+    cfg = _compose_train_cfg(
+        "transolver_surface", "drivaer_ml_surface", overrides=overrides
+    )
+    _, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == mode
+    assert "update_mode" not in cfg.training.scheduler
+    assert scheduler.total_steps == total
+
+
+def test_scheduler_update_mode_must_be_step_or_epoch() -> None:
+    """Any other update mode raises before the schedule is built."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=["training.scheduler_update_mode=batch"],
+    )
+    with pytest.raises(ValueError, match="'step' or 'epoch'"):
+        resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
 
 
 @pytest.mark.parametrize("config_name", ["train", "infer"])
@@ -997,16 +1028,7 @@ def test_prediction_sets_train_and_infer(layout: str, tmp_path: Path) -> None:
     }
     runs = tmp_path / "runs"
     for script, extra in (
-        (
-            "train.py",
-            [
-                "val_split=null",
-                "training.num_epochs=1",
-                ### The recipe's default schedule needs more steps than its warmup.
-                "training.scheduler.total_steps=500",
-                f"output_dir={runs}",
-            ],
-        ),
+        ("train.py", ["val_split=null", "training.num_epochs=1", f"output_dir={runs}"]),
         (
             "infer.py",
             [
