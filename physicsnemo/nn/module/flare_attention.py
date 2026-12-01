@@ -37,6 +37,90 @@ from .physics_attention import _project_input
 te = OptionalImport("transformer_engine.pytorch")
 
 
+# FLARE attention kernels, shared with the experimental FLAREv2 /
+# FLAREPlusPlusv2 layers. The SDPA kernels take ``(B, H, S, D)`` tensors; the
+# Transformer Engine kernels take ``(B, S, H, D)`` (``bshd``) tensors.
+
+
+def _flare_attention(
+    q: Float[torch.Tensor, "B H S_q D"],
+    k: Float[torch.Tensor, "B H S_kv D"],
+    v: Float[torch.Tensor, "B H S_kv D"],
+    scale: float,
+) -> Float[torch.Tensor, "B H S_q D"]:
+    r"""One scaled dot-product attention pass on ``(B, H, S, D)`` tensors."""
+    return F.scaled_dot_product_attention(q, k, v, scale=scale)
+
+
+def _flare_attention_te(
+    q: Float[torch.Tensor, "B S_q H D"],
+    k: Float[torch.Tensor, "B S_kv H D"],
+    v: Float[torch.Tensor, "B S_kv H D"],
+    attn_fn: nn.Module,
+    heads: int,
+) -> Float[torch.Tensor, "B S_q H D"]:
+    r"""One attention pass through a Transformer Engine ``DotProductAttention``.
+
+    ``attn_fn`` must be configured with ``qkv_format="bshd"`` and
+    ``attention_type="cross"`` (query and key sequence lengths differ), as
+    built by :func:`_make_flare_attn_fn`. It returns the heads flattened, so
+    the output is reshaped back to ``bshd``.
+
+    The inputs are made contiguous first: TE's fused (bf16/fp16) backends
+    assume dense ``bshd`` memory and silently read the wrong elements from
+    strided views such as the batch-expanded, head-transposed latent queries.
+    """
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    return rearrange(attn_fn(q, k, v), "b s (h d) -> b s h d", h=heads)
+
+
+def _flare_gather_scatter(
+    q: Float[torch.Tensor, "B H M D"],
+    k: Float[torch.Tensor, "B H N D"],
+    v: Float[torch.Tensor, "B H N D"],
+    scale: float,
+) -> Float[torch.Tensor, "B H N D"]:
+    r"""FLARE two-pass kernel: ``M`` queries gather from ``N`` tokens, then scatter back.
+
+    .. math::
+
+        Z = \mathrm{softmax}(Q K^\top s) V, \qquad
+        Y = \mathrm{softmax}(K Q^\top s) Z.
+    """
+    z = _flare_attention(q, k, v, scale)
+    return _flare_attention(k, q, z, scale)
+
+
+def _flare_gather_scatter_te(
+    q: Float[torch.Tensor, "B M H D"],
+    k: Float[torch.Tensor, "B N H D"],
+    v: Float[torch.Tensor, "B N H D"],
+    attn_fn: nn.Module,
+    heads: int,
+) -> Float[torch.Tensor, "B N H D"]:
+    r"""Same as :func:`_flare_gather_scatter` on the Transformer Engine backend."""
+    z = _flare_attention_te(q, k, v, attn_fn, heads)
+    return _flare_attention_te(k, q, z, attn_fn, heads)
+
+
+def _make_flare_attn_fn(heads: int, dim_head: int, scale: float) -> nn.Module:
+    r"""Transformer Engine ``DotProductAttention`` for the FLARE TE kernels.
+
+    Both FLARE passes are cross-attention (query and token sequence lengths
+    differ). Attention dropout is off; FLARE layers apply dropout after the
+    output projection, so TE and PyTorch use the same dropout site.
+    """
+    return te.DotProductAttention(
+        num_attention_heads=heads,
+        kv_channels=dim_head,
+        attention_dropout=0.0,
+        attn_mask_type="no_mask",
+        attention_type="cross",
+        qkv_format="bshd",
+        softmax_scale=scale,
+    )
+
+
 def _flare_self_attention(
     x_mid: Float[torch.Tensor, "B H N D"],
     q_global: nn.Parameter,
@@ -70,8 +154,7 @@ def _flare_self_attention(
     G = q_global.to(dtype=x_mid.dtype).expand(x_mid.shape[0], -1, -1, -1)
     k = self_k(x_mid)
     v = self_v(x_mid)
-    z = F.scaled_dot_product_attention(G, k, v, scale=scale)
-    return F.scaled_dot_product_attention(k, G, z, scale=scale)
+    return _flare_gather_scatter(G, k, v, scale)
 
 
 def _flare_self_attention_te(
@@ -85,11 +168,11 @@ def _flare_self_attention_te(
     r"""FLARE two-pass self-attention kernel on the Transformer Engine backend.
 
     Same computation as :func:`_flare_self_attention`, but the two attention
-    passes run through a Transformer Engine ``DotProductAttention`` module.  Both
-    passes are treated as cross-attention because the global-query and token
-    sequences have different lengths.  ``DotProductAttention`` consumes ``bshd``
-    inputs and returns the head dimensions flattened, so each pass is reshaped
-    back to ``bshd``/``bhnd`` around the call.
+    passes run through a Transformer Engine ``DotProductAttention`` module
+    (:func:`_flare_gather_scatter_te`).  Both passes are treated as
+    cross-attention because the global-query and token sequences have different
+    lengths.  ``DotProductAttention`` consumes contiguous ``bshd`` inputs, so the
+    inputs are reshaped to ``bshd`` and the output back to ``bhnd``.
 
     Parameters
     ----------
@@ -117,10 +200,8 @@ def _flare_self_attention_te(
     G = rearrange(G, "b h s d -> b s h d")
     k = rearrange(self_k(x_mid), "b h n d -> b n h d")
     v = rearrange(self_v(x_mid), "b h n d -> b n h d")
-    z = attn_fn(G, k, v)
-    z = rearrange(z, "b s (h d) -> b s h d", h=heads)
-    y = attn_fn(k, G, z)
-    return rearrange(y, "b n (h d) -> b h n d", h=heads)
+    y = _flare_gather_scatter_te(G, k, v, attn_fn, heads)
+    return rearrange(y, "b n h d -> b h n d")
 
 
 class FLARE(nn.Module):
@@ -193,15 +274,7 @@ class FLARE(nn.Module):
         # token sequence lengths used by both FLARE attention passes. Keep
         # dropout in out_dropout so TE and PyTorch use the same dropout site.
         if self.use_te:
-            self.attn_fn = te.DotProductAttention(
-                num_attention_heads=self.heads,
-                kv_channels=self.dim_head,
-                attention_dropout=0.0,
-                attn_mask_type="no_mask",
-                attention_type="cross",
-                qkv_format="bshd",
-                softmax_scale=self.scale,
-            )
+            self.attn_fn = _make_flare_attn_fn(self.heads, self.dim_head, self.scale)
 
         # Linear projection for output
         self.out_linear = linear_layer(inner_dim, dim)

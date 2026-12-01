@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- Adds experimental `FLAREv2` and `FLAREPlusPlusv2` models
+  (`physicsnemo.experimental.models.flarev2`) and layers
+  (`physicsnemo.experimental.nn`), the successors of FLARE and FLARE++. New
+  `flarev2_{surface,volume}` and `flare_plus_plus_v2_{surface,volume}` configs
+  in the external aerodynamics recipe, and `flarev2` and `flare_plus_plus_v2`
+  model configs in the darcy example, build them; the existing `flare_*` and
+  `flare` configs still build `FLARE`.
 
 ### Changed
 
@@ -61,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- `nn.FLARE` and GeoTransolver's `GALE_FA` with `use_te=True` pass contiguous
+  queries, keys and values to Transformer Engine attention, whose fused
+  backends can read strided inputs such as the expanded global queries wrongly.
 
 ### Security
 

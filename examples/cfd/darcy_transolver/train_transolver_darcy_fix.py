@@ -102,7 +102,9 @@ def build_optimizer(
 
     Muon is applied to 2D weight matrices; remaining parameters (biases, norms,
     embeddings) are handled by AdamW.  When both groups exist they are wrapped in
-    ``CombinedOptimizer``.
+    ``CombinedOptimizer``.  If the model defines ``no_weight_decay()`` (fully
+    qualified parameter names, e.g. the FLAREv2 latent queries), those
+    parameters go to AdamW in their own group with ``weight_decay=0``.
 
     Args:
         model (torch.nn.Module): The model (possibly DDP-wrapped).
@@ -116,8 +118,23 @@ def build_optimizer(
     lr = cfg.scheduler.initial_lr
     weight_decay = cfg.scheduler.weight_decay
 
+    base_model = model.module if hasattr(model, "module") else model
+    no_decay_fn = getattr(base_model, "no_weight_decay", None)
+    no_decay = set(no_decay_fn()) if callable(no_decay_fn) else set()
+    no_decay_params = [p for n, p in base_model.named_parameters() if n in no_decay]
+    decay_params = [p for n, p in base_model.named_parameters() if n not in no_decay]
+
+    def adamw_params(params):
+        # Add a weight-decay-free group for the no_weight_decay() parameters.
+        if not no_decay_params:
+            return params
+        groups = [{"params": params}] if params else []
+        return groups + [{"params": no_decay_params, "weight_decay": 0.0}]
+
     if opt_type == "adamw":
-        return AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        if not no_decay_params:
+            return AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        return AdamW(adamw_params(decay_params), lr=lr, weight_decay=weight_decay)
 
     if opt_type == "muon":
         if not hasattr(torch.optim, "Muon"):
@@ -125,9 +142,8 @@ def build_optimizer(
                 "Muon optimizer requires PyTorch >= 2.9. "
                 "Install a newer PyTorch or use optimizer.type=adamw."
             )
-        base_model = model.module if hasattr(model, "module") else model
-        muon_params = [p for p in base_model.parameters() if p.ndim == 2]
-        other_params = [p for p in base_model.parameters() if p.ndim != 2]
+        muon_params = [p for p in decay_params if p.ndim == 2]
+        other_params = adamw_params([p for p in decay_params if p.ndim != 2])
 
         if muon_params and other_params:
             return CombinedOptimizer(
