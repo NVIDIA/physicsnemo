@@ -540,6 +540,7 @@ unified_external_aero_recipe/
     scheduler/                 # learning-rate schedules (Hydra group)
       step_lr.yaml             # the default
       warmup_cosine.yaml
+      linear_warmup_cosine.yaml
     model/                     # model templates (Hydra group)
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
@@ -611,13 +612,20 @@ training:
 
 The schedule is the `scheduler` config group in `conf/scheduler/`.
 `step_lr` (the default) is StepLR with `step_size: 100` and `gamma: 0.1`.
-`warmup_cosine` is a warmup to the peak learning rate over the first 5 of 500
-epochs, then a cosine decay to 1e-6 (at the ISLA learning rate of 3.75e-4).
-Its default `pct_start: 0.01` assumes about 500 epochs:
+`warmup_cosine` is OneCycleLR's form: a half-cosine warmup to the peak over
+the first 5 of 500 epochs, then a cosine decay to the peak / 375 (1e-6 at the
+ISLA learning rate of 3.75e-4). Its default `pct_start: 0.01` assumes about
+500 epochs:
 `training.num_epochs=100` raises, and fewer epochs get no warmup. For another
 length, set `training.scheduler.pct_start=<5/num_epochs>`. Under
 `scheduler_update_mode: step`, also set `training.scheduler.total_steps` to
 the number of optimizer updates.
+`linear_warmup_cosine` is a 5-epoch linear warmup to the peak learning rate,
+then a cosine to a fixed `min_lr` (1e-6) at the last epoch, for any
+`training.num_epochs` above the warmup (`src/optimization.py`). It refuses to
+resume from a checkpoint planned with another `total_steps`, `warmup_steps`
+or `min_lr`. Under `scheduler_update_mode: step`, set its `total_steps` to the
+number of optimizer updates too.
 Pick one on the CLI (`scheduler@training.scheduler=warmup_cosine`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
