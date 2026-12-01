@@ -70,7 +70,7 @@ register_package_hint(
     "torch_harmonics",
     "torch_harmonics is required for the spherical transformer (S2Transformer) "
     "models.\nInstall with:\n  pip install torch_harmonics>=0.9.3\n"
-    "  pip install nvidia-physicsnemo[model-extras]",
+    "  pip install nvidia-physicsnemo[s2transformer-extras]",
 )
 TORCH_HARMONICS_AVAILABLE = check_version_spec(
     "torch_harmonics", "0.9.3", hard_fail=False
@@ -1245,7 +1245,7 @@ class S2Transformer(Module):
                 "S2Transformer requires the optional dependency "
                 "'torch_harmonics' (>=0.9.3), which is not installed or too old.\n"
                 "Install with:\n  pip install torch_harmonics>=0.9.3\n"
-                "  pip install nvidia-physicsnemo[model-extras]"
+                "  pip install nvidia-physicsnemo[s2transformer-extras]"
             )
 
         # Grouped hyper-parameters (accept dataclass / dict / None).

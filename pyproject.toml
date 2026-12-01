@@ -99,6 +99,22 @@ conflicts = [
         { extra = "natten-cu13" },
         { extra = "transformer-engine-cu12" },
     ],
+    [
+        { extra = "s2transformer-extras" },
+        { extra = "cu12" },
+    ],
+    [
+        { extra = "s2transformer-extras" },
+        { extra = "natten-cu12" },
+    ],
+    [
+        { extra = "s2transformer-extras" },
+        { extra = "natten-cu13" },
+    ],
+    [
+        { extra = "s2transformer-extras" },
+        { extra = "transformer-engine-cu12" },
+    ],
 ]
 
 [tool.uv.extra-build-dependencies]
@@ -341,8 +357,14 @@ model-extras = [
     "nvidia-physicsnemo[nn-extras]",
     "pandas>=2.3.3",
     "pyvista>=0.49.0",
-    "torch_harmonics>=0.9.3",
     "vtk>=9.7.1",
+]
+# S2Transformer (physicsnemo.experimental) needs torch_harmonics>=0.9.3, which
+# requires torch>=2.14 and therefore cannot resolve together with the extras that
+# pin torch<2.14 (cu12, natten-*, transformer-engine-cu12); see [tool.uv]
+# conflicts.  It is kept out of model-extras so those combinations keep working.
+s2transformer-extras = [
+    "torch_harmonics>=0.9.3",
 ]
 datapipes-extras = [
     "pandas>=2.3.3",

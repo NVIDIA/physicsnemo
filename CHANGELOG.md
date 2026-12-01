@@ -69,7 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decoders, different input, output and processor grids (equiangular and
   Legendre-Gauss), and spherical-harmonic positional embeddings added to the
   tokens or to the attention queries and keys. Needs `torch_harmonics>=0.9.3`,
-  which `pip install nvidia-physicsnemo[model-extras]` installs.
+  which `pip install nvidia-physicsnemo[s2transformer-extras]` installs (it requires
+  `torch>=2.14`, so it cannot be combined with the `cu12`, `natten-*` or
+  `transformer-engine-cu12` extras).
 - Unified external aero recipe: adds AB-UPT surface, volume, and joint
   configurations calling the library model directly, configurable independent
   point-set sampling in `DomainMeshReader`, and grouped tensor outputs for
