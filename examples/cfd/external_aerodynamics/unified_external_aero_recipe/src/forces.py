@@ -85,7 +85,9 @@ Conventions and assumptions:
   positive scale factor cancels in the relative error).
 - **Geometry scale.** Pipeline geometry is non-dimensionalized by
   ``L_ref`` (coordinates divided by ``L_ref``). Pass ``length_scale =
-  L_ref`` to integrate on a physical-scale surface; areas and moment
+  L_ref`` to get physical-scale coefficients: the integral is taken in the
+  sample's own units and the force scaled by ``L_ref**2``, the moment by
+  ``L_ref**3``, which is exact and recomputes no geometry. Areas and moment
   arms are translation-invariant, so the lost ``CenterMesh`` offset does
   not affect forces (and only shifts the moment reference for moments).
 - **Subsampled surfaces.** Cell subsampling, by the reader's
@@ -262,9 +264,10 @@ def force_moment_coefficients(
             frame as the mesh.
         reference_area: :math:`A_\text{ref}` in physical units.
         reference_length: :math:`L_\text{ref}` for the moment coefficient.
-        length_scale: Factor applied to the mesh geometry before
-            integration (pass the pipeline's ``L_ref`` to recover a
-            physical-scale surface from non-dimensionalized coordinates).
+        length_scale: The length unit of the mesh geometry: the force is
+            scaled by its square and the moment by its cube after
+            integration (pass the pipeline's ``L_ref`` to recover
+            physical-scale coefficients from non-dimensionalized coordinates).
         surface_normals_point: Where the cell normals of ``vehicle`` point:
             ``"outward"`` (out of the body) or ``"inward"``.
         wall_shear_acts_on: Which side ``shear_coeff`` acts on: ``"body"``
@@ -275,13 +278,12 @@ def force_moment_coefficients(
         ``{name: float}`` for each of :data:`COEFFICIENT_NAMES`
         (``CD``, ``CL``, ``CS``, ``CMR``, ``CMP``, ``CMY``).
     """
-    mesh = vehicle.scale(length_scale) if length_scale != 1.0 else vehicle
-    device = mesh.points.device
+    device = vehicle.points.device
     dtype = torch.float32
 
     ### (C, 3) unit normals, pointing out of the body.
-    normals = normal_sign(surface_normals_point) * mesh.cell_normals.to(dtype)
-    centroids = mesh.cell_centroids.to(dtype)  # (C, 3)
+    normals = normal_sign(surface_normals_point) * vehicle.cell_normals.to(dtype)
+    centroids = vehicle.cell_centroids.to(dtype)  # (C, 3)
 
     cp = pressure_coeff.to(device=device, dtype=dtype).reshape(-1)  # (C,)
     cf = shear_coeff.to(device=device, dtype=dtype).reshape(cp.shape[0], -1)  # (C, 3)
@@ -290,11 +292,13 @@ def force_moment_coefficients(
     ### area / q_inf); the friction sign follows the dataset's convention.
     traction = -cp.unsqueeze(-1) * normals + friction_sign(wall_shear_acts_on) * cf
 
-    ### Quadrature: Mesh.integrate sums field_c * effective_measure_c.
-    force = mesh.integrate(traction, data_source="cells")  # (3,)
-    arm = centroids - moment_center.to(device=device, dtype=dtype)  # (C, 3)
-    moment = mesh.integrate(
-        torch.linalg.cross(arm, traction), data_source="cells"
+    ### Quadrature in the sample's units: Mesh.integrate sums field_c *
+    ### effective_measure_c; areas scale by length_scale**2, arms by length_scale.
+    force = vehicle.integrate(traction, data_source="cells") * length_scale**2  # (3,)
+    arm = centroids - moment_center.to(device=device, dtype=dtype) / length_scale
+    moment = (
+        vehicle.integrate(torch.linalg.cross(arm, traction), data_source="cells")
+        * length_scale**3
     )  # (3,)
 
     c_f = force / reference_area

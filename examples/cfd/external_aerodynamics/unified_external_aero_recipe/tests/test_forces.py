@@ -48,6 +48,7 @@ import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
 from datasets import apply_model_config, load_dataset_config
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
@@ -201,6 +202,27 @@ def test_subsampled_surface_with_effective_measures_recovers_full_surface_drag(
     expected = c * float(full.cell_areas.sum()) * length_scale**2
     assert res["CD"] == pytest.approx(expected, abs=1e-3)
     assert res_unweighted["CD"] == pytest.approx(expected / 2, abs=1e-3)
+
+
+def test_length_scale_is_applied_exactly_after_integration():
+    """Integrating in the sample's units and scaling the force by L**2 and the moment
+    by L**3 gives the coefficients of the surface rescaled by L, on a weighted subsample
+    with an offset moment center (given in the rescaled frame)."""
+    torch.manual_seed(0)
+    full = _closed_tetrahedron()
+    vehicle = full.slice_cells(torch.tensor([0, 1, 3]))
+    scale_measures(vehicle, full.n_cells / vehicle.n_cells)
+    cp, cf = torch.randn(vehicle.n_cells), torch.randn(vehicle.n_cells, 3)
+    common = {**_COMMON, "moment_center": torch.tensor([0.4, -1.1, 0.7])}
+    for length_scale in (0.37, 3.0, 25.0):
+        unscaled = forces.force_moment_coefficients(
+            vehicle, cp, cf, **{**common, "length_scale": length_scale}
+        )
+        rescaled = forces.force_moment_coefficients(
+            vehicle.scale(length_scale), cp, cf, **common
+        )
+        for key in forces.COEFFICIENT_NAMES:
+            assert unscaled[key] == pytest.approx(rescaled[key], rel=1e-5, abs=1e-6)
 
 
 def test_uniform_shear_moment_about_offset_center():
@@ -434,6 +456,67 @@ def test_flip_with_dataset_override_keeps_the_coefficients():
         assert ours[name] == pytest.approx(reference[name], abs=1e-5)
     ### Without the override the pressure part, and so CD, would change.
     assert undeclared["CD"] != pytest.approx(reference["CD"], abs=1e-3)
+
+
+def test_collapsed_slivers_without_cached_areas_integrate():
+    """A sliver cell whose float32 vertices collapse under a translation keeps a nonzero
+    effective measure but has zero area once the surface is rebuilt from its arrays,
+    without its cached areas. Through ForceContext, with the geometry in units of L_ref,
+    the surface integrates, and the slivers' tiny measures leave the coefficients of
+    the same surface without them."""
+    torch.manual_seed(0)
+    tet = _closed_tetrahedron()
+    base = torch.tensor([[0.25, 0.1, 0.1], [-0.5, 0.2, -0.3]])
+    sliver_points = torch.cat(
+        [base, base + torch.tensor([1e-6, 0.0, 0.0]), base + torch.tensor([0, 0.3, 0])]
+    )
+    vehicle = Mesh(
+        points=torch.cat([tet.points, sliver_points]),
+        cells=torch.cat([tet.cells, torch.tensor([[4, 6, 8], [5, 7, 9]])]),
+    )
+    scale_measures(vehicle, 3.0)  # explicit measures, as a reader's subsample sets
+    assert bool((vehicle.cell_areas[-2:] > 0).all())
+    vehicle = vehicle.translate(torch.tensor([1000.0, 0.0, 0.0]))
+    n = vehicle.n_cells
+    domain = DomainMesh(
+        interior=Mesh(points=torch.randn(n, 3)),
+        boundaries={"vehicle": vehicle},
+        global_data={
+            "U_inf": torch.tensor([30.0, 4.0, 2.0]),
+            "L_ref": torch.tensor(7.0),
+        },
+    )
+    rebuilt = Mesh(
+        points=vehicle.points,
+        cells=vehicle.cells,
+        cell_data=vehicle.cell_data,
+    )
+    domain = DomainMesh(
+        interior=domain.interior,
+        boundaries={"vehicle": rebuilt},
+        global_data=domain.global_data,
+    )
+    assert bool((rebuilt.cell_areas[-2:] == 0).all())
+    assert bool((rebuilt.cell_data["_effective_measure"][-2:] != 0).all())
+
+    ctx = forces.ForceContext.from_config(
+        _force_cfg(moment_center=[7000.0, 3.5, 0.0]),
+        {"p": "pressure", "t": "stress"},
+        "cpu",
+    )
+    td = TensorDict({"p": torch.randn(n), "t": torch.randn(n, 3)}, batch_size=[n])
+    with_slivers, _ = ctx.coefficients(domain, td, td, normalizer=None)
+    kept = torch.arange(tet.n_cells)
+    without = DomainMesh(
+        interior=Mesh(points=domain.interior.points[kept]),
+        boundaries={"vehicle": rebuilt.slice_cells(kept)},
+        global_data=domain.global_data,
+    )
+    without_slivers, _ = ctx.coefficients(without, td[kept], td[kept], normalizer=None)
+    for key in forces.COEFFICIENT_NAMES:
+        assert with_slivers[key] == pytest.approx(
+            without_slivers[key], rel=1e-6, abs=1e-6
+        ), key
 
 
 ### ---------------------------------------------------------------------------
