@@ -221,6 +221,37 @@ def test_smart_keeps_its_step_lr(model: str) -> None:
     assert cfg.training.scheduler == OmegaConf.merge(expected, {"gamma": 0.25})
 
 
+@pytest.mark.parametrize("epochs", [10, 14])
+def test_a_one_step_warmup_becomes_none(epochs: int) -> None:
+    """OneCycleLR raises ZeroDivisionError on a warmup of exactly one step: 10
+    epochs of 10 updates at the default pct_start of 0.01. The resolved schedule
+    then has no warmup and starts at the peak. Longer runs keep their warmup."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=[f"training.num_epochs={epochs}"],
+    )
+    resolve_scheduler(cfg, updates_per_epoch=10)
+    opt = torch.optim.SGD(
+        [torch.nn.Parameter(torch.zeros(1))], lr=cfg.training.optimizer.lr
+    )
+    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    for _ in range(epochs * 10):
+        opt.step()
+        scheduler.step()
+    peak = cfg.training.optimizer.lr
+    assert cfg.training.scheduler.pct_start == (0.0 if epochs == 10 else 0.01)
+    fresh = hydra.utils.instantiate(
+        cfg.training.scheduler,
+        optimizer=torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=peak),
+    )
+    first = fresh.optimizer.param_groups[0]["lr"]
+    if epochs == 10:  # the decay's first step, a hair below the peak
+        assert first == pytest.approx(peak, rel=1e-3)
+    else:
+        assert first == pytest.approx(peak / 5, rel=1e-6)
+
+
 @pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if m.startswith("isla")])
 def test_isla_schedule_warms_up_then_decays(model: str) -> None:
     """`warmup_cosine` at the defaults, stepped after every update: 0.2 of the

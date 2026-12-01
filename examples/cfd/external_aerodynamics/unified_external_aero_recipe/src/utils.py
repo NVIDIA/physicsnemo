@@ -194,7 +194,8 @@ def resolve_scheduler(cfg: DictConfig, updates_per_epoch: int) -> None:
     ``training.scheduler_update_mode``, which the training loop reads, and
     ``update_mode`` leaves the schedule's constructor arguments. A schedule's
     ``steps_per_epoch: ???`` becomes ``updates_per_epoch`` under ``"step"``
-    and 1 under ``"epoch"``.
+    and 1 under ``"epoch"``. A OneCycleLR warmup (``pct_start``) of one step
+    or less becomes none.
 
     Parameters
     ----------
@@ -221,6 +222,14 @@ def resolve_scheduler(cfg: DictConfig, updates_per_epoch: int) -> None:
             cfg.training.scheduler.steps_per_epoch = (
                 updates_per_epoch if mode == "step" else 1
             )
+        sched = cfg.training.scheduler
+        if "pct_start" in sched:
+            ### OneCycleLR divides by its warmup's length minus one step, so a
+            ### one-step warmup raises ZeroDivisionError. A warmup of one step or
+            ### less is no warmup, so start at the peak instead.
+            total = sched.get("total_steps") or sched.epochs * sched.steps_per_epoch
+            if sched.pct_start * total <= 1:
+                sched.pct_start = 0.0
 
 
 def field_dim(field_type: FieldType, n_spatial_dims: int = 3) -> int:
