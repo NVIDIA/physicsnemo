@@ -129,7 +129,7 @@ def test_resume_refuses_a_steplr_checkpoint():
     """A StepLR state (another schedule entirely) is refused."""
     steplr = torch.optim.lr_scheduler.StepLR(_optimizer(PEAK), step_size=100, gamma=0.1)
     cosine = LinearWarmupCosineLR(_optimizer(PEAK), 250, WARMUP, min_lr=MIN_LR)
-    with pytest.raises(ValueError, match="differs from the configured"):
+    with pytest.raises(ValueError, match="saved by another scheduler"):
         cosine.load_state_dict(steplr.state_dict())
 
 
