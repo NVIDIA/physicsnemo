@@ -103,9 +103,9 @@ def _sum_squares_in_order(sq: torch.Tensor, sum_dtype: torch.dtype) -> torch.Ten
     """Sum ``sq`` over its first dimension in order, ``(sq[0] + sq[1]) + sq[2]``,
     in the precision a sum accumulates in, then round once to ``sum_dtype``.
 
-    This is the Warp walks' arithmetic. ``sq.sum(dim=0)`` associates the axes in
-    an order that changes with the number of columns on CUDA, and a tie rounded
-    the other way changes a plan.
+    This is the Warp walks' arithmetic. On CUDA, ``sq.sum(dim=0)`` gives
+    ``sq[0] + (sq[1] + sq[2])`` for ``sq`` of 2 to 3 GiB, where torch splits the
+    sum along that dimension, and a tie rounded the other way changes a plan.
     """
     return functools.reduce(
         torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))

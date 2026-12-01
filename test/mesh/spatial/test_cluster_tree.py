@@ -617,34 +617,42 @@ def _float32_tie(seed=0):
         xy = torch.rand(2, generator=g) * limit.sqrt() * 0.6
         z0 = (limit - xy.pow(2).sum()).clamp_min(0).sqrt()
         ### z0 and its neighbours within 8 ulps
-        for z in (z0.view(torch.int32) + torch.arange(-8, 9)).view(torch.float32):
+        for z in (z0.view(torch.int32) + torch.arange(-8, 9, dtype=torch.int32)).view(
+            torch.float32
+        ):
             x, y, zz = (*xy.pow(2), z * z)
             if (x + y) + zz > limit and x + (y + zz) == limit:
                 return torch.stack([*xy, z]), d_sq
 
 
-def test_squared_gaps_sum_axis_by_axis(device):
+@pytest.mark.parametrize("n", [1, 2**31 // 12 + 1])
+def test_squared_gaps_sum_axis_by_axis(device, n):
     """Both walks' opening tests sum the squared gaps as ``(x + y) + z``, the
     Warp walks' order: at a float32 tie the other association, ``x + (y + z)``,
-    falls on the other side of the test."""
+    falls on the other side of the test. On CUDA, ``sum(dim=0)`` adds
+    ``x + (y + z)`` from ``2**31 // 12 + 1`` float32 columns, where torch splits
+    the sum, so that size catches a return to it (it peaks at 3.3 GiB)."""
     from physicsnemo.mesh.spatial.cluster_tree import _sum_squares_in_order
 
+    if n > 1 and (device == "cpu" or torch.cuda.mem_get_info()[0] < 4 * 2**30):
+        pytest.skip("needs CUDA and about 4 GiB of free device memory")
     gap, d_sq = _float32_tie()
-    sq = gap.to(device).pow(2)[:, None]
+    sq = gap.to(device).pow(2)[:, None].expand(3, n).contiguous()
     limit = d_sq.sqrt().pow(2).to(device).reshape(1)
-    x, y, z = sq
+    x, y, z = sq[:, :1]
     assert torch.equal(x + (y + z), limit)
     got = _sum_squares_in_order(sq, torch.float32)
-    assert torch.equal(got, (x + y) + z)
+    assert torch.equal(got[:1], (x + y) + z)
     assert bool((got > limit).all())
 
 
 @pytest.mark.cuda
 def test_dual_opening_test_sums_the_axes_in_order_at_any_size():
     """The dual walk's opening test sums the squared gaps axis by axis,
-    ``(x + y) + z``, however many node pairs a level holds: CUDA's reduction
-    over the axes of a ``(3, N)`` tensor associates them as ``x + (y + z)`` at
-    some ``N`` (2e8 pairs on GB200), which decided a tie the other way.
+    ``(x + y) + z``, however many node pairs a level holds: CUDA's
+    ``sum(dim=0)`` of a ``(3, N)`` float32 tensor associates the axes as
+    ``x + (y + z)`` for 1.8e8 to 2.7e8 pairs, which decided a tie the other
+    way.
     Every one of the 2e8 root pairs here is far only in order."""
     dev = torch.device("cuda")
     n_t, n_s = 10_000, 20_000  # 2e8 root pairs
@@ -2072,7 +2080,7 @@ def test_warp_walk_opening_test_is_the_torch_walks_at_the_threshold(
     c = torch.randn(n, d, generator=g, dtype=f64) * 3 * scale
     half = torch.rand(n, d, generator=g, dtype=f64) * scale
     p, lo, hi = (x.to(boxes).to(dev) for x in (p, c - half, c + half))
-    ar, one = torch.arange(n, device=dev), torch.ones(n, dtype=torch.long, device=dev)
+    ar = torch.arange(n, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=autocast):
         pt = p.t().contiguous()
         gap = torch.clamp(
@@ -2091,24 +2099,7 @@ def test_warp_walk_opening_test_is_the_torch_walks_at_the_threshold(
             at > 0, (at.view(bits[diagonals]) - 1).view(diagonals), at
         )  # one ulp toward zero
         diam_sq = torch.where(ar % 2 == 0, at, below)
-        leaves = torch.full((n,), -1, device=dev)
-        tree = ClusterTree(
-            node_aabb_min=lo,
-            node_aabb_max=hi,
-            node_diameter_sq=diam_sq,
-            node_left_child=leaves,
-            node_right_child=leaves,
-            leaf_start=ar,
-            leaf_count=one,
-            node_range_start=ar,
-            node_range_count=one,
-            node_total_area=one.float(),
-            sorted_source_order=ar,
-            source_points=p.float(),
-            max_depth=torch.zeros((), dtype=torch.long, device=dev),
-            root_ids=ar,
-            batch_size=torch.Size([]),
-        )
+        tree = _one_leaf_forest(lo, hi, diam_sq, dev)
         plans = [
             tree.find_point_interaction_pairs(p, theta=theta, implementation=impl)
             for impl in ("torch", "warp")
@@ -2202,11 +2193,18 @@ def test_warp_walk_refuses_or_falls_back_past_its_limits(monkeypatch):
         pw.point_walk(tree4, targets4, 1.0, None, count_only=False, max_elements=2)
         is None
     )
-    monkeypatch.setattr(ct, "_WARP_MAX_ELEMENTS", 2)
-    with pytest.raises(ValueError, match="2\\*\\*31"):
-        tree4.find_point_interaction_pairs(targets4, implementation="warp")
+    ### One target alone past the limit, which _resolve_walk's checks pass: big
+    ### leaves, and points inside the cloud that read every source.
+    big = ClusterTree.from_points(_points(4000, 3, "cpu", seed=57), leaf_size=64)
+    inside = _points(3, 3, "cpu", seed=58)
+    ref_big = big.find_point_interaction_pairs(inside, 0.2, implementation="torch")
+    n_most = int(ref_big.near_target_ids.bincount().max())
+    assert n_most > big.n_nodes * 3
+    monkeypatch.setattr(ct, "_WARP_MAX_ELEMENTS", n_most)
+    with pytest.raises(ValueError, match="cannot run"):
+        big.find_point_interaction_pairs(inside, 0.2, implementation="warp")
     monkeypatch.setattr(ct, "_resolve_walk", lambda *args: "warp")
-    assert _same_point_plans(tree4.find_point_interaction_pairs(targets4), ref4)
+    assert _same_point_plans(big.find_point_interaction_pairs(inside, 0.2), ref_big)
 
 
 @pytest.mark.cuda
