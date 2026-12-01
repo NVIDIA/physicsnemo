@@ -47,6 +47,12 @@ training:
   mask_nonfinite_targets: false
   batch_size: 1
   scheduler_update_mode: "epoch"
+  # An exponential moving average of the weights, updated after every optimizer
+  # step (average = decay * average + (1 - decay) * weights; for example 0.9999),
+  # or null for none. Validation and each checkpoint's model file use the
+  # averages; the training checkpoint keeps the weights trained on and their
+  # averages, so a resume continues both.
+  ema_decay: null
   optimizer:
     weight_decay: 1.0e-4
     betas: [0.9, 0.999]

@@ -48,6 +48,7 @@ from jaxtyping import Float
 from loss import LossCalculator
 from metrics import MetricCalculator, resolve_metrics
 from omegaconf import DictConfig, OmegaConf
+from optimization import WeightEMA
 from output_normalize import (
     IOType,
     normalize_output_to_tensordict,
@@ -352,6 +353,7 @@ def _run_epoch(
     scaler: GradScaler | None = None,
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: WeightEMA | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -377,6 +379,8 @@ def _run_epoch(
         log_jsonl: Optional ``record -> None`` callback for JSONL logs.
             See ``forward_pass`` and ``main`` docstrings for the rest of
             the parameters.
+        ema: The EMA of the weights (``training.ema_decay``), updated after
+            each optimizer step (train mode only).
     """
     is_train = mode == "train"
     if is_train and (optimizer is None or scheduler is None):
@@ -493,6 +497,8 @@ def _run_epoch(
                 else:
                     loss.backward()
                     optimizer.step()
+                if ema is not None:
+                    ema.update()
                 if cfg.training.get("scheduler_update_mode", "epoch") == "step":
                     scheduler.step()
 
@@ -598,6 +604,7 @@ def train_epoch(
     target_config: dict[str, FieldType],
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: WeightEMA | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -617,6 +624,7 @@ def train_epoch(
         scaler=scaler,
         writer=train_writer,
         log_jsonl=log_jsonl,
+        ema=ema,
     )
 
 
@@ -635,23 +643,61 @@ def val_epoch(
     target_config: dict[str, FieldType],
     val_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: WeightEMA | None = None,
 ) -> tuple[float, dict[str, float]]:
-    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode)."""
-    return _run_epoch(
-        dataloader,
-        model,
-        loss_calculator,
-        metric_calculator,
-        logger,
-        epoch,
-        cfg,
-        dist_manager,
-        mode="val",
-        output_type=output_type,
-        target_config=target_config,
-        writer=val_writer,
-        log_jsonl=log_jsonl,
-    )
+    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode),
+    with the model holding the EMA of its weights when ``ema`` is given."""
+    with nullcontext() if ema is None else ema.swapped():
+        return _run_epoch(
+            dataloader,
+            model,
+            loss_calculator,
+            metric_calculator,
+            logger,
+            epoch,
+            cfg,
+            dist_manager,
+            mode="val",
+            output_type=output_type,
+            target_config=target_config,
+            writer=val_writer,
+            log_jsonl=log_jsonl,
+        )
+
+
+def _load_checkpoint(
+    ckpt_args: dict[str, Any], device: Any, ema_decay: float | None
+) -> tuple[int, WeightEMA | None]:
+    """``load_checkpoint``, and the EMA of the weights when ``ema_decay`` is set:
+    resumed from the checkpoint's EMA state (which restores the weights trained on,
+    since its model file holds the averages), else started at the weights."""
+    metadata: dict[str, Any] = {}
+    epoch = load_checkpoint(device=device, metadata_dict=metadata, **ckpt_args)
+    if ema_decay is None:
+        if "ema" in metadata:
+            raise ValueError(
+                "the checkpoint was trained with training.ema_decay set (its model file"
+                " holds the averages): resume it with the same ema_decay"
+            )
+        return epoch, None
+    ema = WeightEMA(ckpt_args["models"], ema_decay)
+    if "ema" in metadata:
+        ema.load_state_dict(metadata["ema"])
+    return epoch, ema
+
+
+def _save_checkpoint(
+    ckpt_args: dict[str, Any], epoch: int, ema: WeightEMA | None
+) -> None:
+    """``save_checkpoint``; with an EMA of the weights, the model file holds the
+    averages (what validation and inference read) and the training state the
+    weights trained on and their averages (``_load_checkpoint``)."""
+    if ema is None:
+        save_checkpoint(**ckpt_args, epoch=epoch)
+        return
+    state = ema.state_dict()
+    with ema.swapped():
+        save_checkpoint(**ckpt_args, epoch=epoch, metadata={"ema": state})
 
 
 ### ---------------------------------------------------------------------------
@@ -991,7 +1037,9 @@ def main(cfg: DictConfig) -> None:
         "scaler": scaler,
         "models": model,
     }
-    loaded_epoch = load_checkpoint(device=device, **ckpt_args)
+    loaded_epoch, ema = _load_checkpoint(
+        ckpt_args, device, cfg.training.get("ema_decay", None)
+    )
 
     if cfg.compile:
         if domain_parallel_mesh is not None:
@@ -1027,6 +1075,7 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 train_writer=train_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
 
             val_loss, val_metrics = val_epoch(
@@ -1042,6 +1091,7 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 val_writer=val_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
 
             if is_rank0:
@@ -1071,7 +1121,7 @@ def main(cfg: DictConfig) -> None:
 
             is_last_epoch = epoch + 1 == num_epochs
             if (epoch % cfg.training.save_interval == 0 or is_last_epoch) and is_rank0:
-                save_checkpoint(**ckpt_args, epoch=epoch + 1)
+                _save_checkpoint(ckpt_args, epoch + 1, ema)
                 if normalizer is not None:
                     norm_path = os.path.join(ckpt_args["path"], "norm_stats.pt")
                     torch.save(normalizer.stats, norm_path)

@@ -436,6 +436,12 @@ supports checkpointing (auto-resume), TensorBoard + JSONL logging,
 mixed precision (float16/bfloat16), `torch.compile`, and NVIDIA
 profiling.
 
+`training.ema_decay` (default `null`, off) keeps an exponential moving
+average of the weights, for example `training.ema_decay=0.9999`.
+Validation runs on the averages and each checkpoint's model file holds
+them, so inference reads the averaged model. A resume continues both the
+weights and the averages, and raises if `ema_decay` is unset.
+
 ### Infer
 
 ```bash

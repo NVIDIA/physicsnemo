@@ -387,8 +387,10 @@ def _run_test_epoch(
     writer=None,
     mask=False,
     real_forward=False,
+    ema_decay=None,
 ):
-    """Run one :func:`train._run_epoch` with a one-weight model and SGD.
+    """Run one :func:`train._run_epoch` with a one-weight model and SGD (and an EMA
+    of its weight at ``ema_decay``).
 
     ``train.forward_pass`` is patched to return step-dependent loss and
     metric values; returns ``(jsonl records, expected per-step records)``,
@@ -456,6 +458,7 @@ def _run_test_epoch(
         scheduler=scheduler,
         writer=writer,
         log_jsonl=records.append,
+        ema=None if ema_decay is None else train.WeightEMA(model, ema_decay),
     )
     return records, expected
 
@@ -554,12 +557,14 @@ def test_lr_is_read_at_its_own_step(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_train_steps_do_not_sync_with_the_device(monkeypatch):
+@pytest.mark.parametrize("ema_decay", [None, 0.9])
+def test_train_steps_do_not_sync_with_the_device(monkeypatch, ema_decay):
     """From the first batch to the loader's end, no step syncs the host with
-    the device: torch's sync debug mode raises on any flagged sync, and
-    explicit event, stream and device waits (which it does not flag) are
-    counted. Only the epoch-end drain may wait. The steps run the real
-    ``forward_pass``, loss and metrics, weighted by area, with masked targets."""
+    the device, with or without an EMA of the weights: torch's sync debug
+    mode raises on any flagged sync, and explicit event, stream and device
+    waits (which it does not flag) are counted. Only the epoch-end drain may
+    wait. The steps run the real ``forward_pass``, loss and metrics, weighted
+    by area, with masked targets."""
     waits = []
     in_steps = False
     for owner, name in (
@@ -612,6 +617,7 @@ def test_train_steps_do_not_sync_with_the_device(monkeypatch):
         reference=False,
         mask=True,
         real_forward=True,
+        ema_decay=ema_decay,
     )
     assert waits == []
     steps = [r["global_step"] for r in records if r["phase"] == "train_step"]
@@ -671,3 +677,134 @@ def test_step_log_is_the_all_rank_mean():
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     mp.spawn(_step_log_rank, args=(port,), nprocs=2)
+
+
+### ---------------------------------------------------------------------------
+### The EMA of the weights (training.ema_decay)
+### ---------------------------------------------------------------------------
+
+
+def _ema_setup(seed: int = 0):
+    """A two-weight linear model, SGD with momentum and a per-step StepLR; each
+    optimizer step's weights are recorded in the returned list."""
+    torch.manual_seed(seed)
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.9)
+    after = []
+    optimizer.register_step_post_hook(
+        lambda *_: after.append([p.detach().clone() for p in model.parameters()])
+    )
+    return model, optimizer, scheduler, after
+
+
+def _ema_epoch(monkeypatch, model, mode, ks, ema, optimizer=None, scheduler=None):
+    """One :func:`train._run_epoch` (through ``val_epoch`` in val mode) over the
+    batches ``{"k": k}`` with a squared-error loss of the model at ``[k, 1]``;
+    returns the model's weight at each forward."""
+    seen = []
+
+    def forward(batch, *args, **kwargs):
+        seen.append(model.weight.detach().clone())
+        loss = (model(torch.tensor([[batch["k"], 1.0]])).sum() - 1.0) ** 2
+        return loss, TensorDict({"loss/test": loss.detach()}), TensorDict({})
+
+    monkeypatch.setattr(train, "forward_pass", forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": "float32",
+            "profile": False,
+            "training": {"scheduler_update_mode": "step"},
+        }
+    )
+    args = (
+        [{"k": float(k)} for k in ks],
+        model,
+        None,
+        SimpleNamespace(mask_nonfinite_targets=False),
+        SimpleNamespace(info=lambda *args, **kwargs: None),
+        0,
+        cfg,
+        SimpleNamespace(rank=0, world_size=1, device=torch.device("cpu")),
+    )
+    kw = dict(output_type="tensors", target_config={"pressure": "scalar"}, ema=ema)
+    if mode == "val":
+        train.val_epoch(*args, **kw)
+    else:
+        train.train_epoch(*args[:2], optimizer, scheduler, *args[2:], **kw)
+    return seen
+
+
+def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
+    """Training with an EMA of the weights trains the weights it trains without one
+    (``ema=None``, the path of ``ema_decay: null``), bitwise at every step, and its
+    averages follow ``decay * average + (1 - decay) * weights`` after each
+    optimizer step."""
+    weights = []
+    for decay in (None, 0.9):
+        model, optimizer, scheduler, after = _ema_setup()
+        start = [p.detach().clone() for p in model.parameters()]
+        ema = None if decay is None else train.WeightEMA(model, decay)
+        _ema_epoch(monkeypatch, model, "train", range(5), ema, optimizer, scheduler)
+        weights.append(after)
+    assert all(
+        torch.equal(a, b)
+        for x, y in zip(*weights, strict=True)
+        for a, b in zip(x, y, strict=True)
+    )
+    hand = [s.double() for s in start]
+    for step in after:
+        hand = [0.9 * h + 0.1 * w.double() for h, w in zip(hand, step)]
+    for got, want in zip(ema.averages, hand, strict=True):
+        torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-7)
+
+
+def test_validation_reads_the_averages_and_leaves_the_weights(monkeypatch):
+    """``val_epoch`` with an EMA runs every forward on the averages, and the model
+    holds its own weights again after it, bitwise."""
+    model, optimizer, scheduler, _ = _ema_setup()
+    ema = train.WeightEMA(model, 0.5)
+    _ema_epoch(monkeypatch, model, "train", range(3), ema, optimizer, scheduler)
+    weight, average = model.weight.detach().clone(), ema.averages[0].clone()
+    assert not torch.equal(weight, average)
+    seen = _ema_epoch(monkeypatch, model, "val", range(2), ema)
+    assert all(torch.equal(w, average) for w in seen) and len(seen) == 2
+    assert torch.equal(model.weight, weight)
+    assert torch.equal(ema.averages[0], average)
+
+
+def test_a_resume_continues_the_ema_exactly(monkeypatch, tmp_path):
+    """Three steps, a checkpoint, a resume into a fresh model and three more steps
+    are six steps straight, bitwise: the weights, the averages and the optimizer.
+    The checkpoint's model file holds the averages, its training state the weights
+    and the averages; a resume without ``ema_decay`` refuses it."""
+    model, optimizer, scheduler, _ = _ema_setup()
+    ema = train.WeightEMA(model, 0.9)
+    _ema_epoch(monkeypatch, model, "train", range(6), ema, optimizer, scheduler)
+
+    first, opt1, sch1, _ = _ema_setup()
+    ema1 = train.WeightEMA(first, 0.9)
+    _ema_epoch(monkeypatch, first, "train", range(3), ema1, opt1, sch1)
+    path = str(tmp_path / "checkpoints")
+    args = dict(path=path, optimizer=opt1, scheduler=sch1, scaler=None, models=first)
+    train._save_checkpoint(args, 1, ema1)
+    saved = torch.load(tmp_path / "checkpoints" / "Linear.0.1.pt")
+    assert all(torch.equal(saved[n], a) for n, a in zip(ema1.names, ema1.averages))
+    state = torch.load(tmp_path / "checkpoints" / "checkpoint.0.1.pt")["metadata"]
+    assert all(
+        torch.equal(state["ema"]["weights"][n], p) for n, p in first.named_parameters()
+    )
+
+    resumed, opt2, sch2, _ = _ema_setup(seed=1)
+    args = dict(path=path, optimizer=opt2, scheduler=sch2, scaler=None, models=resumed)
+    epoch, ema2 = train._load_checkpoint(args, "cpu", 0.9)
+    assert epoch == 1
+    _ema_epoch(monkeypatch, resumed, "train", range(3, 6), ema2, opt2, sch2)
+    for a, b in zip(model.parameters(), resumed.parameters(), strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(ema.averages, ema2.averages, strict=True):
+        assert torch.equal(a, b)
+    s, r = optimizer.state_dict()["state"], opt2.state_dict()["state"]
+    assert all(torch.equal(s[i]["momentum_buffer"], r[i]["momentum_buffer"]) for i in s)
+    with pytest.raises(ValueError, match="resume it with the same ema_decay"):
+        train._load_checkpoint(args, "cpu", None)
