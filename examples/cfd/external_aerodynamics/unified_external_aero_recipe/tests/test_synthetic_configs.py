@@ -62,6 +62,7 @@ from datasets import (
     load_dataset_config,
 )
 from hydra import compose, initialize_config_dir
+from hydra.errors import ConfigCompositionException
 from loss import LossCalculator
 from omegaconf import DictConfig, OmegaConf
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
@@ -145,7 +146,7 @@ def test_volume_dataset_reader_boundary_policy(
 
 
 _MODEL_NAMES = sorted(p.stem for p in (_RECIPE_ROOT / "conf" / "model").glob("*.yaml"))
-### The schedule train.yaml held before it became the `scheduler` group.
+### conf/scheduler/step_lr.yaml.
 _STEP_LR = {
     "_target_": "torch.optim.lr_scheduler.StepLR",
     "step_size": 100,
@@ -153,10 +154,45 @@ _STEP_LR = {
 }
 
 
-@pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if not m.startswith("isla")])
-def test_scheduler_group_keeps_every_other_models_schedule(model: str) -> None:
-    """The default `step_lr` choice resolves as train.yaml's inline StepLR did,
-    with each model template's own scheduler keys and a CLI override on top."""
+@pytest.mark.parametrize(
+    "model", [m for m in _MODEL_NAMES if not m.startswith(("isla", "smart"))]
+)
+def test_every_model_config_trains_with_it_by_default(model: str) -> None:
+    """Every model config without its own schedule trains with
+    `linear_warmup_cosine`: a 5-epoch warmup to its own learning rate, then a
+    cosine to 1e-6 at its last epoch."""
+    dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
+    cfg = _compose_train_cfg(model, dataset)
+    lr = cfg.training.optimizer.lr
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=lr)
+    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    assert isinstance(scheduler, LinearWarmupCosineLR)
+    assert scheduler.total_steps == cfg.training.num_epochs
+    assert (scheduler.warmup_steps, scheduler.min_lr) == (5, 1e-6)
+    assert scheduler.get_last_lr() == pytest.approx([lr / 5], rel=1e-12)
+
+
+def test_readme_steplr_override_replaces_it() -> None:
+    """The README gallery's `scheduler@training.scheduler=step_lr` keeps StepLR
+    with its own keys, and those keys alone fail against the default."""
+    model, dataset = "transolver_surface", "drivaer_ml_surface"
+    cfg = _compose_train_cfg(
+        model,
+        dataset,
+        overrides=[
+            "scheduler@training.scheduler=step_lr",
+            "training.scheduler.gamma=0.5",
+        ],
+    )
+    assert cfg.training.scheduler == OmegaConf.merge(_STEP_LR, {"gamma": 0.5})
+    with pytest.raises(ConfigCompositionException, match="training.scheduler.gamma"):
+        _compose_train_cfg(model, dataset, overrides=["training.scheduler.gamma=0.5"])
+
+
+@pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if m.startswith("smart")])
+def test_smart_keeps_its_step_lr(model: str) -> None:
+    """SMART selects `step_lr` with its own scheduler keys, and a CLI override
+    still lands on top."""
     own = OmegaConf.load(_RECIPE_ROOT / "conf" / "model" / f"{model}.yaml")
     expected = OmegaConf.merge(
         _STEP_LR, OmegaConf.select(own, "training.scheduler", default={})
@@ -961,7 +997,16 @@ def test_prediction_sets_train_and_infer(layout: str, tmp_path: Path) -> None:
     }
     runs = tmp_path / "runs"
     for script, extra in (
-        ("train.py", ["val_split=null", "training.num_epochs=1", f"output_dir={runs}"]),
+        (
+            "train.py",
+            [
+                "val_split=null",
+                "training.num_epochs=1",
+                ### The recipe's default schedule needs more steps than its warmup.
+                "training.scheduler.total_steps=500",
+                f"output_dir={runs}",
+            ],
+        ),
         (
             "infer.py",
             [

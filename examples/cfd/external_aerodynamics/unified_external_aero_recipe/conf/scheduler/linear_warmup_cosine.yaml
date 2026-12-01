@@ -19,8 +19,8 @@
 # any training.num_epochs above the warmup. total_steps counts scheduler steps:
 # epochs under the default `scheduler_update_mode: epoch`, optimizer updates
 # under `step`. A resume whose total_steps, warmup_steps or min_lr differ from
-# the checkpoint's raises. Select it with
-# `scheduler@training.scheduler=linear_warmup_cosine` on the CLI.
+# the checkpoint's raises. It is the recipe's default (train.yaml), and
+# `scheduler@training.scheduler=step_lr` on the CLI keeps StepLR instead.
 #
 # warmup_cosine.yaml is OneCycleLR's form of the same idea, not this schedule:
 # its warmup is a half cosine (0.2, 0.32, 0.6, 0.88 and 1.0 of lr over the

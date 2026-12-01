@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per step), so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- Unified external aero recipe: every model without its own schedule now
+  trains with a linear warmup and then a cosine over `training.num_epochs`
+  (`linear_warmup_cosine`) in place of StepLR. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR, as the SMART configs do.
 
 ### Deprecated
 
