@@ -997,8 +997,8 @@ def read_local_cell_shard(
         remap = torch.cumsum(mask_own, 0) - 1
         local_cells = remap[own_ent].to(own_cells.dtype).reshape(own_cells.shape)
     else:
-        local_ids, local_cells = torch.unique(own_cells, return_inverse=True)
-        local_cells = local_cells.to(own_cells.dtype).reshape(own_cells.shape)
+        local_ids, local_cells = compact_cells(own_cells)
+        local_cells = local_cells.to(own_cells.dtype)
     n_points = n_src_points if referenced is None else len(referenced)
 
     points = _source_rows(src, points_src, local_ids, n_src_points)
