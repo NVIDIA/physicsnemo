@@ -109,15 +109,29 @@ class MeshReaderWithGlobalData(MeshReader):
         centering, scaling) then moves them with the surface. End such a
         chain with :class:`SurfaceMeshToDomainMesh`. When empty, the sample
         is a ``Mesh``, as before.
+    whole_surface_transforms : sequence of MeshTransform, default ()
+        Transforms that place or add domain boundaries, before any
+        augmentation or transform of the chain, in the files' raw
+        coordinates (SHIFT-SUV's CFD box, :class:`AddBoxBoundaries`). Each
+        one's ``apply_to_domain`` gets a
+        :class:`~physicsnemo.mesh.DomainMesh` whose boundaries are the
+        surface at full resolution, under its directory's name, and the
+        ``domain_boundaries``. It may move the domain boundaries and add
+        boundaries under new names. The boundaries it adds join the
+        sample's, so with any transform the sample is a ``DomainMesh``, as
+        with ``domain_boundaries``.
     **kwargs
         Forwarded to :class:`MeshReader`.
 
     Raises
     ------
     ValueError
-        If ``domain_boundaries`` names a boundary twice, or is set with
-        domain parallelism. At load time, if a ``global_data`` key is both
-        on the sample and in the ``merge_global_data_from`` tensordict.
+        If ``domain_boundaries`` names a boundary twice, or it or
+        ``whole_surface_transforms`` is set with domain parallelism. At
+        load time, if a ``global_data`` key is both on the sample and in
+        the ``merge_global_data_from`` tensordict, or if a
+        ``whole_surface_transforms`` step changes the surface or drops a
+        boundary.
     FileNotFoundError
         At load time, if the ``merge_global_data_from`` path or a boundary
         of ``domain_boundaries`` is missing.
@@ -128,18 +142,23 @@ class MeshReaderWithGlobalData(MeshReader):
         *args: Any,
         merge_global_data_from: str | None = None,
         domain_boundaries: Sequence[str] = (),
+        whole_surface_transforms: Sequence[Any] = (),
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._merge_rel_path = merge_global_data_from
         self._domain_boundaries = [str(name) for name in domain_boundaries]
+        self._whole_surface_transforms = list(whole_surface_transforms)
         if len(set(self._domain_boundaries)) != len(self._domain_boundaries):
             raise ValueError(
                 f"domain_boundaries names a boundary twice: {self._domain_boundaries!r}"
             )
-        if self._domain_boundaries and self._domain_parallel is not None:
+        if (
+            self._domain_boundaries or self._whole_surface_transforms
+        ) and self._domain_parallel is not None:
             raise ValueError(
-                "MeshReaderWithGlobalData: domain_boundaries is not supported with "
+                "MeshReaderWithGlobalData: domain_boundaries and "
+                "whole_surface_transforms are not supported with "
                 "domain parallelism (the reader then returns a sharded sample, not "
                 "a Mesh to put the boundaries beside): set "
                 "domain_parallelism.domain_size=1"
@@ -203,14 +222,50 @@ class MeshReaderWithGlobalData(MeshReader):
             )
         return Mesh.load(path, mode="r")  # copy-on-write, like the surface
 
+    def _place_from_whole_surface(
+        self, index: int, boundaries: dict[str, Mesh]
+    ) -> dict[str, Mesh]:
+        """The domain boundaries after ``whole_surface_transforms``, which see the
+        surface at full resolution beside them, with the boundaries they add."""
+        path = self._paths[index]
+        name = path.name
+        if name in boundaries:
+            raise ValueError(
+                f"domain_boundaries names {name!r}, the surface's own name"
+            )
+        whole = Mesh.load(path, mode="r")  # copy-on-write, like the surface
+        domain = DomainMesh(
+            interior=Mesh(points=whole.points[:0]),
+            boundaries={name: whole, **boundaries},
+        )
+        for t in self._whole_surface_transforms:
+            before = set(domain.boundary_names)
+            domain = t.apply_to_domain(domain)
+            if (
+                name not in domain.boundary_names
+                or domain.boundaries[name] is not whole
+            ):
+                raise ValueError(
+                    f"whole_surface_transforms: {t!r} changed the surface {name!r}; "
+                    "they may move only the domain boundaries and add new ones"
+                )
+            if not before <= set(domain.boundary_names):
+                raise ValueError(
+                    f"whole_surface_transforms: {t!r} dropped the boundaries "
+                    f"{sorted(before - set(domain.boundary_names))!r}"
+                )
+        return {n: domain.boundaries[n] for n in domain.boundary_names if n != name}
+
     def __getitem__(self, index: int) -> tuple[Mesh | DomainMesh, dict[str, Any]]:
         mesh, metadata = super().__getitem__(index)
-        if not self._domain_boundaries:
+        if not self._domain_boundaries and not self._whole_surface_transforms:
             return mesh, metadata
         boundaries = {
             name: self._load_domain_boundary(index, name)
             for name in self._domain_boundaries
         }
+        if self._whole_surface_transforms:
+            boundaries = self._place_from_whole_surface(index, boundaries)
         if self.pin_memory:
             boundaries = {name: b.pin_memory() for name, b in boundaries.items()}
         domain = DomainMesh(

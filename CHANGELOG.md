@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, which
+  the reader's new `whole_surface_transforms` hook builds from the dataset
+  files' `domain_box`. Other models' SHIFT-SUV samples are unchanged.
 
 ### Changed
 

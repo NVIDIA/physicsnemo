@@ -306,7 +306,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -547,7 +547,7 @@ unified_external_aero_recipe/
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
-      isla_{surface,volume,volume_joint}.yaml
+      isla_{surface,surface_shift_suv,volume,volume_joint}.yaml
       domino_{surface,volume}.yaml
   datasets/                    # one file per dataset (loaded at runtime
                                #  by load_dataset_config, NOT by Hydra)
@@ -746,6 +746,7 @@ python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume 
 
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
+python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
@@ -843,12 +844,20 @@ the dataset files and the other models' samples stay as they are.
   `sampling_resolution=200000 model.n_boundary_tokens=200000`, needs about
   234 GiB. Inference reports no integrated forces for this config, since
   the force code integrates only at the vehicle's cell centroids.
+- `isla_surface_shift_suv` is `isla_surface` on SHIFT-SUV. Its case files
+  store the vehicle alone, while the CFD domain is a box. The dataset files
+  hold the box as `domain_box` constants, and the config's
+  `dataset_reader_overrides: {whole_surface_transforms: [AddBoxBoundaries]}`
+  builds its `inlet`, `outlet`, `floor`, `side_walls` and `roof` in the
+  files' raw metres, before any augmentation, so every transform moves the
+  box with the vehicle.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
-files wind the vehicle with its normals into the body, so all three configs
-append `FlipBoundaryOrientation` for the vehicle. They then declare
-`dataset_overrides: {surface_normals_point: outward}`, so the force
-coefficients keep their sign. All three use the `warmup_cosine` schedule,
+DrivAerML files wind the vehicle with its normals into the body, so the
+three DrivAerML configs append `FlipBoundaryOrientation` for the vehicle.
+They then declare `dataset_overrides: {surface_normals_point: outward}`, so
+the force coefficients keep their sign. The SHIFT-SUV files wind the vehicle
+into the fluid already. All ISLA configs use the `warmup_cosine` schedule,
 a learning rate of 3.75e-4, and `compile: false` with the model's own
 per-block compile (`model.compile_blocks: true`). Its fast paths on CUDA
 need Triton.
