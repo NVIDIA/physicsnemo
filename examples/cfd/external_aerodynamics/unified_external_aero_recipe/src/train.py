@@ -911,9 +911,7 @@ def main(cfg: DictConfig) -> None:
 
         train_writer = SummaryWriter(log_dir=os.path.join(run_dir, "tb", "train"))
         val_writer = SummaryWriter(log_dir=os.path.join(run_dir, "tb", "val"))
-        log_jsonl = make_jsonl_logger(
-            os.path.join(run_dir, "metrics.jsonl"), keep_open=True
-        )
+        log_jsonl = make_jsonl_logger(os.path.join(run_dir, "metrics.jsonl"))
 
     train_loader, val_loader, normalizer, dataset_info = build_dataloaders(
         cfg,

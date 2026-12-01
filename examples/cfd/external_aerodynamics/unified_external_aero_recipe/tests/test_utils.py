@@ -109,28 +109,6 @@ def test_make_jsonl_logger_writes_timestamped_line(tmp_path):
     assert "ts" in first
 
 
-def test_open_jsonl_logger_writes_each_record_as_it_is_logged(tmp_path):
-    """A logger that keeps its file open writes the same records as one that
-    opens the file per record, each at once (no flush or exit needed), and it
-    appends to what the file holds."""
-    plain, kept = tmp_path / "plain.jsonl", tmp_path / "kept.jsonl"
-    kept.write_text('{"phase": "earlier"}\n')
-    log, klog = make_jsonl_logger(plain), make_jsonl_logger(kept, keep_open=True)
-
-    def strip(text: str) -> list[dict]:
-        return [
-            {k: v for k, v in json.loads(line).items() if k != "ts"}
-            for line in text.splitlines()
-        ]
-
-    for r in [{"phase": "train_step", "loss": 0.5}, {"phase": "train_summary"}]:
-        log(dict(r))
-        klog(dict(r))
-        assert strip(kept.read_text()) == [{"phase": "earlier"}] + strip(
-            plain.read_text()
-        )
-
-
 ### ---------------------------------------------------------------------------
 ### Metrics resolution
 ### ---------------------------------------------------------------------------

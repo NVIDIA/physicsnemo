@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import atexit
 import json
 import random
 from collections.abc import Callable
@@ -481,29 +480,17 @@ def recursive_to_device(obj: Any, device: torch.device | str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def make_jsonl_logger(
-    path: str | Path, keep_open: bool = False
-) -> Callable[[dict], None]:
+def make_jsonl_logger(path: str | Path) -> Callable[[dict], None]:
     """Return a logger that appends timestamped JSON records to *path*.
 
     Each call serialises one ``record`` dict as a JSON line, stamping it
     with a UTC ``ts``. Shared by the trainer and the inference companion
-    for their per-run ``metrics.jsonl``. Each record opens, appends to and
-    closes the file; with *keep_open*, the file stays open, line-buffered,
-    so each record still reaches the file as it is logged.
+    for their per-run ``metrics.jsonl``.
     """
-    f = None
-    if keep_open:
-        f = open(path, "a", buffering=1)  # closed at exit
-        atexit.register(f.close)
 
     def log_jsonl(record: dict) -> None:
         record["ts"] = datetime.now(timezone.utc).isoformat()
-        line = json.dumps(record, default=str) + "\n"
-        if f is not None:
-            f.write(line)
-            return
-        with open(path, "a") as out:
-            out.write(line)
+        with open(path, "a") as f:
+            f.write(json.dumps(record, default=str) + "\n")
 
     return log_jsonl
