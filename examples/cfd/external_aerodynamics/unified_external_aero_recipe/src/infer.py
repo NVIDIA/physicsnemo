@@ -425,10 +425,16 @@ def _check_summary_in_range(
     hi = fused_all_reduce(
         {k: torch.tensor(maxima[k]) for k in keys}, op=dist.ReduceOp.MAX, device=device
     )
+    ### The sums are reduced in float32: each rank's sum rounds once, each of the
+    ### world_size - 1 additions rounds once, and each extremum rounds once. So a
+    ### true mean leaves [lo, hi] by at most (world_size + 1) * eps / 2 of the
+    ### largest magnitude.
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    half_eps = torch.finfo(torch.float32).eps / 2
     bad = []
     for k in keys:
         lo_k, hi_k, mean_k = lo[k].item(), hi[k].item(), averages[k]
-        tol = 1e-5 * max(abs(lo_k), abs(hi_k))
+        tol = (world_size + 1) * half_eps * max(abs(lo_k), abs(hi_k))
         if not math.isnan(mean_k) and not (lo_k - tol <= mean_k <= hi_k + tol):
             bad.append(
                 f"{k}: summary {mean_k:.6g} outside per-sample range "
