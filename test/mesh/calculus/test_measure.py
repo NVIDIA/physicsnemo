@@ -274,8 +274,22 @@ class TestWeightsUnderTransforms:
                 ),
                 9.0,
             ),
+            (
+                lambda m: m.transform(
+                    rotation_matrix(0.7, None, 2, m.points.device, m.points.dtype)
+                ),
+                1.0,
+            ),
+            (lambda m: m.scale(torch.tensor([2.0, 2.0], device=m.points.device)), 4.0),
         ],
-        ids=["scale", "reflect_about_center", "rotate", "similarity"],
+        ids=[
+            "scale",
+            "reflect_about_center",
+            "rotate",
+            "similarity",
+            "tested_rotation",
+            "tested_vector_scale",
+        ],
     )
     def test_similarities_scale_measures_of_zero_area_cells(self, move, factor, device):
         """A similarity scales every measure alike, with no area to divide by."""

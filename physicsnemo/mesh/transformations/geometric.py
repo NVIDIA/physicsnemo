@@ -577,8 +577,9 @@ def transform(
           cache is dropped and recomputed lazily on demand.
         - ``None`` (default): test ``M.T @ M == c * I`` at runtime when the
           answer is needed. The test reads a device scalar back to the host,
-          which synchronizes on CUDA; under ``torch.compile`` it is skipped and
-          the point-normal cache is dropped.
+          which synchronizes on CUDA; under ``torch.compile`` it is skipped,
+          the point-normal cache is dropped, and cell measures follow
+          geometric measure ratios.
 
     Returns
     -------
@@ -588,7 +589,7 @@ def transform(
     Notes
     -----
     Explicit effective measures follow geometry independently of the ordinary
-    field-transformation flags. Cell measures scale by a constant for assumed
+    field-transformation flags. Cell measures scale by a constant for
     similarities, which keeps zero-area cells valid, and otherwise follow
     geometric measure ratios. Point measures use their represented dimension
     for similarities and the determinant for full-dimensional square maps.

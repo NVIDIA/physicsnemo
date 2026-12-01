@@ -273,12 +273,16 @@ def _transform_cell_measures(
     """Transform explicit cell measures through the linear map ``matrix``.
 
     A similarity scales every k-dimensional measure by ``length_scale**k``. That
-    needs no area, so it also holds for zero-area cells. Other maps, and
-    ``assume_similarity=None``, follow the area ratio of
-    :func:`_transfer_cell_measures`.
+    needs no area, so it also holds for zero-area cells. Other maps follow the
+    area ratio of :func:`_transfer_cell_measures`. ``assume_similarity=None``
+    tests ``matrix``, except under tracing, where it takes the area ratio.
     """
     if EFFECTIVE_MEASURE_KEY not in source.cell_data:
         return
+    if assume_similarity is None and not is_tracing():
+        from physicsnemo.mesh.transformations.geometric import _is_similarity_transform
+
+        assume_similarity = _is_similarity_transform(matrix)
     if not assume_similarity:
         return _transfer_cell_measures(source, result)
     measures = cell_measures(source)
