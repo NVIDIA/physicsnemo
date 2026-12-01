@@ -81,11 +81,12 @@ pipeline:
     - _target_: ${dp:SurfaceMeshToDomainMesh}
       interior_points: cell_centroids
 
-# The CFD domain is a box, whose faces the case files do not store. A model
-# that reads the whole boundary of the flow domain adds them with
-# AddBoxBoundaries in the reader's whole_surface_transforms, in the files' raw
-# metres (see conf/model/isla_surface_shift_suv.yaml). The other models'
-# samples hold the vehicle alone.
+# The CFD domain is a box, whose faces the case files do not store. It is the
+# interior's exact bounding box, the same on every case file. A model that
+# reads the whole boundary of the flow domain adds its faces with
+# AddBoxBoundaries in dataset_prepend_transforms, in the files' raw metres
+# (see conf/model/isla_surface_shift_suv.yaml). The other models' samples hold
+# the vehicle alone.
 domain_box:
   bounds: [[-40.0, 80.0], [-20.0, 20.0], [-0.024, 19.976]]  # m, [min, max] per axis
   faces:

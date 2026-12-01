@@ -16,7 +16,7 @@
 
 """SHIFT-SUV's CFD box, which the case files do not store: ``AddBoxBoundaries``
 builds it from the dataset files' ``domain_box`` constants, and
-``isla_surface_shift_suv.yaml`` adds it to the samples through the reader."""
+``isla_surface_shift_suv.yaml`` adds it to the samples as their first transform."""
 
 from pathlib import Path
 
@@ -98,8 +98,9 @@ def test_add_box_boundaries_builds_the_closed_box_into_the_fluid():
 
 
 def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
-    """On a DomainMesh the faces join its boundaries. A name it has, a face
-    missing or held twice, and an empty box are refused."""
+    """On a DomainMesh the faces join its boundaries, built once and given the
+    sample's dtype. A name it has, a face missing or held twice, and an empty
+    box are refused."""
     t = AddBoxBoundaries(bounds=SUV_BOX, faces=SUV_FACES, n_per_side=(3, 4))
     vehicle = _suv_vehicle()
     domain = DomainMesh(
@@ -109,6 +110,11 @@ def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
     assert set(both.boundary_names) == {"vehicle", *SUV_FACES}
     assert both.boundaries["roof"].n_cells == 2 * 2 * 3
     assert torch.equal(both.boundaries["vehicle"].points, vehicle.points)
+    roof = both.boundaries["roof"].points
+    assert t(vehicle).boundaries["roof"].points.data_ptr() == roof.data_ptr()
+    wide = t(vehicle.to(torch.float64)).boundaries["roof"]
+    assert wide.points.dtype == torch.float64 and wide.cells.dtype == torch.long
+    assert torch.equal(wide.points, roof.double())
     with pytest.raises(ValueError, match="exist already"):
         t.apply_to_domain(both)
     with pytest.raises(ValueError, match="exactly once"):
@@ -123,8 +129,8 @@ def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
         AddBoxBoundaries(bounds=None, faces=None)
 
 
-def _sample(ds_cfg) -> DomainMesh:
-    dataset = build_dataset(ds_cfg, augment=True, device=None, num_workers=1)
+def _sample(ds_cfg, augment: bool = True) -> DomainMesh:
+    dataset = build_dataset(ds_cfg, augment=augment, device=None, num_workers=1)
     try:
         dataset.set_generator(torch.Generator().manual_seed(0))
         domain, _ = dataset[0]
@@ -135,10 +141,12 @@ def _sample(ds_cfg) -> DomainMesh:
 
 @pytest.mark.parametrize("variant", ["estate", "fastback"])
 def test_isla_shift_suv_config_moves_the_box_with_the_vehicle(tmp_path, variant):
-    """isla_surface_shift_suv.yaml adds the dataset file's box through the reader.
-    Through the whole chain, augmentations included, the box undergoes the
-    vehicle's rigid motion and scaling, and one ISLA forward reads it. Without
-    the model config, the sample holds the same vehicle and nothing else."""
+    """isla_surface_shift_suv.yaml adds the dataset file's box as the first
+    transform, before the dataset's own. Through the whole chain, augmentations
+    included, the box undergoes the vehicle's rigid motion and scaling, and one
+    ISLA forward reads it. Without the model config, the sample holds the same
+    vehicle and nothing else (compared without the random draws, whose
+    generators MeshDataset forks one per transform)."""
     vehicle = _suv_vehicle(n_cells=2000)
     source = DomainMesh(
         interior=Mesh(points=torch.zeros(0, 3)),
@@ -170,15 +178,32 @@ def test_isla_shift_suv_config_moves_the_box_with_the_vehicle(tmp_path, variant)
             overrides=["model=isla_surface_shift_suv", f"dataset={dataset_name}"],
         )
     ### The recipe config holds no box, so it resolves to null there.
-    hook = OmegaConf.to_container(cfg.dataset_reader_overrides, resolve=True)
-    assert hook["whole_surface_transforms"][0]["bounds"] is None
+    first = OmegaConf.to_container(cfg.dataset_prepend_transforms, resolve=True)
+    assert first[0]["bounds"] is None
 
-    theirs, domain = _sample(plain), _sample(apply_model_config(plain, cfg))
+    adapted = apply_model_config(plain, cfg)
+    box_cfg, *rest = OmegaConf.to_container(adapted.pipeline.transforms, resolve=True)
+    assert box_cfg.pop("_target_").endswith(".AddBoxBoundaries")
+    assert box_cfg == {"bounds": SUV_BOX, "faces": SUV_FACES}
+    assert rest == OmegaConf.to_container(plain.pipeline.transforms, resolve=True)
+    whole = {"sampling_resolution": 2000}  # no subsampling
+    theirs = _sample(OmegaConf.merge(plain, whole), augment=False)
+    ours = _sample(OmegaConf.merge(adapted, whole), augment=False)
     assert theirs.boundary_names == ["vehicle"]
+    assert set(ours.boundary_names) == {"vehicle", *SUV_FACES}
+    for a, b in (
+        (ours.interior, theirs.interior),
+        (ours.boundaries["vehicle"], theirs.boundaries["vehicle"]),
+    ):
+        assert torch.equal(a.points, b.points) and torch.equal(a.cells, b.cells)
+        for data in ("point_data", "cell_data", "global_data"):
+            assert set(getattr(a, data).keys()) == set(getattr(b, data).keys())
+            for k, v in getattr(b, data).items():
+                assert torch.equal(getattr(a, data)[k], v), (data, k)
+
+    domain = _sample(adapted)
     assert set(domain.boundary_names) == {"vehicle", *SUV_FACES}
     out_vehicle = domain.boundaries["vehicle"]
-    assert torch.equal(out_vehicle.points, theirs.boundaries["vehicle"].points)
-    assert torch.equal(domain.interior.points, theirs.interior.points)
     torch.testing.assert_close(domain.interior.points, out_vehicle.cell_centroids)
 
     box = AddBoxBoundaries(bounds=SUV_BOX, faces=SUV_FACES)(vehicle)

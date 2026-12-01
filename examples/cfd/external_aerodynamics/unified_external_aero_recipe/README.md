@@ -365,6 +365,8 @@ targets, such as the volume interior and a surface point set. The keys:
   of another form (such as a `cell_data` one) is an error at startup.
 - `dataset_append_transforms: [...]` (model YAML) appends transforms to every
   chosen dataset's `pipeline.transforms`, for training and validation.
+  `dataset_prepend_transforms: [...]` puts them first instead, so they see
+  each sample as read, before every augmentation.
 - `extra_task: {transforms, targets, target_sources, field_weights}` (model
   YAML) adds a prediction set to every chosen dataset: its transforms run
   last, and its targets, sources and loss weights join the dataset's. In its
@@ -846,10 +848,10 @@ the dataset files and the other models' samples stay as they are.
 - `isla_surface_shift_suv` is `isla_surface` on SHIFT-SUV. Its case files
   store the vehicle alone, while the CFD domain is a box. The dataset files
   hold the box as `domain_box` constants, and the config's
-  `dataset_reader_overrides: {whole_surface_transforms: [AddBoxBoundaries]}`
-  builds its `inlet`, `outlet`, `floor`, `side_walls` and `roof` in the
-  files' raw metres, before any augmentation, so every transform moves the
-  box with the vehicle.
+  `dataset_prepend_transforms: [AddBoxBoundaries]` builds its `inlet`,
+  `outlet`, `floor`, `side_walls` and `roof` in the files' raw metres,
+  before any augmentation, so every transform moves the box with the
+  vehicle.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
 DrivAerML files wind the vehicle with its normals into the body, so the

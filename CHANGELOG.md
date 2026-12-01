@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `training.optimizer.muon_cuda_graph`, off by default.
 - Unified external aero recipe: the new `isla_surface_shift_suv` config
   trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, which
-  the reader's new `whole_surface_transforms` hook builds from the dataset
-  files' `domain_box`. Other models' SHIFT-SUV samples are unchanged.
+  the new model-config key `dataset_prepend_transforms` builds from the
+  dataset files' `domain_box`. Other models' SHIFT-SUV samples are unchanged.
 
 ### Changed
 

@@ -84,8 +84,9 @@ class AddBoxBoundaries(MeshTransform):
     with the mesh as its interior and the faces as its boundaries, the shape
     that ``MeshReaderWithGlobalData`` returns with ``domain_boundaries``.
     Apply it in the files' raw coordinates, before every pose, so that the
-    later transforms move the faces with the body (for example through the
-    reader's ``whole_surface_transforms``).
+    later transforms move the faces with the body (for example first in a
+    model config's ``dataset_prepend_transforms``). The faces are built
+    once, on CPU, and each sample gets them on its own device and dtype.
 
     Parameters
     ----------
@@ -135,14 +136,16 @@ class AddBoxBoundaries(MeshTransform):
                 f"exactly once, got {self.faces!r}"
             )
         self.n_per_side = (int(n_per_side[0]), int(n_per_side[1]))
+        self._meshes = {}
+        for name, fs in self.faces.items():
+            parts = [_box_face(self.bounds, f, self.n_per_side) for f in fs]
+            self._meshes[name] = parts[0] if len(parts) == 1 else Mesh.merge(parts)
 
     def _boundaries(self, like: torch.Tensor) -> dict[str, Mesh]:
-        bounds = self.bounds.to(dtype=like.dtype, device=like.device)
-        out = {}
-        for name, fs in self.faces.items():
-            parts = [_box_face(bounds, f, self.n_per_side) for f in fs]
-            out[name] = parts[0] if len(parts) == 1 else Mesh.merge(parts)
-        return out
+        return {
+            name: m.to(device=like.device, dtype=like.dtype)
+            for name, m in self._meshes.items()
+        }
 
     def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
         """The mesh as the interior of a ``DomainMesh`` whose boundaries are the faces."""

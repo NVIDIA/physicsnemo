@@ -27,7 +27,6 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 from physicsnemo.datapipes.protocols import DatasetBase
-from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
 from physicsnemo.mesh import DomainMesh, Mesh
 
 _RECIPE_ROOT = Path(__file__).resolve().parents[1]
@@ -148,84 +147,6 @@ def test_reader_loads_the_domain_boundaries_whole_beside_the_subsampled_surface(
     with pytest.raises(ValueError, match="domain parallelism"):
         MeshReaderWithGlobalData(
             tmp_path, domain_boundaries=list(DOMAIN_BOUNDARIES), **kw, **sharded
-        )
-
-
-class _AddMarker(MeshTransform):
-    """Records the surface it sees and adds a boundary ``marker`` beside it."""
-
-    def __init__(self, change_surface=False, drop=None):
-        super().__init__()
-        self.change_surface, self.drop, self.seen = change_surface, drop, []
-
-    def __call__(self, mesh):
-        return mesh
-
-    def apply_to_domain(self, domain):
-        surface = domain.boundaries["vehicle"]
-        self.seen.append(surface.n_cells)
-        boundaries = {n: domain.boundaries[n] for n in domain.boundary_names}
-        if self.change_surface:
-            boundaries["vehicle"] = surface.slice_cells(torch.arange(2))
-        boundaries.pop(self.drop, None)
-        marker = Mesh(points=surface.points[:3], cells=torch.tensor([[0, 1, 2]]))
-        return DomainMesh(
-            interior=domain.interior,
-            boundaries={**boundaries, "marker": marker},
-            global_data=domain.global_data,
-        )
-
-
-def test_reader_whole_surface_transforms_add_boundaries_beside_the_sample(
-    tmp_path,
-):
-    """whole_surface_transforms see the whole surface beside the domain
-    boundaries, and the boundaries they add join the subsampled sample, with or
-    without domain_boundaries. Changing the surface or dropping a boundary is
-    refused, and so is domain parallelism."""
-    source = write_surface_case(tmp_path)
-    kw = dict(
-        pattern="run_*/*.pdmsh/_tensordict/boundaries/vehicle",
-        subsample_n_cells=10,
-        merge_global_data_from="../../global_data",
-    )
-    bare = MeshReaderWithGlobalData(tmp_path, **kw)
-    marker = _AddMarker()
-    hooked = MeshReaderWithGlobalData(tmp_path, whole_surface_transforms=[marker], **kw)
-    for r in (bare, hooked):
-        r.set_generator(torch.Generator().manual_seed(7))
-    mesh, _ = bare[0]
-    domain, meta = hooked[0]
-    assert marker.seen == [30]  # the whole surface, not its 10-cell draw
-    assert isinstance(domain, DomainMesh) and domain.boundary_names == ["marker"]
-    assert meta["boundary_names"] == ["marker"]
-    assert torch.equal(domain.interior.points, mesh.points)
-    assert torch.equal(
-        domain.boundaries["marker"].points,
-        source.boundaries["vehicle"].points[:3],
-    )
-    with_tunnel = MeshReaderWithGlobalData(
-        tmp_path,
-        domain_boundaries=list(DOMAIN_BOUNDARIES),
-        whole_surface_transforms=[_AddMarker()],
-        **kw,
-    )
-    assert set(with_tunnel[0][0].boundary_names) == {*DOMAIN_BOUNDARIES, "marker"}
-    with pytest.raises(ValueError, match="changed the surface"):
-        MeshReaderWithGlobalData(
-            tmp_path, whole_surface_transforms=[_AddMarker(change_surface=True)], **kw
-        )[0]
-    with pytest.raises(ValueError, match="dropped the boundaries"):
-        MeshReaderWithGlobalData(
-            tmp_path,
-            domain_boundaries=["inlet"],
-            whole_surface_transforms=[_AddMarker(drop="inlet")],
-            **kw,
-        )[0]
-    sharded = dict(domain_parallel={}, device_mesh=SimpleNamespace(ndim=1))
-    with pytest.raises(ValueError, match="domain parallelism"):
-        MeshReaderWithGlobalData(
-            tmp_path, whole_surface_transforms=[_AddMarker()], **kw, **sharded
         )
 
 

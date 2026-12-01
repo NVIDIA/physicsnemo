@@ -23,9 +23,9 @@
 # on DrivAerML.
 #
 # The model reads the whole boundary of the flow domain: the vehicle and the
-# faces of the CFD box, which the case files do not store. The reader builds
-# the box from the dataset file's `domain_box` constants, in the files' raw
-# metres, so the dataset's transforms move it with the vehicle and its
+# faces of the CFD box, which the case files do not store. The first transform
+# builds the box from the dataset file's `domain_box` constants, in the files'
+# raw metres, so the dataset's transforms move it with the vehicle and its
 # terminal SurfaceMeshToDomainMesh keeps it beside `boundaries.vehicle`.
 # The model predicts at the vehicle's cells only. The other models read the
 # dataset as before.
@@ -37,11 +37,10 @@ output_type: mesh
 
 # `oc.select` reads `domain_box` from the dataset file once this block joins
 # it (and gives null in the recipe config, which holds no `domain_box`).
-dataset_reader_overrides:
-  whole_surface_transforms:
-    - _target_: ${dp:AddBoxBoundaries}
-      bounds: ${oc.select:domain_box.bounds}
-      faces: ${oc.select:domain_box.faces}
+dataset_prepend_transforms:
+  - _target_: ${dp:AddBoxBoundaries}
+    bounds: ${oc.select:domain_box.bounds}
+    faces: ${oc.select:domain_box.faces}
 # The stored vehicle's normals point out of the body, into the fluid, as
 # ISLA needs and as the box is built, so nothing is flipped.
 
