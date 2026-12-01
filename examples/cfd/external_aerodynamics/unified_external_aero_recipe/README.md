@@ -22,11 +22,10 @@ Here, you're able to train (and run inference with) the following models:
 
 We currently support the following datasets:
 - DrivaerML
-
-Support for these datasets is coming imminently, with pre-processing support from
-PhysicsNeMo-Curator:
 - ShiftSUV Estate
 - ShiftSUV Fastback
+
+Support for these datasets is coming imminently:
 - ShiftWING
 - HiftliftAeroML
 
