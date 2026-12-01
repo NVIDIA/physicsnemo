@@ -64,7 +64,7 @@ from datasets import (
 from hydra import compose, initialize_config_dir
 from hydra.errors import ConfigCompositionException
 from loss import LossCalculator
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
 from tensordict import TensorDict
 from utils import field_dim, resolve_field_weights, resolve_scheduler
@@ -266,6 +266,21 @@ def test_scheduler_update_mode_overrides_the_schedule(
     assert cfg.training.scheduler_update_mode == mode
     assert "update_mode" not in cfg.training.scheduler
     assert scheduler.total_steps == total
+
+
+def test_a_schedule_without_update_mode_steps_once_per_epoch() -> None:
+    """A schedule config of one's own without `update_mode` keeps stepping once
+    per epoch, as before."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=["scheduler@training.scheduler=step_lr"],
+    )
+    with open_dict(cfg):
+        del cfg.training.scheduler.update_mode
+    _, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == "epoch"
+    assert isinstance(scheduler, torch.optim.lr_scheduler.StepLR)
 
 
 def test_scheduler_update_mode_must_be_step_or_epoch() -> None:

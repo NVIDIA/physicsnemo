@@ -33,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: models without their own schedule now train
   with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
   update) in place of StepLR, and each schedule sets how often it steps. Add
-  `scheduler@training.scheduler=step_lr` to keep StepLR, as the SMART configs
-  do, or to resume older runs.
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
 
 ### Deprecated
 

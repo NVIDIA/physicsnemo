@@ -28,6 +28,8 @@ _target_: torch.optim.lr_scheduler.OneCycleLR
 # exactly 1 (100 epochs here), and has no warmup below that.
 update_mode: step
 max_lr: ${training.optimizer.lr}
+# null: epochs * steps_per_epoch. A value here sets the length instead.
+total_steps: null
 epochs: ${training.num_epochs}
 steps_per_epoch: ???
 pct_start: 0.01
