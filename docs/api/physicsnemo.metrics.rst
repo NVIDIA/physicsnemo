@@ -397,3 +397,9 @@ Weather and Climate Metrics
     :members:
     :show-inheritance:
 
+CAE Metrics
+-----------
+
+.. automodule:: physicsnemo.metrics.cae.surface_forces
+    :members:
+    :show-inheritance:

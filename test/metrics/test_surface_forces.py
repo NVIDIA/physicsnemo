@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for `physicsnemo.metrics.cae.surface_forces`.
+
+The physics is pinned on a closed regular tetrahedron centered at the origin,
+where the answers are analytic: uniform pressure gives no net load, uniform
+shear gives a force of the shear times the total area, and a non-uniform
+pressure and an offset moment center pin every sign convention.
+"""
+
+import pytest
+import torch
+
+from physicsnemo.mesh import Mesh
+from physicsnemo.mesh.calculus.measure import scale_measures
+from physicsnemo.metrics.cae.surface_forces import (
+    COEFFICIENT_NAMES,
+    _drag_lift_side_axes,
+    surface_force_moment_coefficients,
+)
+
+
+def _closed_tetrahedron() -> Mesh:
+    """A regular tetrahedron centered at the origin, all faces wound outward."""
+    verts = torch.tensor(
+        [[1.0, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]], dtype=torch.float32
+    )
+    faces = torch.tensor([[1, 3, 2], [0, 2, 3], [0, 3, 1], [0, 1, 2]])
+    mesh = Mesh(points=verts, cells=faces)
+    ### Guard the winding convention: every normal must point away from the
+    ### origin-centered body, or the pressure-force sign tests are invalid.
+    assert ((mesh.cell_normals * mesh.cell_centroids).sum(-1) > 0).all()
+    return mesh
+
+
+_COMMON = dict(
+    flow_direction=torch.tensor([1.0, 0.0, 0.0]),
+    up_direction=torch.tensor([0.0, 0.0, 1.0]),
+    moment_center=torch.zeros(3),
+    reference_area=1.0,
+    reference_length=1.0,
+    normal_sign=1,
+    shear_sign=1,
+)
+
+
+def _coefficients(surface, cp, cf, **kwargs) -> dict[str, float]:
+    result = surface_force_moment_coefficients(surface, cp, cf, **{**_COMMON, **kwargs})
+    assert result.shape == (len(COEFFICIENT_NAMES),)
+    return dict(zip(COEFFICIENT_NAMES, result.tolist()))
+
+
+def test_uniform_pressure_on_closed_surface_is_zero_load():
+    """Uniform Cp over a closed surface gives no net force or moment."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    res = _coefficients(surface, torch.ones(n), torch.zeros(n, 3))
+    for name, value in res.items():
+        assert abs(value) < 1e-4, f"{name}={value} should be ~0 for a closed body"
+
+
+def test_uniform_shear_gives_drag_equal_to_c_times_area():
+    """Uniform Cf = [c, 0, 0] on the body gives CD = c * area and no lift or side."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    area = float(surface.cell_areas.sum())
+    cf = torch.tensor([[2.0, 0.0, 0.0]]).repeat(n, 1)
+    res = _coefficients(surface, torch.zeros(n), cf)
+    assert res["CD"] == pytest.approx(2.0 * area, abs=1e-3)
+    assert abs(res["CL"]) < 1e-4 and abs(res["CS"]) < 1e-4
+
+
+def test_shear_on_the_fluid_gives_the_opposite_friction_force():
+    """A stress on the fluid along -x (OpenFOAM's sign) is a drag along +x."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    area = float(surface.cell_areas.sum())
+    cf_on_fluid = torch.tensor([[-2.0, 0.0, 0.0]]).repeat(n, 1)
+    res = _coefficients(surface, torch.zeros(n), cf_on_fluid, shear_sign=-1)
+    assert res["CD"] == pytest.approx(2.0 * area, abs=1e-3)
+    assert abs(res["CL"]) < 1e-4 and abs(res["CS"]) < 1e-4
+
+    ### The pressure force does not depend on the shear side.
+    cp = torch.arange(n, dtype=torch.float32)
+    on_body = _coefficients(surface, cp, torch.zeros(n, 3))
+    assert _coefficients(surface, cp, torch.zeros(n, 3), shear_sign=-1) == on_body
+
+
+def test_inward_normals_declared_give_the_outward_result():
+    """A surface wound inward integrates like its outward twin with normal_sign=-1."""
+    outward = _closed_tetrahedron()
+    ### Swapping two vertices of every face reverses the winding.
+    inward = Mesh(points=outward.points, cells=outward.cells[:, [0, 2, 1]])
+    n = outward.n_cells
+    cp = torch.arange(1, n + 1, dtype=torch.float32)
+    cf = torch.tensor([[2.0, -1.0, 0.5]]).repeat(n, 1)
+    reference = _coefficients(outward, cp, cf)
+    declared = _coefficients(inward, cp, cf, normal_sign=-1)
+    undeclared = _coefficients(inward, cp, cf)
+    friction = _coefficients(outward, torch.zeros(n), cf)
+    ### This pins the sign of the pressure force itself: for Cp = [1, 2, 3, 4]
+    ### on this tetrahedron, -sum(Cp n A) = (-8, -4, 0), and the side axis is +y.
+    assert reference["CD"] - friction["CD"] == pytest.approx(-8.0, abs=1e-4)
+    assert reference["CS"] - friction["CS"] == pytest.approx(-4.0, abs=1e-4)
+    assert reference["CL"] - friction["CL"] == pytest.approx(0.0, abs=1e-4)
+    for name in COEFFICIENT_NAMES:
+        assert declared[name] == pytest.approx(reference[name], abs=1e-4)
+        pressure = reference[name] - friction[name]
+        assert undeclared[name] == pytest.approx(friction[name] - pressure, abs=1e-4)
+
+
+def test_uniform_traction_moment_about_offset_center():
+    """Uniform traction t and an offset center x_ref give M = A t x x_ref.
+
+    The tetrahedron's area-weighted centroid is the origin, so the moment of a
+    uniform traction is ``-x_ref x (A t)``. Generic ``t`` and ``x_ref`` give
+    distinct components, which pins the cross-product order, the center
+    subtraction, and the roll, pitch and yaw axes at once.
+    """
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    area = float(surface.cell_areas.sum())
+    t = torch.tensor([2.0, -1.0, 0.5])
+    center = torch.tensor([0.3, 1.0, -0.7])
+    res = _coefficients(surface, torch.zeros(n), t.repeat(n, 1), moment_center=center)
+    force = area * t
+    moment = torch.linalg.cross(force, center)
+    ### Flow along x and up along z: drag x, lift z, side y.
+    expected = dict(zip(COEFFICIENT_NAMES, [*force[[0, 2, 1]], *moment[[0, 1, 2]]]))
+    for name in COEFFICIENT_NAMES:
+        assert res[name] == pytest.approx(float(expected[name]), abs=1e-4), name
+
+
+def test_reference_area_and_length_scale_the_coefficients():
+    """Forces scale as 1 / A_ref and moments as 1 / (A_ref L_ref)."""
+    torch.manual_seed(0)
+    surface = _closed_tetrahedron()
+    cp, cf = torch.randn(surface.n_cells), torch.randn(surface.n_cells, 3)
+    center = torch.tensor([0.4, -1.1, 0.7])
+    base = _coefficients(surface, cp, cf, moment_center=center)
+    scaled = _coefficients(
+        surface,
+        cp,
+        cf,
+        moment_center=center,
+        reference_area=4.0,
+        reference_length=2.0,
+    )
+    for name in COEFFICIENT_NAMES:
+        factor = 4.0 if name in ("CD", "CL", "CS") else 8.0
+        assert scaled[name] == pytest.approx(base[name] / factor, rel=1e-5, abs=1e-7)
+
+
+def test_length_scale_is_applied_exactly_after_integration():
+    """Integrating in mesh units and scaling the force by L**2 and the moment by
+    L**3 matches the surface rescaled by L, on a weighted subsample with an offset
+    moment center given in the rescaled frame."""
+    torch.manual_seed(0)
+    full = _closed_tetrahedron()
+    surface = full.slice_cells(torch.tensor([0, 1, 3]))
+    scale_measures(surface, full.n_cells / surface.n_cells)
+    cp, cf = torch.randn(surface.n_cells), torch.randn(surface.n_cells, 3)
+    center = torch.tensor([0.4, -1.1, 0.7])
+    for length_scale in (0.37, 3.0, 25.0):
+        unscaled = _coefficients(
+            surface, cp, cf, moment_center=center, length_scale=length_scale
+        )
+        rescaled = _coefficients(
+            surface.scale(length_scale), cp, cf, moment_center=center
+        )
+        for name in COEFFICIENT_NAMES:
+            assert unscaled[name] == pytest.approx(rescaled[name], rel=1e-5, abs=1e-6)
+
+
+def test_subsampled_surface_with_effective_measures_recovers_full_drag():
+    """Effective measures make the integral over kept cells estimate the full one."""
+    full = _closed_tetrahedron()
+    kept = torch.tensor([0, 1])
+    unweighted = full.slice_cells(kept)
+    weighted = full.slice_cells(kept)
+    scale_measures(weighted, full.n_cells / weighted.n_cells)
+    cp = torch.zeros(len(kept))
+    cf = torch.tensor([[2.0, 0.0, 0.0]]).repeat(len(kept), 1)
+    ### Equal face areas: two of four cells weighted by 4/2 give the full value.
+    expected = 2.0 * float(full.cell_areas.sum())
+    assert _coefficients(weighted, cp, cf)["CD"] == pytest.approx(expected, abs=1e-3)
+    assert _coefficients(unweighted, cp, cf)["CD"] == pytest.approx(
+        expected / 2, abs=1e-3
+    )
+
+
+def test_rejects_non_surfaces_and_bad_signs():
+    """Only triangulated 3-D surfaces and signs of +1 or -1 are accepted."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    cp, cf = torch.zeros(n), torch.zeros(n, 3)
+    with pytest.raises(ValueError, match="Signs"):
+        _coefficients(surface, cp, cf, shear_sign=0)
+    with pytest.raises(ValueError, match="Signs"):
+        _coefficients(surface, cp, cf, normal_sign=2)
+    curve = Mesh(
+        points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+        cells=torch.tensor([[0, 1], [1, 2]]),
+    )
+    with pytest.raises(ValueError, match="3-D"):
+        _coefficients(curve, torch.zeros(2), torch.zeros(2, 3))
+
+
+def test_signs_are_required():
+    """Each caller states its normal orientation and shear side."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    common = {
+        k: v for k, v in _COMMON.items() if k not in ("normal_sign", "shear_sign")
+    }
+    for missing in ("normal_sign", "shear_sign"):
+        given = {"normal_sign": 1, "shear_sign": 1}
+        del given[missing]
+        with pytest.raises(TypeError, match=missing):
+            surface_force_moment_coefficients(
+                surface, torch.zeros(n), torch.zeros(n, 3), **common, **given
+            )
+
+
+def test_drag_lift_side_axes_orthonormal_and_right_handed():
+    """The axes are unit, orthogonal, with drag along the flow and side = lift x drag."""
+    frame = _drag_lift_side_axes(
+        torch.tensor([2.0, 0.0, 1.0]), torch.tensor([0.0, 0.0, 3.0])
+    )
+    drag, lift, side = frame
+    torch.testing.assert_close(frame @ frame.T, torch.eye(3), atol=1e-6, rtol=0)
+    torch.testing.assert_close(drag, torch.tensor([2.0, 0.0, 1.0]) / 5**0.5)
+    torch.testing.assert_close(side, torch.tensor([0.0, 1.0, 0.0]))
+    assert lift[2] > 0
+
+
+def test_drag_lift_side_axes_up_parallel_to_flow():
+    """Up parallel to a skewed flow still yields an orthonormal frame, so the
+    fallback lift axis is orthogonalized against the flow."""
+    flow = torch.tensor([1.0, 1.0, 1.0])
+    frame = _drag_lift_side_axes(flow, flow)
+    torch.testing.assert_close(frame @ frame.T, torch.eye(3), atol=1e-6, rtol=0)
+    torch.testing.assert_close(frame[0], flow / 3**0.5)
+
+
+def test_no_host_sync():
+    """The function runs on the meta device, which fails on any read of a value."""
+    tet = _closed_tetrahedron()
+    surface = Mesh(points=tet.points.to("meta"), cells=tet.cells.to("meta"))
+    zeros = {
+        k: torch.zeros(3, device="meta") for k in ("flow_direction", "up_direction")
+    }
+    result = surface_force_moment_coefficients(
+        surface,
+        torch.zeros(4, device="meta"),
+        torch.zeros(4, 3, device="meta"),
+        **{**_COMMON, **zeros, "moment_center": torch.zeros(3, device="meta")},
+    )
+    assert result.shape == (6,) and result.device.type == "meta"

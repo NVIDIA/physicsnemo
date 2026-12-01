@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
+  integrates surface pressure and skin-friction coefficients into drag, lift,
+  side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
+  The unified external aero recipe now computes its force coefficients with it.
 
 ### Changed
 
