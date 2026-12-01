@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
+  Newton-Schulz kernels as one CUDA graph, which saves host time and matches
+  the eager step bit for bit, with or without a learning-rate schedule. The
+  unified external aerodynamics recipe exposes it as
+  `training.optimizer.muon_cuda_graph`, off by default.
 
 ### Changed
 
@@ -67,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly. `transform` now raises a `ValueError` for a matrix whose
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
+  while other kernels ran, from a race in CCCL's merge sort. The mesh library,
+  ISLA and the point tokenizer now find unique rows with radix sorts, with the
+  same results.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
