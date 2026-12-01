@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
+  Newton-Schulz kernels as one CUDA graph, which saves host time and matches
+  the eager step bit for bit, with or without a learning-rate schedule. The
+  unified external aerodynamics recipe exposes it as
+  `training.optimizer.muon_cuda_graph`, off by default.
 - Unified external aero recipe: the new `isla_surface_shift_suv` config
   trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, which
   the reader's new `whole_surface_transforms` hook builds from the dataset
@@ -41,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On CUDA, `ClusterTree.find_point_interaction_pairs` and
+  `find_dual_interaction_pairs` now give the same plan however many pairs a
+  walk has. Large point walks now stay on Warp instead of falling back to a
+  torch walk that fails to sort them.
 - `split_nonmanifold_edges` measures each copy of a triangle at the same angle
   around its edges, so it drops a reversed copy of a face on every platform.
   On macOS it could split the face's edges instead.
