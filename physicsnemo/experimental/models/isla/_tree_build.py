@@ -27,7 +27,7 @@ more host read sizes the levels and the trees' prefix sums.
 
 The node means come from the reference's own expressions: the prefix sums of the
 measure and of the weighted points, normals and rank-1 inputs from the same
-``cumsum`` calls on the same per-tree inputs, and the node means from the same
+scans on the same per-tree inputs, and the node means from the same
 elementwise operations on the joined table.
 
 The forest's ``trees`` are the library's trees over slices of the forest's tables, so
@@ -44,6 +44,7 @@ import torch.nn.functional as F
 
 from physicsnemo.mesh.spatial.bvh import _MORTON_SPREAD_STEPS
 from physicsnemo.mesh.spatial.cluster_tree import ClusterTree
+from physicsnemo.mesh.utilities._scan import group_prefix_sums
 from physicsnemo.utils._tracing import is_tracing
 
 logger = logging.getLogger(__name__)
@@ -164,13 +165,11 @@ def forest_tables(
     for k in trees_h:
         a += cells_per_h[k]
         c_bounds.append(a)
-    ### Each tree's scans written in place after its leading zero.
-    sorted_w64 = sorted_w.double()
-    area_prefix = sorted_w64.new_zeros(n + len(trees_h))
+    ### Each tree's scans after its leading zero, the table's written in place.
+    area_prefix = group_prefix_sums(sorted_w.double(), [cells_per_h[k] for k in trees_h])
     prefix = weighted.new_zeros(weighted.shape[1], n + len(trees_h))
     for t in range(len(trees_h)):
         a, b = c_bounds[t], c_bounds[t + 1]
-        torch.cumsum(sorted_w64[a:b], dim=0, out=area_prefix[a + t + 1 : b + t + 1])
         torch.cumsum(weighted[a:b].t(), dim=1, out=prefix[:, a + t + 1 : b + t + 1])
     ordinal = torch.cumsum(cells_per > 0, 0) - 1
     starts = range_start + ordinal[tree]
