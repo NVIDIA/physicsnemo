@@ -62,6 +62,7 @@ import functools
 import importlib.util
 import itertools
 import logging
+import math
 from typing import Callable, Literal, NamedTuple, Sequence, overload
 
 import torch
@@ -85,6 +86,8 @@ logger = logging.getLogger("mesh.spatial.cluster_tree")
 _MORTON_BALANCE = 4
 #: Warp refuses arrays of this many elements or more, and its thread ids are int32.
 _WARP_MAX_ELEMENTS = 2**31
+#: torch's CUDA sort refuses this many elements or more.
+_CUDA_SORT_MAX_ELEMENTS = 2**31
 
 _LOGGED: set[tuple[str, ...]] = set()
 
@@ -94,6 +97,19 @@ def _log_once(key: tuple[str, ...], message: str, *args) -> None:
     if key not in _LOGGED and not is_tracing():
         _LOGGED.add(key)
         logger.info(message, *args)
+
+
+def _sum_squares_in_order(sq: torch.Tensor, sum_dtype: torch.dtype) -> torch.Tensor:
+    """Sum ``sq`` over its first dimension in order, ``(sq[0] + sq[1]) + sq[2]``,
+    in the precision a sum accumulates in, then round once to ``sum_dtype``.
+
+    This is the Warp walks' arithmetic. On CUDA, ``sq.sum(dim=0)`` gives
+    ``sq[0] + (sq[1] + sq[2])`` for ``sq`` of 2 to 3 GiB, where torch splits the
+    sum along that dimension, and a tie rounded the other way changes a plan.
+    """
+    return functools.reduce(
+        torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
+    ).to(sum_dtype)
 
 
 @functools.cache
@@ -171,7 +187,8 @@ def _resolve_walk(
     fits = (
         n_dims in (2, 3)
         and all(dtype in warp_dtypes for dtype in dtypes)
-        and targets.shape[0] * max(n_dims, tree.root_ids.shape[0]) < _WARP_MAX_ELEMENTS
+        and max(math.prod(targets.shape), targets.shape[-2] * tree.root_ids.shape[0])
+        < _WARP_MAX_ELEMENTS
         and tree.n_nodes * n_dims < _WARP_MAX_ELEMENTS
     )
     if implementation == "warp" and not fits:
@@ -179,7 +196,7 @@ def _resolve_walk(
             "the Warp walk takes 2-D or 3-D trees with floating-point boxes and "
             f"arrays of fewer than 2**31 entries, got a {n_dims}-D tree with "
             f"{dtypes} boxes and diameters, {tree.n_nodes} nodes, "
-            f"{tree.root_ids.shape[0]} roots and {targets.shape[0]} targets"
+            f"{tree.root_ids.shape[0]} roots and {targets.shape[-2]} targets"
         )
     if implementation is not None:
         return implementation
@@ -1747,6 +1764,10 @@ class ClusterTree(TensorClass):
                 if target_tree is source_tree
                 else _traversal_tables(target_tree)
             )
+            ### The dtype of a sum of the squared gaps, in this autocast state.
+            sum_dtype = (
+                torch.maximum(box_T[:0, :0], box_S[:0, :0]).pow(2).sum(dim=0).dtype
+            )
 
             for depth in range(max_iters):
                 ### ``numel()`` is a shape query (Python int), not a sync.
@@ -1761,14 +1782,14 @@ class ClusterTree(TensorClass):
                 ### Combined opening criterion: minimum AABB-to-AABB gap.
                 # For each dimension, the gap is the positive distance
                 # between the two boxes (zero if they overlap).
-                gap = torch.clamp(
+                sq = torch.clamp(
                     torch.maximum(
                         bT[:n_dims] - bS[n_dims : 2 * n_dims],
                         bS[:n_dims] - bT[n_dims : 2 * n_dims],
                     ),
                     min=0,
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
 
                 diam_sq_T = bT[2 * n_dims + 1]
                 diam_sq_S = bS[2 * n_dims + 1]
@@ -2081,12 +2102,13 @@ class ClusterTree(TensorClass):
     @overload
     def find_point_interaction_pairs(
         self,
-        targets: Float[torch.Tensor, "n_targets n_dims"],
+        targets: Float[torch.Tensor, "*n_rows n_targets n_dims"],
         theta: float = 1.0,
         *,
         validate: bool = True,
         source_admissible: torch.Tensor | None = None,
         implementation: Literal["torch", "warp"] | None = None,
+        root_rows: Int[torch.Tensor, " n_roots"] | None = None,
         count_only: Literal[False] = False,
     ) -> PointInteractionPlan:
         """The plan."""
@@ -2094,24 +2116,26 @@ class ClusterTree(TensorClass):
     @overload
     def find_point_interaction_pairs(
         self,
-        targets: Float[torch.Tensor, "n_targets n_dims"],
+        targets: Float[torch.Tensor, "*n_rows n_targets n_dims"],
         theta: float = 1.0,
         *,
         validate: bool = True,
         source_admissible: torch.Tensor | None = None,
         implementation: Literal["torch", "warp"] | None = None,
+        root_rows: Int[torch.Tensor, " n_roots"] | None = None,
         count_only: Literal[True],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each target's numbers of near and far entries."""
 
     def find_point_interaction_pairs(
         self,
-        targets: Float[torch.Tensor, "n_targets n_dims"],
+        targets: Float[torch.Tensor, "*n_rows n_targets n_dims"],
         theta: float = 1.0,
         *,
         validate: bool = True,
         source_admissible: torch.Tensor | None = None,
         implementation: Literal["torch", "warp"] | None = None,
+        root_rows: Int[torch.Tensor, " n_roots"] | None = None,
         count_only: bool = False,
     ) -> PointInteractionPlan | tuple[torch.Tensor, torch.Tensor]:
         r"""Find near-field pairs and far-field (point, node) pairs for individual
@@ -2146,9 +2170,10 @@ class ClusterTree(TensorClass):
 
         Parameters
         ----------
-        targets : Float[torch.Tensor, "n_targets n_dims"]
+        targets : Float[torch.Tensor, "*n_rows n_targets n_dims"]
             Target point coordinates, shape :math:`(M, D)`, on the tree's
-            device.
+            device; or :math:`(R, M, D)` with ``root_rows``, :math:`R` rows of
+            coordinates of the same :math:`M` targets.
         theta : float
             Barnes-Hut opening angle. ``theta = 0`` forces all interactions to
             be exact (the plan is every pair, built directly).
@@ -2164,14 +2189,23 @@ class ClusterTree(TensorClass):
             entry. The torch walk synchronizes with the host once per tree
             level. ``"warp"`` walks in two Warp kernels, one thread per target
             and root, with one synchronization, on CPU or CUDA, for 2-D and
-            3-D trees with floating-point boxes, and raises where it cannot (a
-            tree more than about 95 levels deep, or a stream of ``2**31``
-            entries or more). ``None`` picks Warp for CUDA targets where it
-            can walk, and torch otherwise.
+            3-D trees with floating-point boxes, taking the targets in as few
+            ranges as keep each of its arrays under ``2**31`` entries, and
+            raises where it cannot (a tree more than about 95 levels deep, or
+            one target with ``2**31`` entries or more). ``None`` picks Warp for
+            CUDA targets where it can walk, and torch otherwise. The torch
+            walk raises on CUDA when its far pairs or leaf hits reach
+            ``2**31``, which torch cannot sort.
         count_only : bool, optional, default=False
             Return only each target's numbers of near and far entries, without
             making the plan; their cumulative sums are the offsets of each
             target's entries in the plan's streams.
+        root_rows : Int[torch.Tensor, "n_roots"] or None, optional
+            For targets of shape :math:`(R, M, D)`: the row of ``targets``
+            each root's tree reads its targets' coordinates from, an int64
+            tensor on the tree's device with values in :math:`[0, R)` (checked
+            only with ``validate``), as for trees that each live in their own
+            coordinates. ``None`` for targets of shape :math:`(M, D)`.
 
         Returns
         -------
@@ -2183,12 +2217,29 @@ class ClusterTree(TensorClass):
         device = self.node_aabb_min.device
         ### Checked here for both walks: the Warp kernels would read past their
         ### arrays or across devices where torch's operations raise.
-        if targets.ndim != 2 or (
-            self.n_nodes > 0 and targets.shape[1] != self.n_spatial_dims
+        n_rows = "n_rows, " if root_rows is not None else ""
+        if targets.ndim != 2 + (root_rows is not None) or (
+            self.n_nodes > 0 and targets.shape[-1] != self.n_spatial_dims
         ):
             raise ValueError(
-                f"targets must have shape (n_targets, {self.n_spatial_dims}), "
-                f"got {tuple(targets.shape)}"
+                f"targets must have shape ({n_rows}n_targets, "
+                f"{self.n_spatial_dims}), got {tuple(targets.shape)}"
+            )
+        if root_rows is not None and (
+            root_rows.shape != self.root_ids.shape
+            or root_rows.dtype != torch.long
+            or root_rows.device != device
+            or (
+                validate
+                and not is_tracing()
+                and bool(((root_rows < 0) | (root_rows >= targets.shape[0])).any())
+            )
+        ):
+            raise ValueError(
+                f"root_rows must be an int64 tensor of shape "
+                f"({self.root_ids.shape[0]},) on {device} with values below "
+                f"{targets.shape[0]}, got {root_rows.dtype} of shape "
+                f"{tuple(root_rows.shape)} on {root_rows.device}"
             )
         if targets.device != device:
             raise ValueError(f"targets must be on {device}, got {targets.device}")
@@ -2202,7 +2253,7 @@ class ClusterTree(TensorClass):
                 f"on {device}, got {source_admissible.dtype} of shape "
                 f"{tuple(source_admissible.shape)} on {source_admissible.device}"
             )
-        n_targets = targets.shape[0]
+        n_targets = targets.shape[-2]
         theta_sq = theta * theta
         empty = torch.empty(0, dtype=torch.long, device=device)
 
@@ -2247,6 +2298,7 @@ class ClusterTree(TensorClass):
                     source_admissible,
                     count_only=count_only,
                     max_elements=_WARP_MAX_ELEMENTS,
+                    root_rows=root_rows,
                 )
             if walked is not None and count_only:
                 return walked
@@ -2260,7 +2312,7 @@ class ClusterTree(TensorClass):
                 if validate and not is_tracing():
                     plan.validate()
                 return plan
-            reason = "a walk is too deep for its stack or a stream has 2**31 entries"
+            reason = "a walk is too deep for its stack or a target has 2**31 entries"
             if implementation == "warp":
                 raise ValueError(f"the Warp walk cannot run: {reason}")
             _log_once(
@@ -2272,7 +2324,8 @@ class ClusterTree(TensorClass):
         with record_function("cluster_tree::point_traversal"):
             n_dims = self.n_spatial_dims
             box, kids = _traversal_tables(self)
-            points = targets.detach().to(box.dtype).t().contiguous()  # (D, M)
+            ### (D, R M): row r's coordinates of target q at column r M + q.
+            points = targets.detach().to(box.dtype).reshape(-1, n_dims).t().contiguous()
 
             ### Every target starts at every root, target-major; each (target,
             ### root) walk is keyed ``target * n_roots + root``. Outputs follow
@@ -2289,6 +2342,8 @@ class ClusterTree(TensorClass):
             leaf_s_list: list[torch.Tensor] = []
             leaf_validity_list: list[torch.Tensor] = []
 
+            ### The dtype of a sum of the squares, in this autocast state.
+            sum_dtype = box[:0, :0].pow(2).sum(dim=0).dtype
             n_levels = max(1, int(self.n_sources).bit_length())
             max_iters = n_levels + 4 + 64
             depth = 0
@@ -2297,11 +2352,14 @@ class ClusterTree(TensorClass):
                     break
                 bS = box.index_select(1, active_s)
                 kS = kids.index_select(1, active_s)
-                p = points.index_select(1, active_k // n_roots)
-                gap = torch.clamp(
+                column = active_k // n_roots
+                if root_rows is not None:
+                    column = root_rows[active_k % n_roots] * n_targets + column
+                p = points.index_select(1, column)
+                sq = torch.clamp(
                     torch.maximum(p - bS[n_dims : 2 * n_dims], bS[:n_dims] - p), min=0
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
                 ### ``>`` is False for a NaN box or point, so such a pair is
                 ### opened down to the leaves and lands in the exact stream.
                 is_far = min_dist_sq * theta_sq > bS[2 * n_dims + 1]
@@ -2351,6 +2409,12 @@ class ClusterTree(TensorClass):
                     leaf_counts.sum(),
                 ]
             ).tolist()
+            if device.type == "cuda" and max(n_far, n_leaf) >= _CUDA_SORT_MAX_ELEMENTS:
+                raise ValueError(
+                    f"the torch point walk of {n_targets} targets has {n_far} far "
+                    f"pairs and {n_leaf} leaf hits to sort, which torch cannot sort on "
+                    "CUDA from 2**31 entries: walk fewer targets at a time"
+                )
             far_k, far_s = _compact_deferred(
                 far_k_list,
                 far_s_list,
