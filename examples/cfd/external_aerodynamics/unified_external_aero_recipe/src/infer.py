@@ -506,7 +506,7 @@ def main(cfg: DictConfig) -> None:
     logger.info(f"Model: {model.__class__.__name__} ({num_params:,} params)")
 
     ### A run trained with `training.ema_decay` is scored on the EMA of its
-    ### weights when the same `training.ema_decay` is set here.
+    ### weights with `training.ema_decay` set here.
     ema_decay = cfg.training.get("ema_decay", None)
     loaded_epoch = load_weights(model, ckpt_path, ema_decay, device)
     ### The trainer always saves with epoch >= 1, so 0 here means nothing

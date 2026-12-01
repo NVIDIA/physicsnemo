@@ -33,7 +33,8 @@ class ExponentialMovingAverage(torch.nn.Module):
     After each optimizer step, :meth:`update` sets
     ``average = decay * average + (1 - decay) * parameter`` for every parameter
     of ``model``, in place and in the parameter's dtype. It is one foreach lerp
-    over all parameters, without a host sync.
+    over all parameters, without a host sync. Keep the parameters in float32,
+    because a low-precision average cannot follow small steps.
 
     The averages are buffers of this module, so :meth:`state_dict` holds only
     the averages and the parameter names they belong to. The module keeps
