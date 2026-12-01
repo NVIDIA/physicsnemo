@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while other kernels ran, from a race in CCCL's merge sort. The mesh library,
   ISLA and the point tokenizer now find unique rows with radix sorts, with the
   same results.
+- The remesher's fallback for very small voxel widths also finds unique rows
+  with radix sorts now, so it avoids the same CUDA race of `torch.unique(dim=0)`.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
