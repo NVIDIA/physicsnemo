@@ -581,7 +581,7 @@ unified_external_aero_recipe/
 ```yaml
 defaults:
   - base
-  - scheduler@training.scheduler: linear_warmup_cosine  # conf/scheduler/
+  - scheduler@training.scheduler: linear_warmup_cosine  # conf/scheduler/linear_warmup_cosine.yaml
   - _self_
   - model: geotransolver_volume
 

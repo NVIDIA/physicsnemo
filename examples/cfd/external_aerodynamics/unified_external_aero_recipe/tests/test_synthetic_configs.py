@@ -157,7 +157,7 @@ _STEP_LR = {
 @pytest.mark.parametrize(
     "model", [m for m in _MODEL_NAMES if not m.startswith(("isla", "smart"))]
 )
-def test_every_model_config_trains_with_it_by_default(model: str) -> None:
+def test_model_configs_default_to_linear_warmup_cosine(model: str) -> None:
     """Every model config without its own schedule trains with
     `linear_warmup_cosine`: a 5-epoch warmup to its own learning rate, then a
     cosine to 1e-6 at its last epoch."""
@@ -172,7 +172,7 @@ def test_every_model_config_trains_with_it_by_default(model: str) -> None:
     assert scheduler.get_last_lr() == pytest.approx([lr / 5], rel=1e-12)
 
 
-def test_readme_steplr_override_replaces_it() -> None:
+def test_readme_step_lr_override_keeps_step_lr() -> None:
     """The README gallery's `scheduler@training.scheduler=step_lr` keeps StepLR
     with its own keys, and those keys alone fail against the default."""
     model, dataset = "transolver_surface", "drivaer_ml_surface"
