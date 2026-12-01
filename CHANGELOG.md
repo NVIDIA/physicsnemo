@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
 
 ### Changed
 
