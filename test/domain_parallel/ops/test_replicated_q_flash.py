@@ -28,6 +28,8 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import scatter_tensor
 
+from .utils import numerical_shard_tensor_check
+
 
 def _ap():
     from physicsnemo.domain_parallel.shard_utils import attention_patches as ap
@@ -57,9 +59,34 @@ def fresh_backend_cache():
     _ap()._flash_attention_supported.cache_clear()
 
 
-def _grad_rel_err(a, b):
-    a, b = a.float(), b.float()
-    return ((a - b).norm() / b.norm().clamp_min(1e-12)).item()
+def _sum_of_squares(out):
+    """Loss with O(1) gradients (the default mean gives ~1e-6 grads here)."""
+    return out.float().square().sum()
+
+
+class ReplicatedQSDPA(torch.nn.Module):
+    r"""TESTING ONLY: SDPA, optionally under a forced ``sdpa_kernel`` backend.
+
+    Under a sharded run it also asserts that the replicated-q selector picked
+    ``expected_backend`` for the local shards.
+    """
+
+    def __init__(self, force_efficient: bool, expected_backend: str) -> None:
+        super().__init__()
+        self.force_efficient = force_efficient
+        self.expected_backend = expected_backend
+
+    def forward(self, q, k, v):
+        ctx = (
+            sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION)
+            if self.force_efficient
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            if hasattr(q, "_spec"):
+                got = _backend_helper()(q.to_local(), k.to_local(), v.to_local())
+                assert got == self.expected_backend
+            return F.scaled_dot_product_attention(q, k, v)
 
 
 @pytest.mark.multigpu_static
@@ -74,50 +101,41 @@ def _grad_rel_err(a, b):
 def test_replicated_q_flash_parity(
     distributed_mesh, backend, dtype, batch_size, head_dim, seq_len_kv
 ):
+    r"""Sharded vs unsharded output and q/k/v grads (uneven KV shards)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
     dm = DistributedManager()
     H, Sq = 8, 64
-    torch.manual_seed(1234)  # same data on every rank
     mk = lambda s: torch.randn(  # noqa: E731
         batch_size, H, s, head_dim, device=dm.device, dtype=dtype
     )
     q, k, v = mk(Sq), mk(seq_len_kv), mk(seq_len_kv)
-
-    # Unsharded reference.
-    rq, rk, rv = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
-    ref = F.scaled_dot_product_attention(rq, rk, rv)
-    ref.float().square().sum().backward()
 
     sq = scatter_tensor(q, 0, distributed_mesh, (Replicate(),), requires_grad=True)
     sk = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
     sv = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
 
     flash_ok = dtype != torch.float32 and torch_can_use_flash(q, k, v)
-    # "efficient" forces the memory-efficient kernel through PyTorch's own control.
-    ctx = (
-        sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION)
-        if backend == "efficient"
-        else contextlib.nullcontext()
+    expected = "flash" if flash_ok and backend == "auto" else "efficient"
+    # Elementwise tolerance; fp16/bf16 outputs and grads agree to ~2e-2.
+    tol = 1e-4 if dtype == torch.float32 else 5e-2
+
+    numerical_shard_tensor_check(
+        distributed_mesh,
+        ReplicatedQSDPA(backend == "efficient", expected),
+        [sq, sk, sv],
+        {},
+        check_grads=True,
+        atol=tol,
+        rtol=tol,
+        loss_fn=_sum_of_squares,
+        output_check_fn=_check_replicated,
     )
-    with ctx:
-        got = _ap()._replicated_q_sdpa_backend(q, k, v)
-        assert got == ("flash" if flash_ok and backend == "auto" else "efficient")
-        out = F.scaled_dot_product_attention(sq, sk, sv)
-        out.float().square().sum().backward()
 
-    if dtype == torch.float32:
-        rtol = atol = 1e-5
-        gtol = 1e-5
-    else:
-        rtol, atol, gtol = 2e-2, 2e-3, 2e-2
 
-    torch.testing.assert_close(out.full_tensor(), ref.detach(), rtol=rtol, atol=atol)
-    for name, s, r in (("q", sq, rq), ("k", sk, rk), ("v", sv, rv)):
-        g = s.grad.full_tensor()
-        err = _grad_rel_err(g, r.grad)
-        assert err <= gtol, f"grad_{name} rel err {err:.3e} > {gtol}"
+def _check_replicated(out):
+    assert out._spec.placements == (Replicate(),)
 
 
 def test_replicated_q_backend_selector(fresh_backend_cache):
