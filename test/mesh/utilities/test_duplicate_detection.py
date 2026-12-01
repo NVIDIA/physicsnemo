@@ -184,3 +184,21 @@ def test_cycles_and_stars_match_sequential_union_find(kind, device) -> None:
         labels = vectorized_connected_components(pairs.to(device), n)
 
         assert labels.tolist() == _sequential_labels(pairs.tolist(), n)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_contended_pairs_on_cuda_match_the_torch_loop(
+    implementation, monkeypatch
+) -> None:
+    """About a million random pairs on 2**18 elements, which form one large component
+    whose root many threads hook into at once."""
+    if implementation == "torch":
+        pytest.skip("compares the Warp union-find with the torch loop")
+    generator = torch.Generator().manual_seed(0)
+    pairs = torch.randint(0, 2**18, (2**20, 2), generator=generator).cuda()
+
+    labels = vectorized_connected_components(pairs, 2**18)
+    monkeypatch.setattr(_duplicate_detection, "_warp_available", lambda: False)
+    expected = vectorized_connected_components(pairs, 2**18)
+
+    assert torch.equal(labels, expected)
