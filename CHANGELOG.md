@@ -29,8 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads its contiguous cells and their vertices, transforms run locally with
   no routed gathers, and `CenterMesh` needs one small all-reduce.
   `domain_parallel: {mesh_layout: global}` keeps the old layout, which
-  `DomainMeshReader` still uses. The unified external aero recipe now
-  prefetches 8 samples.
+  `DomainMeshReader` still uses.
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values (with `precision: float16`, `GradScaler` still waits once
   per step), so the datapipe's prefetch overlaps compute. The logged
