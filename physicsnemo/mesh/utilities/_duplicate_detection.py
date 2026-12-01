@@ -37,6 +37,9 @@ import warnings
 import torch
 from jaxtyping import Float, Int
 
+#: Warp refuses arrays of this many elements or more, as in ``cluster_tree``.
+_WARP_MAX_ELEMENTS = 2**31
+
 
 @functools.cache
 def _warp_available() -> bool:
@@ -51,9 +54,10 @@ def vectorized_connected_components(
 
     Uses a concurrent union-find in two Warp kernels, the same on CPU and CUDA
     and with no host sync (:mod:`~physicsnemo.mesh.utilities._union_find_warp`).
-    Where Warp is missing or the device is neither CPU nor CUDA, it warns and
-    falls back to an iterative union-find in torch, which waits for the device
-    once per iteration.
+    Where Warp is missing, the device is neither CPU nor CUDA, or there are
+    ``2**31`` or more elements or pairs, it warns and falls back to an
+    iterative union-find in torch, which waits for the device once per
+    iteration.
 
     Parameters
     ----------
@@ -70,14 +74,16 @@ def vectorized_connected_components(
         representative of element i's component.
     """
     device = pairs.device
-    if device.type in ("cpu", "cuda") and _warp_available():
+    fits = max(n_elements, len(pairs)) < _WARP_MAX_ELEMENTS
+    if device.type in ("cpu", "cuda") and fits and _warp_available():
         from physicsnemo.mesh.utilities._union_find_warp import connected_components
 
         return connected_components(pairs, n_elements)
     warnings.warn(
         "vectorized_connected_components falls back to a torch union-find that "
-        "waits for the device once per iteration, since Warp is not installed or "
-        f"does not run on {device.type!r} tensors",
+        "waits for the device once per iteration, since Warp is not installed, "
+        f"does not run on {device.type!r} tensors, or cannot hold {n_elements} "
+        f"elements and {len(pairs)} pairs",
         stacklevel=2,
     )
 

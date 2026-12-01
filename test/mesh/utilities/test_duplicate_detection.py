@@ -95,6 +95,20 @@ def test_only_the_fallback_warns(implementation) -> None:
         assert messages[0].startswith("vectorized_connected_components falls back")
 
 
+def test_inputs_too_large_for_warp_fall_back(implementation, monkeypatch) -> None:
+    """Warp refuses arrays of 2**31 elements or more. A limit of 4 stands in for it."""
+    if implementation == "torch":
+        pytest.skip("the torch fallback has no size limit")
+    monkeypatch.setattr(_duplicate_detection, "_WARP_MAX_ELEMENTS", 4)
+    for pairs, n_elements in (([[0, 1]], 4), ([[0, 1]] * 4, 2)):
+        with pytest.warns(UserWarning, match="falls back"):
+            labels = _labels(pairs, n_elements, "cpu")
+        assert labels == [0, 0] + list(range(2, n_elements))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _labels([[0, 1]] * 3, 3, "cpu") == [0, 0, 2]
+
+
 def test_pairs_out_of_range_raise(implementation) -> None:
     """By Warp on CPU; on CUDA the check is a device-side assert."""
     if implementation == "torch":
