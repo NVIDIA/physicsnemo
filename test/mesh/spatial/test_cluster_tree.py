@@ -623,6 +623,22 @@ def _float32_tie(seed=0):
                 return torch.stack([*xy, z]), d_sq
 
 
+def test_squared_gaps_sum_axis_by_axis(device):
+    """Both walks' opening tests sum the squared gaps as ``(x + y) + z``, the
+    Warp walks' order: at a float32 tie the other association, ``x + (y + z)``,
+    falls on the other side of the test."""
+    from physicsnemo.mesh.spatial.cluster_tree import _sum_squares_in_order
+
+    gap, d_sq = _float32_tie()
+    sq = gap.to(device).pow(2)[:, None]
+    limit = d_sq.sqrt().pow(2).to(device).reshape(1)
+    x, y, z = sq
+    assert torch.equal(x + (y + z), limit)
+    got = _sum_squares_in_order(sq, torch.float32)
+    assert torch.equal(got, (x + y) + z)
+    assert bool((got > limit).all())
+
+
 @pytest.mark.cuda
 def test_dual_opening_test_sums_the_axes_in_order_at_any_size():
     """The dual walk's opening test sums the squared gaps axis by axis,

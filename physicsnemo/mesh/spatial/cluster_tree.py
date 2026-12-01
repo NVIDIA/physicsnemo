@@ -99,6 +99,19 @@ def _log_once(key: tuple[str, ...], message: str, *args) -> None:
         logger.info(message, *args)
 
 
+def _sum_squares_in_order(sq: torch.Tensor, sum_dtype: torch.dtype) -> torch.Tensor:
+    """Sum ``sq`` over its first dimension in order, ``(sq[0] + sq[1]) + sq[2]``,
+    in the precision a sum accumulates in, then round once to ``sum_dtype``.
+
+    This is the Warp walks' arithmetic. ``sq.sum(dim=0)`` associates the axes in
+    an order that changes with the number of columns on CUDA, and a tie rounded
+    the other way changes a plan.
+    """
+    return functools.reduce(
+        torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
+    ).to(sum_dtype)
+
+
 @functools.cache
 def _warp_available() -> bool:
     """Whether Warp can be imported (checked without importing it)."""
@@ -1776,13 +1789,7 @@ class ClusterTree(TensorClass):
                     ),
                     min=0,
                 ).pow(2)
-                ### The squares summed axis by axis in the precision the sum
-                ### accumulates in, then rounded to its dtype: the reduction
-                ### kernel's order of the axes changes with the number of
-                ### pairs, and a tie rounded the other way changes the plan.
-                min_dist_sq = functools.reduce(
-                    torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
-                ).to(sum_dtype)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
 
                 diam_sq_T = bT[2 * n_dims + 1]
                 diam_sq_S = bS[2 * n_dims + 1]
@@ -2352,14 +2359,7 @@ class ClusterTree(TensorClass):
                 sq = torch.clamp(
                     torch.maximum(p - bS[n_dims : 2 * n_dims], bS[:n_dims] - p), min=0
                 ).pow(2)
-                ### The squares summed axis by axis in the precision the sum
-                ### accumulates in, then rounded to its dtype, as the Warp walk
-                ### sums them: the reduction kernel's order of the axes changes
-                ### with the number of entries, and a tie rounded the other way
-                ### changes the plan.
-                min_dist_sq = functools.reduce(
-                    torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
-                ).to(sum_dtype)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
                 ### ``>`` is False for a NaN box or point, so such a pair is
                 ### opened down to the leaves and lands in the exact stream.
                 is_far = min_dist_sq * theta_sq > bS[2 * n_dims + 1]
