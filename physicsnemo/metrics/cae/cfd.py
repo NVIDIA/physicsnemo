@@ -327,7 +327,11 @@ else:
         raise_missing_pyvista()
 
     def compute_force_coefficients(*args, **kwargs):
-        raise_missing_pyvista()
+        raise ImportError(
+            "pyvista is not installed, and `compute_force_coefficients` is deprecated. "
+            "Use `physicsnemo.metrics.cae.surface_forces."
+            "surface_force_moment_coefficients`, which does not need pyvista."
+        )
 
     def dominant_freq_calc(*args, **kwargs):
         raise_missing_pyvista()
