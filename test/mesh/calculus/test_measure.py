@@ -287,6 +287,27 @@ class TestWeightsUnderTransforms:
             torch.tensor([0.5, 1e-3], device=device) * factor,
         )
 
+    def test_similarity_scales_an_edge_by_a_large_finite_factor(self, device):
+        """Squaring the matrix would overflow float32 here; the measure is
+        the finite length ratio."""
+        edge = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1e-10, 0.0]], device=device),
+            cells=torch.tensor([[0, 1]], device=device),
+        )
+        set_cell_measures(edge, torch.ones(1, device=device))
+        torch.testing.assert_close(
+            cell_measures(edge.scale(1e20)), torch.tensor([1e20], device=device)
+        )
+
+    def test_similarity_measures_have_a_finite_gradient_at_zero_scale(self, device):
+        """A triangle's measure under ``scale(s)`` is ``s**2`` times its own,
+        so its derivative at ``s = 0`` is 0, not NaN."""
+        mesh = self._with_zero_area_cell(device)
+        s = torch.zeros((), device=device, requires_grad=True)
+        cell_measures(mesh.scale(s, assume_invertible=False)).sum().backward()
+        assert s.grad is not None
+        assert torch.equal(s.grad, torch.zeros((), device=device))
+
     def test_compiled_scale_keeps_measures_of_zero_area_cells(self, device):
         """Traced code agrees with eager code instead of zeroing the measure."""
         mesh = self._with_zero_area_cell(device)

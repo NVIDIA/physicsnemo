@@ -246,13 +246,22 @@ def _transfer_cell_measures(
     set_cell_measures(result, transferred)
 
 
-def _similarity_length_scale(matrix: torch.Tensor) -> torch.Tensor:
-    """The length scale ``sqrt(c)`` of a similarity ``M.T @ M == c * I``.
+def _similarity_measure_factor(
+    matrix: torch.Tensor, dimension: int | torch.Tensor
+) -> torch.Tensor:
+    """The factor ``c ** (dimension / 2)`` by which a similarity
+    ``M.T @ M == c * I`` scales ``dimension``-dimensional measures.
 
     It is computed in at least float32, in which it cannot overflow float16.
+    ``M`` is divided by its largest entry before it is squared, so a finite
+    factor is computed without overflow. The square root is never taken
+    alone, so a zero map has a finite gradient for ``dimension`` >= 2.
     """
     promoted = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
-    return (promoted.T @ promoted).diagonal().mean().clamp_min(0).sqrt()
+    largest = promoted.abs().amax().clamp_min(torch.finfo(promoted.dtype).tiny)
+    unit = promoted / largest
+    c = (unit.T @ unit).diagonal().mean()
+    return largest**dimension * c ** (dimension / 2)
 
 
 def _transform_cell_measures(
@@ -273,7 +282,7 @@ def _transform_cell_measures(
     if not assume_similarity:
         return _transfer_cell_measures(source, result)
     measures = cell_measures(source)
-    factor = _similarity_length_scale(matrix) ** source.n_manifold_dims
+    factor = _similarity_measure_factor(matrix, source.n_manifold_dims)
     dtype = torch.promote_types(measures.dtype, factor.dtype)
     out_dtype = torch.promote_types(measures.dtype, matrix.dtype)
     set_cell_measures(result, (measures.to(dtype) * factor.to(dtype)).to(out_dtype))
@@ -319,7 +328,7 @@ def _transform_point_measures(
             raise ValueError(
                 "Anisotropic transformation of point measures requires support geometry; transform the source cells before constructing quadrature, or explicitly preserve reference measures"
             )
-        factor = _similarity_length_scale(promoted) ** dimension
+        factor = _similarity_measure_factor(promoted, dimension)
     measures = point_measures(source)
     dtype = torch.promote_types(measures.dtype, factor.dtype)
     result.point_data[EFFECTIVE_MEASURE_KEY] = (
