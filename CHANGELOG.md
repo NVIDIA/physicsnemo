@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per step), so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- `physicsnemo.mesh` finds connected components with a union-find in Warp
+  kernels that never waits for the GPU, so point merging, repair and
+  validation run faster on GPU and give the same labels as before.
 
 ### Deprecated
 
