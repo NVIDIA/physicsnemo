@@ -26,8 +26,10 @@ from physicsnemo.mesh.calculus import integrate_moment
 from physicsnemo.mesh.calculus.measure import (
     EFFECTIVE_MEASURE_KEY,
     cell_measures,
+    point_measures,
     scale_measures,
     set_cell_measures,
+    set_point_measures,
 )
 from physicsnemo.mesh.primitives.basic import two_triangles_2d
 from physicsnemo.mesh.transformations.geometric import rotation_matrix
@@ -311,6 +313,15 @@ class TestWeightsUnderTransforms:
         set_cell_measures(edge, torch.ones(1, device=device))
         torch.testing.assert_close(
             cell_measures(edge.scale(1e20)), torch.tensor([1e20], device=device)
+        )
+
+    def test_similarity_scales_point_lengths_by_a_large_finite_factor(self, device):
+        """Point measures of length take the same factor, where squaring the
+        matrix overflowed float32 to infinity."""
+        points = Mesh(points=torch.tensor([[0.0, 0.0], [1e-10, 0.0]], device=device))
+        set_point_measures(points, torch.ones(2, device=device), dimension=1)
+        torch.testing.assert_close(
+            point_measures(points.scale(1e20)), torch.full((2,), 1e20, device=device)
         )
 
     def test_similarity_measures_have_a_finite_gradient_at_zero_scale(self, device):
