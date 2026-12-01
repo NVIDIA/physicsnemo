@@ -257,8 +257,8 @@ def align_target_measure(
 def normalize_target_measure(target_measure: torch.Tensor) -> torch.Tensor:
     """Scale per-point measures to mean one over the point axis.
 
-    The relative-error kernels add a fixed ``eps`` to their reduced target
-    norm; mean-one weights keep that ``eps`` independent of the measure's
+    The relative-error kernels guard their reduced target norm with a fixed
+    ``eps``; mean-one weights keep that ``eps`` independent of the measure's
     units, and equal measures reproduce the unweighted result.
     """
     mean_measure = target_measure.mean(dim=-1, keepdim=True)
