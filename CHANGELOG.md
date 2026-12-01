@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Mesh.rotate`, uniform `Mesh.scale`, and `transform(..., assume_similarity=True)`
+  scale explicit cell measures by one constant, so zero-area cells keep their
+  measures. They raised on such cells, and zeroed them under `torch.compile`.
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a

@@ -30,6 +30,7 @@ from physicsnemo.mesh.calculus.measure import (
     set_cell_measures,
 )
 from physicsnemo.mesh.primitives.basic import two_triangles_2d
+from physicsnemo.mesh.transformations.geometric import rotation_matrix
 
 
 def make_triangle_strip(n_cells: int, widths: torch.Tensor | None = None) -> Mesh:
@@ -246,6 +247,54 @@ class TestWeightsUnderTransforms:
         torch.testing.assert_close(
             moved.integrate("f"), base_integral / 25.0, rtol=1e-5, atol=1e-7
         )
+
+    @staticmethod
+    def _with_zero_area_cell(device) -> Mesh:
+        """A proper triangle and a collinear one, both with explicit measures."""
+        mesh = Mesh(
+            points=torch.tensor(
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 0.0]], device=device
+            ),
+            cells=torch.tensor([[0, 1, 2], [0, 1, 3]], device=device),
+        )
+        set_cell_measures(mesh, torch.tensor([0.5, 1e-3], device=device))
+        return mesh
+
+    @pytest.mark.parametrize(
+        "move, factor",
+        [
+            (lambda m: m.scale(2.0), 4.0),
+            (lambda m: m.scale([-2.0, 2.0], center=[1.0, 1.0]), 4.0),
+            (lambda m: m.rotate(math.pi / 3), 1.0),
+            (
+                lambda m: m.transform(
+                    3.0
+                    * rotation_matrix(0.7, None, 2, m.points.device, m.points.dtype),
+                    assume_similarity=True,
+                ),
+                9.0,
+            ),
+        ],
+        ids=["scale", "reflect_about_center", "rotate", "similarity"],
+    )
+    def test_similarities_scale_measures_of_zero_area_cells(self, move, factor, device):
+        """A similarity scales every measure alike, with no area to divide by."""
+        mesh = self._with_zero_area_cell(device)
+        assert mesh.cell_areas[1] == 0
+
+        torch.testing.assert_close(
+            cell_measures(move(mesh)),
+            torch.tensor([0.5, 1e-3], device=device) * factor,
+        )
+
+    def test_compiled_scale_keeps_measures_of_zero_area_cells(self, device):
+        """Traced code agrees with eager code instead of zeroing the measure."""
+        mesh = self._with_zero_area_cell(device)
+        compiled = torch.compile(
+            lambda m: cell_measures(m.scale(2.0)), backend="eager", fullgraph=True
+        )
+        assert torch.equal(compiled(mesh), cell_measures(mesh.scale(2.0)))
+        assert torch.equal(compiled(mesh), torch.tensor([2.0, 4e-3], device=device))
 
     @staticmethod
     def _flip(mesh: Mesh, order: tuple[int, ...] = (0, 2, 1)) -> Mesh:

@@ -568,11 +568,11 @@ def transform(
         (rotations, reflections, isotropic scales, and their compositions).
         Similarities preserve angles, so they exactly carry over the cached
         angle-weighted point normals of 2+ manifolds and the point measures of
-        lower-dimensional quadrature:
+        lower-dimensional quadrature, and scale all cell measures alike:
 
         - ``True``: assume a similarity (compile-safe). This is a promise, not
           a check: for any other matrix the propagated point normals are
-          silently inexact, and point measures scale incorrectly.
+          silently inexact, and cell and point measures scale incorrectly.
         - ``False``: assume not a similarity (compile-safe). The point-normal
           cache is dropped and recomputed lazily on demand.
         - ``None`` (default): test ``M.T @ M == c * I`` at runtime when the
@@ -588,11 +588,13 @@ def transform(
     Notes
     -----
     Explicit effective measures follow geometry independently of the ordinary
-    field-transformation flags. Cell measures follow geometric measure ratios.
-    Point measures use their represented dimension for similarities and the
-    determinant for full-dimensional square maps. Other point-measure maps
-    require support geometry and raise ValueError. To retain reference measures
-    explicitly, use ``mesh.with_points(new_points, preserve_measures=True)``.
+    field-transformation flags. Cell measures scale by a constant for assumed
+    similarities, which keeps zero-area cells valid, and otherwise follow
+    geometric measure ratios. Point measures use their represented dimension
+    for similarities and the determinant for full-dimensional square maps.
+    Other point-measure maps require support geometry and raise ValueError. To
+    retain reference measures explicitly, use
+    ``mesh.with_points(new_points, preserve_measures=True)``.
 
     Cache Handling:
 
@@ -736,11 +738,11 @@ def transform(
         )
 
     from physicsnemo.mesh.calculus.measure import (
-        _transfer_cell_measures,
+        _transform_cell_measures,
         _transform_point_measures,
     )
 
-    _transfer_cell_measures(mesh, transformed_mesh)
+    _transform_cell_measures(mesh, transformed_mesh, matrix, assume_similarity)
     _transform_point_measures(mesh, transformed_mesh, matrix, assume_similarity)
     return transformed_mesh
 
