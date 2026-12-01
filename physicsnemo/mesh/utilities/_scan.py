@@ -102,10 +102,10 @@ def group_prefix_sums(
     """
     if sizes is None:
         sizes = [x.shape[0]]
-    if min(sizes, default=0) < 0 or sum(sizes) != x.shape[0]:
+    if not sizes or min(sizes) < 0 or sum(sizes) != x.shape[0]:
         raise ValueError(
-            f"group_prefix_sums: the sizes must be nonnegative and sum to the "
-            f"{x.shape[0]} elements of x; got {list(sizes)}"
+            f"group_prefix_sums: the sizes must be nonempty, nonnegative and sum "
+            f"to the {x.shape[0]} elements of x; got {list(sizes)}"
         )
     if x.is_cuda and not x.requires_grad:
         if len(sizes) == 1:

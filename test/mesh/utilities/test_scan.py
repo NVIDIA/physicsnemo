@@ -97,12 +97,12 @@ def test_the_grouped_cumsum_op_passes_opcheck(device):
 def test_group_prefix_sums_are_each_group_s_own_scan(device):
     """Each group's prefix sums follow a leading zero. On CPU they are the group's
     own ``cumsum`` in every bit; on CUDA the doubling scan of the group alone,
-    within float64 rounding of it. No sizes means one group. An input that
-    requires a gradient gets one."""
+    within float64 rounding of it, an empty group included. No sizes means one
+    group. An input that requires a gradient gets one."""
     g = torch.Generator().manual_seed(70)
     x = (torch.rand(1000, generator=g, dtype=torch.float64) + 0.5).to(device)
     assert torch.equal(group_prefix_sums(x), group_prefix_sums(x, [1000]))
-    for sizes in ([1000], [300, 1, 699]):
+    for sizes in ([1000], [300, 1, 699], [300, 0, 700]):
         scan = _cumsum if device == "cuda" else lambda part: part.cumsum(0)
         parts = torch.cat([F.pad(scan(part), (1, 0)) for part in x.split(sizes)])
         assert torch.equal(group_prefix_sums(x, sizes), parts)
@@ -114,6 +114,8 @@ def test_group_prefix_sums_are_each_group_s_own_scan(device):
     for sizes in ([300, 699], [-1, 1001]):
         with pytest.raises(ValueError, match="nonnegative and sum"):
             group_prefix_sums(x, sizes)
+    with pytest.raises(ValueError, match="nonempty"):
+        group_prefix_sums(x[:0], [])
 
 
 @pytest.mark.cuda
