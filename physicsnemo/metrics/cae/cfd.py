@@ -23,6 +23,7 @@ import torch
 from numpy.fft import fft, fftfreq
 
 from physicsnemo.core.version_check import check_version_spec
+from physicsnemo.core.warnings import LegacyFeatureWarning
 
 PV_AVAILABLE = check_version_spec("pyvista", hard_fail=False)
 
@@ -140,7 +141,7 @@ if PV_AVAILABLE:
             "`compute_force_coefficients` is deprecated and will be removed in a future "
             "release. Use `physicsnemo.metrics.cae.surface_forces."
             "surface_force_moment_coefficients` instead.",
-            DeprecationWarning,
+            LegacyFeatureWarning,
             stacklevel=2,
         )
 
