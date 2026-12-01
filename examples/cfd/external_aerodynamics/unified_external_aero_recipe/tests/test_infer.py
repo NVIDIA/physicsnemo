@@ -250,6 +250,47 @@ def test_resolve_checkpoint_path_from_run_id():
 
 
 ### ---------------------------------------------------------------------------
+### _prefetched_samples
+### ---------------------------------------------------------------------------
+
+
+class _RecordingDataset:
+    """Returns ``(idx, {})`` per read and logs every read and prefetch."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int]] = []
+
+    def __getitem__(self, idx: int) -> tuple[int, dict]:
+        self.events.append(("read", idx))
+        return idx, {}
+
+    def prefetch(self, idx: int) -> None:
+        self.events.append(("prefetch", idx))
+
+
+def test_prefetched_samples_reads_in_order_and_prefetches_next():
+    """Samples keep the sampler's order, and each next index is prefetched before the current one is used."""
+    dataset = _RecordingDataset()
+    indices = [3, 1, 4, 1]
+    for idx, sample in infer._prefetched_samples(dataset, indices):
+        assert sample == (idx, {})
+        dataset.events.append(("use", idx))
+    assert dataset.events == [
+        ("read", 3), ("prefetch", 1), ("use", 3),
+        ("read", 1), ("prefetch", 4), ("use", 1),
+        ("read", 4), ("prefetch", 1), ("use", 4),
+        ("read", 1), ("use", 1),
+    ]  # fmt: skip
+
+
+def test_prefetched_samples_empty_shard():
+    """An empty shard reads and prefetches nothing."""
+    dataset = _RecordingDataset()
+    assert list(infer._prefetched_samples(dataset, [])) == []
+    assert dataset.events == []
+
+
+### ---------------------------------------------------------------------------
 ### _allreduce_sums
 ### ---------------------------------------------------------------------------
 

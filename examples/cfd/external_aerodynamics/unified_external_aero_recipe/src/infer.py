@@ -77,6 +77,7 @@ Caveats:
 
 import math
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -400,6 +401,22 @@ def _allreduce_sums(
 ### ---------------------------------------------------------------------------
 
 
+def _prefetched_samples(
+    dataset: Any, indices: list[int]
+) -> Iterator[tuple[int, tuple[Any, dict[str, Any]]]]:
+    """Yield ``(idx, dataset[idx])`` in order, prefetching each next index.
+
+    The next case is read on the dataset's worker thread while the caller
+    predicts and scores the current one, so the read overlaps the forward
+    pass. At most one extra case is in flight.
+    """
+    for i, idx in enumerate(indices):
+        sample = dataset[idx]
+        if i + 1 < len(indices):
+            dataset.prefetch(indices[i + 1])
+        yield idx, sample
+
+
 @hydra.main(version_base=None, config_path="../conf", config_name="infer")
 def main(cfg: DictConfig) -> None:
     """Run checkpoint inference over a split and write physical predictions.
@@ -612,12 +629,12 @@ def main(cfg: DictConfig) -> None:
         )
 
     dataset: Any = val_loader.dataset
-    sampler: Any = val_loader.sampler
+    indices = list(val_loader.sampler)
 
     force_acc = ForceAccumulator()
 
     # -- Inference loop ---------------------------------------------------------
-    n_samples = len(sampler)
+    n_samples = len(indices)
     log_every = max(1, int(cfg.get("logging", {}).get("log_every_n_steps", 10)))
     logger.info(f"Running inference over {n_samples} sample(s) -> {pred_dir}")
 
@@ -631,8 +648,7 @@ def main(cfg: DictConfig) -> None:
     count = 0
     sampling_cap = cfg.get("sampling_resolution", None)
     subsampling_warned = False
-    for i, idx in enumerate(sampler):
-        sample = dataset[idx]
+    for i, (idx, sample) in enumerate(_prefetched_samples(dataset, indices)):
         domain, metadata = sample
         batch = recursive_to_device(collate_fn([sample]), device)
 
