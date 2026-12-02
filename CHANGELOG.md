@@ -79,9 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
 - `save_checkpoint` and `load_checkpoint` accept a single `torch.compile`d
-  model, where they raised a `TypeError`. They and `Module.save` now find the
-  compiled model's wrapped module without torch's private `OptimizedModule`
-  class, so a torch release that moves it cannot break saving.
+  model, where they raised a `TypeError`. They also save and load an empty
+  container module, such as an empty `nn.ModuleList`, which they silently
+  skipped.
 
 ### Security
 

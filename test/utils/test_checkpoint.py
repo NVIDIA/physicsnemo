@@ -29,6 +29,7 @@ from physicsnemo.distributed import DistributedManager
 from physicsnemo.models.mlp import FullyConnected
 from physicsnemo.optim import CombinedOptimizer
 from physicsnemo.utils import load_checkpoint, save_checkpoint
+from physicsnemo.utils.checkpoint import _extract_mdlus_state_dict
 from test.conftest import requires_module
 
 
@@ -516,20 +517,22 @@ def test_compiled_model_checkpointing(
     [lambda: FullyConnected(4, 8, 4, num_layers=2), lambda: nn.Linear(4, 4)],
     ids=["physicsnemo", "pytorch"],
 )
-def test_checkpoint_single_compiled_model(tmp_path, model_generator):
+def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator):
     """A compiled model passed on its own saves and loads like the plain model."""
-    from physicsnemo.utils.checkpoint import _extract_mdlus_state_dict
 
     def saved_state_dicts(path):
         return {
-            f: _extract_mdlus_state_dict(str(path / f), "cpu")
-            if f.endswith(".mdlus")
-            else torch.load(path / f, weights_only=False)
-            for f in sorted(os.listdir(path))
+            file_name: _extract_mdlus_state_dict(str(path / file_name), "cpu")
+            if file_name.endswith(".mdlus")
+            else torch.load(path / file_name, weights_only=False)
+            for file_name in sorted(os.listdir(path))
         }
 
     model = model_generator()
     compiled = torch.compile(model, backend="eager")
+    restored = torch.compile(model_generator(), backend="eager")
+    # Saving and loading must not depend on torch's private wrapper class
+    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule")
     save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
     save_checkpoint(str(tmp_path / "compiled"), models=compiled, epoch=1)
 
@@ -539,11 +542,11 @@ def test_checkpoint_single_compiled_model(tmp_path, model_generator):
     for name, state_dict in saved.items():
         assert state_dict.keys() == plain[name].keys()
 
-    # Round trip into a fresh compiled model
-    restored = torch.compile(model_generator(), backend="eager")
     load_checkpoint(str(tmp_path / "compiled"), models=restored, epoch=1)
-    for p, q in zip(model.parameters(), restored.parameters()):
-        torch.testing.assert_close(p, q)
+    for original_parameter, restored_parameter in zip(
+        model.parameters(), restored.parameters()
+    ):
+        torch.testing.assert_close(original_parameter, restored_parameter)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
