@@ -207,13 +207,14 @@ def _fill_kernel(
     near_source: wp.array(dtype=wp.int64),
     far_target: wp.array(dtype=wp.int64),
     far_node: wp.array(dtype=wp.int64),
+    q0: wp.int64,
 ):
     """Thread ``t * n_q + q``: target ``q``'s entries in tree ``t`` (read from
     the row of :func:`_count_kernel`), level by level, near sources from
-    ``near_start`` and far nodes from ``far_start``. A level's buffer holds
-    the previous level's opened nodes as (left, right) pairs in its order, so
-    its even entries then its odd ones are the torch walk's order at that
-    depth. The levels alternate between the front of the
+    ``near_start`` and far nodes from ``far_start``, as target ``q0 + q``. A
+    level's buffer holds the previous level's opened nodes as (left, right)
+    pairs in its order, so its even entries then its odd ones are the torch
+    walk's order at that depth. The levels alternate between the front of the
     thread's scratch (entry ``j`` at ``base + j``) and its back (at
     ``last - j``); two consecutive levels are disjoint sets of the thread's
     visited nodes, so they fit together."""
@@ -229,7 +230,7 @@ def _fill_kernel(
     scratch[base] = wp.int32(roots[t])
     width = int(1)
     front = bool(True)
-    q64 = wp.int64(q)
+    q64 = wp.int64(q) + q0
     while width > 0:
         opened = int(0)
         for parity in range(2):
@@ -297,8 +298,12 @@ def point_walk(
     device, or ``(R, M, D)`` with each root's row ``root_rows`` (the caller
     checks them), and ``theta > 0``: ``(near_target,
     near_source, far_target, far_node)``, or with ``count_only`` the counts
-    ``(n_near, n_far)`` per target. ``None`` when a walk passes the stack or
-    an array would hold ``max_elements`` entries or more. One host read."""
+    ``(n_near, n_far)`` per target. The fill pass takes the targets in
+    consecutive ranges whose arrays each hold fewer than ``max_elements``
+    entries (one range when all of them do): a target's entries are its own
+    walk's, so the ranges' entries are the plan's. ``None`` when a walk passes
+    the stack or one target alone would have ``max_elements`` entries or more
+    in an array. One host read, and one more per range when there are more."""
     device = tree.node_aabb_min.device
     n_q, d = targets.shape[-2], tree.n_spatial_dims
     n_t = tree.root_ids.shape[0]
@@ -319,8 +324,7 @@ def point_walk(
 
     if source_admissible is None:
         source_admissible = torch.ones(tree.n_nodes, dtype=torch.bool, device=device)
-    walk = [
-        as_real(targets.detach()),
+    tables = [
         as_real(tree.node_aabb_min),
         as_real(tree.node_aabb_max),
         as_real(tree.node_diameter_sq),
@@ -333,12 +337,15 @@ def point_walk(
         scalar(theta_sq),
         mode,
         d,
-        n_q,
-        n_t,
     ]
-    n_near, n_far, n_visit = (
-        torch.empty(n_q * n_t, dtype=torch.long, device=device) for _ in range(3)
-    )
+
+    def walk(t):
+        """The kernels' first inputs, for targets ``t``."""
+        return [as_real(t.detach()), *tables, t.shape[-2], n_t]
+
+    ### (near, far, visit) x (target, tree)
+    counts = torch.empty(3, n_q * n_t, dtype=torch.long, device=device)
+    n_near, n_far, n_visit = counts
     overflow = torch.zeros(1, dtype=torch.long, device=device)
     wp_device, stream = FunctionSpec.warp_launch_context(targets)
     with FunctionSpec.warp_stream_scope(stream):
@@ -346,7 +353,10 @@ def point_walk(
         wp.launch(
             _count_kernel,
             dim=n_q * n_t,
-            inputs=[*walk, *(as_long(x) for x in (n_near, n_far, n_visit, overflow))],
+            inputs=[
+                *walk(targets),
+                *(as_long(x) for x in (n_near, n_far, n_visit, overflow)),
+            ],
             device=wp_device,
             stream=stream,
         )
@@ -354,37 +364,85 @@ def point_walk(
         if overflow.item():
             return None
         return n_near.view(n_q, n_t).sum(1), n_far.view(n_q, n_t).sum(1)
-    near_end = n_near.cumsum(0)
-    far_end = n_far.cumsum(0)
-    visit_end = n_visit.cumsum(0)
-    n_near_total, n_far_total, n_scratch, overflowed = torch.cat(
-        [near_end[-1:], far_end[-1:], visit_end[-1:], overflow]
-    ).tolist()
-    if overflowed or max(n_near_total, n_far_total, n_scratch) >= max_elements:
+    ### Each array's end of each (target, tree) segment, by 1-D scans (a scan along
+    ### the rows of ``counts`` is tens of times slower).
+    ends = [c.cumsum(0) for c in counts]
+    *totals, overflowed = torch.cat([*(e[-1:] for e in ends), overflow]).tolist()
+    if overflowed:
         return None
+    if max(totals) < max_elements:
+        spans = [(0, n_q, [0] * 3, totals)]
+    else:
+        spans = _target_ranges(
+            torch.stack([e.view(n_q, n_t)[:, -1] for e in ends]), max_elements
+        )
+        if spans is None:
+            return None
     near_target, near_source = (
-        torch.empty(n_near_total, dtype=torch.long, device=device) for _ in range(2)
+        torch.empty(totals[0], dtype=torch.long, device=device) for _ in range(2)
     )
     far_target, far_node = (
-        torch.empty(n_far_total, dtype=torch.long, device=device) for _ in range(2)
+        torch.empty(totals[1], dtype=torch.long, device=device) for _ in range(2)
     )
-    scratch = torch.empty(n_scratch, dtype=torch.int32, device=device)
-    with FunctionSpec.warp_stream_scope(stream):
-        wp.launch(
-            _fill_kernel,
-            dim=n_q * n_t,
-            inputs=[
-                *walk,
-                as_long(tree.leaf_start),
-                as_long(tree.sorted_source_order),
-                as_long(near_end - n_near),
-                as_long(far_end - n_far),
-                as_long(visit_end - n_visit),
-                as_long(n_visit),
-                wp.from_torch(scratch, dtype=wp.int32),
-                *(as_long(x) for x in (near_target, near_source, far_target, far_node)),
-            ],
-            device=wp_device,
-            stream=stream,
+    starts = [e - c for e, c in zip(ends, counts)]
+    ### One scratch buffer, of the largest range's visits.
+    scratch = torch.empty(
+        max(end[2] - first[2] for *_, first, end in spans),
+        dtype=torch.int32,
+        device=device,
+    )
+    for a, b, first, end in spans:
+        i, j = a * n_t, b * n_t
+        ### Each array's segments of the range, from its first entry.
+        near_at, far_at, visit_at = (
+            s[i:j] if f == 0 else s[i:j] - f for s, f in zip(starts, first)
         )
+        outputs = (
+            near_target[first[0] : end[0]],
+            near_source[first[0] : end[0]],
+            far_target[first[1] : end[1]],
+            far_node[first[1] : end[1]],
+        )
+        with FunctionSpec.warp_stream_scope(stream):
+            wp.launch(
+                _fill_kernel,
+                dim=(b - a) * n_t,
+                inputs=[
+                    *walk(targets[..., a:b, :]),
+                    as_long(tree.leaf_start),
+                    as_long(tree.sorted_source_order),
+                    as_long(near_at),
+                    as_long(far_at),
+                    as_long(visit_at),
+                    as_long(n_visit[i:j]),
+                    wp.from_torch(scratch[: end[2] - first[2]], dtype=wp.int32),
+                    *(as_long(x) for x in outputs),
+                    wp.int64(a),
+                ],
+                device=wp_device,
+                stream=stream,
+            )
     return near_target, near_source, far_target, far_node
+
+
+def _target_ranges(
+    ends: torch.Tensor, max_elements: int
+) -> list[tuple[int, int, list[int], list[int]]] | None:
+    """Consecutive ranges ``[a, b)`` of the targets, as few as fit, in each of
+    which every array holds fewer than ``max_elements`` entries, with each
+    array's first and end entries of the range, ``(a, b, first, end)``:
+    ``ends`` ``(K, M)`` is each array's end of each target's entries. ``None``
+    when one target alone has ``max_elements`` entries or more in an array."""
+    k, n_q = ends.shape
+    spans, a, first = [], 0, [0] * k
+    while a < n_q:
+        ### The targets whose entries end within max_elements - 1 of the range's
+        ### first, in every array.
+        limit = torch.tensor(first, device=ends.device)[:, None] + (max_elements - 1)
+        b = torch.searchsorted(ends, limit, right=True).min()
+        b, *end = torch.cat([b[None], ends[:, (b - 1).clamp_min(0)]]).tolist()
+        if b == a:
+            return None
+        spans.append((a, b, first, end))
+        a, first = b, end
+    return spans

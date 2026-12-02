@@ -78,60 +78,10 @@ from physicsnemo.mesh.geometry._cell_areas import compute_cell_areas
 from physicsnemo.mesh.spatial._frame import canonical_frame, frame_coordinates
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
 from physicsnemo.mesh.utilities._gather import gather_rows
+from physicsnemo.mesh.utilities._scan import _cumsum
 
 if TYPE_CHECKING:
     from physicsnemo.mesh.mesh import Mesh
-
-
-@torch.library.custom_op("physicsnemo::mesh_cumsum", mutates_args=())
-def _cumsum(x: torch.Tensor, place: torch.Tensor | None = None) -> torch.Tensor:
-    r"""``x.cumsum(0)``, run under torch.compile as in eager: ATen's for integers, a
-    doubling (Kogge-Stone) scan of elementwise adds for floats.
-
-    The draw's sums run over every cell, an axis long enough for Inductor to emit
-    a split scan; under ``mode="max-autotune-no-cudagraphs"`` that kernel failed on
-    GB300 (an illegal memory access, or "operation not supported on global/shared
-    address space"; torch 2.12 and 2.14.1). As an opaque op the scan runs eagerly,
-    so the compiled draw is the eager one, bitwise. Integer sums are exact in any
-    order. A float sum depends on its order, and ATen's CUDA float scan is not
-    run-to-run deterministic; in the doubling scan every partial sum is a fixed
-    binary tree of correctly rounded adds, so its bits are the same run to run and
-    on every device, within about :math:`\log_2 n` roundings of the exact sum for
-    nonnegative ``x``.
-
-    With ``place``, each element's index in its own group of a concatenation of
-    groups along axis 0, the float scan restarts at every group: each group's sums
-    are bit for bit those of the group scanned alone.
-    """
-    if not x.is_floating_point():
-        if place is not None:
-            raise ValueError("_cumsum restarts at groups (place) for float x only")
-        return x.cumsum(0)
-    n = x.shape[0]
-    y, z = x.clone(), torch.empty_like(x)
-    if place is not None:
-        ### Every step's mask in one launch: row k holds the elements with an
-        ### element of their own group 2**k places before them, shaped to broadcast
-        ### over the trailing axes.
-        n_steps = max(n - 1, 0).bit_length()
-        steps = torch.arange(n_steps, device=x.device)
-        reach = (place >= (1 << steps)[:, None]).view(n_steps, n, *[1] * (x.ndim - 1))
-    s = 1
-    while s < n:
-        z[:s] = y[:s]
-        if place is None:
-            torch.add(y[s:], y[: n - s], out=z[s:])
-        else:
-            k = s.bit_length() - 1
-            torch.where(reach[k, s:], y[s:] + y[: n - s], y[s:], out=z[s:])
-        y, z = z, y
-        s *= 2
-    return y
-
-
-@_cumsum.register_fake
-def _(x, place=None):
-    return torch.empty_like(x)
 
 
 def _group_index(
