@@ -94,14 +94,13 @@ def _sub_simplices(cells, sub_size):
     return subs.reshape(-1, sub_size), owner
 
 
-# Rows of vertex ids pack into one int64 key whenever they fit, which makes
-# `unique` a 1D sort instead of a row sort (the mesher's hottest operation).
 def _unique_rows(rows):
-    """`unique_index_tuples` of vertex-id rows, with inverse and counts."""
-    index_bound = int(rows.max()) + 1 if rows.shape[0] > 0 else 1
-    return unique_index_tuples(
-        rows, index_bound, return_inverse=True, return_counts=True
-    )
+    """Unique rows of vertex ids with inverse and counts: :func:`unique_index_tuples`
+    at the rows' own bound, a 1D sort of packed keys while they fit in int64, else
+    :func:`~physicsnemo.utils._index_tuple_ops.unique_rows` (the mesher's hottest
+    operation)."""
+    bound = int(rows.max()) + 1 if rows.shape[0] else 1
+    return unique_index_tuples(rows, bound, return_inverse=True, return_counts=True)
 
 
 def facet_census(cells):
