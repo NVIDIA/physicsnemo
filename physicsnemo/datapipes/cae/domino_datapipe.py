@@ -1079,7 +1079,6 @@ class CachedDoMINODataset(Dataset):
         model_type=None,  # Model_type, surface, volume or combined
         deterministic_seed=False,
         surface_sampling_algorithm="area_weighted",
-        shuffle: bool = True,
     ):
         super().__init__()
 
@@ -1103,18 +1102,13 @@ class CachedDoMINODataset(Dataset):
         self.geom_points = geom_points_sample
         self.surface_sampling_algorithm = surface_sampling_algorithm
 
-        self.filenames = get_filenames(self.data_path, exclude_dirs=True)
-        if not shuffle:
-            # Every distributed sampler must partition the same file ordering.
-            self.filenames = sorted(self.filenames)
+        # Sorted, so that every rank's sampler partitions the same file order.
+        self.filenames = sorted(get_filenames(self.data_path, exclude_dirs=True))
 
         total_files = len(self.filenames)
 
         self.phase = phase
         self.indices = np.array(range(total_files))
-
-        if shuffle:
-            np.random.shuffle(self.indices)
         self._iteration_indices = list(range(total_files))
 
         if not self.filenames:
@@ -1265,7 +1259,6 @@ def create_domino_dataset(
             geom_points_sample=cfg.model.geom_points_sample,
             model_type=cfg.model.model_type,
             surface_sampling_algorithm=cfg.model.surface_sampling_algorithm,
-            shuffle=False,
         )
         datapipe = _CachedDoMINODataPipe(
             input_path,

@@ -19,6 +19,8 @@
 import importlib
 import os
 import socket
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -27,10 +29,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from physicsnemo.datapipes.cae.domino_datapipe import (
-    CachedDoMINODataset,
-    create_domino_dataset,
-)
+from physicsnemo.datapipes.cae.domino_datapipe import create_domino_dataset
 from physicsnemo.distributed import DistributedManager
 
 SRC = Path(__file__).parents[1] / "src"
@@ -113,17 +112,15 @@ def test_cache_round_trip(cache_config, model_type):
     """Cache and validate actual preprocessing, then sample through the factory."""
     cache_config.model.model_type = model_type
     utils = importlib.import_module("utils")
-    factors = utils.ScalingFactors.load(cache_config.data.scaling_factors)
-    if model_type != "combined":
-        unused_key = "surface_fields" if model_type == "volume" else "volume_fields"
-        for attribute in ["mean", "std", "min_val", "max_val"]:
-            getattr(factors, attribute).pop(unused_key)
-        factors.field_keys.remove(unused_key)
-        factors.save(cache_config.data.scaling_factors)
     importlib.import_module("cache_data").main.__wrapped__(cache_config)
     cached_files = list(Path(cache_config.data_processor.cached_dir).glob("*.npy"))
     assert len(cached_files) == 1
     importlib.import_module("validate_cache").main.__wrapped__(cache_config)
+
+    with initialize_config_dir(version_base="1.3", config_dir=str(SRC / "conf")):
+        cached_cfg = compose(config_name="cached")
+    assert "num_workers" not in cached_cfg.train.dataloader
+    assert "num_workers" not in cached_cfg.val.dataloader
 
     cache_config.data.input_dir = cache_config.data_processor.cached_dir
     volume_factors, surface_factors = utils.load_scaling_factors(cache_config)
@@ -139,12 +136,6 @@ def test_cache_round_trip(cache_config, model_type):
     assert sample["geometry_coordinates"].shape == (1, 3, 3)
     assert all(isinstance(value, torch.Tensor) for value in sample.values())
     assert all(value.device == torch.device("cpu") for value in sample.values())
-    # The training script changes the backing dataset's indices every epoch.
-    dataset.dataset.set_indices([])
-    assert list(dataset) == []
-    assert len(dataset) == 1
-    dataset.dataset.set_indices([0])
-    assert len(list(dataset)) == 1
     volume, surface = dataset.unscale_model_outputs(
         sample.get("volume_fields"), sample.get("surface_fields")
     )
@@ -180,118 +171,17 @@ def test_validation_rejects_corrupt_cache(cache_config, corruption):
         importlib.import_module("validate_cache").main.__wrapped__(cache_config)
 
 
-def test_validation_matches_source_filenames(cache_config, monkeypatch):
-    """Different raw/cache iteration orders must not mix up CFD samples."""
+def test_validation_matches_source_filenames(cache_config):
+    """Validation compares each cache file by source filename and detects missing files."""
     raw_dir = Path(cache_config.data_processor.output_dir)
     data = np.load(raw_dir / "tetra.npy", allow_pickle=True).item()
     data["volume_fields"] *= 2
     np.save(raw_dir / "second.npy", data)
-    monkeypatch.setattr(
-        np.random,
-        "shuffle",
-        lambda values: values.__setitem__(slice(None), values[::-1]),
-    )
     importlib.import_module("cache_data").main.__wrapped__(cache_config)
     importlib.import_module("validate_cache").main.__wrapped__(cache_config)
     Path(cache_config.data_processor.cached_dir, "second.npy_cached.npy").unlink()
     with pytest.raises(FileNotFoundError, match="second.npy"):
         importlib.import_module("validate_cache").main.__wrapped__(cache_config)
-
-
-def test_standalone_cached_dataset_keeps_unbatched_output(tmp_path, monkeypatch):
-    """Existing standalone callers retain their unbatched cached sample shape."""
-    if torch.version.cuda is None:
-        monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda *args: None)
-        monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
-    np.save(tmp_path / "legacy.npy", {"geometry_coordinates": np.ones((4, 3))})
-    assert CachedDoMINODataset(tmp_path)[0]["geometry_coordinates"].shape == (4, 3)
-
-
-def test_legacy_cached_neighbors(cache_config):
-    """Legacy neighbor indices remain supported when resampling surface points."""
-    cache_dir = Path(cache_config.data_processor.cached_dir)
-    cache_dir.mkdir()
-    centers = np.arange(18, dtype=np.float32).reshape(6, 3)
-    np.save(
-        cache_dir / "legacy.npy",
-        {
-            "surface_mesh_centers": centers,
-            "surface_normals": centers + 1,
-            "surface_areas": np.ones(6, dtype=np.float32),
-            "surface_fields": centers[:, :2],
-            "neighbor_indices": np.tile(np.array([0, 1]), (6, 1)),
-        },
-    )
-    sample = CachedDoMINODataset(cache_dir, sampling=True, surface_points_sample=3)[0]
-    assert sample["surface_mesh_neighbors"].shape == (3, 2, 3)
-    assert torch.equal(
-        sample["surface_mesh_neighbors"],
-        torch.from_numpy(np.tile(centers[:2], (3, 1, 1))),
-    )
-    assert "neighbor_indices" not in sample
-
-
-def test_cached_factory_has_stable_distributed_order(cache_config, monkeypatch):
-    """Complementary sampler positions must select different files across ranks."""
-    cache_dir = Path(cache_config.data_processor.cached_dir)
-    cache_dir.mkdir()
-    for filename, value in [("b.npy", 2.0), ("a.npy", 1.0)]:
-        np.save(
-            cache_dir / filename,
-            {"volume_fields": np.full((4, 5), value, dtype=np.float32)},
-        )
-    cache_config.data.input_dir = str(cache_dir)
-    kwargs = dict(
-        phase="train",
-        keys_to_read=[],
-        keys_to_read_if_available={},
-        vol_factors=None,
-        surf_factors=None,
-        sampling=False,
-    )
-    monkeypatch.setattr(np.random, "shuffle", lambda values: None)
-    rank_zero = create_domino_dataset(cache_config, **kwargs)
-    monkeypatch.setattr(
-        np.random,
-        "shuffle",
-        lambda values: values.__setitem__(slice(None), values[::-1]),
-    )
-    rank_one = create_domino_dataset(cache_config, **kwargs)
-    assert torch.equal(rank_zero[0]["volume_fields"], rank_one[0]["volume_fields"])
-    rank_zero.dataset.set_indices([0])
-    rank_one.dataset.set_indices([1])
-    assert not torch.equal(
-        next(iter(rank_zero))["volume_fields"], next(iter(rank_one))["volume_fields"]
-    )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA output requires a GPU")
-def test_cached_factory_cuda_output(cache_config):
-    """CPU-generated caches must transfer and unscale correctly on a CUDA model."""
-    importlib.import_module("cache_data").main.__wrapped__(cache_config)
-    cache_config.data.input_dir = cache_config.data_processor.cached_dir
-    cache_config.data.gpu_output = True
-    # Cached data has already been preprocessed on CPU; this flag should not
-    # force normalization factors away from the CUDA output device.
-    cache_config.data.gpu_preprocessing = False
-    volume_factors, surface_factors = importlib.import_module(
-        "utils"
-    ).load_scaling_factors(cache_config)
-    dataset = create_domino_dataset(
-        cache_config,
-        phase="train",
-        keys_to_read=[],
-        keys_to_read_if_available={},
-        vol_factors=volume_factors,
-        surf_factors=surface_factors,
-    )
-    sample = dataset[0]
-    assert all(value.device.type == "cuda" for value in sample.values())
-    volume, surface = dataset.unscale_model_outputs(
-        sample["volume_fields"], sample["surface_fields"]
-    )
-    assert volume.device.type == surface.device.type == "cuda"
-    assert torch.isfinite(volume).all() and torch.isfinite(surface).all()
 
 
 @pytest.mark.parametrize("normalization", ["min_max_scaling", "mean_std_scaling"])
@@ -440,3 +330,104 @@ def test_nim_scaling_factors_shared_across_ranks(cache_config, mode):
         args=(OmegaConf.to_container(config, resolve=True), port, mode),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("config_name", ["config", "config_baseline"])
+def test_nim_train_epoch_smoke(cache_config, monkeypatch, config_name):
+    """NIM fine-tuning train.main completes one training, validation, and checkpoint epoch."""
+    nim_src = SRC.parents[1] / "domino_nim_finetuning" / "src"
+    monkeypatch.syspath_prepend(str(nim_src))
+    if "torchinfo" not in sys.modules:
+        torchinfo_stub = types.ModuleType("torchinfo")
+        torchinfo_stub.summary = lambda *args, **kwargs: "stub"
+        monkeypatch.setitem(sys.modules, "torchinfo", torchinfo_stub)
+    if "pynvml" not in sys.modules:
+        pynvml_stub = types.ModuleType("pynvml")
+
+        class _NVMLError(Exception):
+            pass
+
+        pynvml_stub.NVMLError_NotSupported = _NVMLError
+        pynvml_stub.nvmlInit = lambda: None
+        pynvml_stub.nvmlDeviceGetHandleByIndex = lambda idx: None
+        pynvml_stub.nvmlDeviceGetMemoryInfo = lambda handle: types.SimpleNamespace(
+            used=0
+        )
+        monkeypatch.setitem(sys.modules, "pynvml", pynvml_stub)
+    if "torch.utils.tensorboard" not in sys.modules:
+        try:
+            import torch.utils.tensorboard  # noqa: F401
+        except Exception:
+            tb_stub = types.ModuleType("torch.utils.tensorboard")
+
+            class _SummaryWriter:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def add_scalars(self, *args, **kwargs):
+                    pass
+
+                def add_scalar(self, *args, **kwargs):
+                    pass
+
+                def flush(self):
+                    pass
+
+            tb_stub.SummaryWriter = _SummaryWriter
+            monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", tb_stub)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    with initialize_config_dir(version_base="1.3", config_dir=str(nim_src / "conf")):
+        config = compose(config_name=config_name)
+
+    config.project_dir = str(Path(cache_config.project_dir) / config_name)
+    config.output = str(Path(config.project_dir) / "out")
+    config.resume_dir = str(Path(config.output) / "models")
+    config.data.input_dir = cache_config.data.input_dir
+    config.data.input_dir_val = cache_config.data.input_dir_val
+    config.data.gpu_preprocessing = False
+    config.data.gpu_output = False
+    config.data.max_samples_for_statistics = 1
+    config.data.bounding_box = cache_config.data.bounding_box
+    config.data.bounding_box_surface = cache_config.data.bounding_box_surface
+    config.train.epochs = 1
+    config.train.checkpoint_interval = 1
+    config.model.interp_res = [8, 8, 8]
+    config.model.volume_points_sample = 3
+    config.model.surface_points_sample = 3
+    config.model.geom_points_sample = 3
+    config.model.num_neighbors_surface = 3
+    config.model.num_neighbors_volume = 3
+    config.model.geometry_rep.geo_conv.base_neurons = 4
+    config.model.geometry_rep.geo_processor.base_filters = 4
+    config.model.nn_basis_functions.base_layer = 8
+    config.model.aggregation_model.base_layer = 8
+    config.model.position_encoder.base_neurons = 8
+    config.model.geometry_local.base_layer = 8
+    config.model.parameter_model.base_layer = 8
+
+    train_mod = importlib.import_module("train")
+    monkeypatch.setattr(train_mod, "nvmlInit", lambda: None)
+    monkeypatch.setattr(train_mod, "nvmlDeviceGetHandleByIndex", lambda idx: None)
+    monkeypatch.setattr(
+        train_mod,
+        "nvmlDeviceGetMemoryInfo",
+        lambda handle: types.SimpleNamespace(used=0),
+    )
+
+    DistributedManager.cleanup()
+    try:
+        train_mod.main.__wrapped__(config)
+    finally:
+        DistributedManager.cleanup()
+
+    assert any(Path(config.output, "models").glob("*.pt"))

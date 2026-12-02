@@ -19,11 +19,11 @@
 from pathlib import Path
 
 import hydra
+import numpy as np
 import torch
 from cache_utils import cache_filename, create_cache_dataset
 from omegaconf import DictConfig
 
-from physicsnemo.datapipes.cae.domino_datapipe import CachedDoMINODataset
 from physicsnemo.distributed import DistributedManager
 
 
@@ -35,25 +35,19 @@ def main(cfg: DictConfig) -> None:
     DistributedManager.initialize()
     dist = DistributedManager()
     original = create_cache_dataset(cfg)
-    cached = CachedDoMINODataset(cfg.data_processor.cached_dir, sampling=False)
-    # CachedDoMINODataset shuffles its indices, so dataset positions cannot
-    # establish correspondence with the original CAEDataset file ordering.
-    cached_indices = {
-        Path(cached.filenames[file_index]).name: index
-        for index, file_index in enumerate(cached.indices)
-    }
     for index in range(dist.rank, len(original), dist.world_size):
         filename = cache_filename(original, index)
-        if filename not in cached_indices:
+        cache_file = Path(cfg.data_processor.cached_dir) / filename
+        if not cache_file.exists():
             raise FileNotFoundError(f"Cached sample missing: {filename}")
         sample_original = original[index]
-        sample_cached = cached[cached_indices[filename]]
+        sample_cached = np.load(cache_file, allow_pickle=True).item()
         for key, value in sample_original.items():
             if key not in sample_cached:
                 raise ValueError(f"{filename}: key {key} missing from cached sample")
             expected = value[0].cpu()
-            actual = sample_cached[key]
-            if not isinstance(actual, torch.Tensor) or actual.shape != expected.shape:
+            actual = torch.as_tensor(sample_cached[key])
+            if actual.shape != expected.shape:
                 raise ValueError(f"{filename}: mismatched shape for key {key}")
             if not torch.allclose(expected, actual):
                 raise ValueError(f"{filename}: mismatched values for key {key}")

@@ -39,6 +39,9 @@ from physicsnemo.mesh.primitives.volumes import cube_volume
 from physicsnemo.mesh.repair import remove_degenerate_cells
 from physicsnemo.mesh.repair._cleaning import remove_duplicate_cells
 from physicsnemo.mesh.smoothing import smooth_laplacian
+from physicsnemo.mesh.utilities._duplicate_detection import (
+    vectorized_connected_components,
+)
 from physicsnemo.mesh.validation.quality import (
     _compute_min_simplex_altitudes,
     compute_cell_edge_lengths,
@@ -258,8 +261,23 @@ def test_vertex_manifold_check_synchronizations_are_bounded():
     """The vertex-manifold check copies no index tables from the host."""
     mesh = MESHES["tetrahedra"]("cuda")
     assert _check_3d_vertex_manifold(mesh)  # also caches the adjacency
-    # The remaining syncs come from boolean masks, union-find and the result
-    assert _count_cuda_syncs(lambda: _check_3d_vertex_manifold(mesh)) <= 10
+    # The remaining syncs come from boolean masks and the result
+    assert _count_cuda_syncs(lambda: _check_3d_vertex_manifold(mesh)) <= 6
+
+
+@requires_cuda
+def test_union_find_never_waits_for_the_device():
+    """The union-find makes no sync that torch sees, nor any other: it returns while
+    work queued before it still runs."""
+    i = torch.arange(999, device="cuda")
+    pairs = torch.stack([i, i + 1], dim=1)
+    vectorized_connected_components(pairs, 1000)  # warm-up: builds the kernels
+    assert _count_cuda_syncs(lambda: vectorized_connected_components(pairs, 1000)) == 0
+    torch.cuda._sleep(10**8)
+    slept = torch.cuda.Event()
+    slept.record()
+    vectorized_connected_components(pairs, 1000)
+    assert not slept.query()  # the work queued before the call still runs
 
 
 @requires_cuda
