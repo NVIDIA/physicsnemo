@@ -517,7 +517,10 @@ def test_compiled_model_checkpointing(
     [lambda: FullyConnected(4, 8, 4, num_layers=2), lambda: nn.Linear(4, 4)],
     ids=["physicsnemo", "pytorch"],
 )
-def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator):
+@pytest.mark.parametrize(
+    "wrap", [lambda m: m, nn.DataParallel], ids=["module", "dataparallel"]
+)
+def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator, wrap):
     """A compiled model passed on its own saves and loads like the plain model."""
 
     def saved_state_dicts(path):
@@ -529,8 +532,8 @@ def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator
         }
 
     model = model_generator()
-    compiled = torch.compile(model, backend="eager")
-    restored = torch.compile(model_generator(), backend="eager")
+    compiled = torch.compile(wrap(model), backend="eager")
+    restored = torch.compile(wrap(model_generator()), backend="eager")
     # Saving and loading must not depend on torch's private wrapper class
     monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule", raising=False)
     save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
@@ -547,6 +550,13 @@ def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator
         model.parameters(), restored.parameters()
     ):
         torch.testing.assert_close(original_parameter, restored_parameter)
+
+
+def test_checkpoint_empty_container(tmp_path):
+    """An empty container module is saved and loaded, not skipped."""
+    save_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
+    assert "ModuleList.0.1.pt" in os.listdir(tmp_path)
+    load_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

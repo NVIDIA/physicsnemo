@@ -85,22 +85,25 @@ def _unwrap_ddp_compile(
     model: torch.nn.Module, loading: bool = False
 ) -> torch.nn.Module:
     """
-    Strip DDP / DataParallel / ``torch.compile`` wrappers, keep FSDP.
+    Strip DDP / DataParallel / ``torch.compile`` wrappers in any nesting, keep FSDP.
     """
-    if isinstance(
-        model,
-        (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
-    ):
-        model = model.module
-    # ``torch.compile`` registers the module it wraps as the child ``_orig_mod``
-    orig_mod = dict(model.named_children()).get("_orig_mod")
-    if orig_mod is not None:
-        if loading:
-            checkpoint_logging.warning(
-                f"Model {type(orig_mod).__name__} is already compiled, "
-                "consider loading first and then compiling."
-            )
-        model = orig_mod
+    compiled = False
+    while True:
+        if isinstance(
+            model,
+            (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
+        ):
+            model = model.module
+        # ``torch.compile`` registers the module it wraps as the child ``_orig_mod``
+        elif (orig_mod := dict(model.named_children()).get("_orig_mod")) is not None:
+            model, compiled = orig_mod, True
+        else:
+            break
+    if compiled and loading:
+        checkpoint_logging.warning(
+            f"Model {type(model).__name__} is already compiled, "
+            "consider loading first and then compiling."
+        )
     return model
 
 
