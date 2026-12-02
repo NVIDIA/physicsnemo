@@ -211,7 +211,7 @@ geometric embeddings.
 | Output | Pressure (1) + wall shear stress (3) = 4 channels |
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
-| Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`) |
+| Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
 | Precision | bfloat16 (float16/float32 also supported) |
 | Batch size | 1 |
 
@@ -609,26 +609,60 @@ training:
     lr: 3.0e-3
 ```
 
-The schedule is the `scheduler` config group in `conf/scheduler/`.
-`warmup_cosine` (the default) is torch's OneCycleLR: a half-cosine warmup to
-the peak learning rate over the first 1% of the run, then a half-cosine decay
-to the peak / 375 (1e-6 at the ISLA learning rate of 3.75e-4). It steps after
-every optimizer update, as OneCycleLR is designed for, and `train.py` sets
-its length from the train loader, so it fits any `training.num_epochs`.
-`step_lr` is StepLR with `step_size: 100` and `gamma: 0.1`, stepped once per
-epoch. Each schedule's `update_mode` (`step` or `epoch`) sets how often it
-steps, and `training.scheduler_update_mode=step` or `=epoch` forces one for
-any schedule. A warmup of one step or less becomes none, since OneCycleLR
-raises `ZeroDivisionError` on a one-step warmup. A checkpoint keeps its schedule's length in updates, so resume
-on the same number of GPUs. Resume a `warmup_cosine` run trained before it
-stepped per update with `training.scheduler_update_mode=epoch`, and a StepLR
-run with `scheduler@training.scheduler=step_lr`.
+### Learning-rate schedules
+
+The schedule is the `scheduler` config group in `conf/scheduler/`, one file per
+schedule. Over the default run (`lr=3e-3`, 500 epochs), they give these learning
+rates, on linear (left) and log (right) axes:
+
+![Learning rate over 500 epochs for warmup_cosine and step_lr, on linear and log axes](../../../../docs/img/unified_external_aero_recipe/lr_schedules.png)
+
+- `warmup_cosine` (the default) is torch's `OneCycleLR`: a half-cosine warmup
+  from the peak learning rate / 5 to the peak over the first 1% of the run, then
+  a half-cosine decay to the peak / 375 (1e-6 at the ISLA learning rate of
+  3.75e-4). It steps after every optimizer update, and `train.py` sets its
+  length from the train loader, so it fits any `training.num_epochs`.
+- `step_lr` is `StepLR`: the learning rate drops tenfold every 100 epochs
+  (`step_size: 100`, `gamma: 0.1`). It steps once per epoch.
+
 Pick one on the CLI (`scheduler@training.scheduler=step_lr`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
 still take CLI overrides, such as `training.scheduler.gamma=0.5` after
 `scheduler@training.scheduler=step_lr`. A key that the chosen schedule
 lacks fails to compose.
+
+To bring your own schedule:
+
+1. Add a file to `conf/scheduler/`, such as `conf/scheduler/cosine.yaml`:
+
+   ```yaml
+   _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+   update_mode: epoch
+   T_max: ${training.num_epochs}
+   eta_min: 1.0e-6
+   ```
+
+   `update_mode` sets when the schedule steps: `epoch` once per epoch, or
+   `step` after every optimizer update. `train.py` builds the class that
+   `_target_` names with the optimizer and every key but `update_mode`, then
+   calls `step()` with no arguments, so `ReduceLROnPlateau` does not fit. A
+   class of your own works too: subclass torch's `LRScheduler`, put it in
+   `src/my_schedules.py`, and name it `my_schedules.MySchedule`. A
+   `steps_per_epoch: ???` key gets the number of optimizer updates per epoch,
+   or 1 under `update_mode: epoch`.
+2. Plot it beside the others with `python src/plot_lr_schedules.py`, which
+   draws the figure above into `lr_schedules.png`. It takes the same overrides
+   as `train.py`, such as `model=isla_surface` or `training.num_epochs=100`.
+3. Train with it: `python src/train.py scheduler@training.scheduler=cosine`.
+
+`training.scheduler_update_mode=step` or `=epoch` forces one mode on any
+schedule. A `OneCycleLR` warmup of one step or less becomes none, since
+`OneCycleLR` raises `ZeroDivisionError` on a one-step warmup. A checkpoint
+keeps its schedule's length in updates, so resume on the same number of GPUs.
+Resume a `warmup_cosine` run trained before it stepped per update with
+`training.scheduler_update_mode=epoch`, and a StepLR run with
+`scheduler@training.scheduler=step_lr`.
 
 ### How the pieces compose
 
@@ -1087,6 +1121,7 @@ speed by the epoch's wall time per step.
 | `src/utils.py` | Shared helpers: `build_muon_optimizer` (Muon+AdamW via `CombinedOptimizer`), `field_dim`, `align_scalar_shapes`, `validate_field_coverage`, `set_seed`, plus the cross-cutting runtime helpers `get_autocast_context` (+ `Precision`), `recursive_to_device`, `resolve_dict`, and `make_jsonl_logger`. |
 | `src/train.py` | Training loop with DDP, mixed precision, checkpointing, TensorBoard + JSONL logging, I/O benchmarking (`benchmark_io=true`), and profiling. (Dataloader assembly now lives in `datasets.build_dataloaders`.) |
 | `src/infer.py` | Inference companion: loads a checkpoint, runs a split, writes physical-unit predictions back as native `.pdmsh` `DomainMesh`es, reports training-space metrics, and (surface cases) integrated CD/CL/CM force coefficients. Imports nothing from `train.py`. |
+| `src/plot_lr_schedules.py` | Plots the learning rate over a run for each schedule in `conf/scheduler/`, built and stepped as `train.py` does. See [Learning-rate schedules](#learning-rate-schedules). |
 
 ## Design decisions
 
