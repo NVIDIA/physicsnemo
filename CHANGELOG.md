@@ -27,13 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
-- Adds experimental `FLAREv2` and `FLAREPlusPlusv2` models
-  (`physicsnemo.experimental.models.flarev2`) and layers
-  (`physicsnemo.experimental.nn`), the successors of FLARE and FLARE++. New
-  `flarev2_{surface,volume}` and `flare_plus_plus_v2_{surface,volume}` configs
-  in the external aerodynamics recipe, and `flarev2` and `flare_plus_plus_v2`
-  model configs in the darcy example, build them; the existing `flare_*` and
-  `flare` configs still build `FLARE`.
 
 ### Changed
 
@@ -46,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
+- `FLARE` / `FLAREPlusPlus` (`physicsnemo.models.flare` and `physicsnemo.nn`)
+  take `v2` (default `True`), which selects new attention layers (QK-norm,
+  identity-initialized K/V projections, gated FLARE++ queries) and, for the
+  models, a pre-norm backbone; `v2=False` restores the previous architecture.
+  `.mdlus` checkpoints saved before this release load as `v2=False`. The
+  recipe and darcy FLARE configs (and new `flare_plus_plus` configs) set
+  `v2: true`, and `get_activation` accepts `"gelu_tanh"`.
 
 ### Deprecated
 

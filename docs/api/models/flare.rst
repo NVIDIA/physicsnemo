@@ -1,26 +1,62 @@
 FLARE and FLARE++
 =================
 
-The FLARE model adapts Transolver by replacing its physics-attention blocks with
-:class:`~physicsnemo.nn.module.flare_attention.FLARE` attention. FLARE uses
-learned global queries to aggregate and redistribute token information through
-a low-rank attention mechanism, and supports structured and unstructured data.
+:class:`~physicsnemo.models.flare.FLARE` and
+:class:`~physicsnemo.models.flare.FLAREPlusPlus` are transformers for point
+clouds and meshes whose token mixers are FLARE or FLARE++ attention. FLARE uses
+learned latent queries to gather token information and scatter it back through
+a low-rank attention mechanism; FLARE++ synthesizes its routing queries from
+each block's current input. See the `FLARE paper
+<https://arxiv.org/abs/2508.12594>`__ and the `FLARE++ paper
+<https://arxiv.org/abs/2608.11519>`__.
 
-For details of the attention mechanism, see the `FLARE paper
-<https://arxiv.org/abs/2508.12594>`__.
+Both models take ``v2`` (default ``True``), which selects the architecture:
 
-The standalone :class:`~physicsnemo.models.flare.FLAREPlusPlus` model keeps the
-same Transolver-style residual backbone while synthesizing routing queries from
-each block's current input. It is a complete model in its own right; the same
-attention mechanism is also available to GeoTransolver through its
-``"GALE_FPP"`` backend. See the `FLARE++ paper
-<https://arxiv.org/abs/2608.11519>`__ for the dynamic-routing formulation.
+- ``v2=True``: a standalone pre-norm transformer. Each block applies a token
+  mixer and an MLP as residual branches:
 
-The experimental
-:class:`~physicsnemo.experimental.models.flarev2.FLAREv2` and
-:class:`~physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2` models (see
-below) are the successors of these models; checkpoints of the original models
-do not load into them.
+  .. code-block:: text
+
+      x = Mlp(cat(embedding, fx))      # C_in -> 2C -> C
+      x = x + Mixer(Norm(x))           # FLARE / FLARE++ attention (v2=True)
+      x = x + Mlp(Norm(x))             # C -> mlp_ratio * C -> C
+      y = Linear(Norm(x))              # C -> C_out
+
+  The mixer is :class:`~physicsnemo.nn.FLARE` (learned latent queries, with
+  per-head QK-norm by default) or :class:`~physicsnemo.nn.FLAREPlusPlus`.
+  Norms are RMSNorm by default (``use_rmsnorm=True``) and LayerNorm otherwise.
+  Inputs are flattened to ``(B, N, C)``. ``use_te=True`` runs the linear
+  layers, norms (fused ``LayerNormMLP`` / ``LayerNormLinear``) and attention on
+  Transformer Engine. With ``use_te=False``, both models accept token-sharded
+  :class:`~physicsnemo.domain_parallel.ShardTensor` inputs (domain
+  parallelism); the output keeps the token sharding.
+- ``v2=False``: the previous architecture, a Transolver whose physics-attention
+  blocks are replaced with ``v2=False`` FLARE or FLARE++ attention blocks. It
+  supports structured and unstructured data, unified position embeddings and
+  time inputs. Use it to resume or fine-tune weights trained with it.
+
+Options that apply to one architecture only raise a ``ValueError`` when set to
+a non-default value with the other: ``unified_pos``, ``ref``,
+``structured_shape``, ``time_input`` and FLARE++'s ``attn_scale`` need
+``v2=False``; ``use_rmsnorm``, FLARE's ``qk_norm`` and FLARE++'s ``k_norm``,
+``share_k0_v0``, ``q_fixed_norm`` and ``gate_logit_init`` need ``v2=True``.
+
+Checkpoints (``.mdlus``) saved before the ``v2`` option existed load with
+``v2=False`` through :meth:`~physicsnemo.core.module.Module.from_checkpoint`,
+the architecture they were trained with. To load such weights with
+``load_state_dict``, build the model with ``v2=False``.
+
+The FLARE++ attention mechanism is also available to GeoTransolver through its
+``"GALE_FPP"`` backend, which uses the ``v2=False`` layer.
+
+Weight decay
+------------
+
+With ``v2=True``, the latent queries and FLARE++ gate logits are trained
+without weight decay: ``model.no_weight_decay()`` returns their fully qualified
+parameter names (none with ``v2=False``), and the optimizer builders of the
+external aerodynamics recipe and the darcy example put these parameters in a
+parameter group with ``weight_decay=0``.
 
 Activation Checkpointing
 ------------------------
@@ -37,7 +73,6 @@ the block stack. Checkpointing is disabled by default.
         functional_dim=2,
         embedding_dim=3,
         out_dim=1,
-        structured_shape=None,
         activation_checkpointing=True,
         checkpointing_ratio=0.5,
     )
@@ -53,62 +88,6 @@ PyTorch checkpoint backend can also be combined with ``torch.compile``.
     :exclude-members: forward
 
 .. autoclass:: physicsnemo.models.flare.FLAREPlusPlus
-    :show-inheritance:
-    :members:
-    :exclude-members: forward
-
-FLAREv2 and FLAREPlusPlusv2 (Experimental)
-------------------------------------------
-
-:class:`~physicsnemo.experimental.models.flarev2.FLAREv2` and
-:class:`~physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2` are standalone
-pre-norm transformers for point clouds and meshes. Each block applies a token
-mixer and an MLP as residual branches:
-
-.. code-block:: text
-
-    x = Mlp(cat(embedding, fx))      # C_in -> 2C -> C
-    x = x + Mixer(Norm(x))           # FLAREv2 / FLARE++ attention
-    x = x + Mlp(Norm(x))             # C -> mlp_ratio * C -> C
-    y = Linear(Norm(x))              # C -> C_out
-
-The mixer is :class:`~physicsnemo.experimental.nn.FLAREv2` (learned latent
-queries) or :class:`~physicsnemo.experimental.nn.FLAREPlusPlusv2` (FLARE++:
-routing queries synthesized from the block input). Norms are RMSNorm by default
-(``use_rmsnorm=True``) and LayerNorm otherwise. Inputs are flattened to
-``(B, N, C)``; structured grids and unified position embeddings are not
-supported. ``use_te=True`` runs the linear layers, norms (fused
-``LayerNormMLP`` / ``LayerNormLinear``) and attention on Transformer Engine.
-With ``use_te=False``, both models accept token-sharded
-:class:`~physicsnemo.domain_parallel.ShardTensor` inputs (domain parallelism);
-the output keeps the token sharding. The external aerodynamics recipe has
-``flarev2_{surface,volume}`` and ``flare_plus_plus_v2_{surface,volume}`` model
-configs for them, and the darcy example has ``flarev2`` and
-``flare_plus_plus_v2``.
-
-The latent queries and gate logits are trained without weight decay:
-``model.no_weight_decay()`` returns their fully qualified parameter names, and
-the optimizer builders of the external aerodynamics recipe and the darcy
-example put these parameters in a parameter group with ``weight_decay=0``.
-
-.. code-block:: python
-
-    from physicsnemo.experimental.models.flarev2 import FLAREv2
-
-    model = FLAREv2(
-        functional_dim=2,
-        embedding_dim=3,
-        out_dim=1,
-        activation_checkpointing=True,
-        checkpointing_ratio=0.5,
-    )
-
-.. autoclass:: physicsnemo.experimental.models.flarev2.FLAREv2
-    :show-inheritance:
-    :members:
-    :exclude-members: forward
-
-.. autoclass:: physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2
     :show-inheritance:
     :members:
     :exclude-members: forward
