@@ -40,8 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
 - Unified external aero recipe: `infer.py` now reads its cases through the
-  datapipes `DataLoader`, so it reads the next cases while it predicts and
-  scores the current one. Samples, their order and the metrics are unchanged.
+  datapipes `DataLoader`, which prepares the next case on the GPU while the
+  current one is predicted. Samples, their order and the metrics are unchanged.
 
 ### Deprecated
 

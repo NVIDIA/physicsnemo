@@ -57,7 +57,7 @@ Caveats:
   but remains centered at the origin.  Field values are unaffected.
 - Inference runs at whatever ``sampling_resolution`` allows (default:
   effectively the full mesh).  Very large volume meshes may need a
-  smaller cap to fit in memory.  Chunked / windowed inference is
+  smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
   deliberately out of scope for this recipe -- use ``physicsnemo-cfd``
   for that.
 - Under ``torchrun`` each rank runs its own sampler shard, writes that
