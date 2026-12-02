@@ -26,14 +26,25 @@ Algorithm
 2. Build a BVH over those degenerate cells.
 3. Query the BVH with the same points, expanded by ``tolerance``.
 4. Filter candidate pairs by exact L2 distance.
-5. (Optional) Cluster pairs into equivalence classes via vectorised
-   union-find with path compression.
+5. (Optional) Cluster pairs into equivalence classes via a concurrent
+   union-find.
 """
 
+import functools
+import importlib.util
 import warnings
 
 import torch
 from jaxtyping import Float, Int
+
+#: Warp refuses arrays of this many elements or more, as in ``cluster_tree``.
+_WARP_MAX_ELEMENTS = 2**31
+
+
+@functools.cache
+def _warp_available() -> bool:
+    """Whether Warp can be imported (checked without importing it)."""
+    return importlib.util.find_spec("warp") is not None
 
 
 def vectorized_connected_components(
@@ -41,7 +52,12 @@ def vectorized_connected_components(
 ) -> Int[torch.Tensor, " n_elements"]:
     """Compute connected components from pairwise connections.
 
-    Uses iterative vectorized union-find with path compression.
+    Uses a concurrent union-find in two Warp kernels, the same on CPU and CUDA
+    and with no host sync (:mod:`~physicsnemo.mesh.utilities._union_find_warp`).
+    Where Warp is missing, the device is neither CPU nor CUDA, or there are
+    ``2**31`` or more elements or pairs, it warns and falls back to an
+    iterative union-find in torch, which waits for the device once per
+    iteration.
 
     Parameters
     ----------
@@ -58,6 +74,23 @@ def vectorized_connected_components(
         representative of element i's component.
     """
     device = pairs.device
+    if not _warp_available():
+        reason = "Warp is not installed"
+    elif device.type not in ("cpu", "cuda"):
+        reason = f"Warp does not run on {device.type!r} tensors"
+    elif max(n_elements, len(pairs)) >= _WARP_MAX_ELEMENTS:
+        reason = "the input has more elements or pairs than Warp can index"
+    else:
+        from physicsnemo.mesh.utilities._union_find_warp import connected_components
+
+        return connected_components(pairs, n_elements)
+    ### One message per reason, so Python shows it once rather than per input size.
+    warnings.warn(
+        "vectorized_connected_components falls back to a torch union-find that "
+        f"waits for the device once per iteration, since {reason}",
+        stacklevel=2,
+    )
+
     parent = torch.arange(n_elements, dtype=torch.long, device=device)
 
     if len(pairs) == 0:
