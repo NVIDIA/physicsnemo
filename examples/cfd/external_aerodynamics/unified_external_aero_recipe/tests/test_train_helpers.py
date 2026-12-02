@@ -513,14 +513,45 @@ def test_profile_stop_drains_its_records(monkeypatch):
     assert steps == list(range(train._PROFILE_MAX_STEPS + 1))
 
 
+def _scalar_recorder(monkeypatch) -> tuple[SimpleNamespace, list]:
+    """A stand-in TensorBoard writer and the list of ``(tag, value, global_step)``
+    it is given: a step's record (``train._log_step_to_tensorboard``) and the
+    epoch's scalars (``add_scalar``)."""
+    scalars = []
+    monkeypatch.setattr(
+        train,
+        "_log_step_to_tensorboard",
+        lambda writer, values, global_step: scalars.extend(
+            (tag, value, global_step) for tag, value in values.items()
+        ),
+    )
+    writer = SimpleNamespace(
+        add_scalar=lambda tag, value, global_step: scalars.append(
+            (tag, value, global_step)
+        )
+    )
+    return writer, scalars
+
+
+def test_step_record_is_written_by_write_tensorboard_scalars(monkeypatch):
+    """A step's scalars go to TensorBoard in one
+    :func:`~physicsnemo.utils.logging.write_tensorboard_scalars` call, and nowhere without
+    a writer."""
+    calls = []
+    monkeypatch.setattr(
+        train, "write_tensorboard_scalars", lambda *args: calls.append(args)
+    )
+    writer, values = object(), {"iteration/loss/total": 0.5, "iteration/lr": 1e-3}
+    train._log_step_to_tensorboard(writer, values, 7)
+    train._log_step_to_tensorboard(None, values, 8)
+    assert calls == [(writer, values, 7)]
+
+
 def test_error_does_not_wait_for_records_in_flight(monkeypatch):
     """When a step raises, the error propagates, and the epoch does not wait
     for the records still in flight (here, all of them) to log them."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append((tag, global_step))
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
 
     class Loader:
         """Five batches, then an error."""
@@ -541,12 +572,7 @@ def test_lr_is_read_at_its_own_step(monkeypatch):
     """A record logged late carries the lr right after its own step's
     scheduler step, not the lr when it is logged."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append(
-            (tag, value, global_step)
-        )
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
     loader = [{"k": float(k)} for k in range(7)]
     _run_test_epoch(monkeypatch, loader, "cpu", mode="train", writer=writer)
     lrs = [(step, value) for tag, value, step in scalars if tag == "iteration/lr"]
