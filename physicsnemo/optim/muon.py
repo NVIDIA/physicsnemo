@@ -164,10 +164,10 @@ def _contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(reversed(stride))
 
 
-def _gather_full(
+def _as_dtensor(
     local: Tensor, like: DTensor, shape: tuple[int, ...], placements
-) -> Tensor:
-    """All-gather a local shard laid out like *like* into the full tensor."""
+) -> DTensor:
+    """A DTensor of global *shape* from this rank's shard, on *like*'s mesh."""
     return DTensor.from_local(
         local,
         device_mesh=like.device_mesh,
@@ -175,7 +175,14 @@ def _gather_full(
         run_check=False,
         shape=torch.Size(shape),
         stride=_contiguous_stride(shape),
-    ).full_tensor()
+    )
+
+
+def _gather_full(
+    local: Tensor, like: DTensor, shape: tuple[int, ...], placements
+) -> Tensor:
+    """All-gather a local shard laid out like *like* into the full tensor."""
+    return _as_dtensor(local, like, shape, placements).full_tensor()
 
 
 def _local_slice(full: Tensor, like: DTensor, placements) -> Tensor:
@@ -300,6 +307,10 @@ class Muon(_TorchMuon):
         the result equals the eager step's bit for bit (see Notes). Needs every
         parameter on one CUDA device, and no DTensor or ShardTensor
         parameters. Default False.
+    distributed_ns : bool, optional
+        For DTensor parameters, split the Newton-Schulz work across ranks
+        instead of repeating it on each (see the note below). The update is
+        the same either way. Default False.
 
     Forward
     -------
@@ -342,6 +353,18 @@ class Muon(_TorchMuon):
         every rank computing Newton-Schulz for every matrix and briefly holding
         one group's full updates. Every rank must step the same parameters, as
         FSDP2 ensures, since the gathers are collectives.
+
+        With ``distributed_ns=True``, each group of ``G`` updates is instead
+        redistributed so that every rank holds about ``G / W`` of the full
+        matrices, where ``W`` is the number of ranks in the mesh (one
+        all-to-all), orthogonalizes only those, and redistributes the results
+        back to the parameters' layout (another all-to-all). Per rank, this
+        divides the Newton-Schulz compute, the received data and the memory
+        for full matrices by up to ``min(G, W)``; a group smaller than ``W``
+        leaves some ranks idle for that group. Whether it is faster depends on
+        the matrix sizes, ``G``, ``W`` and the interconnect, so measure it.
+        Groups with placements other than ``Shard`` and ``Replicate`` use the
+        redundant path.
 
         :class:`~physicsnemo.domain_parallel.ShardTensor` parameters are
         supported only when replicated on every mesh dimension; Muon raises for
@@ -391,21 +414,34 @@ class Muon(_TorchMuon):
             groups[(tuple(p.shape), p.dtype, _local(p).device, *sharding)].append(i)
         return groups
 
-    def __init__(self, params, *args, cuda_graph: bool = False, **kwargs) -> None:
+    def __init__(
+        self,
+        params,
+        *args,
+        cuda_graph: bool = False,
+        distributed_ns: bool = False,
+        **kwargs,
+    ) -> None:
         super().__init__(params, *args, **kwargs)
         if cuda_graph:
             _check_one_cuda_device(p for g in self.param_groups for p in g["params"])
         self.cuda_graph = cuda_graph
+        self.distributed_ns = distributed_ns
         self._key = self._graph = self._graph_grads = self._graph_updates = None
         self._graph_stream = None
 
     def __getstate__(self) -> dict:
-        return {**super().__getstate__(), "cuda_graph": self.cuda_graph}
+        return {
+            **super().__getstate__(),
+            "cuda_graph": self.cuda_graph,
+            "distributed_ns": self.distributed_ns,
+        }
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         # load_state_dict also lands here, with a state lacking cuda_graph.
         self.__dict__.setdefault("cuda_graph", False)
+        self.__dict__.setdefault("distributed_ns", False)
         self.__dict__.setdefault("_graph_stream", None)
         # A graph cannot be copied, so a copy captures its own.
         self._key = self._graph = self._graph_grads = self._graph_updates = None
@@ -616,7 +652,12 @@ class Muon(_TorchMuon):
             group_updates = [updates[i] for i in idxs]
             if placements is not None:
                 ortho_list = self._orthogonalize_dtensor(
-                    group_params[0], shape, placements, group_updates, ns_args
+                    group_params[0],
+                    shape,
+                    placements,
+                    group_updates,
+                    ns_args,
+                    self.distributed_ns,
                 )
                 yield shape, group_params, ortho_list
                 continue
@@ -637,6 +678,7 @@ class Muon(_TorchMuon):
         placements: tuple[Placement, ...],
         local_updates: list[Tensor],
         ns_args: tuple,
+        distributed: bool = False,
     ) -> list[Tensor] | tuple[Tensor, ...]:
         """Orthogonalize the local shards of equally-shaped, equally-placed
         DTensor updates; return each one's local shard of the result.
@@ -647,10 +689,30 @@ class Muon(_TorchMuon):
         which Newton-Schulz casts to first, so it is exact. Shard and
         Replicate placements stack the group and gather it in one collective;
         other placements gather each member separately.
+
+        With *distributed* (and Shard or Replicate placements), the stacked
+        group is instead resharded along its first dim, so that each rank
+        orthogonalizes only the full matrices it then holds, and resharded
+        back.
         """
         dtype = like.dtype
         local_bf16 = [u.bfloat16() for u in local_updates]
         stacked_placements = _stack_placements(placements)
+        if stacked_placements is not None and distributed:
+            stacked_shape = (len(local_bf16), *shape)
+            stacked = _as_dtensor(
+                torch.stack(local_bf16), like, stacked_shape, stacked_placements
+            )
+            # Shard the matrix index over every mesh dim: one all-to-all for
+            # the Shard dims, and local slicing for the Replicate ones.
+            by_matrix = (Shard(0),) * like.device_mesh.ndim
+            owned = stacked.redistribute(placements=by_matrix).to_local()
+            del stacked
+            ortho = _batched_newton_schulz(owned, *ns_args).contiguous()
+            del owned
+            ortho = _as_dtensor(ortho, like, stacked_shape, by_matrix)
+            local = ortho.redistribute(placements=stacked_placements).to_local()
+            return local.to(dtype, memory_format=torch.contiguous_format).unbind(0)
         if stacked_placements is not None:
             full = _gather_full(
                 torch.stack(local_bf16),

@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   group of equally-shaped updates is all-gathered in bfloat16 in one
   collective, orthogonalized on every rank, and sliced back to the local
   shard, so the update equals the unsharded one.
+  `Muon(distributed_ns=True)` instead splits each group's Newton-Schulz
+  work across the ranks with two all-to-alls, so that each rank
+  orthogonalizes about `1 / world_size` of the matrices.
 
 ### Changed
 

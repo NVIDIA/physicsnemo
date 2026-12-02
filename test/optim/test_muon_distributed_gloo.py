@@ -66,7 +66,7 @@ def _tensors(shapes, seed):
 
 
 def _worker_dtensor(
-    rank: int, world_size: int, port: int, layout: str, per_param: bool
+    rank: int, world_size: int, port: int, layout: str, mode: str
 ) -> None:
     """DTensor Muon equals unsharded Muon on every rank, for several layouts."""
     _init(rank, world_size, port)
@@ -77,7 +77,17 @@ def _worker_dtensor(
         import physicsnemo.optim.muon as muon_mod
         from physicsnemo.optim import Muon
 
-        if per_param:
+        # Count the matrices this rank orthogonalizes.
+        ns_count = [0]
+        batched_ns = muon_mod._batched_newton_schulz
+
+        def counting_ns(updates, *args):
+            ns_count[0] += updates.shape[0]
+            return batched_ns(updates, *args)
+
+        muon_mod._batched_newton_schulz = counting_ns
+
+        if mode == "per_param":
             # Exercise the one-gather-per-parameter path that placements
             # other than Shard/Replicate (e.g. _StridedShard) take.
             muon_mod._stack_placements = lambda placements: None
@@ -101,7 +111,7 @@ def _worker_dtensor(
         ]
         kwargs = dict(lr=0.02, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
         ref_opt = Muon(ref, **kwargs)
-        opt = Muon(sharded, **kwargs)
+        opt = Muon(sharded, distributed_ns=(mode == "distributed"), **kwargs)
         with pytest.raises(ValueError, match="does not support DTensor"):
             Muon(sharded, cuda_graph=True, **kwargs)
 
@@ -112,7 +122,14 @@ def _worker_dtensor(
             for p, g in zip(sharded, grads):
                 p.grad = distribute_tensor(g.clone(), mesh, placements)
             ref_opt.step()
+            ns_count[0] = 0
             opt.step()
+            # Redundant modes orthogonalize every matrix on every rank;
+            # distributed_ns orthogonalizes each on exactly one rank.
+            total = torch.tensor(ns_count[0])
+            dist.all_reduce(total)
+            expected = len(_SHAPES) * (1 if mode == "distributed" else world_size)
+            assert total.item() == expected, (total.item(), expected)
 
         for i, (p, r) in enumerate(zip(sharded, ref)):
             torch.testing.assert_close(
@@ -139,7 +156,7 @@ class _Net(torch.nn.Module):
         return self.out(self.blocks(self.inp(x)))
 
 
-def _muon_adamw(net):
+def _muon_adamw(net, distributed_ns=False):
     from physicsnemo.optim import CombinedOptimizer, Muon
 
     muon = [
@@ -149,7 +166,12 @@ def _muon_adamw(net):
     rest = [p for p in net.parameters() if id(p) not in ids]
     return CombinedOptimizer(
         [
-            Muon(muon, lr=0.02, adjust_lr_fn="match_rms_adamw"),
+            Muon(
+                muon,
+                lr=0.02,
+                adjust_lr_fn="match_rms_adamw",
+                distributed_ns=distributed_ns,
+            ),
             torch.optim.AdamW(rest, lr=1e-3),
         ]
     )
@@ -163,7 +185,9 @@ def _train(net, opt, steps, seed):
         opt.zero_grad()
 
 
-def _worker_fsdp2(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
+def _worker_fsdp2(
+    rank: int, world_size: int, port: int, ckpt_dir: str, distributed_ns: bool
+) -> None:
     """FSDP2 with Muon + AdamW equals the unsharded model, and its checkpoint
     loads into both an FSDP2 model and an unsharded one."""
     _init(rank, world_size, port, manager=True)
@@ -183,7 +207,7 @@ def _worker_fsdp2(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
                     if isinstance(block, torch.nn.Linear):
                         fully_shard(block, mesh=mesh)
                 fully_shard(net, mesh=mesh)
-            return net, _muon_adamw(net)
+            return net, _muon_adamw(net, distributed_ns and sharded)
 
         def full_params(net):
             return {
@@ -243,13 +267,17 @@ def _worker_fsdp2(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
 
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("layout", ["shard0", "shard1", "replicate", "2d"])
-@pytest.mark.parametrize("per_param", [False, True])
-def test_muon_dtensor_matches_unsharded(world_size, layout, per_param):
+# "stacked": one gather per shape group; "per_param": one gather per parameter
+# (placements such as _StridedShard); "distributed": distributed_ns=True, each
+# rank orthogonalizing its share of a group (groups of 1 and 2 matrices leave
+# ranks idle on 4 ranks).
+@pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
+def test_muon_dtensor_matches_unsharded(world_size, layout, mode):
     if layout == "2d" and world_size < 4:
         pytest.skip("2-D mesh needs 4 ranks")
     mp.spawn(
         _worker_dtensor,
-        args=(world_size, _free_port(), layout, per_param),
+        args=(world_size, _free_port(), layout, mode),
         nprocs=world_size,
     )
 
@@ -258,6 +286,11 @@ def test_muon_dtensor_matches_unsharded(world_size, layout, per_param):
 # checkpoint._materialize_optimizer_state_for_dcp. 2 ranks: DCP's
 # broadcast_from_rank0 path.
 @pytest.mark.parametrize("world_size", [1, 2])
-def test_fsdp2_muon_adamw_checkpoint(world_size):
+@pytest.mark.parametrize("distributed_ns", [False, True])
+def test_fsdp2_muon_adamw_checkpoint(world_size, distributed_ns):
     with tempfile.TemporaryDirectory() as d:
-        mp.spawn(_worker_fsdp2, args=(world_size, _free_port(), d), nprocs=world_size)
+        mp.spawn(
+            _worker_fsdp2,
+            args=(world_size, _free_port(), d, distributed_ns),
+            nprocs=world_size,
+        )
