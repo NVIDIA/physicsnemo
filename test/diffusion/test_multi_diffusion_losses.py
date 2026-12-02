@@ -257,6 +257,17 @@ class TestConstructor:
         assert loss_fn.model is md
         assert loss_fn.noise_scheduler is scheduler
 
+    def test_compiled_model(self, monkeypatch):
+        """The loss finds the model that ``torch.compile`` wraps."""
+        md = _create_md_model("uncond")
+        md.set_random_patching(patch_shape=PATCH_SHAPE, patch_num=PATCH_NUM)
+        compiled = torch.compile(md, backend="eager")
+        # Unwrapping must not depend on where torch keeps its private wrapper class
+        monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule")
+        loss_fn = MultiDiffusionMSEDSMLoss(compiled, EDMNoiseScheduler())
+        assert loss_fn.model is compiled
+        assert loss_fn._md_model is md
+
     def test_weighted_mse_constructor(self):
         md = _create_md_model("uncond")
         md.set_random_patching(patch_shape=PATCH_SHAPE, patch_num=PATCH_NUM)

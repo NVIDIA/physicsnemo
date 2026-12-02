@@ -29,7 +29,7 @@ def _unwrap_module(model: torch.nn.Module, target_cls: type[_T]) -> _T:
 
     The unwrapping order handles arbitrary nesting of
     ``DistributedDataParallel`` (``model.module``) and ``torch.compile``
-    (``OptimizedModule._orig_mod``).
+    (the wrapper's ``_orig_mod`` child).
 
     Parameters
     ----------
@@ -50,8 +50,10 @@ def _unwrap_module(model: torch.nn.Module, target_cls: type[_T]) -> _T:
     """
     m: Any = model
     while not isinstance(m, target_cls):
-        if isinstance(m, torch._dynamo.eval_frame.OptimizedModule):
-            m = m._orig_mod
+        # ``torch.compile`` registers the module it wraps as the child ``_orig_mod``
+        orig_mod = dict(m.named_children()).get("_orig_mod")
+        if orig_mod is not None:
+            m = orig_mod
         elif hasattr(m, "module"):
             m = m.module
         else:
