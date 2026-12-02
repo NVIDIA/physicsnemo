@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DiT` with `conditioning_embedder="zero"`, or `"edm"` with `emb_channels`
+  different from `hidden_size`, now runs with the built-in detokenizers: the
+  detokenizer's adaptive modulation takes the conditioning embedder's output
+  dimension, as the DiT blocks already do. `ProjLayer`,
+  `ProjReshape2DDetokenizer` and `ConvDetokenizer` accept a
+  `condition_embed_dim` argument (default `hidden_size`).
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a

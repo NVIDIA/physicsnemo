@@ -374,6 +374,18 @@ class DiT(Module):
 
         # Detokenizer module: accept string or pre-instantiated PhysicsNeMo Module
         if isinstance(detokenizer, str):
+            # The detokenizer's adaptive modulation consumes the conditioning embedding, so it
+            # must take the embedder's output dimension, as the DiT blocks do. An explicit
+            # value in detokenizer_kwargs takes precedence.
+            detokenizer_kwargs = dict(detokenizer_kwargs)
+            condition_dim_key = (
+                "condition_dim"
+                if detokenizer == "hpx_patch_detokenizer"
+                else "condition_embed_dim"
+            )
+            detokenizer_kwargs.setdefault(
+                condition_dim_key, self.conditioning_embedder.output_dim
+            )
             self.detokenizer = get_detokenizer(
                 input_size=self.input_size,
                 patch_size=self.patch_size,
