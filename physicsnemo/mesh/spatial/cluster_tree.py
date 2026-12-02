@@ -78,6 +78,7 @@ from physicsnemo.mesh.spatial._lbvh import (
 )
 from physicsnemo.mesh.spatial._ragged import _ragged_arange
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
+from physicsnemo.mesh.utilities._scan import group_prefix_sums
 from physicsnemo.utils._tracing import is_tracing
 
 logger = logging.getLogger("mesh.spatial.cluster_tree")
@@ -1030,9 +1031,7 @@ class ClusterTree(TensorClass):
         node_count = topo.node_count
         range_start = topo.range_start[:node_count]
         range_count = topo.range_count[:node_count]
-        area_prefix = F.pad(
-            torch.cumsum(areas.detach()[sorted_order].double(), dim=0), (1, 0)
-        )
+        area_prefix = group_prefix_sums(areas.detach()[sorted_order].double())
         total_area = (
             area_prefix[range_start + range_count] - area_prefix[range_start]
         ).to(dtype)
@@ -1242,15 +1241,9 @@ class ClusterTree(TensorClass):
         if areas is None:
             total_area = topo.range_count.to(dtype)
         else:
-            sorted_areas = areas.detach()[order].double()
-            area_prefix = sorted_areas.new_zeros(n_points + built.root_ids.shape[0])
-            end = 0
-            for i, count in enumerate(c for c in built.tree_items if c):
-                at = end + i + 1
-                torch.cumsum(
-                    sorted_areas[end : end + count], 0, out=area_prefix[at : at + count]
-                )
-                end += count
+            area_prefix = group_prefix_sums(
+                areas.detach()[order].double(), [c for c in built.tree_items if c]
+            )
             nonempty = (tree_counts > 0).long()
             starts = topo.range_start + (nonempty.cumsum(0) - nonempty)[built.node_tree]
             total_area = (
@@ -1507,9 +1500,11 @@ class ClusterTree(TensorClass):
         # median ~2 % relative error and p99 ~100 % wrong.  Lifting the
         # cumsum to fp64 brings this back to fp32 epsilon (~1e-7) and adds
         # <1 % wall-clock to the training step (cumsum is ~2.3x slower in
-        # fp64, but cumsum is a tiny fraction of step time).  CUDA fp32
-        # cumsum is also non-deterministic across runs (pytorch#75240);
-        # fp64 cumsum is much less affected.
+        # fp64, but cumsum is a tiny fraction of step time).  ATen's CUDA
+        # scan of a 1-D float tensor is not repeatable across runs, in fp64
+        # too (pytorch#75240), but its scan of the packed ``(N, F)`` table
+        # below repeats once the table has two or more columns, so the areas
+        # ride in it as its last column.
         #
         # The centroid numerators and every ``source_data`` leaf share one
         # packed ``(N, F)`` prefix sum, scanned feature-major: on CUDA,
@@ -1525,21 +1520,23 @@ class ClusterTree(TensorClass):
         if source_data is not None:
             data_flat, layout = source_data[self.sorted_source_order].pack()
             packed = torch.cat([sorted_points, data_flat], dim=1)
-        # Both the numerator and denominator must use the call-time weights.
-        weighted_64 = (packed * sorted_areas.unsqueeze(-1)).double()
+        # Both the numerator and the denominator, the table's last column,
+        # must use the call-time weights.
+        weighted = packed * sorted_areas.unsqueeze(-1)
+        weighted_64 = torch.cat([weighted, sorted_areas.unsqueeze(-1)], dim=1).double()
 
         ### Leading-zero padding makes ``prefix[:, i]`` the sum of the first
         ### ``i`` elements, so subtraction gives the half-open range sum.
-        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F, N + 1)
-        area_prefix = F.pad(torch.cumsum(sorted_areas.double(), dim=0), (1, 0))
+        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F + 1, N + 1)
 
         starts = self.node_range_start
         ends = starts + self.node_range_count
-        node_total_area_64 = area_prefix[ends] - area_prefix[starts]
+        sums = prefix[:, ends] - prefix[:, starts]
+        node_total_area_64 = sums[-1]
         nonzero_total = node_total_area_64 != 0
         safe_areas_64 = node_total_area_64.where(nonzero_total, 1)
         with record_function("cluster_tree::node_means"):
-            node_means = (prefix[:, ends] - prefix[:, starts]) / safe_areas_64
+            node_means = sums[:-1] / safe_areas_64
             node_means = node_means.where(nonzero_total, 0).t()  # (n_nodes, F)
 
         centroid_buf = node_means[:, :D].to(dtype)
