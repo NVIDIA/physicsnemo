@@ -72,6 +72,7 @@ class _FLAREBlock(nn.Module):
                     dropout=dropout,
                     n_global_queries=n_global_queries,
                     use_te=use_te,
+                    v2=False,
                 )
             case "FLARE++":
                 self.Attn = FLAREPlusPlusAttention(
@@ -82,6 +83,7 @@ class _FLAREBlock(nn.Module):
                     n_global_queries=n_global_queries,
                     use_te=use_te,
                     attn_scale=attn_scale,
+                    v2=False,
                 )
             case _:
                 raise ValueError(

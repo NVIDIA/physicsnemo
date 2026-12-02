@@ -46,17 +46,13 @@ from jaxtyping import Float
 from physicsnemo.core.meta import ModelMetaData
 from physicsnemo.core.module import Module
 from physicsnemo.core.version_check import OptionalImport
-from physicsnemo.experimental.nn.flare_attention_v2 import (
-    FLAREPlusPlusv2 as FLAREPlusPlusv2Attention,
-)
-from physicsnemo.experimental.nn.flare_attention_v2 import (
-    FLAREv2 as FLAREv2Attention,
-)
 from physicsnemo.models.utils.activation_checkpointing import (
     resolve_checkpointing_ratio,
     run_checkpoint,
     should_checkpoint_interleaved_block,
 )
+from physicsnemo.nn import FLARE as FLAREv2Attention
+from physicsnemo.nn import FLAREPlusPlus as FLAREPlusPlusv2Attention
 from physicsnemo.nn import Mlp
 
 te = OptionalImport("transformer_engine.pytorch")

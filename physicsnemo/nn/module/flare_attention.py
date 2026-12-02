@@ -14,15 +14,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FLARE (Fast Low-rank Attention Routing Engine) attention layer.
+"""FLARE (Fast Low-rank Attention Routing Engine) and FLARE++ attention layers.
 
-This module provides the FLARE attention mechanism,
-an alternative to the PhysicsAttention attention mechanism of the Transolver.
+This module provides the FLARE and FLARE++ attention mechanisms, linear-cost
+alternatives to the PhysicsAttention attention mechanism of the Transolver.
+:class:`FLARE` and :class:`FLAREPlusPlus` take ``v2`` (default ``True``): the
+v2 layers, or ``v2=False`` for the previous layers. The attention passes run
+on ``F.scaled_dot_product_attention`` on ``(B, H, S, D)`` tensors, which also
+dispatches to :class:`~physicsnemo.domain_parallel.ShardTensor` for
+token-sharded inputs, or a Transformer Engine ``DotProductAttention`` module on
+``(B, S, H, D)`` tensors when ``use_te=True``.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -37,8 +45,8 @@ from .physics_attention import _project_input
 te = OptionalImport("transformer_engine.pytorch")
 
 
-# FLARE attention kernels, shared with the experimental FLAREv2 /
-# FLAREPlusPlusv2 layers. The SDPA kernels take ``(B, H, S, D)`` tensors; the
+# FLARE attention kernels, shared by both FLARE layer variants and GALE_FA.
+# The SDPA kernels take ``(B, H, S, D)`` tensors; the
 # Transformer Engine kernels take ``(B, S, H, D)`` (``bshd``) tensors.
 
 
@@ -204,54 +212,322 @@ def _flare_self_attention_te(
     return rearrange(y, "b n h d -> b h n d")
 
 
-class FLARE(nn.Module):
+# ---------------------------------------------------------------------------
+# Building blocks of the v2 layers (``v2=True``)
+# ---------------------------------------------------------------------------
+
+
+def _reject_variant_options(owner: type, v2: bool, options: dict[str, Any]) -> None:
+    r"""Raise if an option of the other variant is set to a non-default value.
+
+    Parameters
+    ----------
+    owner : type
+        Class whose ``__init__`` signature holds the option defaults.
+    v2 : bool
+        Variant being built.
+    options : dict[str, Any]
+        Options that only apply to the other variant, by argument name.
+
+    Raises
+    ------
+    ValueError
+        If any option differs from its default in ``owner.__init__``.
+    """
+    params = inspect.signature(owner.__init__).parameters
+    changed = [f"{n}={v!r}" for n, v in options.items() if v != params[n].default]
+    if changed:
+        raise ValueError(
+            f"{owner.__name__}(v2={v2}) got {', '.join(changed)}, which only "
+            f"apply with v2={not v2}."
+        )
+
+
+def _check_dims(dim: int, heads: int, dim_head: int | None) -> int:
+    """Validate the v2 layer sizes and return the per-head width."""
+    if dim <= 0:
+        raise ValueError(f"dim must be positive, got {dim}")
+    if heads <= 0:
+        raise ValueError(f"heads must be positive, got {heads}")
+    if dim_head is None:
+        if dim % heads != 0:
+            raise ValueError(
+                f"dim must be divisible by heads, got dim={dim}, heads={heads}"
+            )
+        dim_head = dim // heads
+    if heads * dim_head != dim:
+        raise ValueError(
+            "FLARE / FLAREPlusPlus with v2=True project dim -> dim, so "
+            "heads * dim_head must equal dim; "
+            f"got heads={heads}, dim_head={dim_head}, dim={dim}"
+        )
+    return dim_head
+
+
+def _check_te(use_te: bool, name: str) -> None:
+    if use_te and not te.available:
+        raise ImportError(
+            f"{name}(use_te=True) requires Transformer Engine. Install it with "
+            "`pip install transformer-engine`, or set use_te=False."
+        )
+
+
+def _head_norm(
+    dim_head: int,
+    *,
+    enabled: bool,
+    use_rmsnorm: bool,
+    elementwise_affine: bool,
+    use_te: bool = False,
+) -> nn.Module:
+    r"""Per-head normalization: RMSNorm (``eps=1e-6``), LayerNorm, or identity.
+
+    With ``use_te=True`` affine norms are Transformer Engine ``RMSNorm`` /
+    ``LayerNorm``. Transformer Engine norms always carry a learnable weight, so
+    non-affine norms stay PyTorch modules (they have no parameters).
+    """
+    if not enabled:
+        return nn.Identity()
+    if use_te and elementwise_affine:
+        if use_rmsnorm:
+            return te.RMSNorm(dim_head, eps=1e-6)
+        return te.LayerNorm(dim_head)
+    if use_rmsnorm:
+        return nn.RMSNorm(dim_head, eps=1e-6, elementwise_affine=elementwise_affine)
+    return nn.LayerNorm(dim_head, elementwise_affine=elementwise_affine)
+
+
+def _linear(dim: int, use_te: bool = False) -> nn.Module:
+    r"""``Linear(dim, dim)``: ``nn.Linear``, or Transformer Engine ``Linear``."""
+    return te.Linear(dim, dim) if use_te else nn.Linear(dim, dim)
+
+
+def _init_identity_noise(proj: nn.Module) -> None:
+    r"""Initialize a square linear layer to identity plus small noise, zero bias.
+
+    The weight is :math:`I + \epsilon` with :math:`\epsilon \sim
+    \mathcal{N}_{[-2, 2]}(0, 0.02^2)` (truncated normal), so the projection
+    starts close to the identity map.
+    """
+    with torch.no_grad():
+        nn.init.trunc_normal_(proj.weight, mean=0.0, std=0.02, a=-2.0, b=2.0)
+        proj.weight.add_(
+            torch.eye(
+                proj.weight.shape[0],
+                dtype=proj.weight.dtype,
+                device=proj.weight.device,
+            )
+        )
+        proj.bias.zero_()
+
+
+def _init_latents(latents: nn.Parameter) -> None:
+    r"""Initialize latent query tokens from :math:`\mathcal{N}(0, 0.02^2)`."""
+    nn.init.normal_(latents, mean=0.0, std=0.02)
+
+
+class _FLARELayerBase(nn.Module):
+    r"""Backend plumbing of the v2 layers of :class:`FLARE` and :class:`FLAREPlusPlus`.
+
+    Activations are kept in ``(B, H, S, D)`` layout for the SDPA kernels and
+    in ``(B, S, H, D)`` layout (``bshd``) for the Transformer Engine kernels.
+    """
+
+    heads: int
+    dim_head: int
+    scale: float
+    use_te: bool
+
+    # Instances pickled before the ``v2`` option existed are previous-version
+    # layers.
+    v2: bool = False
+
+    def _tokens(self, x: torch.Tensor, proj: nn.Module) -> torch.Tensor:
+        r"""Project ``(B, N, C)`` tokens and split heads into the backend layout."""
+        x = _project_input(x, proj, self.heads, self.dim_head, "B N (H D) -> B N H D")
+        return x if self.use_te else x.permute(0, 2, 1, 3)
+
+    def _latents(self, q: torch.Tensor, batch: int) -> torch.Tensor:
+        r"""Broadcast ``(H, M, D)`` latent queries over the batch in the backend layout."""
+        if self.use_te:
+            q = rearrange(q, "h m d -> m h d")
+        return q.unsqueeze(0).expand(batch, -1, -1, -1)
+
+    def _per_head(self, t: torch.Tensor) -> torch.Tensor:
+        r"""View a per-head vector ``(H,)`` so it broadcasts over the backend layout."""
+        return t.view(1, 1, -1, 1) if self.use_te else t.view(1, -1, 1, 1)
+
+    def _attend(self, q, k, v) -> torch.Tensor:
+        if self.use_te:
+            return _flare_attention_te(q, k, v, self.attn_fn, self.heads)
+        return _flare_attention(q, k, v, self.scale)
+
+    def _gather_scatter(self, q, k, v) -> torch.Tensor:
+        if self.use_te:
+            return _flare_gather_scatter_te(q, k, v, self.attn_fn, self.heads)
+        return _flare_gather_scatter(q, k, v, self.scale)
+
+    def _merge_heads(self, y: torch.Tensor) -> torch.Tensor:
+        if not self.use_te:
+            y = y.permute(0, 2, 1, 3)  # (B, H, N, D) -> (B, N, H, D)
+        return rearrange(y, "b n h d -> b n (h d)")
+
+    def _check_input(self, x: torch.Tensor) -> None:
+        r"""Input checks of the v2 layers; they also run under ``torch.compile``."""
+        if x.ndim != 3:
+            raise ValueError(
+                f"Expected a 3D input tensor (B, N, C), got shape {tuple(x.shape)}"
+            )
+        # Token-sharded inputs are supported through the SDPA kernels'
+        # ShardTensor dispatch; Transformer Engine attention is not
+        # ShardTensor aware and would attend over the local shard only.
+        if self.use_te and hasattr(x, "redistribute"):
+            raise NotImplementedError(
+                f"{type(self).__name__}(use_te=True) does not support "
+                "token-sharded inputs; use use_te=False for domain parallelism."
+            )
+
+
+class FLARE(_FLARELayerBase):
     r"""FLARE: Fast Low-rank Attention Routing Engine attention layer.
-    Adopted:
-    - FLARE attention: Fast Low-rank Attention Routing Engine
-        paper: https://arxiv.org/abs/2508.12594
+
+    Learned latent queries gather information from all tokens and scatter it
+    back, so the cost is linear in the number of tokens:
+
+    .. math::
+
+        Z = \mathrm{softmax}(Q K^\top s) V, \qquad
+        Y = \mathrm{softmax}(K Q^\top s) Z.
+
+    ``v2`` selects one of two layers:
+
+    - ``v2=True`` (default): per-head latent queries
+      :math:`Q \in \mathbb{R}^{H \times M \times D}`, keys/values
+      :math:`K = x W_K`, :math:`V = x W_V` from ``dim x dim`` linear maps
+      initialized to identity plus small noise, scale :math:`s = D^{-1/2}`,
+      and with ``qk_norm=True`` per-head normalization of queries and keys.
+      Requires ``heads * dim_head == dim``.
+    - ``v2=False``: the previous FLARE layer, for loading weights trained
+      with it. The input is projected to ``heads * dim_head`` channels, keys
+      and values come from ``dim_head x dim_head`` projections shared by all
+      heads, the global queries are drawn from :math:`\mathcal{N}(0, 1)` and
+      :math:`s = 1`.
+
+    See the `FLARE paper <https://arxiv.org/abs/2508.12594>`_.
 
     Parameters
     ----------
     dim : int
-        Input dimension of the features.
-    heads : int, optional
-        Number of attention heads. Default is 8.
-    dim_head : int, optional
-        Dimension of each attention head. Default is 64.
-    dropout : float, optional
-        Dropout rate. Default is 0.0.
-    n_global_queries : int, optional
-        Number of learned global queries. Default is 64.
+        Number of input and output channels :math:`C`.
+    heads : int, optional, default=8
+        Number of attention heads :math:`H`.
+    dim_head : int | None, optional, default=None
+        Channels per head :math:`D`. ``None`` uses ``dim // heads`` with
+        ``v2=True`` and 64 with ``v2=False``.
+    dropout : float, optional, default=0.0
+        Dropout after the output projection.
+    n_global_queries : int, optional, default=64
+        Number of latent (global) queries :math:`M` per head.
     use_te : bool, optional, default=False
-        Whether to use Transformer Engine backend when available.
+        Use Transformer Engine layers and ``DotProductAttention`` (CUDA only).
+        With ``v2=True`` the per-head norms are Transformer Engine norms too.
+    v2 : bool, optional, default=True
+        Build the v2 layer; ``False`` builds the previous FLARE layer.
+    qk_norm : bool, optional, default=True
+        ``v2=True`` only. Normalize latent queries and keys per head (affine).
+        On DrivAerML, FLARE with QK-norm beat the previous FLARE layer in all
+        4 tested settings, and without it was worse in 3 of 4.
+    use_rmsnorm : bool, optional, default=True
+        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the per-head norms;
+        ``False`` uses LayerNorm.
 
     Forward
     -------
-    x : torch.Tensor[Batch, N_points, N_Channels] ([B, N, C])
+    x : torch.Tensor
+        Input of shape :math:`(B, N, C)`.
+
     Outputs
     -------
-    torch.Tensor[Batch, N_points, N_Channels] ([B, N, C])
+    torch.Tensor
+        Output of shape :math:`(B, N, C)`.
+
+    Raises
+    ------
+    ValueError
+        If ``qk_norm`` or ``use_rmsnorm`` is set to a non-default value with
+        ``v2=False``.
+
+    Notes
+    -----
+    :meth:`no_weight_decay` returns the names of this module's parameters that
+    should be optimized without weight decay (the latent queries with
+    ``v2=True``; none with ``v2=False``). Training code should use it to build
+    optimizer parameter groups.
+
+    With ``use_te=False``, token-sharded
+    :class:`~physicsnemo.domain_parallel.ShardTensor` inputs are supported and
+    the output keeps the token sharding. ``use_te=True`` does not support
+    token-sharded inputs.
 
     Examples
     --------
     >>> import torch
-    >>> flare = FLARE(dim=256, heads=8, dim_head=32)
-    >>> x = torch.randn(2, 100, 256)
-    >>> outputs = flare(x)
-    >>> outputs.shape
+    >>> flare = FLARE(dim=256, heads=8)
+    >>> flare(torch.randn(2, 100, 256)).shape
+    torch.Size([2, 100, 256])
+    >>> previous = FLARE(dim=256, heads=8, dim_head=32, v2=False)
+    >>> previous(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
     """
 
     def __init__(
         self,
-        dim,
+        dim: int,
         heads: int = 8,
-        dim_head: int = 64,
+        dim_head: int | None = None,
         dropout: float = 0.0,
         n_global_queries: int = 64,
         use_te: bool = False,
-    ):
+        v2: bool = True,
+        qk_norm: bool = True,
+        use_rmsnorm: bool = True,
+    ) -> None:
         super().__init__()
+        self.v2 = v2
+        if v2:
+            self._init_v2(
+                dim,
+                heads,
+                dim_head,
+                dropout,
+                n_global_queries,
+                use_te,
+                qk_norm,
+                use_rmsnorm,
+            )
+        else:
+            _reject_variant_options(
+                FLARE, v2, {"qk_norm": qk_norm, "use_rmsnorm": use_rmsnorm}
+            )
+            self._init_v1(
+                dim,
+                heads,
+                64 if dim_head is None else dim_head,
+                dropout,
+                n_global_queries,
+                use_te,
+            )
+
+    def _init_v1(
+        self,
+        dim: int,
+        heads: int,
+        dim_head: int,
+        dropout: float,
+        n_global_queries: int,
+        use_te: bool,
+    ) -> None:
+        r"""Build the previous FLARE layer (``v2=False``)."""
         self.use_te = use_te
         self.heads = heads
         self.dim_head = dim_head
@@ -280,23 +556,113 @@ class FLARE(nn.Module):
         self.out_linear = linear_layer(inner_dim, dim)
         self.out_dropout = nn.Dropout(dropout)
 
-    def forward(self, x: Float[torch.Tensor, "B N C"]) -> Float[torch.Tensor, "B N C"]:
-        r"""Forward pass of the FLARE module.
+    def _init_v2(
+        self,
+        dim: int,
+        heads: int,
+        dim_head: int | None,
+        dropout: float,
+        n_global_queries: int,
+        use_te: bool,
+        qk_norm: bool,
+        use_rmsnorm: bool,
+    ) -> None:
+        r"""Build the v2 FLARE layer (``v2=True``)."""
+        _check_te(use_te, "FLARE")
+        dim_head = _check_dims(dim, heads, dim_head)
+        if n_global_queries <= 0:
+            raise ValueError(
+                f"n_global_queries must be positive, got {n_global_queries}"
+            )
+        self.dim = dim
+        self.heads = heads
+        self.dim_head = dim_head
+        self.n_global_queries = n_global_queries
+        self.scale = dim_head**-0.5
+        self.use_te = use_te
 
-        Applies FLARE attention to the input features.
+        self.latent_q = nn.Parameter(torch.empty(heads, n_global_queries, dim_head))
+
+        def norm() -> nn.Module:
+            return _head_norm(
+                dim_head,
+                enabled=qk_norm,
+                use_rmsnorm=use_rmsnorm,
+                elementwise_affine=True,
+                use_te=use_te,
+            )
+
+        self.q_norm = norm()
+        self.k_norm = norm()
+        self.k_proj = _linear(dim, use_te)
+        self.v_proj = _linear(dim, use_te)
+        self.out_proj = _linear(dim, use_te)
+        self.out_dropout = nn.Dropout(dropout)
+        if use_te:
+            self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        r"""Initialize the latent queries and, with ``v2=True``, the K/V projections.
+
+        With ``v2=True``, the latent queries are drawn from
+        :math:`\mathcal{N}(0, 0.02^2)` and the K/V projections are set to
+        identity plus small truncated-normal noise (std 0.02) with zero bias.
+        With ``v2=False``, the global queries are redrawn from
+        :math:`\mathcal{N}(0, 1)`, as at construction. Linear layers keep
+        their own initialization otherwise. Model-level initializers call this
+        after their generic weight initialization.
 
         Parameters
         ----------
-        x : torch.Tensor[Batch, N_points, N_Channels] ([B, N, C])
-            Input tensor of shape :math:`(B, N, C)` where :math:`B` is batch size,
-            :math:`N` is number of points, and :math:`C` is number of channels.
+        None
 
         Returns
         -------
-        torch.Tensor[Batch, N_points, N_Channels] ([B, N, C])
-            Output tensor of shape :math:`(B, N, C)`, same shape as inputs.
+        None
         """
+        if not self.v2:
+            nn.init.normal_(self.q_global)
+            return
+        _init_latents(self.latent_q)
+        _init_identity_noise(self.k_proj)
+        _init_identity_noise(self.v_proj)
 
+    def no_weight_decay(self) -> set[str]:
+        r"""Names of this module's parameters to train without weight decay.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        set[str]
+            Parameter names relative to this module: the latent queries with
+            ``v2=True``, none with ``v2=False``.
+        """
+        return {"latent_q"} if self.v2 else set()
+
+    def forward(self, x: Float[torch.Tensor, "B N C"]) -> Float[torch.Tensor, "B N C"]:
+        r"""Apply FLARE attention to ``x``.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape :math:`(B, N, C)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape :math:`(B, N, C)`.
+        """
+        if self.v2:
+            return self._forward_v2(x)
+        return self._forward_v1(x)
+
+    def _forward_v1(
+        self, x: Float[torch.Tensor, "B N C"]
+    ) -> Float[torch.Tensor, "B N C"]:
         x_mid = _project_input(
             x,
             self.in_project_x,
@@ -329,37 +695,85 @@ class FLARE(nn.Module):
         out_x = self.out_linear(out_x)
         return self.out_dropout(out_x)
 
+    def _forward_v2(
+        self, x: Float[torch.Tensor, "B N C"]
+    ) -> Float[torch.Tensor, "B N C"]:
+        self._check_input(x)
+        k = self.k_norm(self._tokens(x, self.k_proj))
+        v = self._tokens(x, self.v_proj)
+        q = self._latents(self.q_norm(self.latent_q).to(dtype=k.dtype), x.shape[0])
 
-class FLAREPlusPlus(nn.Module):
+        y = self._merge_heads(self._gather_scatter(q, k, v))
+        return self.out_dropout(self.out_proj(y))
+
+
+class FLAREPlusPlus(_FLARELayerBase):
     r"""FLARE++ attention with input-conditioned routing queries.
 
-    FLARE++ first uses learned seeds to summarize the current input into a set
-    of routing queries. Those queries then gather values from the input and
-    scatter the gathered information back to the input tokens. All three steps
-    use scaled dot-product attention, so the cost is linear in the number of
-    input tokens when the number of routing queries is fixed.
+    FLARE++ first summarizes the current input into a set of routing queries
+    with one attention pass from learned seeds. Those queries then gather
+    values from the input and scatter the gathered information back to the
+    input tokens, as in :class:`FLARE`. The cost is linear in the number of
+    input tokens for a fixed number of routing queries.
 
-    For architecture details, see the `FLARE++ paper
-    <https://arxiv.org/abs/2608.11519>`_.
+    ``v2`` selects one of two layers:
+
+    - ``v2=True`` (default):
+
+      1. Dynamic queries: learned seeds :math:`Q_0` attend over the tokens,
+         :math:`Q_{dyn} = \mathrm{softmax}(\bar Q_0 \bar K_0^\top s) V_0`, with
+         :math:`K_0 = x W_{K_0}` and :math:`V_0 = x W_{V_0}` (shared with
+         :math:`K_0` when ``share_k0_v0=True``). :math:`Q_0` is normalized
+         (affine), :math:`K_0` and :math:`V_0` are normalized without affine.
+      2. Gated anchor: :math:`Q = Q_{fix} + \sigma(g_h) Q_{dyn}` with learned
+         fixed queries :math:`Q_{fix}` (normalized without affine when
+         ``q_fixed_norm=True``) and one gate logit :math:`g_h` per head.
+      3. Gather/scatter as in :class:`FLARE`, with keys :math:`K = x W_K`
+         (normalized when ``k_norm=True``) and values :math:`V = x W_V`.
+
+      All K/V projections are ``dim x dim`` linear maps initialized to
+      identity plus small noise; the attention scale is
+      :math:`s = D^{-1/2}`. Requires ``heads * dim_head == dim``.
+    - ``v2=False``: the previous FLARE++ layer, for loading weights trained
+      with it. One fused projection gives the query-synthesis and routing
+      keys and values, the seeds are drawn from :math:`\mathcal{N}(0, 1)`,
+      and the synthesized queries are used directly.
+
+    See the `FLARE++ paper <https://arxiv.org/abs/2608.11519>`_.
 
     Parameters
     ----------
     dim : int
-        Number of input and output channels.
-    heads : int, optional
-        Number of attention heads. Default is 8.
-    dim_head : int, optional
-        Number of channels per attention head. Default is 64.
-    dropout : float, optional
-        Dropout applied after the output projection. Default is 0.0.
-    n_global_queries : int, optional
-        Number of learned seeds and synthesized routing queries. Default is 64.
-    use_te : bool, optional
-        Transformer Engine is not currently supported for FLARE++. Default is
-        ``False``.
-    attn_scale : float | None, optional
-        Scale applied to attention scores. ``None`` uses the standard
-        ``1 / sqrt(dim_head)`` scale. Default is ``None``.
+        Number of input and output channels :math:`C`.
+    heads : int, optional, default=8
+        Number of attention heads :math:`H`.
+    dim_head : int | None, optional, default=None
+        Channels per head :math:`D`. ``None`` uses ``dim // heads`` with
+        ``v2=True`` and 64 with ``v2=False``.
+    dropout : float, optional, default=0.0
+        Dropout after the output projection.
+    n_global_queries : int, optional, default=64
+        Number of routing queries :math:`M` per head.
+    use_te : bool, optional, default=False
+        ``v2=True``: use Transformer Engine linear layers, norms and
+        ``DotProductAttention`` (CUDA only). ``v2=False`` does not support
+        Transformer Engine.
+    attn_scale : float | None, optional, default=None
+        ``v2=False`` only. Scale applied to attention scores; ``None`` uses
+        ``1 / sqrt(dim_head)``.
+    v2 : bool, optional, default=True
+        Build the v2 layer; ``False`` builds the previous FLARE++ layer.
+    k_norm : bool, optional, default=True
+        ``v2=True`` only. Normalize routing keys :math:`K` per head (affine).
+    share_k0_v0 : bool, optional, default=True
+        ``v2=True`` only. Use the query-synthesis keys as its values.
+    q_fixed_norm : bool, optional, default=True
+        ``v2=True`` only. Normalize the fixed queries (no affine).
+    gate_logit_init : float, optional, default=0.25
+        ``v2=True`` only. Initial gate logit for every head.
+    use_rmsnorm : bool, optional, default=True
+        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the per-head norms;
+        ``False`` uses LayerNorm.
 
     Forward
     -------
@@ -371,12 +785,32 @@ class FLAREPlusPlus(nn.Module):
     torch.Tensor
         Output of shape :math:`(B, N, C)`.
 
+    Raises
+    ------
+    ValueError
+        If an option of the other variant is set to a non-default value, or
+        if ``use_te=True`` with ``v2=False``.
+
+    Notes
+    -----
+    :meth:`no_weight_decay` returns the names of this module's parameters that
+    should be optimized without weight decay (with ``v2=True``: seeds, fixed
+    queries and gate logits; none with ``v2=False``).
+
+    With ``v2=True`` and ``use_te=False``, token-sharded
+    :class:`~physicsnemo.domain_parallel.ShardTensor` inputs are supported: the
+    query-synthesis pass attends replicated seeds over the sharded tokens, the
+    gated mix stays replicated, and the output keeps the token sharding.
+    ``use_te=True`` and ``v2=False`` do not support token-sharded inputs.
+
     Examples
     --------
     >>> import torch
-    >>> attention = FLAREPlusPlus(dim=256, heads=8, dim_head=32)
-    >>> output = attention(torch.randn(2, 100, 256))
-    >>> output.shape
+    >>> attention = FLAREPlusPlus(dim=256, heads=8)
+    >>> attention(torch.randn(2, 100, 256)).shape
+    torch.Size([2, 100, 256])
+    >>> previous = FLAREPlusPlus(dim=256, heads=8, dim_head=32, v2=False)
+    >>> previous(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
     """
 
@@ -384,16 +818,72 @@ class FLAREPlusPlus(nn.Module):
         self,
         dim: int,
         heads: int = 8,
-        dim_head: int = 64,
+        dim_head: int | None = None,
         dropout: float = 0.0,
         n_global_queries: int = 64,
         use_te: bool = False,
         attn_scale: float | None = None,
+        v2: bool = True,
+        k_norm: bool = True,
+        share_k0_v0: bool = True,
+        q_fixed_norm: bool = True,
+        gate_logit_init: float = 0.25,
+        use_rmsnorm: bool = True,
     ) -> None:
         super().__init__()
+        self.v2 = v2
+        if v2:
+            _reject_variant_options(FLAREPlusPlus, v2, {"attn_scale": attn_scale})
+            self._init_v2(
+                dim,
+                heads,
+                dim_head,
+                dropout,
+                n_global_queries,
+                use_te,
+                k_norm,
+                share_k0_v0,
+                q_fixed_norm,
+                gate_logit_init,
+                use_rmsnorm,
+            )
+        else:
+            _reject_variant_options(
+                FLAREPlusPlus,
+                v2,
+                {
+                    "k_norm": k_norm,
+                    "share_k0_v0": share_k0_v0,
+                    "q_fixed_norm": q_fixed_norm,
+                    "gate_logit_init": gate_logit_init,
+                    "use_rmsnorm": use_rmsnorm,
+                },
+            )
+            self._init_v1(
+                dim,
+                heads,
+                64 if dim_head is None else dim_head,
+                dropout,
+                n_global_queries,
+                use_te,
+                attn_scale,
+            )
+
+    def _init_v1(
+        self,
+        dim: int,
+        heads: int,
+        dim_head: int,
+        dropout: float,
+        n_global_queries: int,
+        use_te: bool,
+        attn_scale: float | None,
+    ) -> None:
+        r"""Build the previous FLARE++ layer (``v2=False``)."""
         if use_te:
             raise ValueError(
-                "FLAREPlusPlus does not support Transformer Engine; set use_te=False."
+                "FLAREPlusPlus(v2=False) does not support Transformer Engine; "
+                "set use_te=False."
             )
         if dim <= 0:
             raise ValueError(f"dim must be positive, got {dim}")
@@ -428,13 +918,143 @@ class FLAREPlusPlus(nn.Module):
         self.out_linear = nn.Linear(inner_dim, dim)
         self.out_dropout = nn.Dropout(dropout)
 
+    def _init_v2(
+        self,
+        dim: int,
+        heads: int,
+        dim_head: int | None,
+        dropout: float,
+        n_global_queries: int,
+        use_te: bool,
+        k_norm: bool,
+        share_k0_v0: bool,
+        q_fixed_norm: bool,
+        gate_logit_init: float,
+        use_rmsnorm: bool,
+    ) -> None:
+        r"""Build the v2 FLARE++ layer (``v2=True``)."""
+        _check_te(use_te, "FLAREPlusPlus")
+        dim_head = _check_dims(dim, heads, dim_head)
+        if n_global_queries <= 0:
+            raise ValueError(
+                f"n_global_queries must be positive, got {n_global_queries}"
+            )
+        if not math.isfinite(gate_logit_init):
+            raise ValueError(f"gate_logit_init must be finite, got {gate_logit_init}")
+        self.dim = dim
+        self.heads = heads
+        self.dim_head = dim_head
+        self.n_global_queries = n_global_queries
+        self.share_k0_v0 = bool(share_k0_v0)
+        self.gate_logit_init = float(gate_logit_init)
+        self.scale = dim_head**-0.5
+        self.use_te = use_te
+
+        shape = (heads, n_global_queries, dim_head)
+        self.latent_q0 = nn.Parameter(torch.empty(shape))
+        self.latent_q_fixed = nn.Parameter(torch.empty(shape))
+        self.gate_logit = nn.Parameter(torch.empty(heads))
+
+        def norm(enabled: bool, affine: bool) -> nn.Module:
+            return _head_norm(
+                dim_head,
+                enabled=enabled,
+                use_rmsnorm=use_rmsnorm,
+                elementwise_affine=affine,
+                use_te=use_te,
+            )
+
+        self.q0_norm = norm(True, True)
+        self.k0_norm = norm(True, False)
+        self.k_norm = norm(k_norm, True)
+        self.q_fixed_norm = norm(q_fixed_norm, False)
+
+        self.k0_proj = _linear(dim, use_te)
+        # Unshared synthesis values need their own projection and norm; when
+        # shared, the (already normalized) k0 doubles as v0.
+        self.v0_proj = None if self.share_k0_v0 else _linear(dim, use_te)
+        self.v0_norm = None if self.share_k0_v0 else norm(True, False)
+        self.k_proj = _linear(dim, use_te)
+        self.v_proj = _linear(dim, use_te)
+        self.out_proj = _linear(dim, use_te)
+        self.out_dropout = nn.Dropout(dropout)
+        if use_te:
+            self.attn_fn = _make_flare_attn_fn(heads, dim_head, self.scale)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        r"""Initialize the latent queries and, with ``v2=True``, gates and K/V projections.
+
+        With ``v2=True``, the seeds and fixed queries are drawn from
+        :math:`\mathcal{N}(0, 0.02^2)`, every gate logit is set to
+        ``gate_logit_init``, and the :math:`K_0`, :math:`V_0` (if unshared),
+        :math:`K` and :math:`V` projections are set to identity plus small
+        truncated-normal noise (std 0.02) with zero bias. With ``v2=False``,
+        the seeds are redrawn from :math:`\mathcal{N}(0, 1)`, as at
+        construction. Linear layers keep their own initialization otherwise.
+        Model-level initializers call this after their generic weight
+        initialization.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        None
+        """
+        if not self.v2:
+            nn.init.normal_(self.q_seed)
+            return
+        _init_latents(self.latent_q0)
+        _init_latents(self.latent_q_fixed)
+        with torch.no_grad():
+            self.gate_logit.fill_(self.gate_logit_init)
+        for proj in (self.k0_proj, self.v0_proj, self.k_proj, self.v_proj):
+            if proj is not None:
+                _init_identity_noise(proj)
+
+    def no_weight_decay(self) -> set[str]:
+        r"""Names of this module's parameters to train without weight decay.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        set[str]
+            Parameter names relative to this module: the latent queries and
+            gate logits with ``v2=True``, none with ``v2=False``.
+        """
+        if not self.v2:
+            return set()
+        return {"latent_q0", "latent_q_fixed", "gate_logit"}
+
+    def forward(self, x: Float[torch.Tensor, "B N C"]) -> Float[torch.Tensor, "B N C"]:
+        r"""Apply FLARE++ dynamic routing to ``x``.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape :math:`(B, N, C)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape :math:`(B, N, C)`.
+        """
+        if self.v2:
+            return self._forward_v2(x)
+        return self._forward_v1(x)
+
     def _compute_attention(
         self, x: Float[torch.Tensor, "B N C"]
     ) -> tuple[
         Float[torch.Tensor, "B H N D"],
         Float[torch.Tensor, "B H N D"],
     ]:
-        """Return FLARE++ head outputs and physical keys for backend reuse."""
+        """Return ``v2=False`` head outputs and physical keys for backend reuse."""
         query_k, query_v, physical_k, physical_v = self.in_projection(x).chunk(
             4, dim=-1
         )
@@ -458,23 +1078,13 @@ class FLAREPlusPlus(nn.Module):
     def _project_output(
         self, output: Float[torch.Tensor, "B H N D"]
     ) -> Float[torch.Tensor, "B N C"]:
-        """Merge attention heads and apply the output projection."""
+        """Merge ``v2=False`` attention heads and apply the output projection."""
         output = rearrange(output, "b h n d -> b n (h d)")
         return self.out_dropout(self.out_linear(output))
 
-    def forward(self, x: Float[torch.Tensor, "B N C"]) -> Float[torch.Tensor, "B N C"]:
-        r"""Apply FLARE++ dynamic routing to ``x``.
-
-        Parameters
-        ----------
-        x : torch.Tensor
-            Input tensor of shape :math:`(B, N, C)`.
-
-        Returns
-        -------
-        torch.Tensor
-            Output tensor of shape :math:`(B, N, C)`.
-        """
+    def _forward_v1(
+        self, x: Float[torch.Tensor, "B N C"]
+    ) -> Float[torch.Tensor, "B N C"]:
         if not torch.compiler.is_compiling():
             if x.ndim != 3:
                 raise ValueError(
@@ -485,9 +1095,36 @@ class FLAREPlusPlus(nn.Module):
             # fully supported.
             if hasattr(x, "redistribute"):
                 raise NotImplementedError(
-                    "FLAREPlusPlus does not yet support token-sharded inputs; "
-                    "use replicated inputs with data parallelism."
+                    "FLAREPlusPlus(v2=False) does not yet support token-sharded "
+                    "inputs; use replicated inputs with data parallelism, or "
+                    "v2=True."
                 )
 
         output, _ = self._compute_attention(x)
         return self._project_output(output)
+
+    def _forward_v2(
+        self, x: Float[torch.Tensor, "B N C"]
+    ) -> Float[torch.Tensor, "B N C"]:
+        self._check_input(x)
+        batch = x.shape[0]
+
+        k0 = self.k0_norm(self._tokens(x, self.k0_proj))
+        if self.v0_proj is None:
+            v0 = k0
+        else:
+            v0 = self.v0_norm(self._tokens(x, self.v0_proj))
+        k = self.k_norm(self._tokens(x, self.k_proj))
+        v = self._tokens(x, self.v_proj)
+
+        # Query synthesis: normalized seeds attend over the tokens.
+        q0 = self._latents(self.q0_norm(self.latent_q0).to(dtype=k0.dtype), batch)
+        q_dynamic = self._attend(q0, k0, v0)
+
+        # Anchored mix in fp32: fixed queries plus the gated dynamic queries.
+        q_fixed = self._latents(self.q_fixed_norm(self.latent_q_fixed).float(), 1)
+        gate = self._per_head(torch.sigmoid(self.gate_logit.float()))
+        q = (q_fixed + gate * q_dynamic.float()).to(dtype=k.dtype)
+
+        y = self._merge_heads(self._gather_scatter(q, k, v))
+        return self.out_dropout(self.out_proj(y))
