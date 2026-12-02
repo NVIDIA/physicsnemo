@@ -87,11 +87,11 @@ class NonBlockingLogger:
         current CUDA stream since the previous :meth:`log` call with a CUDA
         copy (or since entering the ``with`` block), idle gaps included, such
         as a training step's time. It is read once the call's copy has landed,
-        so it adds no wait. It is ``None`` for a call without a CUDA copy, and
-        for the first call outside a ``with`` block. Every call must log values
-        on the CUDA device that was current on entering the ``with`` block, and
-        on a machine with CUDA, entering the block creates a CUDA context. By
-        default ``False``, which passes no ``device_seconds``.
+        so it adds no wait. It is ``None`` for a call without a CUDA copy, for
+        the first call outside a ``with`` block, and for a call on another
+        stream than the previous one, since times on two streams are not
+        ordered. On a machine with CUDA, entering the block creates a CUDA
+        context. By default ``False``, which passes no ``device_seconds``.
 
     Notes
     -----
@@ -131,11 +131,13 @@ class NonBlockingLogger:
         self.device_time = device_time
         self._pending: deque[_Record] = deque()
         self._mark: torch.cuda.Event | None = None  # the latest timing event
+        self._stream: torch.cuda.Stream | None = None  # the stream it is on
 
     def __enter__(self) -> "NonBlockingLogger":
         if self.device_time and torch.cuda.is_available():
+            self._stream = torch.cuda.current_stream()
             self._mark = torch.cuda.Event(enable_timing=True)
-            self._mark.record()
+            self._mark.record(self._stream)
         return self
 
     def __exit__(
@@ -212,11 +214,16 @@ class NonBlockingLogger:
                 dist.all_reduce(buffer, op=self.reduce_op, group=self.group)
             if buffer.is_cuda:
                 ### A non-blocking copy to the host lands in pinned memory.
+                stream = torch.cuda.current_stream(buffer.device)
                 host = buffer.to("cpu", non_blocking=True)
                 landed = torch.cuda.Event(enable_timing=self.device_time)
-                landed.record(torch.cuda.current_stream(buffer.device))
+                landed.record(stream)
                 if self.device_time:
-                    start, self._mark = self._mark, landed
+                    ### A stream change starts a new interval, so the start
+                    ### event is on the copy's stream and lands before it.
+                    if stream == self._stream:
+                        start = self._mark
+                    self._mark, self._stream = landed, stream
             else:
                 host = buffer.cpu()
         self._pending.append(
@@ -237,13 +244,10 @@ class NonBlockingLogger:
         """
         while self._pending:
             record = self._pending[0]
-            ### With device_time, the start event too, which may sit on another
-            ### stream than the copy.
-            for event in (record.landed, record.start):
-                if event is not None and not event.query():
-                    if not wait:
-                        return
-                    event.synchronize()
+            if record.landed is not None and not record.landed.query():
+                if not wait:
+                    return
+                record.landed.synchronize()
             self._pending.popleft()
             numbers = dict(zip(record.packed, record.host.tolist()))
             values: dict[str, Any] = {}
@@ -254,7 +258,6 @@ class NonBlockingLogger:
                 node[key[-1]] = numbers[key] if key in numbers else {}
             kwargs = record.kwargs
             if self.device_time:
-                ### Both events have completed (see above).
                 seconds = None
                 if record.start is not None:
                     seconds = record.start.elapsed_time(record.landed) / 1e3

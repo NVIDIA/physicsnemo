@@ -304,6 +304,25 @@ def test_device_time_times_the_stream_between_calls(monkeypatch):
     assert calls[1][2]["device_seconds"] == pytest.approx(seconds[0], rel=0.1)
 
 
+@requires_cuda
+def test_device_time_restarts_on_another_stream():
+    """Times on two streams are not ordered: a copy on a side stream can land
+    before an entry event queued behind work on the current stream. So a call
+    on another stream than the previous one gets ``device_seconds=None``, and
+    the next call on that stream is timed from it."""
+    calls, log_fn = _recorder()
+    side = torch.cuda.Stream()
+    torch.cuda._sleep(_BUSY_CYCLES)  # the entry event waits behind this
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        with torch.cuda.stream(side):
+            for step in range(2):
+                logger.log({"loss": torch.full((), 0.5, device="cuda")}, step)
+        logger.log({"loss": torch.full((), 0.5, device="cuda")}, 2)
+    seconds = [kwargs["device_seconds"] for _, _, kwargs in calls]
+    assert seconds[0] is None and seconds[2] is None
+    assert seconds[1] >= 0
+
+
 def _reduce_rank(rank, port):
     """One rank of :func:`test_reduce_op_logs_all_rank_means`."""
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
