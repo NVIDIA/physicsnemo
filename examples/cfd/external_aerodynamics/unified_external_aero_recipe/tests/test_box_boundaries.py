@@ -115,6 +115,9 @@ def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
     wide = t(vehicle.to(torch.float64)).boundaries["roof"]
     assert wide.points.dtype == torch.float64 and wide.cells.dtype == torch.long
     assert torch.equal(wide.points, roof.double())
+    ### Each device and dtype gets its copy once, not one per sample.
+    again = t(vehicle.to(torch.float64)).boundaries["roof"]
+    assert again.points.data_ptr() == wide.points.data_ptr()
     with pytest.raises(ValueError, match="exist already"):
         t.apply_to_domain(both)
     with pytest.raises(ValueError, match="exactly once"):

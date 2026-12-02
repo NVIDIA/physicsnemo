@@ -140,12 +140,17 @@ class AddBoxBoundaries(MeshTransform):
         for name, fs in self.faces.items():
             parts = [_box_face(self.bounds, f, self.n_per_side) for f in fs]
             self._meshes[name] = parts[0] if len(parts) == 1 else Mesh.merge(parts)
+        ### The faces on each device and dtype that samples use, copied once.
+        self._placed: dict[tuple[torch.device, torch.dtype], dict[str, Mesh]] = {}
 
     def _boundaries(self, like: torch.Tensor) -> dict[str, Mesh]:
-        return {
-            name: m.to(device=like.device, dtype=like.dtype)
-            for name, m in self._meshes.items()
-        }
+        key = (like.device, like.dtype)
+        if key not in self._placed:
+            self._placed[key] = {
+                name: m.to(device=like.device, dtype=like.dtype)
+                for name, m in self._meshes.items()
+            }
+        return dict(self._placed[key])
 
     def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
         """The mesh as the interior of a ``DomainMesh`` whose boundaries are the faces."""
