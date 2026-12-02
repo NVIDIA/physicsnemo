@@ -242,7 +242,8 @@ _requires_cuda = pytest.mark.skipif(
 )
 
 # Repeated, wide and tall shapes, plus a larger group for realistic cuBLAS
-# GEMMs: four Newton-Schulz shape groups.
+# GEMMs: four Newton-Schulz shape groups. The last parameter is a stack of
+# tall matrices, so the graph tests also capture and replay a stack.
 _GRAPH_SHAPES = [
     (8, 8),
     (8, 8),
@@ -252,6 +253,7 @@ _GRAPH_SHAPES = [
     (256, 1024),
     (256, 1024),
     (1024, 256),
+    (3, 32, 8),
 ]
 
 
