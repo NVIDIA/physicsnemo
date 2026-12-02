@@ -263,7 +263,7 @@ class TestConstructor:
         md.set_random_patching(patch_shape=PATCH_SHAPE, patch_num=PATCH_NUM)
         compiled = torch.compile(md, backend="eager")
         # Unwrapping must not depend on where torch keeps its private wrapper class
-        monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule")
+        monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule", raising=False)
         loss_fn = MultiDiffusionMSEDSMLoss(compiled, EDMNoiseScheduler())
         assert loss_fn.model is compiled
         assert loss_fn._md_model is md
