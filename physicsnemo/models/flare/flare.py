@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 r"""FLARE and FLARE++ models.
 
 ``v2`` (default ``True``) selects the architecture:
