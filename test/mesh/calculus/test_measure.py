@@ -324,6 +324,23 @@ class TestWeightsUnderTransforms:
             point_measures(points.scale(1e20)), torch.full((2,), 1e20, device=device)
         )
 
+    def test_a_trainable_matrix_keeps_the_geometric_gradient(self, device):
+        """A matrix that requires a gradient takes the area ratio even while it
+        is a similarity, since it need not stay one: at the identity an
+        xy-plane triangle's measure moves with the x and y scales only."""
+        mesh = Mesh(
+            points=torch.tensor(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=device
+            ),
+            cells=torch.tensor([[0, 1, 2]], device=device),
+        )
+        set_cell_measures(mesh, torch.tensor([0.5], device=device))
+        matrix = torch.eye(3, device=device, requires_grad=True)
+        cell_measures(mesh.transform(matrix)).sum().backward()
+        torch.testing.assert_close(
+            matrix.grad.diagonal(), torch.tensor([0.5, 0.5, 0.0], device=device)
+        )
+
     def test_similarity_measures_have_a_finite_gradient_at_zero_scale(self, device):
         """A triangle's measure under ``scale(s)`` is ``s**2`` times its own,
         so its derivative at ``s = 0`` is 0, not NaN."""

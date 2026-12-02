@@ -275,11 +275,13 @@ def _transform_cell_measures(
     A similarity scales every k-dimensional measure by ``length_scale**k``. That
     needs no area, so it also holds for zero-area cells. Other maps follow the
     area ratio of :func:`_transfer_cell_measures`. ``assume_similarity=None``
-    tests ``matrix``, except under tracing, where it takes the area ratio.
+    tests ``matrix``, except under tracing or for a matrix that requires a
+    gradient, which take the area ratio: a matrix that is a similarity now may
+    not stay one, so only the area ratio has the right derivative.
     """
     if EFFECTIVE_MEASURE_KEY not in source.cell_data:
         return
-    if assume_similarity is None and not is_tracing():
+    if assume_similarity is None and not (is_tracing() or matrix.requires_grad):
         from physicsnemo.mesh.transformations.geometric import _is_similarity_transform
 
         assume_similarity = _is_similarity_transform(matrix)
