@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 _summary_pb2 = OptionalImport("tensorboard.compat.proto.summary_pb2")
 
 
-def write_scalars(
-    writer: "SummaryWriter", scalars: Mapping[str, float], step: int
+def write_tensorboard_scalars(
+    writer: "SummaryWriter", scalars: Mapping[str, float], global_step: int
 ) -> None:
     r"""Write a mapping of scalar tags to values to TensorBoard as one event.
 
@@ -50,22 +50,22 @@ def write_scalars(
     scalars : Mapping[str, float]
         The values, keyed by their full tags. Each value is converted with
         ``float``.
-    step : int
-        The global step of every value.
+    global_step : int
+        The global step of every value, as in ``SummaryWriter.add_scalar``.
 
     Examples
     --------
     >>> import tempfile
     >>> from torch.utils.tensorboard import SummaryWriter
-    >>> from physicsnemo.utils.logging import write_scalars
+    >>> from physicsnemo.utils.logging import write_tensorboard_scalars
     >>> with tempfile.TemporaryDirectory() as log_dir:
     ...     writer = SummaryWriter(log_dir)
     ...     for step in range(3):
-    ...         write_scalars(writer, {"loss": 2.0**-step, "lr": 1e-3}, step)
+    ...         write_tensorboard_scalars(writer, {"loss": 2.0**-step, "lr": 1e-3}, step)
     ...     writer.close()
     """
     Summary = _summary_pb2.Summary
     summary = Summary(
         value=[Summary.Value(tag=k, simple_value=float(v)) for k, v in scalars.items()]
     )
-    writer.file_writer.add_summary(summary, step)
+    writer.file_writer.add_summary(summary, global_step)

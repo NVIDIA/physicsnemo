@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for :func:`physicsnemo.utils.logging.write_scalars`."""
+"""Tests for :func:`physicsnemo.utils.logging.write_tensorboard_scalars`."""
 
 import pytest
 import torch
 
-from physicsnemo.utils.logging import write_scalars
+from physicsnemo.utils.logging import write_tensorboard_scalars
 
 pytest.importorskip("tensorboard")
 
@@ -52,7 +52,7 @@ def test_one_event_reads_back_as_add_scalar_per_tag(tmp_path):
     for step, values in enumerate(records):
         for tag, value in values.items():
             per_tag.add_scalar(tag, value, 100 + step)
-        write_scalars(batched, values, 100 + step)
+        write_tensorboard_scalars(batched, values, 100 + step)
     per_tag.close()
     batched.close()
 

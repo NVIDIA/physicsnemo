@@ -533,12 +533,14 @@ def _scalar_recorder(monkeypatch) -> tuple[SimpleNamespace, list]:
     return writer, scalars
 
 
-def test_step_record_is_written_by_write_scalars(monkeypatch):
+def test_step_record_is_written_by_write_tensorboard_scalars(monkeypatch):
     """A step's scalars go to TensorBoard in one
-    :func:`~physicsnemo.utils.logging.write_scalars` call, and nowhere without
+    :func:`~physicsnemo.utils.logging.write_tensorboard_scalars` call, and nowhere without
     a writer."""
     calls = []
-    monkeypatch.setattr(train, "write_scalars", lambda *args: calls.append(args))
+    monkeypatch.setattr(
+        train, "write_tensorboard_scalars", lambda *args: calls.append(args)
+    )
     writer, values = object(), {"iteration/loss/total": 0.5, "iteration/lr": 1e-3}
     train._log_step_to_tensorboard(writer, values, 7)
     train._log_step_to_tensorboard(None, values, 8)
