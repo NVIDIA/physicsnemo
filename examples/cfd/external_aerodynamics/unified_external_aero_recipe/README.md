@@ -306,7 +306,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `flarev2_{surface,volume}`, `flare_plus_plus_v2_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `flare_plus_plus_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -544,8 +544,7 @@ unified_external_aero_recipe/
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
       flare_{surface,volume}.yaml
-      flarev2_{surface,volume}.yaml
-      flare_plus_plus_v2_{surface,volume}.yaml
+      flare_plus_plus_{surface,volume}.yaml
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
@@ -720,17 +719,15 @@ python src/train.py model=flare_surface dataset=drivaer_ml_surface \
 python src/train.py model=flare_volume dataset=drivaer_ml_volume \
     training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
 
-# FLAREv2 (experimental)
-python src/train.py model=flarev2_surface dataset=drivaer_ml_surface \
+# FLARE++
+python src/train.py model=flare_plus_plus_surface dataset=drivaer_ml_surface \
     training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
-python src/train.py model=flarev2_volume dataset=drivaer_ml_volume \
+python src/train.py model=flare_plus_plus_volume dataset=drivaer_ml_volume \
     training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
 
-# FLARE++ (FLAREPlusPlusv2, experimental)
-python src/train.py model=flare_plus_plus_v2_surface dataset=drivaer_ml_surface \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
-python src/train.py model=flare_plus_plus_v2_volume dataset=drivaer_ml_volume \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+# The FLARE / FLARE++ configs build the v2 models (`v2: true`). Add
+# `model.v2=false` to build the previous architecture, e.g. to resume
+# from or fine-tune a checkpoint trained before FLARE / FLARE++ took `v2`.
 
 # SMART (experimental, separate surface and volume models)
 python src/train.py model=smart_surface dataset=drivaer_ml_surface

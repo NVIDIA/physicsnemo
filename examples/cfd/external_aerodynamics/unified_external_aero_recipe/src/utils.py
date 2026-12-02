@@ -140,7 +140,7 @@ def build_muon_optimizer(
     Muon handles 2-D parameters (linear/attention weight matrices) while AdamW
     handles everything else (biases, layer-norm, embeddings, etc.). If the
     model defines ``no_weight_decay()`` (fully qualified parameter names, e.g.
-    the FLAREv2 latent queries), those parameters go to AdamW in their own
+    the FLARE / FLARE++ latent queries), those parameters go to AdamW in their own
     parameter group with ``weight_decay=0``, whatever their shape.
 
     Args:

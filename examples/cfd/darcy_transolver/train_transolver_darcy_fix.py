@@ -103,7 +103,7 @@ def build_optimizer(
     Muon is applied to 2D weight matrices; remaining parameters (biases, norms,
     embeddings) are handled by AdamW.  When both groups exist they are wrapped in
     ``CombinedOptimizer``.  If the model defines ``no_weight_decay()`` (fully
-    qualified parameter names, e.g. the FLAREv2 latent queries), those
+    qualified parameter names, e.g. the FLARE / FLARE++ latent queries), those
     parameters go to AdamW in their own group with ``weight_decay=0``.
 
     Args:

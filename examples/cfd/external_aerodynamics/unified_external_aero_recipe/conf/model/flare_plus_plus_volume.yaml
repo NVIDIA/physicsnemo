@@ -16,27 +16,33 @@
 # limitations under the License.
 
 # ---------------------------------------------------------------------------
-# FLARE++ (FLAREPlusPlusv2) template -- SURFACE recipes.
+# FLARE++ (FLAREPlusPlus) template -- VOLUME recipes.
 # ---------------------------------------------------------------------------
-# FLAREPlusPlusv2: pre-norm transformer with FLARE++ attention mixers, which
-# synthesize routing queries from each block's input. Same forward(fx, embedding)
-# signature as FLAREv2 and Transolver, hence the identical forward_kwargs spec.
+# Same volume forward signature as FLARE / Transolver volume; only the
+# attention backbone differs. v2: true builds the pre-norm FLARE++; v2: false
+# builds the previous FLARE++ (Transolver backbone).
+dataset_reader_overrides:
+  # This point-based model consumes only the volume interior.
+  drop_in_file_boundaries: true
+
 input_type: tensors
 output_type: tensors
 
 forward_kwargs:
   embedding:
     - interior.points
-    - boundaries.vehicle.cell_data.normals
+    - interior.point_data.sdf
+    - interior.point_data.sdf_normals
   fx:
     source: global_data.U_inf
     expand_like: embedding
 
 model:
-  _target_: physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2
+  _target_: physicsnemo.models.flare.FLAREPlusPlus
+  v2: true
   out_dim: ${out_dim}     # auto-set from the chosen dataset's `targets:` block
   functional_dim: 3       # fx = freestream velocity U_inf (3)
-  embedding_dim: 6        # embedding = points (3) + normals (3)
+  embedding_dim: 7        # embedding = points (3) + SDF (1) + SDF normals (3)
   n_layers: 12
   n_hidden: 256
   dropout: 0.0

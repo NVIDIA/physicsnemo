@@ -315,10 +315,10 @@ def _muon_param_ids(opt):
 
 
 def test_build_muon_optimizer_excludes_no_weight_decay_params():
-    """FLAREv2's no_weight_decay() params land in a wd=0 AdamW group, not Muon."""
-    from physicsnemo.experimental.models.flarev2 import FLAREv2
+    """FLARE's no_weight_decay() params land in a wd=0 AdamW group, not Muon."""
+    from physicsnemo.models.flare import FLARE
 
-    model = FLAREv2(
+    model = FLARE(
         functional_dim=2,
         out_dim=1,
         embedding_dim=3,

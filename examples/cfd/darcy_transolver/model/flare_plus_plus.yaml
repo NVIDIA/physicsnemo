@@ -14,12 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# FLAREPlusPlusv2: pre-norm transformer with FLARE++ attention mixers, which
-# synthesize routing queries from each block's input. Inputs are flattened
-# point clouds (B, N, C).
+# FLAREPlusPlus: pre-norm transformer with FLARE++ attention mixers, which
+# synthesize routing queries from each block's input (v2: True). Inputs are
+# flattened point clouds (B, N, C). v2: False builds the previous FLARE++
+# (Transolver backbone).
 
-_target_: physicsnemo.experimental.models.flarev2.FLAREPlusPlusv2
+_target_: physicsnemo.models.flare.FLAREPlusPlus
 _convert_: all
+
+v2: True
 
 functional_dim: 1
 out_dim: 1

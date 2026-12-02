@@ -16,11 +16,13 @@
 # limitations under the License.
 
 # ---------------------------------------------------------------------------
-# FLAREv2 template -- SURFACE recipes.
+# FLARE++ (FLAREPlusPlus) template -- SURFACE recipes.
 # ---------------------------------------------------------------------------
-# FLAREv2: pre-norm transformer with FLAREv2 (Fast Low-rank Attention Routing
-# Engine) attention mixers. Its forward(fx, embedding) signature matches
-# Transolver's, hence the identical forward_kwargs spec.
+# FLAREPlusPlus (v2: true): pre-norm transformer with FLARE++ attention
+# mixers, which synthesize routing queries from each block's input. Same
+# forward(fx, embedding) signature as FLARE and Transolver, hence the identical
+# forward_kwargs spec. v2: false builds the previous FLARE++ (Transolver
+# backbone).
 input_type: tensors
 output_type: tensors
 
@@ -33,7 +35,8 @@ forward_kwargs:
     expand_like: embedding
 
 model:
-  _target_: physicsnemo.experimental.models.flarev2.FLAREv2
+  _target_: physicsnemo.models.flare.FLAREPlusPlus
+  v2: true
   out_dim: ${out_dim}     # auto-set from the chosen dataset's `targets:` block
   functional_dim: 3       # fx = freestream velocity U_inf (3)
   embedding_dim: 6        # embedding = points (3) + normals (3)
@@ -43,7 +46,7 @@ model:
   n_head: 8
   act: "gelu"
   mlp_ratio: 4
-  slice_num: 256          # n_global_queries for FLAREv2 attention
+  slice_num: 256          # n_global_queries for FLARE++ attention
   use_te: false
   activation_checkpointing: false
   checkpointing_ratio: 1.0
