@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
+  as one event instead of one per tag, so a training loop that logs many values
+  per step waits less for the file system. TensorBoard reads back the same tags
+  and values as from `add_scalar`.
 
 ### Changed
 
@@ -42,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
+- Unified external aero recipe: rank 0 writes each training step's TensorBoard
+  scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
+  file system. Tags and values are unchanged, and a step's tags now share one
+  wall time.
 - Unified external aero recipe: `infer.py` now reads its cases through the
   datapipes `DataLoader`, which prepares the next case on the GPU while the
   current one is predicted. Samples, their order and the metrics are unchanged.
@@ -90,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `forward_kwargs` paths now resolve a
+  TensorDict key before its attributes, so a boundary or field named like a
+  TensorDict method, such as `floor`, gives its value instead of the method.
 
 ### Security
 

@@ -165,6 +165,17 @@ that writes to TensorBoard or to another logger on this page, once they have rea
     :members:
     :show-inheritance:
 
+TensorBoard Scalars
+-------------------
+
+A function that writes a step's scalars to a TensorBoard ``SummaryWriter`` as one event, rather than one event per
+tag, so a training loop that logs many values per step waits less for the file system. It fits inside the
+Non-Blocking Logger's ``log_fn``.
+
+.. automodule:: physicsnemo.utils.logging.tensorboard
+    :members:
+    :show-inheritance:
+
 MLflow Logger
 -------------
 
