@@ -703,6 +703,6 @@ The implementation is validated through several complementary test categories:
   Tree-Based Barnes Hut n-Body Algorithm." *GPU Computing Gems Emerald Edition*.
 - Lukat & Banerjee (2015). "A GPU accelerated Barnes-Hut tree code for FLASH4."
   Describes AABB-distance opening criterion.
-- Madan et al. (2025). "Stochastic Barnes-Hut Approximation of Kernel Matrices."
-  *SIGGRAPH 2025*.  Uses a `beta = 1/theta` convention (inverted relative to
-  the original Barnes & Hut convention used in this codebase).
+- Madan et al. (2025). "Stochastic Barnes-Hut Approximation for Fast Summation
+  on the GPU." *SIGGRAPH 2025*.  Uses a `beta = 1/theta` convention (inverted
+  relative to the original Barnes & Hut convention used in this codebase).
