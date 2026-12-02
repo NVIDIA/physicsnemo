@@ -86,11 +86,17 @@ def test_matches_torch_muon(device, nesterov, adjust_lr_fn):
 def test_adjust_lr_matches_torch():
     """The local learning-rate adjustment (the formulas of torch.optim.Muon's
     documentation) equals torch's private helper, where torch has it, bit for
-    bit, for every adjust_lr_fn this torch accepts, and raises for others."""
+    bit, for every adjust_lr_fn this torch accepts and every 2-D shape, and
+    raises for others. A stack of matrices, which torch.optim.Muon rejects,
+    uses the shape of its trailing matrices."""
     from physicsnemo.optim.muon import _adjust_lr
 
     with pytest.raises(ValueError, match="adjust_lr_fn"):
         _adjust_lr(0.02, "unknown", torch.Size((8, 8)))
+    for fn in (None, "original", "match_rms_adamw"):
+        assert _adjust_lr(0.02, fn, torch.Size((3, 7, 5))) == _adjust_lr(
+            0.02, fn, torch.Size((7, 5))
+        )
     private = getattr(pytest.importorskip("torch.optim._muon"), "_adjust_lr", None)
     if private is None:
         pytest.skip("this torch has no torch.optim._muon._adjust_lr")
@@ -99,7 +105,7 @@ def test_adjust_lr_matches_torch():
             _TORCH_MUON([torch.nn.Parameter(torch.zeros(2, 2))], adjust_lr_fn=fn)
         except ValueError:
             continue  # an option this torch does not offer
-        for shape in ((8, 8), (8, 24), (96, 16), (3, 7, 5)):
+        for shape in ((8, 8), (8, 24), (96, 16)):
             for lr in (0.02, 1e-3, 0.1):
                 assert _adjust_lr(lr, fn, torch.Size(shape)) == private(
                     lr, fn, torch.Size(shape)
@@ -200,10 +206,35 @@ def test_state_dict_roundtrip(device):
 
 
 def test_rejects_non_2d_params(device):
-    """Muon only supports 2-D parameters."""
+    """Muon supports 2-D parameters and stacks of them, not 1-D parameters."""
     param_1d = torch.nn.Parameter(torch.randn(8).to(device))
     with pytest.raises(ValueError, match="2D"):
         Muon([param_1d], lr=0.02)
+
+
+@pytest.mark.parametrize("adjust_lr_fn", ["original", "match_rms_adamw"])
+@pytest.mark.parametrize("stack_shape", [(3, 8, 16), (2, 3, 16, 8)])
+def test_stack_of_matrices_matches_separate_matrices(device, stack_shape, adjust_lr_fn):
+    """A parameter of shape ``(..., M, N)`` is a stack of independent matrices:
+    each takes the step it would take as a separate 2-D parameter."""
+    (stacked,) = _make_params([stack_shape], device, seed=3)
+    separate = [torch.nn.Parameter(m.clone()) for m in stacked.detach().flatten(0, -3)]
+    kwargs = dict(lr=0.02, weight_decay=0.01, adjust_lr_fn=adjust_lr_fn)
+    stacked_opt = Muon([stacked], **kwargs)
+    separate_opt = Muon(separate, **kwargs)
+
+    for step in range(3):
+        (grad,) = _make_grads([stack_shape], device, seed=200 + step)
+        stacked.grad = grad.clone()
+        for p, g in zip(separate, grad.flatten(0, -3)):
+            p.grad = g.clone()
+        stacked_opt.step()
+        separate_opt.step()
+
+    expected = torch.stack([p.detach() for p in separate])
+    torch.testing.assert_close(
+        stacked.detach().flatten(0, -3), expected, atol=0, rtol=0
+    )
 
 
 _requires_cuda = pytest.mark.skipif(

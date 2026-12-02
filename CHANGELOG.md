@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
+- `physicsnemo.optim.Muon` accepts parameters with more than two dimensions,
+  such as per-head matrices of shape `(H, M, D)`, as stacks of independent
+  matrices: each trailing matrix is orthogonalized on its own, and
+  `adjust_lr_fn` uses the trailing two dimensions.
 - `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
   Newton-Schulz kernels as one CUDA graph, which saves host time and matches
   the eager step bit for bit, with or without a learning-rate schedule. The
