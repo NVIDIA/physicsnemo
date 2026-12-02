@@ -95,6 +95,21 @@ def test_only_the_fallback_warns(implementation) -> None:
         assert messages[0].startswith("vectorized_connected_components falls back")
 
 
+def test_the_fallback_warning_names_one_reason_and_no_sizes(implementation) -> None:
+    """The message names the reason that applied, without the input's sizes, so
+    Python shows it once per call site rather than once per input size."""
+    if implementation == "warp":
+        pytest.skip("only the fallback warns")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for n in (2, 3, 5, 8):
+            _labels([[0, 1]], n, "cpu")
+    messages = {str(w.message) for w in caught}
+    assert len(messages) == 1
+    (message,) = messages
+    assert message.endswith("since Warp is not installed")
+
+
 def test_inputs_too_large_for_warp_fall_back(implementation, monkeypatch) -> None:
     """Warp refuses arrays of 2**31 elements or more. A limit of 4 stands in for it."""
     if implementation == "torch":

@@ -74,16 +74,20 @@ def vectorized_connected_components(
         representative of element i's component.
     """
     device = pairs.device
-    fits = max(n_elements, len(pairs)) < _WARP_MAX_ELEMENTS
-    if device.type in ("cpu", "cuda") and fits and _warp_available():
+    if not _warp_available():
+        reason = "Warp is not installed"
+    elif device.type not in ("cpu", "cuda"):
+        reason = f"Warp does not run on {device.type!r} tensors"
+    elif max(n_elements, len(pairs)) >= _WARP_MAX_ELEMENTS:
+        reason = "the input has more elements or pairs than Warp can index"
+    else:
         from physicsnemo.mesh.utilities._union_find_warp import connected_components
 
         return connected_components(pairs, n_elements)
+    ### One message per reason, so Python shows it once rather than per input size.
     warnings.warn(
         "vectorized_connected_components falls back to a torch union-find that "
-        "waits for the device once per iteration, since Warp is not installed, "
-        f"does not run on {device.type!r} tensors, or cannot hold {n_elements} "
-        f"elements and {len(pairs)} pairs",
+        f"waits for the device once per iteration, since {reason}",
         stacklevel=2,
     )
 
