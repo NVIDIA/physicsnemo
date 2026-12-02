@@ -14,10 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""FLARE Transolver: Transolver with FLARE attention.
+r"""FLARE and FLARE++ models.
 
-This module provides standalone Transolver variants using FLARE and FLARE++
-low-rank attention.
+Transformers with FLARE and FLARE++ low-rank attention. ``v2=True`` (default)
+builds the pre-norm v2 architecture; ``v2=False`` builds the previous
+Transolver-based models.
 """
 
 from .flare import FLARE, FLAREPlusPlus
