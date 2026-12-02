@@ -20,7 +20,8 @@
 imports directly with no skip guard. These pin the pure helpers -- field-type
 resolution, re-dimensionalization, point-wise squeezing, sample-id derivation,
 checkpoint-path resolution, aggregation, and the DomainMesh write/round-trip
--- none of which need a model, checkpoint, or on-disk dataset.
+-- none of which need a model or checkpoint. Only the case loader test writes
+a tiny on-disk dataset.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ from nondim import NonDimensionalizeByMetadata, freestream_scales
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
+from physicsnemo.datapipes import DataLoader, MeshDataset, MultiDataset
+from physicsnemo.datapipes.readers import DomainMeshReader
 from physicsnemo.mesh import DomainMesh
 from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
 
@@ -250,44 +253,53 @@ def test_resolve_checkpoint_path_from_run_id():
 
 
 ### ---------------------------------------------------------------------------
-### _prefetched_samples
+### _inference_cases
 ### ---------------------------------------------------------------------------
 
 
-class _RecordingDataset:
-    """Returns ``(idx, {})`` per read and logs every read and prefetch."""
+@pytest.mark.parametrize("multi", [False, True], ids=["MeshDataset", "MultiDataset"])
+def test_inference_cases_match_plain_reads(tmp_path, multi):
+    """Cases follow the sampler, match plain reads, and leave no read in flight."""
+    for k in range(3):
+        torch.manual_seed(k)
+        make_surface_domain_mesh({"pressure": "scalar"}).save(
+            str(tmp_path / f"case{k}.pdmsh")
+        )
 
-    def __init__(self) -> None:
-        self.events: list[tuple[str, int]] = []
+    def build():
+        parts = [MeshDataset(DomainMeshReader(tmp_path), num_workers=2)]
+        if multi:
+            parts.append(MeshDataset(DomainMeshReader(tmp_path), num_workers=2))
+            return MultiDataset(*parts, output_strict=False), parts
+        return parts[0], parts
 
-    def __getitem__(self, idx: int) -> tuple[int, dict]:
-        self.events.append(("read", idx))
-        return idx, {}
+    dataset, parts = build()
+    plain, _ = build()
+    ### A repeated index, as a DistributedSampler pads a shard.
+    indices = [2, 0, 1, 0] + ([5, 3] if multi else [])
+    val_loader = DataLoader(
+        dataset,
+        sampler=indices,
+        collate_fn=lambda samples: [metadata for _, metadata in samples],
+    )
 
-    def prefetch(self, idx: int) -> None:
-        self.events.append(("prefetch", idx))
+    cases = list(infer._inference_cases(val_loader))
 
-
-def test_prefetched_samples_reads_in_order_and_prefetches_next():
-    """Samples keep the sampler's order, and each next index is prefetched before the current one is used."""
-    dataset = _RecordingDataset()
-    indices = [3, 1, 4, 1]
-    for idx, sample in infer._prefetched_samples(dataset, indices):
-        assert sample == (idx, {})
-        dataset.events.append(("use", idx))
-    assert dataset.events == [
-        ("read", 3), ("prefetch", 1), ("use", 3),
-        ("read", 1), ("prefetch", 4), ("use", 1),
-        ("read", 4), ("prefetch", 1), ("use", 4),
-        ("read", 1), ("use", 1),
-    ]  # fmt: skip
-
-
-def test_prefetched_samples_empty_shard():
-    """An empty shard reads and prefetches nothing."""
-    dataset = _RecordingDataset()
-    assert list(infer._prefetched_samples(dataset, [])) == []
-    assert dataset.events == []
+    assert [idx for idx, _, _ in cases] == indices
+    for idx, batch, (domain, metadata) in cases:
+        expected_domain, expected_metadata = plain[idx]
+        assert batch == [metadata]
+        assert metadata == expected_metadata
+        torch.testing.assert_close(
+            domain.interior.points, expected_domain.interior.points
+        )
+        torch.testing.assert_close(
+            domain.interior.point_data["pressure"],
+            expected_domain.interior.point_data["pressure"],
+        )
+    assert not any(part._inflight for part in parts)
+    ### An empty shard (world size above the split size) yields nothing.
+    assert list(infer._inference_cases(DataLoader(dataset, sampler=[]))) == []
 
 
 ### ---------------------------------------------------------------------------

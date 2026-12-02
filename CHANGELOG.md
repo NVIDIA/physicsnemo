@@ -39,9 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
-- Unified external aero recipe: `infer.py` now reads the next case while it
-  predicts and scores the current one, so inference spends less time waiting
-  on reads. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: `infer.py` now reads its cases through the
+  datapipes `DataLoader`, so it reads the next cases while it predicts and
+  scores the current one. Samples, their order and the metrics are unchanged.
 
 ### Deprecated
 

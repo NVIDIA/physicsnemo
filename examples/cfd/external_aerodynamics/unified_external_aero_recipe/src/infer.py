@@ -112,6 +112,7 @@ from utils import (
 )
 
 from physicsnemo import datapipes  # noqa: F401 - registers ${dp:...} resolver
+from physicsnemo.datapipes import DataLoader
 from physicsnemo.datapipes.keys import as_nested_key, with_leaf_name
 from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.mesh import DomainMesh
@@ -401,20 +402,32 @@ def _allreduce_sums(
 ### ---------------------------------------------------------------------------
 
 
-def _prefetched_samples(
-    dataset: Any, indices: list[int]
-) -> Iterator[tuple[int, tuple[Any, dict[str, Any]]]]:
-    """Yield ``(idx, dataset[idx])`` in order, prefetching each next index.
+def _inference_cases(
+    val_loader: DataLoader,
+) -> Iterator[tuple[int, Any, tuple[DomainMesh, dict[str, Any]]]]:
+    """Yield ``(idx, batch, (domain, metadata))`` for each index of the sampler.
 
-    The next case is read on the dataset's worker thread while the caller
-    predicts and scores the current one, so the read overlaps the forward
-    pass. At most one extra case is in flight.
+    A batch-size-1 :class:`DataLoader` over ``val_loader``'s dataset reads
+    the next cases while the caller predicts the current one, with the
+    loader's prefetch (and its CUDA streams when ``val_loader`` uses them).
+    Its collate returns the recipe's collated ``batch`` together with the
+    uncollated case, whose ``DomainMesh`` the forces and the written
+    predictions need. No seed is passed, so the dataset keeps the generators
+    ``val_loader`` gave it and the cases equal plain ``dataset[idx]`` reads.
     """
-    for i, idx in enumerate(indices):
-        sample = dataset[idx]
-        if i + 1 < len(indices):
-            dataset.prefetch(indices[i + 1])
-        yield idx, sample
+    indices = list(val_loader.sampler)
+    ### Reuse the loader's own collate (same input_type / forward_kwargs /
+    ### targets contract) so inference can never drift from training/validation.
+    loader = DataLoader(
+        val_loader.dataset,
+        sampler=indices,
+        collate_fn=lambda samples: (val_loader.collate_fn(samples), samples[0]),
+        prefetch_factor=val_loader.prefetch_factor,
+        num_streams=val_loader.num_streams,
+        use_streams=val_loader.use_streams,
+    )
+    for idx, (batch, case) in zip(indices, loader):
+        yield idx, batch, case
 
 
 @hydra.main(version_base=None, config_path="../conf", config_name="infer")
@@ -546,15 +559,6 @@ def main(cfg: DictConfig) -> None:
         model = torch.compile(model)
     model.eval()
 
-    # -- Collate ----------------------------------------------------------------
-    ### Reuse the loader's own collate (same input_type / forward_kwargs /
-    ### targets contract) so inference can never drift from training/validation.
-    ### The DomainMesh is kept by indexing the dataset per sample below (which
-    ### yields the source ``(DomainMesh, metadata)`` pair), not by the collate;
-    ### we run this collate on the 1-element list to get the batched
-    ### forward kwargs.
-    collate_fn = val_loader.collate_fn
-
     # -- Re-dimensionalization setup --------------------------------------------
     ### `field_types` is computed unconditionally because the force
     ### integration needs it to identify Cp / Cf even when written fields
@@ -628,13 +632,10 @@ def main(cfg: DictConfig) -> None:
             }
         )
 
-    dataset: Any = val_loader.dataset
-    indices = list(val_loader.sampler)
-
     force_acc = ForceAccumulator()
 
     # -- Inference loop ---------------------------------------------------------
-    n_samples = len(indices)
+    n_samples = len(val_loader.sampler)
     log_every = max(1, int(cfg.get("logging", {}).get("log_every_n_steps", 10)))
     logger.info(f"Running inference over {n_samples} sample(s) -> {pred_dir}")
 
@@ -648,9 +649,8 @@ def main(cfg: DictConfig) -> None:
     count = 0
     sampling_cap = cfg.get("sampling_resolution", None)
     subsampling_warned = False
-    for i, (idx, sample) in enumerate(_prefetched_samples(dataset, indices)):
-        domain, metadata = sample
-        batch = recursive_to_device(collate_fn([sample]), device)
+    for i, (idx, batch, (domain, metadata)) in enumerate(_inference_cases(val_loader)):
+        batch = recursive_to_device(batch, device)
 
         with torch.no_grad(), get_autocast_context(cfg.precision):
             output = model(**batch["forward_kwargs"])
