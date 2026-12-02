@@ -22,11 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- Domain-parallel SDPA with replicated queries and sharded keys/values now uses
+  flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
+  sharded FLARE training.
 - `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
   Newton-Schulz kernels as one CUDA graph, which saves host time and matches
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
+  as one event instead of one per tag, so a training loop that logs many values
+  per step waits less for the file system. TensorBoard reads back the same tags
+  and values as from `add_scalar`.
 
 ### Changed
 
@@ -39,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
+- Unified external aero recipe: rank 0 writes each training step's TensorBoard
+  scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
+  file system. Tags and values are unchanged, and a step's tags now share one
+  wall time.
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
@@ -74,6 +85,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly. `transform` now raises a `ValueError` for a matrix whose
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
+  patched function, for example FLARE's learned global queries in
+  `scaled_dot_product_attention` against token-sharded keys and values.
+  Under tracing the plain tensor is a `FakeTensor` and was not promoted to
+  `Replicate`, so compiling FLARE on domain-parallel inputs failed with
+  `'FakeTensor' object has no attribute '_spec'`.
 - On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
   while other kernels ran, from a race in CCCL's merge sort. The mesh library,
   ISLA and the point tokenizer now find unique rows with radix sorts, with the
@@ -81,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `forward_kwargs` paths now resolve a
+  TensorDict key before its attributes, so a boundary or field named like a
+  TensorDict method, such as `floor`, gives its value instead of the method.
 
 ### Security
 
