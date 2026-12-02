@@ -224,6 +224,8 @@ packages = ["physicsnemo"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "/conftest.py",
+    "/physicsnemo-testing",
     "/.github",
     "/docs",
     "/examples",
@@ -380,6 +382,10 @@ sym = [
 # isort (`I`), and performance 'PERF' rules.
 lint.select = ["E", "F", "S", "I", "PERF"]
 lint.fixable = ["I"]
+# physicsnemo.testing lives outside physicsnemo/ (see conftest.py); keep it first-party.
+lint.isort.known-first-party = ["physicsnemo"]
+# Tests import sibling conftest.py files; the root conftest.py must not make them first-party.
+lint.isort.known-third-party = ["conftest"]
 
 # Never enforce `E501` (line length violations),
 # and `S311` (random number generators)
