@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per step), so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- `physicsnemo.mesh` now finds connected components with a union-find in Warp
+  that never waits for the GPU, on CPU too. Point merging, repair and
+  validation give the same results, faster on GPU, while dense graphs can run
+  slower on many-core CPUs.
 - Unified external aero recipe: rank 0 writes each training step's TensorBoard
   scalars as one event instead of one per tag, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
@@ -57,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a
   torch walk that fails to sort them.
+- `ClusterTree` builds, `compute_source_aggregates` and ISLA's forest build now
+  give the same node areas and centroids in every bit, run to run, on CUDA.
+  Their area prefix sums used ATen's CUDA scan, which is not repeatable for 1-D
+  float tensors.
 - `split_nonmanifold_edges` measures each copy of a triangle at the same angle
   around its edges, so it drops a reversed copy of a face on every platform.
   On macOS it could split the face's edges instead.
@@ -74,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly. `transform` now raises a `ValueError` for a matrix whose
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
+  while other kernels ran, from a race in CCCL's merge sort. The mesh library,
+  ISLA and the point tokenizer now find unique rows with radix sorts, with the
+  same results.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
