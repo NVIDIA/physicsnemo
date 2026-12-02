@@ -374,3 +374,21 @@ def test_build_muon_optimizer_rejects_unknown_no_weight_decay_names():
 
     with pytest.raises(ValueError, match="latent_q"):
         build_muon_optimizer(_Model(4, 4), _OPT_CFG)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_build_muon_optimizer_passes_muon_cuda_graph():
+    """``training.optimizer.muon_cuda_graph`` reaches Muon, which then captures
+    its graph inside the compiled ``CombinedOptimizer``."""
+    model = torch.nn.Sequential(
+        torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 4)
+    ).cuda()
+    cfg = OmegaConf.create(
+        {"training": {"optimizer": {"lr": 1e-3, "muon_cuda_graph": True}}}
+    )
+    opt = build_muon_optimizer(model, cfg, compile_optimizer=True)
+    for _ in range(3):
+        opt.zero_grad()
+        model(torch.randn(32, 8, device="cuda")).square().mean().backward()
+        opt.step()
+    assert opt.optimizers[0]._graph is not None
