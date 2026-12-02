@@ -39,13 +39,14 @@ import torch.distributed as dist
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from physicsnemo.distributed import DistributedManager
-from physicsnemo.domain_parallel import scatter_tensor
+from physicsnemo.domain_parallel import ShardTensor, scatter_tensor
 from physicsnemo.domain_parallel.shard_utils.grad_ops import GradReducer
 from physicsnemo.domain_parallel.shard_utils.halo import (
     HaloConfig,
     halo_padding,
     unhalo_padding,
 )
+from physicsnemo.nn.module.flare_attention import _flare_decode_num_chunks
 
 
 def _scalar_loss(out: Any) -> torch.Tensor:
@@ -937,3 +938,114 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend)
         got, want = got.float(), want.float()
         err = ((got - want).norm() / want.norm().clamp_min(1e-12)).item()
         assert err <= 2e-2, f"grad_{name} rel err {err:.3e} > 2e-2"
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_compile_sdpa_chunked_decode_sharded_q(distributed_mesh, dtype, backend):
+    r"""``torch.compile`` of chunked decode SDPA with ``Shard(2)`` ``q`` and replicated ``k``/``v``.
+
+    Uses ``N_total = 16384 * world_size + 3`` with ``M = 64`` so every rank's
+    local query length exceeds the chunking threshold while exercising both
+    uneven per-rank shards and non-divisible ``N_local`` tail chunks. Verifies
+    ``fullgraph=True`` compilation across two calls, ``Shard(2)`` output
+    placement, agreement with eager, and agreement with the unsharded
+    single-GPU ``F.scaled_dot_product_attention`` reference.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    dm = DistributedManager()
+    world_size = distributed_mesh.size(0)
+    batch_size, num_heads, n_latents, head_dim = 1, 4, 64, 32
+    seq_len = 16384 * world_size + 3
+
+    torch.manual_seed(17)
+    q = torch.randn(
+        batch_size, num_heads, seq_len, head_dim, device=dm.device, dtype=dtype
+    )
+    k = torch.randn(
+        batch_size, num_heads, n_latents, head_dim, device=dm.device, dtype=dtype
+    )
+    v = torch.randn(
+        batch_size, num_heads, n_latents, head_dim, device=dm.device, dtype=dtype
+    )
+
+    q_s = scatter_tensor(q, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+    k_s = scatter_tensor(k, 0, distributed_mesh, (Replicate(),), requires_grad=True)
+    v_s = scatter_tensor(v, 0, distributed_mesh, (Replicate(),), requires_grad=True)
+
+    # The test is only meaningful if the local decode really is chunked.
+    assert (
+        _flare_decode_num_chunks(
+            batch_size, num_heads, q_s.to_local().shape[2], n_latents, dm.device
+        )
+        > 1
+    )
+
+    module = SDPAWrapper()
+
+    def run(fn):
+        for t in (q_s, k_s, v_s):
+            t.grad = None
+        out = fn(q_s, k_s, v_s)
+        out.float().square().sum().backward()
+        return out, [
+            q_s.grad.to_local().clone(),
+            k_s.grad.to_local().clone(),
+            v_s.grad.to_local().clone(),
+        ]
+
+    eager_out, eager_grads = run(module)
+    torch._dynamo.reset()
+    compiled = torch.compile(module, backend=backend, fullgraph=True, dynamic=False)
+    for _ in range(2):  # second call exercises guards / recompiles
+        compiled_out, compiled_grads = run(compiled)
+
+    assert isinstance(compiled_out, ShardTensor)
+    assert compiled_out._spec.placements == (Shard(2),)
+    assert compiled_out.dtype == dtype
+
+    # Unsharded single-GPU reference (computed in fp32 for bf16 stability).
+    ref_q = q.float().detach().requires_grad_(True)
+    ref_k = k.float().detach().requires_grad_(True)
+    ref_v = v.float().detach().requires_grad_(True)
+    ref_out = torch.nn.functional.scaled_dot_product_attention(ref_q, ref_k, ref_v)
+    ref_out.square().sum().backward()
+
+    full_out = compiled_out.full_tensor()
+    full_grads = [
+        q_s.grad.full_tensor(),
+        k_s.grad.full_tensor(),
+        v_s.grad.full_tensor(),
+    ]
+    ref_grads = [ref_q.grad, ref_k.grad, ref_v.grad]
+
+    if dtype == torch.float32:
+        torch.testing.assert_close(
+            compiled_out.to_local(), eager_out.to_local(), atol=1e-5, rtol=1e-5
+        )
+        for got, want in zip(compiled_grads, eager_grads):
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(full_out, ref_out, atol=1e-4, rtol=1e-4)
+        for got, want in zip(full_grads, ref_grads):
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+    else:
+
+        def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
+            a, b = a.float(), b.float()
+            return ((a - b).norm() / b.norm().clamp_min(1e-12)).item()
+
+        err_out = rel_err(compiled_out.to_local(), eager_out.to_local())
+        assert err_out <= 2e-2, f"out vs eager rel err {err_out:.3e} > 2e-2"
+        for name, got, want in zip("qkv", compiled_grads, eager_grads):
+            err = rel_err(got, want)
+            assert err <= 2e-2, f"grad_{name} vs eager rel err {err:.3e} > 2e-2"
+
+        err_ref_out = rel_err(full_out, ref_out)
+        assert err_ref_out <= 5e-2, f"out vs ref rel err {err_ref_out:.3e} > 5e-2"
+        for name, got, want in zip("qkv", full_grads, ref_grads):
+            err = rel_err(got, want)
+            assert err <= 5e-2, f"grad_{name} vs ref rel err {err:.3e} > 5e-2"

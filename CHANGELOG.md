@@ -50,6 +50,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
   wall time.
+- `FLARE` runs its attention faster on large point clouds.
+  The encode step, where a few latent queries attend to many points, now uses
+  PyTorch's flash attention backend for fp16/bf16 on CUDA, and follows an
+  enclosing `sdpa_kernel` context and
+  `torch.nn.attention.activate_flash_attention_impl`. The decode step, where
+  every point attends to the latents, now splits the points into chunks that
+  run as extra heads, on one GPU and on domain-parallel (`ShardTensor`) inputs.
+  This speeds up the backward pass, which left most of the GPU idle. A point
+  count that does not divide evenly gets an exact tail chunk. Results agree
+  with the previous path up to the rounding of the kernels, and
+  `torch.compile(fullgraph=True)` still works.
 
 ### Deprecated
 
