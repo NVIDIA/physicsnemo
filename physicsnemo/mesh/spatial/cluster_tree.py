@@ -78,6 +78,7 @@ from physicsnemo.mesh.spatial._lbvh import (
 )
 from physicsnemo.mesh.spatial._ragged import _ragged_arange
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
+from physicsnemo.mesh.utilities._scan import group_prefix_sums
 from physicsnemo.utils._tracing import is_tracing
 
 logger = logging.getLogger("mesh.spatial.cluster_tree")
@@ -86,6 +87,8 @@ logger = logging.getLogger("mesh.spatial.cluster_tree")
 _MORTON_BALANCE = 4
 #: Warp refuses arrays of this many elements or more, and its thread ids are int32.
 _WARP_MAX_ELEMENTS = 2**31
+#: torch's CUDA sort refuses this many elements or more.
+_CUDA_SORT_MAX_ELEMENTS = 2**31
 
 _LOGGED: set[tuple[str, ...]] = set()
 
@@ -95,6 +98,19 @@ def _log_once(key: tuple[str, ...], message: str, *args) -> None:
     if key not in _LOGGED and not is_tracing():
         _LOGGED.add(key)
         logger.info(message, *args)
+
+
+def _sum_squares_in_order(sq: torch.Tensor, sum_dtype: torch.dtype) -> torch.Tensor:
+    """Sum ``sq`` over its first dimension in order, ``(sq[0] + sq[1]) + sq[2]``,
+    in the precision a sum accumulates in, then round once to ``sum_dtype``.
+
+    This is the Warp walks' arithmetic. On CUDA, ``sq.sum(dim=0)`` gives
+    ``sq[0] + (sq[1] + sq[2])`` for ``sq`` of 2 to 3 GiB, where torch splits the
+    sum along that dimension, and a tie rounded the other way changes a plan.
+    """
+    return functools.reduce(
+        torch.add, sq.to(torch.promote_types(sq.dtype, torch.float32))
+    ).to(sum_dtype)
 
 
 @functools.cache
@@ -1015,9 +1031,7 @@ class ClusterTree(TensorClass):
         node_count = topo.node_count
         range_start = topo.range_start[:node_count]
         range_count = topo.range_count[:node_count]
-        area_prefix = F.pad(
-            torch.cumsum(areas.detach()[sorted_order].double(), dim=0), (1, 0)
-        )
+        area_prefix = group_prefix_sums(areas.detach()[sorted_order].double())
         total_area = (
             area_prefix[range_start + range_count] - area_prefix[range_start]
         ).to(dtype)
@@ -1227,15 +1241,9 @@ class ClusterTree(TensorClass):
         if areas is None:
             total_area = topo.range_count.to(dtype)
         else:
-            sorted_areas = areas.detach()[order].double()
-            area_prefix = sorted_areas.new_zeros(n_points + built.root_ids.shape[0])
-            end = 0
-            for i, count in enumerate(c for c in built.tree_items if c):
-                at = end + i + 1
-                torch.cumsum(
-                    sorted_areas[end : end + count], 0, out=area_prefix[at : at + count]
-                )
-                end += count
+            area_prefix = group_prefix_sums(
+                areas.detach()[order].double(), [c for c in built.tree_items if c]
+            )
             nonempty = (tree_counts > 0).long()
             starts = topo.range_start + (nonempty.cumsum(0) - nonempty)[built.node_tree]
             total_area = (
@@ -1492,9 +1500,11 @@ class ClusterTree(TensorClass):
         # median ~2 % relative error and p99 ~100 % wrong.  Lifting the
         # cumsum to fp64 brings this back to fp32 epsilon (~1e-7) and adds
         # <1 % wall-clock to the training step (cumsum is ~2.3x slower in
-        # fp64, but cumsum is a tiny fraction of step time).  CUDA fp32
-        # cumsum is also non-deterministic across runs (pytorch#75240);
-        # fp64 cumsum is much less affected.
+        # fp64, but cumsum is a tiny fraction of step time).  ATen's CUDA
+        # scan of a 1-D float tensor is not repeatable across runs, in fp64
+        # too (pytorch#75240), but its scan of the packed ``(N, F)`` table
+        # below repeats once the table has two or more columns, so the areas
+        # ride in it as its last column.
         #
         # The centroid numerators and every ``source_data`` leaf share one
         # packed ``(N, F)`` prefix sum, scanned feature-major: on CUDA,
@@ -1510,21 +1520,23 @@ class ClusterTree(TensorClass):
         if source_data is not None:
             data_flat, layout = source_data[self.sorted_source_order].pack()
             packed = torch.cat([sorted_points, data_flat], dim=1)
-        # Both the numerator and denominator must use the call-time weights.
-        weighted_64 = (packed * sorted_areas.unsqueeze(-1)).double()
+        # Both the numerator and the denominator, the table's last column,
+        # must use the call-time weights.
+        weighted = packed * sorted_areas.unsqueeze(-1)
+        weighted_64 = torch.cat([weighted, sorted_areas.unsqueeze(-1)], dim=1).double()
 
         ### Leading-zero padding makes ``prefix[:, i]`` the sum of the first
         ### ``i`` elements, so subtraction gives the half-open range sum.
-        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F, N + 1)
-        area_prefix = F.pad(torch.cumsum(sorted_areas.double(), dim=0), (1, 0))
+        prefix = F.pad(torch.cumsum(weighted_64.t(), dim=1), (1, 0))  # (F + 1, N + 1)
 
         starts = self.node_range_start
         ends = starts + self.node_range_count
-        node_total_area_64 = area_prefix[ends] - area_prefix[starts]
+        sums = prefix[:, ends] - prefix[:, starts]
+        node_total_area_64 = sums[-1]
         nonzero_total = node_total_area_64 != 0
         safe_areas_64 = node_total_area_64.where(nonzero_total, 1)
         with record_function("cluster_tree::node_means"):
-            node_means = (prefix[:, ends] - prefix[:, starts]) / safe_areas_64
+            node_means = sums[:-1] / safe_areas_64
             node_means = node_means.where(nonzero_total, 0).t()  # (n_nodes, F)
 
         centroid_buf = node_means[:, :D].to(dtype)
@@ -1749,6 +1761,10 @@ class ClusterTree(TensorClass):
                 if target_tree is source_tree
                 else _traversal_tables(target_tree)
             )
+            ### The dtype of a sum of the squared gaps, in this autocast state.
+            sum_dtype = (
+                torch.maximum(box_T[:0, :0], box_S[:0, :0]).pow(2).sum(dim=0).dtype
+            )
 
             for depth in range(max_iters):
                 ### ``numel()`` is a shape query (Python int), not a sync.
@@ -1763,14 +1779,14 @@ class ClusterTree(TensorClass):
                 ### Combined opening criterion: minimum AABB-to-AABB gap.
                 # For each dimension, the gap is the positive distance
                 # between the two boxes (zero if they overlap).
-                gap = torch.clamp(
+                sq = torch.clamp(
                     torch.maximum(
                         bT[:n_dims] - bS[n_dims : 2 * n_dims],
                         bS[:n_dims] - bT[n_dims : 2 * n_dims],
                     ),
                     min=0,
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
 
                 diam_sq_T = bT[2 * n_dims + 1]
                 diam_sq_S = bS[2 * n_dims + 1]
@@ -2170,10 +2186,13 @@ class ClusterTree(TensorClass):
             entry. The torch walk synchronizes with the host once per tree
             level. ``"warp"`` walks in two Warp kernels, one thread per target
             and root, with one synchronization, on CPU or CUDA, for 2-D and
-            3-D trees with floating-point boxes, and raises where it cannot (a
-            tree more than about 95 levels deep, or a stream of ``2**31``
-            entries or more). ``None`` picks Warp for CUDA targets where it
-            can walk, and torch otherwise.
+            3-D trees with floating-point boxes, taking the targets in as few
+            ranges as keep each of its arrays under ``2**31`` entries, and
+            raises where it cannot (a tree more than about 95 levels deep, or
+            one target with ``2**31`` entries or more). ``None`` picks Warp for
+            CUDA targets where it can walk, and torch otherwise. The torch
+            walk raises on CUDA when its far pairs or leaf hits reach
+            ``2**31``, which torch cannot sort.
         count_only : bool, optional, default=False
             Return only each target's numbers of near and far entries, without
             making the plan; their cumulative sums are the offsets of each
@@ -2290,7 +2309,7 @@ class ClusterTree(TensorClass):
                 if validate and not is_tracing():
                     plan.validate()
                 return plan
-            reason = "a walk is too deep for its stack or a stream has 2**31 entries"
+            reason = "a walk is too deep for its stack or a target has 2**31 entries"
             if implementation == "warp":
                 raise ValueError(f"the Warp walk cannot run: {reason}")
             _log_once(
@@ -2320,6 +2339,8 @@ class ClusterTree(TensorClass):
             leaf_s_list: list[torch.Tensor] = []
             leaf_validity_list: list[torch.Tensor] = []
 
+            ### The dtype of a sum of the squares, in this autocast state.
+            sum_dtype = box[:0, :0].pow(2).sum(dim=0).dtype
             n_levels = max(1, int(self.n_sources).bit_length())
             max_iters = n_levels + 4 + 64
             depth = 0
@@ -2332,10 +2353,10 @@ class ClusterTree(TensorClass):
                 if root_rows is not None:
                     column = root_rows[active_k % n_roots] * n_targets + column
                 p = points.index_select(1, column)
-                gap = torch.clamp(
+                sq = torch.clamp(
                     torch.maximum(p - bS[n_dims : 2 * n_dims], bS[:n_dims] - p), min=0
-                )
-                min_dist_sq = gap.pow(2).sum(dim=0)
+                ).pow(2)
+                min_dist_sq = _sum_squares_in_order(sq, sum_dtype)
                 ### ``>`` is False for a NaN box or point, so such a pair is
                 ### opened down to the leaves and lands in the exact stream.
                 is_far = min_dist_sq * theta_sq > bS[2 * n_dims + 1]
@@ -2385,6 +2406,12 @@ class ClusterTree(TensorClass):
                     leaf_counts.sum(),
                 ]
             ).tolist()
+            if device.type == "cuda" and max(n_far, n_leaf) >= _CUDA_SORT_MAX_ELEMENTS:
+                raise ValueError(
+                    f"the torch point walk of {n_targets} targets has {n_far} far "
+                    f"pairs and {n_leaf} leaf hits to sort, which torch cannot sort on "
+                    "CUDA from 2**31 entries: walk fewer targets at a time"
+                )
             far_k, far_s = _compact_deferred(
                 far_k_list,
                 far_s_list,
