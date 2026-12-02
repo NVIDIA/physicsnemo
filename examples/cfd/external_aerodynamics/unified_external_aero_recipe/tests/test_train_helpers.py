@@ -595,58 +595,16 @@ def _scalar_recorder(monkeypatch) -> tuple[SimpleNamespace, list]:
     return writer, scalars
 
 
-def test_step_record_holds_what_add_scalar_per_tag_writes(tmp_path):
-    """A step's scalars in one event (``_log_step_to_tensorboard``) read back as
-    the per-tag ``add_scalar`` calls do: the same tags in the same order, and per
-    tag the same steps and float32 values, bit for bit. The file has one event
-    per step, with every value of the step."""
-    from tensorboard.backend.event_processing.event_accumulator import (
-        EventAccumulator,
-    )
-    from tensorboard.backend.event_processing.event_file_loader import (
-        EventFileLoader,
-    )
-    from torch.utils.tensorboard import SummaryWriter
-
-    records = [
-        {
-            "iteration/loss/pressure": 0.1 * (step + 1),
-            "iteration/loss/total": 1e-30 if step == 2 else float(step) / 3,
-            "iteration/metrics/metrics/pressure_l2": float("nan") if step == 1 else 0.7,
-            "iteration/lr": 1.125e-3 * 0.5**step,
-            "iteration/performance/mem_gb": 0,  # off CUDA, an int
-            "iteration/performance/step_time_s": 0.8123456789 + step,
-        }
-        for step in range(5)
-    ]
-    per_tag, batched = SummaryWriter(tmp_path / "a"), SummaryWriter(tmp_path / "b")
-    for step, values in enumerate(records):
-        for tag, value in values.items():
-            per_tag.add_scalar(tag, value, 100 + step)
-        train._log_step_to_tensorboard(batched, values, 100 + step)
-    train._log_step_to_tensorboard(None, records[0], 0)  # no writer: a no-op
-    per_tag.close()
-    batched.close()
-
-    def read(run: str) -> dict[str, list[tuple[int, bytes]]]:
-        events = EventAccumulator(str(tmp_path / run)).Reload()
-        return {
-            tag: [
-                (e.step, torch.tensor(e.value, dtype=torch.float32).numpy().tobytes())
-                for e in events.Scalars(tag)
-            ]
-            for tag in events.Tags()["scalars"]
-        }
-
-    old, new = read("a"), read("b")
-    assert list(new) == list(old) == list(records[0])
-    assert new == old
-    assert [step for step, _ in new["iteration/lr"]] == [100, 101, 102, 103, 104]
-
-    (path,) = (tmp_path / "b").glob("events.out.tfevents.*")
-    summaries = [e for e in EventFileLoader(str(path)).Load() if e.HasField("summary")]
-    assert [len(e.summary.value) for e in summaries] == [len(records[0])] * 5
-    assert [e.step for e in summaries] == [100, 101, 102, 103, 104]
+def test_step_record_is_written_by_write_scalars(monkeypatch):
+    """A step's scalars go to TensorBoard in one
+    :func:`~physicsnemo.utils.logging.write_scalars` call, and nowhere without
+    a writer."""
+    calls = []
+    monkeypatch.setattr(train, "write_scalars", lambda *args: calls.append(args))
+    writer, values = object(), {"iteration/loss/total": 0.5, "iteration/lr": 1e-3}
+    train._log_step_to_tensorboard(writer, values, 7)
+    train._log_step_to_tensorboard(None, values, 8)
+    assert calls == [(writer, values, 7)]
 
 
 def test_error_does_not_wait_for_records_in_flight(monkeypatch):
