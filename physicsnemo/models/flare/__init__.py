@@ -16,9 +16,9 @@
 
 r"""FLARE and FLARE++ models.
 
-Transformers with FLARE and FLARE++ low-rank attention. ``v2=True`` (default)
-builds the pre-norm v2 architecture; ``v2=False`` builds the previous
-Transolver-based models.
+Transformers with FLARE and FLARE++ low-rank attention. ``v2=False`` (default)
+builds the previous Transolver-based models; ``v2=True`` builds the pre-norm v2
+architecture.
 """
 
 from .flare import FLARE, FLAREPlusPlus

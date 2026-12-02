@@ -13,8 +13,11 @@ For details of the method, see the `FLARE paper
 
 :class:`~physicsnemo.nn.module.flare_attention.FLARE` and
 :class:`~physicsnemo.nn.module.flare_attention.FLAREPlusPlus` take ``v2``
-(default ``True``):
+(default ``False``):
 
+- ``v2=False`` (default): the previous layers. The input is projected to
+  ``heads * dim_head`` channels (``dim_head`` defaults to 64) and keys and
+  values come from ``dim_head x dim_head`` projections shared by all heads.
 - ``v2=True``: keys and values come from ``dim x dim`` projections initialized
   to identity plus small noise (``heads * dim_head`` must equal ``dim``), and
   ``qk_norm=True`` (the default) normalizes queries and keys per head (RMSNorm
@@ -25,10 +28,6 @@ For details of the method, see the `FLARE paper
   :class:`~physicsnemo.domain_parallel.ShardTensor` inputs), or, with
   ``use_te=True``, Transformer Engine ``Linear``, norm and
   ``DotProductAttention`` modules.
-- ``v2=False``: the previous layers, for weights trained with them. The input
-  is projected to ``heads * dim_head`` channels (``dim_head`` defaults to 64)
-  and keys and values come from ``dim_head x dim_head`` projections shared by
-  all heads.
 
 Options of one variant (``qk_norm``, ``use_rmsnorm`` and FLARE++'s ``k_norm``,
 ``share_k0_v0``, ``q_fixed_norm``, ``gate_logit_init`` for ``v2=True``;

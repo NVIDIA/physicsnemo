@@ -326,6 +326,7 @@ def test_build_muon_optimizer_excludes_no_weight_decay_params():
         n_hidden=16,
         n_head=2,
         slice_num=4,
+        v2=True,
     )
     names = model.no_weight_decay()
     assert names

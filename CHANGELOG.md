@@ -40,14 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
 - `FLARE` / `FLAREPlusPlus` (`physicsnemo.models.flare` and `physicsnemo.nn`)
-  take `v2` (default `True`), which selects new attention layers (QK-norm,
+  take `v2` (default `False`), which selects new attention layers (QK-norm,
   identity-initialized K/V projections, gated FLARE++ queries) and, for the
-  models, a pre-norm backbone; `v2=False` restores the previous architecture.
-  `.mdlus` checkpoints saved before this release load as `v2=False`. The
-  `FLARE` / `FLAREPlusPlus` models now default to `n_hidden=128` and
-  `slice_num=128` (was 256 and 32; head dim 16 with `n_head=8`), for both
-  values of `v2`. The recipe and darcy FLARE configs (and new
-  `flare_plus_plus` configs) set `v2: true`, and `get_activation` accepts
+  models, a pre-norm backbone when `v2=True`; `v2=False` keeps the previous
+  architecture. `.mdlus` checkpoints saved before this release load as
+  `v2=False`. The `FLARE` / `FLAREPlusPlus` models now default to
+  `n_hidden=128` and `slice_num=128` (was 256 and 32; head dim 16 with
+  `n_head=8`), for both values of `v2`. The recipe and darcy FLARE configs (and
+  new `flare_plus_plus` configs) set `v2: true`, and `get_activation` accepts
   `"gelu_tanh"`.
 
 ### Deprecated

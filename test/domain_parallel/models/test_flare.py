@@ -218,7 +218,7 @@ def test_flare_unified_pos_buffer_sharded(distributed_mesh_2d):
 
 
 # ---------------------------------------------------------------------------
-# v2=True (default) models
+# v2=True models
 # ---------------------------------------------------------------------------
 
 
@@ -234,6 +234,7 @@ def _build_flare_v2(cls=FLARE, **kwargs):
             n_head=4,
             mlp_ratio=1,
             slice_num=8,
+            v2=True,
             **kwargs,
         )
         return model.to(device)

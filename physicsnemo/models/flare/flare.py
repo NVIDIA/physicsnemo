@@ -16,8 +16,10 @@
 
 r"""FLARE and FLARE++ models.
 
-``v2`` (default ``True``) selects the architecture:
+``v2`` (default ``False``) selects the architecture:
 
+- ``v2=False``: the previous models, a Transolver whose physics-attention
+  blocks are replaced with ``v2=False`` FLARE or FLARE++ attention blocks.
 - ``v2=True``: a standalone pre-norm transformer whose token mixers are the
   v2 :class:`~physicsnemo.nn.FLARE` or :class:`~physicsnemo.nn.FLAREPlusPlus`
   attention layers:
@@ -35,8 +37,6 @@ r"""FLARE and FLARE++ models.
   :class:`~physicsnemo.models.transolver.Transolver`'s TE blocks:
   ``Norm + Mlp`` is one ``te.LayerNormMLP`` and the head is one
   ``te.LayerNormLinear``.
-- ``v2=False``: the previous models, a Transolver whose physics-attention
-  blocks are replaced with ``v2=False`` FLARE or FLARE++ attention blocks.
 """
 
 from __future__ import annotations
@@ -233,16 +233,16 @@ class FLARE(CoreTransolver):
 
     ``v2`` selects the architecture:
 
-    - ``v2=True`` (default): a standalone pre-norm transformer. Each block
-      applies v2 :class:`~physicsnemo.nn.FLARE` attention and an MLP, both as
-      pre-norm residual branches. The input projection is a two-layer MLP
-      (width :math:`2C`) and the output head is a norm plus a linear layer.
-      Inputs are flattened to :math:`(B, N, C)`.
-    - ``v2=False``: the previous FLARE model, a Transolver whose physics
-      attention blocks are replaced with ``v2=False`` FLARE attention blocks.
-      It supports structured inputs, unified position embeddings and time
-      inputs. Use it to load weights trained with that model; checkpoints
-      saved before the ``v2`` option existed load with ``v2=False``.
+    - ``v2=False`` (default): the previous FLARE model, a Transolver whose
+      physics attention blocks are replaced with ``v2=False`` FLARE attention
+      blocks. It supports structured inputs, unified position embeddings and
+      time inputs. Checkpoints saved before the ``v2`` option existed load
+      with ``v2=False``.
+    - ``v2=True``: a standalone pre-norm transformer. Each block applies v2
+      :class:`~physicsnemo.nn.FLARE` attention and an MLP, both as pre-norm
+      residual branches. The input projection is a two-layer MLP (width
+      :math:`2C`) and the output head is a norm plus a linear layer. Inputs
+      are flattened to :math:`(B, N, C)`.
 
     See the `FLARE paper <https://arxiv.org/abs/2508.12594>`_.
 
@@ -295,7 +295,7 @@ class FLARE(CoreTransolver):
     checkpointing_ratio : float, optional, default=1.0
         Fraction of blocks to checkpoint, spread evenly across the stack, when
         ``activation_checkpointing=True``.
-    v2 : bool, optional, default=True
+    v2 : bool, optional, default=False
         Build the v2 architecture; ``False`` builds the previous one.
     use_rmsnorm : bool, optional, default=True
         ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every norm (block,
@@ -344,8 +344,8 @@ class FLARE(CoreTransolver):
     >>> fx, emb = torch.randn(2, 100, 3), torch.randn(2, 100, 3)
     >>> model(fx, embedding=emb).shape
     torch.Size([2, 100, 4])
-    >>> previous = FLARE(functional_dim=3, embedding_dim=3, out_dim=4, v2=False)
-    >>> previous(fx, embedding=emb).shape
+    >>> v2_model = FLARE(functional_dim=3, embedding_dim=3, out_dim=4, n_hidden=64, v2=True)
+    >>> v2_model(fx, embedding=emb).shape
     torch.Size([2, 100, 4])
 
     See Also
@@ -406,7 +406,7 @@ class FLARE(CoreTransolver):
         use_te: bool = False,
         activation_checkpointing: bool = False,
         checkpointing_ratio: float = 1.0,
-        v2: bool = True,
+        v2: bool = False,
         use_rmsnorm: bool = True,
         qk_norm: bool = True,
     ) -> None:
@@ -766,13 +766,12 @@ class FLAREPlusPlus(FLARE):
     Same architectures as :class:`FLARE`, with FLARE++ token mixers, whose
     routing queries are synthesized from each block's input:
 
-    - ``v2=True`` (default): the pre-norm backbone of :class:`FLARE` with v2
+    - ``v2=False`` (default): the previous FLARE++ model, a Transolver
+      backbone with ``v2=False`` FLARE++ attention blocks. Checkpoints saved
+      before the ``v2`` option existed load with ``v2=False``.
+    - ``v2=True``: the pre-norm backbone of :class:`FLARE` with v2
       :class:`~physicsnemo.nn.FLAREPlusPlus` mixers (seeds, gated fixed
       queries, identity-initialized K/V projections).
-    - ``v2=False``: the previous FLARE++ model, a Transolver backbone with
-      ``v2=False`` FLARE++ attention blocks. Use it to load weights trained
-      with that model; checkpoints saved before the ``v2`` option existed
-      load with ``v2=False``.
 
     See the `FLARE++ paper <https://arxiv.org/abs/2608.11519>`_.
 
@@ -824,7 +823,7 @@ class FLAREPlusPlus(FLARE):
     attn_scale : float | None, optional, default=None
         ``v2=False`` only. Scale applied to attention scores; ``None`` uses
         ``1 / sqrt(head dimension)``.
-    v2 : bool, optional, default=True
+    v2 : bool, optional, default=False
         Build the v2 architecture; ``False`` builds the previous one.
     use_rmsnorm : bool, optional, default=True
         ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every norm;
@@ -856,8 +855,11 @@ class FLAREPlusPlus(FLARE):
     --------
     >>> import torch
     >>> from physicsnemo.models.flare import FLAREPlusPlus
-    >>> model = FLAREPlusPlus(functional_dim=3, out_dim=4, n_hidden=64)
-    >>> model(torch.randn(2, 100, 3)).shape
+    >>> model = FLAREPlusPlus(functional_dim=3, embedding_dim=3, out_dim=4, n_hidden=64)
+    >>> model(torch.randn(2, 100, 3), embedding=torch.randn(2, 100, 3)).shape
+    torch.Size([2, 100, 4])
+    >>> v2_model = FLAREPlusPlus(functional_dim=3, out_dim=4, n_hidden=64, v2=True)
+    >>> v2_model(torch.randn(2, 100, 3)).shape
     torch.Size([2, 100, 4])
 
     See Also
@@ -889,7 +891,7 @@ class FLAREPlusPlus(FLARE):
         activation_checkpointing: bool = False,
         checkpointing_ratio: float = 1.0,
         attn_scale: float | None = None,
-        v2: bool = True,
+        v2: bool = False,
         use_rmsnorm: bool = True,
         k_norm: bool = True,
         share_k0_v0: bool = True,

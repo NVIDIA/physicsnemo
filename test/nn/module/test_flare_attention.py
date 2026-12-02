@@ -387,8 +387,8 @@ def test_experimental_nn_import_does_not_warn():
 
 
 def test_v2_selects_layer():
-    """v2=True (default) and v2=False build different parameters."""
-    v2_layer = FLARE(dim=32, heads=4)
+    """v2=False (default) and v2=True build different parameters."""
+    v2_layer = FLARE(dim=32, heads=4, v2=True)
     assert v2_layer.v2 is True
     assert v2_layer.dim_head == 8 and v2_layer.scale == pytest.approx(8**-0.5)
     assert set(v2_layer.state_dict()) == {
@@ -403,7 +403,7 @@ def test_v2_selects_layer():
     }
     assert v2_layer.no_weight_decay() == {"latent_q"}
 
-    v1_layer = FLARE(dim=32, heads=4, v2=False)
+    v1_layer = FLARE(dim=32, heads=4)
     assert v1_layer.v2 is False
     # The previous layer's defaults: dim_head=64, scale 1.
     assert v1_layer.dim_head == 64 and v1_layer.scale == 1.0
@@ -417,7 +417,8 @@ def test_v2_selects_layer():
     }
     assert v1_layer.no_weight_decay() == set()
 
-    v1_pp = FLAREPlusPlus(dim=32, heads=4, v2=False)
+    v1_pp = FLAREPlusPlus(dim=32, heads=4)
+    assert v1_pp.v2 is False
     assert v1_pp.dim_head == 64
     assert v1_pp.no_weight_decay() == set()
 
@@ -445,7 +446,7 @@ def test_v1_reset_parameters_redraws_queries(cls):
         (FLAREPlusPlus, {"v2": False, "q_fixed_norm": False}, True),
         (FLAREPlusPlus, {"v2": False, "gate_logit_init": 1.0}, True),
         (FLAREPlusPlus, {"v2": False, "use_rmsnorm": False}, True),
-        (FLAREPlusPlus, {"attn_scale": 0.5}, False),
+        (FLAREPlusPlus, {"v2": True, "attn_scale": 0.5}, False),
     ],
 )
 def test_variant_only_options_rejected(cls, kwargs, other):
@@ -454,14 +455,19 @@ def test_variant_only_options_rejected(cls, kwargs, other):
         cls(dim=32, heads=4, **kwargs)
 
 
-# v2=True (the default) layers.
+# v2=True layers.
 _MIXERS = {
-    "flare": (FLARE, {"qk_norm": False}),
-    "flare_qk_norm": (FLARE, {"qk_norm": True}),
-    "flarepp": (FLAREPlusPlus, {}),
+    "flare": (FLARE, {"v2": True, "qk_norm": False}),
+    "flare_qk_norm": (FLARE, {"v2": True, "qk_norm": True}),
+    "flarepp": (FLAREPlusPlus, {"v2": True}),
     "flarepp_unshared": (
         FLAREPlusPlus,
-        {"share_k0_v0": False, "k_norm": False, "q_fixed_norm": False},
+        {
+            "v2": True,
+            "share_k0_v0": False,
+            "k_norm": False,
+            "q_fixed_norm": False,
+        },
     ),
 }
 
@@ -508,10 +514,10 @@ def test_v2_norm_type(name):
 
 def test_v2_flare_qk_norm_modules():
     """qk_norm adds affine per-head norms on latent queries and keys."""
-    plain = FLARE(dim=32, heads=4, qk_norm=False)
+    plain = FLARE(dim=32, heads=4, v2=True, qk_norm=False)
     assert isinstance(plain.q_norm, nn.Identity)
     assert isinstance(plain.k_norm, nn.Identity)
-    normed = FLARE(dim=32, heads=4)
+    normed = FLARE(dim=32, heads=4, v2=True)
     for norm in (normed.q_norm, normed.k_norm):
         assert isinstance(norm, nn.RMSNorm)
         assert norm.normalized_shape == (8,)
@@ -520,16 +526,16 @@ def test_v2_flare_qk_norm_modules():
 
 def test_v2_flare_plus_plus_norm_modules():
     """FLARE++ norm layout: q0/k affine, k0/v0/q_fixed without affine."""
-    mixer = FLAREPlusPlus(dim=32, heads=4)
+    mixer = FLAREPlusPlus(dim=32, heads=4, v2=True)
     assert mixer.q0_norm.weight is not None
     assert mixer.k_norm.weight is not None
     for norm in (mixer.k0_norm, mixer.q_fixed_norm):
         assert isinstance(norm, nn.RMSNorm) and norm.weight is None
     assert mixer.v0_proj is None and mixer.v0_norm is None
-    unshared = FLAREPlusPlus(dim=32, heads=4, share_k0_v0=False)
+    unshared = FLAREPlusPlus(dim=32, heads=4, v2=True, share_k0_v0=False)
     assert unshared.v0_proj is not None
     assert isinstance(unshared.v0_norm, nn.RMSNorm) and unshared.v0_norm.weight is None
-    off = FLAREPlusPlus(dim=32, heads=4, k_norm=False, q_fixed_norm=False)
+    off = FLAREPlusPlus(dim=32, heads=4, v2=True, k_norm=False, q_fixed_norm=False)
     assert isinstance(off.k_norm, nn.Identity)
     assert isinstance(off.q_fixed_norm, nn.Identity)
 
@@ -567,19 +573,21 @@ def test_v2_identity_plus_noise_init(name):
 def test_v2_latent_init_and_shapes():
     """Latent queries are N(0, 0.02) with shape (heads, M, dim_head)."""
     torch.manual_seed(0)
-    flare = FLARE(dim=128, heads=8, n_global_queries=64)
+    flare = FLARE(dim=128, heads=8, n_global_queries=64, v2=True)
     assert flare.latent_q.shape == (8, 64, 16)
     assert 0.018 < flare.latent_q.std() < 0.022
-    mixer = FLAREPlusPlus(dim=128, heads=8, n_global_queries=64, gate_logit_init=0.5)
+    mixer = FLAREPlusPlus(
+        dim=128, heads=8, n_global_queries=64, v2=True, gate_logit_init=0.5
+    )
     assert mixer.latent_q0.shape == mixer.latent_q_fixed.shape == (8, 64, 16)
     torch.testing.assert_close(mixer.gate_logit, torch.full((8,), 0.5))
 
 
 def test_v2_no_weight_decay():
     """Each mixer declares its latent parameters as no-weight-decay."""
-    flare = FLARE(dim=32, heads=4)
+    flare = FLARE(dim=32, heads=4, v2=True)
     assert flare.no_weight_decay() == {"latent_q"}
-    mixer = FLAREPlusPlus(dim=32, heads=4)
+    mixer = FLAREPlusPlus(dim=32, heads=4, v2=True)
     assert mixer.no_weight_decay() == {"latent_q0", "latent_q_fixed", "gate_logit"}
     for module in (flare, mixer):
         params = dict(module.named_parameters(recurse=False))
@@ -589,7 +597,7 @@ def test_v2_no_weight_decay():
 def test_v2_flare_matches_reference():
     """v2 FLARE equals the two-pass SDPA reference computation."""
     torch.manual_seed(0)
-    flare = FLARE(dim=32, heads=4, n_global_queries=5, qk_norm=True).eval()
+    flare = FLARE(dim=32, heads=4, n_global_queries=5, v2=True, qk_norm=True).eval()
     x = torch.randn(2, 11, 32)
 
     def heads(t):
@@ -607,7 +615,7 @@ def test_v2_flare_matches_reference():
 def test_v2_flare_plus_plus_gate_mixes_dynamic_queries():
     """A very negative gate logit reduces FLARE++ to fixed-query FLARE routing."""
     torch.manual_seed(0)
-    mixer = FLAREPlusPlus(dim=32, heads=4, n_global_queries=5).eval()
+    mixer = FLAREPlusPlus(dim=32, heads=4, n_global_queries=5, v2=True).eval()
     x = torch.randn(2, 11, 32)
     with torch.no_grad():
         mixer.gate_logit.fill_(-1e4)
@@ -664,12 +672,12 @@ def test_v2_low_precision_module(device, name):
 @pytest.mark.parametrize("cls", [FLARE, FLAREPlusPlus])
 def test_v2_invalid_arguments(cls, kwargs, match):
     with pytest.raises(ValueError, match=match):
-        cls(**kwargs)
+        cls(v2=True, **kwargs)
 
 
 def test_v2_flare_plus_plus_invalid_gate():
     with pytest.raises(ValueError, match="gate_logit_init"):
-        FLAREPlusPlus(dim=32, heads=4, gate_logit_init=float("nan"))
+        FLAREPlusPlus(dim=32, heads=4, v2=True, gate_logit_init=float("nan"))
 
 
 @pytest.mark.parametrize("name", list(_MIXERS))
@@ -709,7 +717,7 @@ class _TokenSharded(torch.Tensor):
 @pytest.mark.parametrize("cls", [FLARE, FLAREPlusPlus])
 def test_v2_use_te_rejects_token_sharded_inputs(cls):
     """TE attention is not ShardTensor aware, so sharded inputs must raise."""
-    mixer = cls(dim=32, heads=4)
+    mixer = cls(dim=32, heads=4, v2=True)
     x = torch.randn(1, 8, 32).as_subclass(_TokenSharded)
     mixer.use_te = True  # the check runs before any TE module is touched
     with pytest.raises(NotImplementedError, match="use_te=True"):
@@ -722,7 +730,7 @@ def test_v2_compiled_use_te_rejects_token_sharded_inputs(cls):
     import torch._dynamo
 
     torch._dynamo.reset()
-    mixer = cls(dim=32, heads=4)
+    mixer = cls(dim=32, heads=4, v2=True)
     x = torch.randn(1, 8, 32).as_subclass(_TokenSharded)
     mixer.use_te = True
     compiled = torch.compile(mixer, backend="eager")
@@ -739,7 +747,7 @@ def test_v2_compiled_rejects_wrong_ndim(cls):
     import torch._dynamo
 
     torch._dynamo.reset()
-    compiled = torch.compile(cls(dim=32, heads=4), backend="eager")
+    compiled = torch.compile(cls(dim=32, heads=4, v2=True), backend="eager")
     with pytest.raises(Exception, match="3D input"):
         compiled(torch.randn(8, 32))
 

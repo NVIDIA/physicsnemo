@@ -18,8 +18,8 @@
 
 This module provides the FLARE and FLARE++ attention mechanisms, linear-cost
 alternatives to the PhysicsAttention attention mechanism of the Transolver.
-:class:`FLARE` and :class:`FLAREPlusPlus` take ``v2`` (default ``True``): the
-v2 layers, or ``v2=False`` for the previous layers. The attention passes run
+:class:`FLARE` and :class:`FLAREPlusPlus` take ``v2`` (default ``False``): the
+previous layers by default, or ``v2=True`` for the v2 layers. The attention passes run
 on ``F.scaled_dot_product_attention`` on ``(B, H, S, D)`` tensors, which also
 dispatches to :class:`~physicsnemo.domain_parallel.ShardTensor` for
 token-sharded inputs, or a Transformer Engine ``DotProductAttention`` module on
@@ -401,17 +401,16 @@ class FLARE(_FLARELayerBase):
 
     ``v2`` selects one of two layers:
 
-    - ``v2=True`` (default): per-head latent queries
+    - ``v2=False`` (default): the previous FLARE layer. The input is projected
+      to ``heads * dim_head`` channels, keys and values come from
+      ``dim_head x dim_head`` projections shared by all heads, the global
+      queries are drawn from :math:`\mathcal{N}(0, 1)` and :math:`s = 1`.
+    - ``v2=True``: per-head latent queries
       :math:`Q \in \mathbb{R}^{H \times M \times D}`, keys/values
       :math:`K = x W_K`, :math:`V = x W_V` from ``dim x dim`` linear maps
       initialized to identity plus small noise, scale :math:`s = D^{-1/2}`,
       and with ``qk_norm=True`` per-head normalization of queries and keys.
       Requires ``heads * dim_head == dim``.
-    - ``v2=False``: the previous FLARE layer, for loading weights trained
-      with it. The input is projected to ``heads * dim_head`` channels, keys
-      and values come from ``dim_head x dim_head`` projections shared by all
-      heads, the global queries are drawn from :math:`\mathcal{N}(0, 1)` and
-      :math:`s = 1`.
 
     See the `FLARE paper <https://arxiv.org/abs/2508.12594>`_.
 
@@ -431,7 +430,7 @@ class FLARE(_FLARELayerBase):
     use_te : bool, optional, default=False
         Use Transformer Engine layers and ``DotProductAttention`` (CUDA only).
         With ``v2=True`` the per-head norms are Transformer Engine norms too.
-    v2 : bool, optional, default=True
+    v2 : bool, optional, default=False
         Build the v2 layer; ``False`` builds the previous FLARE layer.
     qk_norm : bool, optional, default=True
         ``v2=True`` only. Normalize latent queries and keys per head (affine).
@@ -472,11 +471,11 @@ class FLARE(_FLARELayerBase):
     Examples
     --------
     >>> import torch
-    >>> flare = FLARE(dim=256, heads=8)
+    >>> flare = FLARE(dim=256, heads=8, dim_head=32)
     >>> flare(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
-    >>> previous = FLARE(dim=256, heads=8, dim_head=32, v2=False)
-    >>> previous(torch.randn(2, 100, 256)).shape
+    >>> flare_v2 = FLARE(dim=256, heads=8, v2=True)
+    >>> flare_v2(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
     """
 
@@ -488,7 +487,7 @@ class FLARE(_FLARELayerBase):
         dropout: float = 0.0,
         n_global_queries: int = 64,
         use_te: bool = False,
-        v2: bool = True,
+        v2: bool = False,
         qk_norm: bool = True,
         use_rmsnorm: bool = True,
     ) -> None:
@@ -718,7 +717,11 @@ class FLAREPlusPlus(_FLARELayerBase):
 
     ``v2`` selects one of two layers:
 
-    - ``v2=True`` (default):
+    - ``v2=False`` (default): the previous FLARE++ layer. One fused projection
+      gives the query-synthesis and routing keys and values, the seeds are
+      drawn from :math:`\mathcal{N}(0, 1)`, and the synthesized queries are
+      used directly.
+    - ``v2=True``:
 
       1. Dynamic queries: learned seeds :math:`Q_0` attend over the tokens,
          :math:`Q_{dyn} = \mathrm{softmax}(\bar Q_0 \bar K_0^\top s) V_0`, with
@@ -734,10 +737,6 @@ class FLAREPlusPlus(_FLARELayerBase):
       All K/V projections are ``dim x dim`` linear maps initialized to
       identity plus small noise; the attention scale is
       :math:`s = D^{-1/2}`. Requires ``heads * dim_head == dim``.
-    - ``v2=False``: the previous FLARE++ layer, for loading weights trained
-      with it. One fused projection gives the query-synthesis and routing
-      keys and values, the seeds are drawn from :math:`\mathcal{N}(0, 1)`,
-      and the synthesized queries are used directly.
 
     See the `FLARE++ paper <https://arxiv.org/abs/2608.11519>`_.
 
@@ -761,7 +760,7 @@ class FLAREPlusPlus(_FLARELayerBase):
     attn_scale : float | None, optional, default=None
         ``v2=False`` only. Scale applied to attention scores; ``None`` uses
         ``1 / sqrt(dim_head)``.
-    v2 : bool, optional, default=True
+    v2 : bool, optional, default=False
         Build the v2 layer; ``False`` builds the previous FLARE++ layer.
     k_norm : bool, optional, default=True
         ``v2=True`` only. Normalize routing keys :math:`K` per head (affine).
@@ -806,11 +805,11 @@ class FLAREPlusPlus(_FLARELayerBase):
     Examples
     --------
     >>> import torch
-    >>> attention = FLAREPlusPlus(dim=256, heads=8)
+    >>> attention = FLAREPlusPlus(dim=256, heads=8, dim_head=32)
     >>> attention(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
-    >>> previous = FLAREPlusPlus(dim=256, heads=8, dim_head=32, v2=False)
-    >>> previous(torch.randn(2, 100, 256)).shape
+    >>> attention_v2 = FLAREPlusPlus(dim=256, heads=8, v2=True)
+    >>> attention_v2(torch.randn(2, 100, 256)).shape
     torch.Size([2, 100, 256])
     """
 
@@ -823,7 +822,7 @@ class FLAREPlusPlus(_FLARELayerBase):
         n_global_queries: int = 64,
         use_te: bool = False,
         attn_scale: float | None = None,
-        v2: bool = True,
+        v2: bool = False,
         k_norm: bool = True,
         share_k0_v0: bool = True,
         q_fixed_norm: bool = True,

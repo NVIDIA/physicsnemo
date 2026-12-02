@@ -10,8 +10,13 @@ each block's current input. See the `FLARE paper
 <https://arxiv.org/abs/2508.12594>`__ and the `FLARE++ paper
 <https://arxiv.org/abs/2608.11519>`__.
 
-Both models take ``v2`` (default ``True``), which selects the architecture:
+Both models take ``v2`` (default ``False``), which selects the architecture
+(the example recipe configs set ``v2: true``):
 
+- ``v2=False`` (default): the previous architecture, a Transolver whose
+  physics-attention blocks are replaced with ``v2=False`` FLARE or FLARE++
+  attention blocks. It supports structured and unstructured data, unified
+  position embeddings and time inputs.
 - ``v2=True``: a standalone pre-norm transformer. Each block applies a token
   mixer and an MLP as residual branches:
 
@@ -30,10 +35,6 @@ Both models take ``v2`` (default ``True``), which selects the architecture:
   Transformer Engine. With ``use_te=False``, both models accept token-sharded
   :class:`~physicsnemo.domain_parallel.ShardTensor` inputs (domain
   parallelism); the output keeps the token sharding.
-- ``v2=False``: the previous architecture, a Transolver whose physics-attention
-  blocks are replaced with ``v2=False`` FLARE or FLARE++ attention blocks. It
-  supports structured and unstructured data, unified position embeddings and
-  time inputs. Use it to resume or fine-tune weights trained with it.
 
 Options that apply to one architecture only raise a ``ValueError`` when set to
 a non-default value with the other: ``unified_pos``, ``ref``,

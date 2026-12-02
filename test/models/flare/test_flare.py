@@ -810,9 +810,9 @@ def test_flare_deploy(device):
 
 @pytest.mark.parametrize("cls", [FLARE, FLAREPlusPlus])
 def test_v2_selects_architecture(cls):
-    """v2=True builds the pre-norm backbone; v2=False the Transolver backbone."""
+    """v2=False (default) builds Transolver; v2=True builds the pre-norm backbone."""
     kwargs = dict(functional_dim=2, embedding_dim=3, out_dim=1, n_hidden=16, n_head=4)
-    v2_model = cls(**kwargs)
+    v2_model = cls(**kwargs, v2=True)
     assert v2_model.v2 is True
     assert {k.split(".")[0] for k in v2_model.state_dict()} == {
         "preprocess",
@@ -824,7 +824,7 @@ def test_v2_selects_architecture(cls):
     # Tanh-approximate GELU by default.
     assert v2_model.preprocess.layers[1].approximate == "tanh"
 
-    v1_model = cls(**kwargs, v2=False)
+    v1_model = cls(**kwargs)
     assert v1_model.v2 is False
     assert not hasattr(v1_model, "head")
     assert v1_model.blocks[0].Attn.v2 is False
@@ -836,11 +836,11 @@ def test_v2_selects_architecture(cls):
 @pytest.mark.parametrize(
     "cls, kwargs",
     [
-        (FLARE, {"structured_shape": (8, 8)}),
-        (FLARE, {"unified_pos": True}),
-        (FLARE, {"ref": 4}),
-        (FLARE, {"time_input": True}),
-        (FLAREPlusPlus, {"attn_scale": 0.5}),
+        (FLARE, {"v2": True, "structured_shape": (8, 8)}),
+        (FLARE, {"v2": True, "unified_pos": True}),
+        (FLARE, {"v2": True, "ref": 4}),
+        (FLARE, {"v2": True, "time_input": True}),
+        (FLAREPlusPlus, {"v2": True, "attn_scale": 0.5}),
         (FLARE, {"v2": False, "qk_norm": False}),
         (FLARE, {"v2": False, "use_rmsnorm": False}),
         (FLAREPlusPlus, {"v2": False, "k_norm": False}),
@@ -851,7 +851,7 @@ def test_v2_selects_architecture(cls):
 )
 def test_variant_only_options_rejected(cls, kwargs):
     """Options of one variant raise when set to a non-default value with the other."""
-    other = "True" if kwargs.get("v2", True) is False else "False"
+    other = "False" if kwargs.get("v2", False) else "True"
     with pytest.raises(ValueError, match=f"only apply with v2={other}"):
         cls(functional_dim=2, embedding_dim=3, out_dim=1, **kwargs)
 
@@ -864,7 +864,9 @@ def test_flare_plus_plus_v1_rejects_te():
 
 
 def test_v2_rejects_time_input():
-    model = FLARE(functional_dim=2, embedding_dim=3, out_dim=1, n_hidden=16, n_head=4)
+    model = FLARE(
+        functional_dim=2, embedding_dim=3, out_dim=1, n_hidden=16, n_head=4, v2=True
+    )
     fx, embedding = torch.randn(1, 5, 2), torch.randn(1, 5, 3)
     with pytest.raises(ValueError, match="time"):
         model(fx, embedding, time=torch.zeros(1))
@@ -944,9 +946,10 @@ _SMALL = dict(
     n_head=4,
     mlp_ratio=2,
     slice_num=4,
+    v2=True,
 )
 
-# v2=True (the default) models: FLARE with and without QK-norm, and FLARE++.
+# v2=True models: FLARE with and without QK-norm, and FLARE++.
 _MODELS = {
     "flare": (FLARE, {"qk_norm": False}),
     "flare_qk_norm": (FLARE, {"qk_norm": True}),
@@ -964,8 +967,8 @@ def _inputs(device, batch=2, n=24):
 
 
 def test_v2_constructor_defaults():
-    """Default (v2=True) configuration and model structure."""
-    model = FLARE(functional_dim=3, out_dim=1)
+    """v2=True configuration and model structure with default sizes."""
+    model = FLARE(functional_dim=3, out_dim=1, v2=True)
     assert isinstance(model, Module)
     assert model.v2 is True
     assert model.n_hidden == 128
@@ -1061,7 +1064,9 @@ def test_v2_forward_backward(device, name):
 
 
 def test_v2_forward_without_embedding(device):
-    model = FLARE(functional_dim=5, out_dim=3, n_layers=1, n_hidden=16, n_head=4)
+    model = FLARE(
+        functional_dim=5, out_dim=3, n_layers=1, n_hidden=16, n_head=4, v2=True
+    )
     model = model.to(device)
     assert model(torch.randn(1, 7, 5, device=device)).shape == (1, 7, 3)
 
@@ -1083,7 +1088,7 @@ def test_v2_embedding_validation():
         2,
     )
     with pytest.raises(ValueError, match="divisible"):
-        FLARE(functional_dim=2, out_dim=1, n_hidden=30, n_head=4)
+        FLARE(functional_dim=2, out_dim=1, n_hidden=30, n_head=4, v2=True)
 
 
 @pytest.mark.parametrize("name", list(_MODELS))
