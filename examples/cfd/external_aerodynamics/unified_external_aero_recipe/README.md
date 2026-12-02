@@ -644,13 +644,13 @@ To bring your own schedule:
    ```
 
    `update_mode` sets when the schedule steps: `epoch` once per epoch, or
-   `step` after every optimizer update. `train.py` builds the class that
-   `_target_` names with the optimizer and every key but `update_mode`, then
-   calls `step()` with no arguments, so `ReduceLROnPlateau` does not fit. A
-   class of your own works too: subclass torch's `LRScheduler`, put it in
-   `src/my_schedules.py`, and name it `my_schedules.MySchedule`. A
-   `steps_per_epoch: ???` key gets the number of optimizer updates per epoch,
-   or 1 under `update_mode: epoch`.
+   `step` after every optimizer update. A `steps_per_epoch: ???` key gets the
+   number of optimizer updates per epoch, or 1 under `update_mode: epoch`.
+   `train.py` passes the optimizer and every key but `_target_` and
+   `update_mode` to the `_target_` class, then calls its `step()` with no
+   arguments, so `ReduceLROnPlateau` does not fit. A class of your own works
+   too: subclass `torch.optim.lr_scheduler.LRScheduler` in
+   `src/my_schedules.py` and set `_target_: my_schedules.MySchedule`.
 2. Plot it beside the others with `python src/plot_lr_schedules.py`, which
    draws the figure above into `lr_schedules.png`. It takes the same overrides
    as `train.py`, such as `model=isla_surface` or `training.num_epochs=100`.

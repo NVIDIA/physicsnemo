@@ -23,16 +23,22 @@ steps it. Other arguments are Hydra overrides, as for ``train.py``::
     python src/plot_lr_schedules.py
     python src/plot_lr_schedules.py model=isla_surface training.num_epochs=100
 
-The README's figure is the first, with
-``--output ../../../../docs/img/unified_external_aero_recipe/lr_schedules.png``.
+A schedule that the overrides do not fit, such as ``warmup_cosine`` under
+``model=smart_surface``, is skipped and its error printed to stderr.
+
+The README's figure::
+
+    python src/plot_lr_schedules.py --output ../../../../docs/img/unified_external_aero_recipe/lr_schedules.png
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 import hydra
 import torch
 from hydra import compose, initialize_config_dir
+from hydra.errors import ConfigCompositionException, InstantiationException
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 from utils import resolve_scheduler
@@ -85,12 +91,17 @@ def main(argv: list[str] | None = None) -> None:
 
     fig = Figure(figsize=(9, 3.2), layout="constrained")
     linear, log = fig.subplots(1, 2)
-    names = sorted(p.stem for p in (_CONF / "scheduler").glob("*.yaml"))
-    for name in sorted(names, key=lambda n: n != default):
-        lrs = learning_rates(
-            [f"scheduler@training.scheduler={name}", *args.overrides],
-            args.updates_per_epoch,
-        )
+    names = (p.stem for p in (_CONF / "scheduler").glob("*.yaml"))
+    for name in sorted(names, key=lambda n: (n != default, n)):
+        try:
+            lrs = learning_rates(
+                [*args.overrides, f"scheduler@training.scheduler={name}"],
+                args.updates_per_epoch,
+            )
+        except (ConfigCompositionException, InstantiationException) as err:
+            ### Keys for one schedule, such as SMART's StepLR ones, fit no other.
+            print(f"Skipping {name}: {err}", file=sys.stderr)
+            continue
         epochs = [i / args.updates_per_epoch for i in range(len(lrs))]
         label = f"{name} (default)" if name == default else name
         for ax in (linear, log):

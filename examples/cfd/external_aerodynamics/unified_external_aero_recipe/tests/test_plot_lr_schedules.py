@@ -21,7 +21,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from plot_lr_schedules import learning_rates, main
+
+pytest.importorskip("matplotlib")
+
+from plot_lr_schedules import learning_rates, main  # noqa: E402
 
 ### Epochs (from 1) whose first update the tests read, in the default run of
 ### 500 epochs at lr 3e-3.
