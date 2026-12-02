@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
-- `physicsnemo.utils.logging.write_scalars` writes a step's TensorBoard scalars
+- `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
   and values as from `add_scalar`.
@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validation give the same results, faster on GPU, while dense graphs can run
   slower on many-core CPUs.
 - Unified external aero recipe: rank 0 writes each training step's TensorBoard
-  scalars as one event with `write_scalars`, so steps wait far less for the
+  scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
   wall time.
 

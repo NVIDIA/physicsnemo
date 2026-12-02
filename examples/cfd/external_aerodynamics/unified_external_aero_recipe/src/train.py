@@ -81,7 +81,7 @@ from physicsnemo.utils.logging import (
     NonBlockingLogger,
     PythonLogger,
     RankZeroLoggingWrapper,
-    write_scalars,
+    write_tensorboard_scalars,
 )
 from physicsnemo.utils.profiling import Profiler, profile
 
@@ -253,13 +253,13 @@ def _log_step_to_tensorboard(
     global_step: int,
 ) -> None:
     """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event
-    (:func:`~physicsnemo.utils.logging.write_scalars`), not one per tag, so the
+    (:func:`~physicsnemo.utils.logging.write_tensorboard_scalars`), not one per tag, so the
     training loop waits less for the file system. No-op when *writer* is
     ``None``.
     """
     if writer is None:
         return
-    write_scalars(writer, values, global_step)
+    write_tensorboard_scalars(writer, values, global_step)
 
 
 ### ---------------------------------------------------------------------------
