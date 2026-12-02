@@ -87,6 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `forward_kwargs` paths now resolve a
+  TensorDict key before its attributes, so a boundary or field named like a
+  TensorDict method, such as `floor`, gives its value instead of the method.
 
 ### Security
 
