@@ -55,7 +55,6 @@ from output_normalize import (
     resolve_output_layout,
 )
 from tabulate import tabulate
-from tensorboard.compat.proto.summary_pb2 import Summary
 from tensordict import TensorDict
 from torch.amp import GradScaler
 from torch.utils.tensorboard import SummaryWriter
@@ -82,6 +81,7 @@ from physicsnemo.utils.logging import (
     NonBlockingLogger,
     PythonLogger,
     RankZeroLoggingWrapper,
+    write_scalars,
 )
 from physicsnemo.utils.profiling import Profiler, profile
 
@@ -252,21 +252,14 @@ def _log_step_to_tensorboard(
     values: Mapping[str, float],
     global_step: int,
 ) -> None:
-    """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event.
-
-    The event file holds what an ``add_scalar`` call per tag writes (the same
-    tags, values and step, in the mapping's order) in one record with one wall
-    time, where ``add_scalar`` writes a record per tag. The writer's thread
-    opens, appends to and closes the event file for each record, behind a queue
-    of ten, so a step's record per tag made the training loop wait for the
-    file system. No-op when *writer* is ``None``.
+    """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event
+    (:func:`~physicsnemo.utils.logging.write_scalars`), not one per tag, so the
+    training loop waits less for the file system. No-op when *writer* is
+    ``None``.
     """
     if writer is None:
         return
-    summary = Summary(
-        value=[Summary.Value(tag=k, simple_value=float(v)) for k, v in values.items()]
-    )
-    writer.file_writer.add_summary(summary, global_step)
+    write_scalars(writer, values, global_step)
 
 
 ### ---------------------------------------------------------------------------
