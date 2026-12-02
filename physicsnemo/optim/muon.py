@@ -34,6 +34,10 @@ other constructor arguments, hyperparameter semantics, validation, and
 ``momentum_buffer`` optimizer-state key are all inherited from
 :class:`torch.optim.Muon`, and ``cuda_graph`` stays out of the ``state_dict``, so
 checkpoints remain interchangeable.
+
+Parameters may also be DTensors, as FSDP2 (``fully_shard``) and tensor
+parallelism make them: Newton-Schulz then runs on the full matrices, gathered
+from the shards, so the update equals the unsharded one.
 """
 
 from __future__ import annotations
@@ -48,6 +52,8 @@ from typing import Callable
 
 import torch
 from torch import Tensor
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from torch.distributed.tensor.placement_types import Placement
 from torch.optim import Muon as _TorchMuon
 
 __all__ = ["Muon"]
@@ -96,12 +102,90 @@ def _adjust_lr(lr: float, adjust_lr_fn: str | None, shape: torch.Size) -> float:
 
 
 def _check_one_cuda_device(params: Iterable[Tensor]) -> None:
-    """Raise unless every parameter is on one CUDA device, as a graph needs."""
+    """Raise unless every parameter is a plain tensor on one CUDA device, as a
+    graph needs (a sharded parameter's step runs collectives)."""
+    params = list(params)
+    if any(_is_sharded_type(p) for p in params):
+        raise ValueError(
+            "Muon(cuda_graph=True) does not support DTensor or ShardTensor "
+            "parameters: their step gathers each update across ranks"
+        )
     devices = {p.device for p in params}
     if len(devices) != 1 or devices.pop().type != "cuda":
         raise ValueError(
             "Muon(cuda_graph=True) needs every parameter on one CUDA device"
         )
+
+
+def _is_sharded_type(t: Tensor) -> bool:
+    """Whether *t* is a DTensor or a :class:`~physicsnemo.domain_parallel.ShardTensor`.
+
+    ShardTensor is matched by its interface so that this module does not
+    import :mod:`physicsnemo.domain_parallel`.
+    """
+    return isinstance(t, DTensor) or (
+        hasattr(t, "device_mesh") and hasattr(t, "placements")
+    )
+
+
+def _local(t: Tensor) -> Tensor:
+    """The local shard of a DTensor or ShardTensor, or *t* itself.
+
+    Under ``torch.no_grad`` (as in :meth:`Muon.step`), the local shard
+    shares storage with *t*, so in-place updates to it update *t*.
+    """
+    return t.to_local() if _is_sharded_type(t) else t
+
+
+def _stack_placements(placements: tuple[Placement, ...]) -> tuple | None:
+    """Placements of a stack of equally-placed tensors along a new dim 0.
+
+    Shifts each ``Shard(d)`` to ``Shard(d + 1)``. Returns None if a placement
+    is neither ``Shard`` nor ``Replicate`` (for example ``_StridedShard`` or
+    ``Partial``), in which case the members are gathered one at a time.
+    """
+    stacked = []
+    for pl in placements:
+        if type(pl) is Shard:
+            stacked.append(Shard(pl.dim + 1))
+        elif type(pl) is Replicate:
+            stacked.append(pl)
+        else:
+            return None
+    return tuple(stacked)
+
+
+def _contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Row-major strides of *shape*."""
+    stride, acc = [], 1
+    for size in reversed(shape):
+        stride.append(acc)
+        acc *= size
+    return tuple(reversed(stride))
+
+
+def _gather_full(
+    local: Tensor, like: DTensor, shape: tuple[int, ...], placements
+) -> Tensor:
+    """All-gather a local shard laid out like *like* into the full tensor."""
+    return DTensor.from_local(
+        local,
+        device_mesh=like.device_mesh,
+        placements=placements,
+        run_check=False,
+        shape=torch.Size(shape),
+        stride=_contiguous_stride(shape),
+    ).full_tensor()
+
+
+def _local_slice(full: Tensor, like: DTensor, placements) -> Tensor:
+    """This rank's shard of *full*, which every rank holds, laid out like *like*.
+
+    No communication: ``src_data_rank=None`` slices the local copy.
+    """
+    return distribute_tensor(
+        full.contiguous(), like.device_mesh, placements, src_data_rank=None
+    ).to_local()
 
 
 def _batched_newton_schulz(
@@ -214,7 +298,8 @@ class Muon(_TorchMuon):
         Replay the momentum update and the Newton-Schulz orthogonalization as
         one CUDA graph. It saves host time at the cost of extra GPU memory, and
         the result equals the eager step's bit for bit (see Notes). Needs every
-        parameter on one CUDA device. Default False.
+        parameter on one CUDA device, and no DTensor or ShardTensor
+        parameters. Default False.
 
     Forward
     -------
@@ -242,12 +327,26 @@ class Muon(_TorchMuon):
     compiled region.
 
     .. important::
-        The fused path stacks equally-shaped matrices and orthogonalizes them
-        with batched matmuls, which is only correct for **replicated 2-D
-        parameters**. Single-GPU and **DDP** are fully supported and numerically
-        equal to :class:`torch.optim.Muon` (DDP gradients are dense, replicated
-        tensors, and :meth:`step` runs after ``backward()`` returns, by which
-        point DDP's bucketed all-reduce has already been synchronized).
+        Newton-Schulz must see each **full** 2-D matrix. Single-GPU and
+        **DDP** are supported and numerically equal to :class:`torch.optim.Muon`
+        (DDP gradients are dense, replicated tensors, and :meth:`step` runs
+        after ``backward()`` returns, by which point DDP's bucketed all-reduce
+        has already been synchronized).
+
+        **FSDP2 and other DTensor parameters** are supported too. The momentum
+        and weight decay update the local shards. Each group of equally-shaped,
+        equally-placed updates is then all-gathered in bfloat16 (one collective
+        per group when every placement is ``Shard`` or ``Replicate``),
+        orthogonalized redundantly on every rank, and sliced back to the local
+        shard. The update therefore equals the unsharded one, at the cost of
+        every rank computing Newton-Schulz for every matrix and briefly holding
+        one group's full updates. Every rank must step the same parameters, as
+        FSDP2 ensures, since the gathers are collectives.
+
+        :class:`~physicsnemo.domain_parallel.ShardTensor` parameters are
+        supported only when replicated on every mesh dimension; Muon raises for
+        one sharded over the domain mesh (such as a positional embedding),
+        which a standard optimizer such as AdamW should handle instead.
 
     Examples
     --------
@@ -262,11 +361,13 @@ class Muon(_TorchMuon):
 
     @staticmethod
     def _group_params_by_shape(params: list[Tensor]) -> dict[tuple, list[int]]:
-        """Bucket parameter indices by ``(shape, dtype, device)``.
+        """Bucket parameter indices by shape, dtype, device and sharding.
 
-        Parameters that share all three can be stacked and orthogonalized in a
-        single batched Newton-Schulz call. Insertion order is preserved so the
-        batched result maps back to the original parameter order.
+        Parameters that share all of them can be stacked and orthogonalized in
+        a single batched Newton-Schulz call. Insertion order is preserved so the
+        batched result maps back to the original parameter order, and so every
+        rank visits the DTensor buckets, and issues their gathers, in the same
+        order.
 
         Parameters
         ----------
@@ -276,12 +377,18 @@ class Muon(_TorchMuon):
         Returns
         -------
         dict[tuple, list[int]]
-            Mapping from ``(tuple(shape), dtype, device)`` to the list of
-            indices into *params* that belong to that group.
+            Mapping from ``(tuple(shape), dtype, device, mesh, placements)``
+            to the list of indices into *params* that belong to that group.
+            ``shape`` is the global shape; ``mesh`` and ``placements`` are
+            None except for DTensor parameters.
         """
         groups: dict[tuple, list[int]] = defaultdict(list)
         for i, p in enumerate(params):
-            groups[(tuple(p.shape), p.dtype, p.device)].append(i)
+            if isinstance(p, DTensor):
+                sharding = (p.device_mesh, tuple(p.placements))
+            else:
+                sharding = (None, None)
+            groups[(tuple(p.shape), p.dtype, _local(p).device, *sharding)].append(i)
         return groups
 
     def __init__(self, params, *args, cuda_graph: bool = False, **kwargs) -> None:
@@ -461,23 +568,34 @@ class Muon(_TorchMuon):
                     raise RuntimeError("Muon does not support complex parameters")
                 if p.grad.is_sparse:
                     raise RuntimeError("Muon does not support sparse gradients")
+                if (
+                    _is_sharded_type(p)
+                    and not isinstance(p, DTensor)
+                    and any(type(pl) is not Replicate for pl in p.placements)
+                ):
+                    raise NotImplementedError(
+                        "Muon does not support ShardTensor parameters sharded "
+                        f"over the domain mesh (placements {tuple(p.placements)}); "
+                        "optimize them with a standard optimizer such as AdamW"
+                    )
                 params.append(p)
-                grads.append(p.grad)
+                grads.append(_local(p.grad))
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(
                         p.grad, memory_format=torch.preserve_format
                     )
-                momentum_bufs.append(state["momentum_buffer"])
+                momentum_bufs.append(_local(state["momentum_buffer"]))
 
             if not params:
                 continue
 
-            for g in grads:
-                if g.ndim != 2:
+            for p in params:
+                if p.grad.ndim != 2:
                     raise ValueError("Param gradient must be a 2D matrix")
 
-            # Momentum (fused across all shapes): buf = momentum*buf + (1-momentum)*grad
+            # Momentum (fused across all shapes), on the local shards of
+            # sharded parameters: buf = momentum*buf + (1-momentum)*grad
             momentum = group["momentum"]
             torch._foreach_lerp_(momentum_bufs, grads, 1 - momentum)
             if group["nesterov"]:
@@ -492,18 +610,69 @@ class Muon(_TorchMuon):
     ) -> Iterator[tuple[tuple, list[Tensor], tuple[Tensor, ...]]]:
         """Yield each shape group's orthogonalized update (see :meth:`_updates`)."""
         ns_args = group["ns_coefficients"], group["ns_steps"], group["eps"]
-        for (shape, _, _), idxs in self._group_params_by_shape(params).items():
-            stacked = torch.stack([updates[i] for i in idxs], dim=0)
-            ortho = _batched_newton_schulz(stacked, *ns_args)
+        groups = self._group_params_by_shape(params)
+        for (shape, dtype, _, _, placements), idxs in groups.items():
             group_params = [params[i] for i in idxs]
+            group_updates = [updates[i] for i in idxs]
+            if placements is not None:
+                ortho_list = self._orthogonalize_dtensor(
+                    group_params[0], shape, placements, group_updates, ns_args
+                )
+                yield shape, group_params, ortho_list
+                continue
+            ortho = _batched_newton_schulz(torch.stack(group_updates), *ns_args)
             # Cast back to the parameter dtype (NS runs in bf16), once per
             # group: the group key includes the dtype. For float32 parameters
             # the cast also makes the updates contiguous, so a tall group
             # (transposed by NS) keeps _foreach_add_ fused.
-            ortho_list = ortho.to(
-                group_params[0].dtype, memory_format=torch.contiguous_format
-            ).unbind(0)
+            ortho_list = ortho.to(dtype, memory_format=torch.contiguous_format).unbind(
+                0
+            )
             yield shape, group_params, ortho_list
+
+    @staticmethod
+    def _orthogonalize_dtensor(
+        like: DTensor,
+        shape: tuple[int, ...],
+        placements: tuple[Placement, ...],
+        local_updates: list[Tensor],
+        ns_args: tuple,
+    ) -> list[Tensor] | tuple[Tensor, ...]:
+        """Orthogonalize the local shards of equally-shaped, equally-placed
+        DTensor updates; return each one's local shard of the result.
+
+        Gathers the full updates on every rank, runs one batched Newton-Schulz
+        redundantly on each, and slices each rank's shard back out, so every
+        rank's update equals the unsharded one. The gather runs in bfloat16,
+        which Newton-Schulz casts to first, so it is exact. Shard and
+        Replicate placements stack the group and gather it in one collective;
+        other placements gather each member separately.
+        """
+        dtype = like.dtype
+        local_bf16 = [u.bfloat16() for u in local_updates]
+        stacked_placements = _stack_placements(placements)
+        if stacked_placements is not None:
+            full = _gather_full(
+                torch.stack(local_bf16),
+                like,
+                (len(local_bf16), *shape),
+                stacked_placements,
+            )
+            ortho = _batched_newton_schulz(full, *ns_args)
+            del full
+            local = _local_slice(ortho, like, stacked_placements)
+            return local.to(dtype, memory_format=torch.contiguous_format).unbind(0)
+        full = torch.stack(
+            [_gather_full(u, like, shape, placements) for u in local_bf16]
+        )
+        ortho = _batched_newton_schulz(full, *ns_args)
+        del full
+        return [
+            _local_slice(o, like, placements).to(
+                dtype, memory_format=torch.contiguous_format
+            )
+            for o in ortho.unbind(0)
+        ]
 
     @staticmethod
     def _apply(
@@ -514,10 +683,14 @@ class Muon(_TorchMuon):
         lr = group["lr"]
         if isinstance(lr, Tensor):
             lr = lr.item()
-        torch._foreach_mul_(params, 1 - lr * group["weight_decay"])
+        # Sharded parameters update in place through their local shards; the
+        # shape (for the learning-rate rule) is the global one.
+        torch._foreach_mul_([_local(p) for p in params], 1 - lr * group["weight_decay"])
         for shape, group_params, ortho_list in shape_updates:
             adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], torch.Size(shape))
-            torch._foreach_add_(group_params, ortho_list, alpha=-adjusted_lr)
+            torch._foreach_add_(
+                [_local(p) for p in group_params], ortho_list, alpha=-adjusted_lr
+            )
 
     def _step(self, closure: Callable[[], float] | None = None) -> float | None:
         """Perform a single optimization step eagerly.

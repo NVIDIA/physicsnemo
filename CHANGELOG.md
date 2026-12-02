@@ -30,8 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters. Each
+  group of equally-shaped updates is all-gathered in bfloat16 in one
+  collective, orthogonalized on every rank, and sliced back to the local
+  shard, so the update equals the unsharded one.
 
 ### Changed
+
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format of a single optimizer instead of
+  `{"optimizers": [...]}`, so FSDP2 and the other distributed checkpoint paths
+  of `save_checkpoint` / `load_checkpoint` handle it, and a checkpoint saved
+  with or without distributed training loads in either. `load_state_dict`
+  still accepts the earlier format. `CombinedOptimizer.state[p]` now reads the
+  state of `p` in the optimizer that owns it.
 
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values (with `precision: float16`, `GradScaler` still waits once
@@ -49,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a

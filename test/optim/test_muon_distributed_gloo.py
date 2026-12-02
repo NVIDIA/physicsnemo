@@ -1,0 +1,263 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+r"""Gloo/CPU tests of Muon on DTensor and FSDP2 parameters, against unsharded Muon."""
+
+from __future__ import annotations
+
+import glob
+import os
+import socket
+import tempfile
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+pytestmark = pytest.mark.skipif(
+    not dist.is_gloo_available(), reason="gloo backend required"
+)
+
+# Square, wide, tall, a repeated shape (a batched group), and shapes that do
+# not divide evenly over 2 or 4 ranks (10 = 3+3+3+1 rows over 4 ranks; 2 rows
+# leave two of 4 ranks with an empty shard).
+_SHAPES = [(8, 8), (8, 8), (8, 16), (16, 8), (10, 6), (10, 6), (2, 12)]
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _init(rank: int, world_size: int, port: int, manager: bool = False) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    if manager:
+        # The checkpoint utilities read the rank from DistributedManager,
+        # which then creates the (gloo, on CPU) process group itself.
+        from physicsnemo.distributed import DistributedManager
+
+        DistributedManager.initialize()
+    else:
+        dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+
+
+def _tensors(shapes, seed):
+    gen = torch.Generator().manual_seed(seed)
+    return [torch.randn(*s, generator=gen) for s in shapes]
+
+
+def _worker_dtensor(
+    rank: int, world_size: int, port: int, layout: str, per_param: bool
+) -> None:
+    """DTensor Muon equals unsharded Muon on every rank, for several layouts."""
+    _init(rank, world_size, port)
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+        import physicsnemo.optim.muon as muon_mod
+        from physicsnemo.optim import Muon
+
+        if per_param:
+            # Exercise the one-gather-per-parameter path that placements
+            # other than Shard/Replicate (e.g. _StridedShard) take.
+            muon_mod._stack_placements = lambda placements: None
+
+        if layout == "2d":
+            mesh = init_device_mesh("cpu", (2, world_size // 2))
+            placements = [Shard(0), Shard(1)]
+        else:
+            mesh = init_device_mesh("cpu", (world_size,))
+            placements = {
+                "shard0": [Shard(0)],
+                "shard1": [Shard(1)],
+                "replicate": [Replicate()],
+            }[layout]
+
+        init = _tensors(_SHAPES, seed=0)
+        ref = [torch.nn.Parameter(t.clone()) for t in init]
+        sharded = [
+            torch.nn.Parameter(distribute_tensor(t.clone(), mesh, placements))
+            for t in init
+        ]
+        kwargs = dict(lr=0.02, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+        ref_opt = Muon(ref, **kwargs)
+        opt = Muon(sharded, **kwargs)
+        with pytest.raises(ValueError, match="does not support DTensor"):
+            Muon(sharded, cuda_graph=True, **kwargs)
+
+        for step in range(3):
+            grads = _tensors(_SHAPES, seed=100 + step)
+            for p, g in zip(ref, grads):
+                p.grad = g.clone()
+            for p, g in zip(sharded, grads):
+                p.grad = distribute_tensor(g.clone(), mesh, placements)
+            ref_opt.step()
+            opt.step()
+
+        for i, (p, r) in enumerate(zip(sharded, ref)):
+            torch.testing.assert_close(
+                p.full_tensor(), r.detach(), rtol=0, atol=1e-6, msg=f"param {i}"
+            )
+            buf = opt.state[p]["momentum_buffer"].full_tensor()
+            torch.testing.assert_close(
+                buf, ref_opt.state[r]["momentum_buffer"], rtol=0, atol=1e-6
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+class _Net(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inp = torch.nn.Linear(6, 16)
+        self.blocks = torch.nn.Sequential(
+            torch.nn.Linear(16, 16), torch.nn.GELU(), torch.nn.Linear(16, 10)
+        )
+        self.out = torch.nn.Linear(10, 3)
+
+    def forward(self, x):
+        return self.out(self.blocks(self.inp(x)))
+
+
+def _muon_adamw(net):
+    from physicsnemo.optim import CombinedOptimizer, Muon
+
+    muon = [
+        p for n, p in net.named_parameters() if n.startswith("blocks.") and p.ndim == 2
+    ]
+    ids = {id(p) for p in muon}
+    rest = [p for p in net.parameters() if id(p) not in ids]
+    return CombinedOptimizer(
+        [
+            Muon(muon, lr=0.02, adjust_lr_fn="match_rms_adamw"),
+            torch.optim.AdamW(rest, lr=1e-3),
+        ]
+    )
+
+
+def _train(net, opt, steps, seed):
+    for step in range(steps):
+        x = _tensors([(4, 6)], seed=seed + step)[0]
+        net(x).square().mean().backward()
+        opt.step()
+        opt.zero_grad()
+
+
+def _worker_fsdp2(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
+    """FSDP2 with Muon + AdamW equals the unsharded model, and its checkpoint
+    loads into both an FSDP2 model and an unsharded one."""
+    _init(rank, world_size, port, manager=True)
+    try:
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+
+        from physicsnemo.utils import load_checkpoint, save_checkpoint
+
+        mesh = init_device_mesh("cpu", (world_size,))
+
+        def build(sharded: bool):
+            torch.manual_seed(0)
+            net = _Net()
+            if sharded:
+                for block in net.blocks:
+                    if isinstance(block, torch.nn.Linear):
+                        fully_shard(block, mesh=mesh)
+                fully_shard(net, mesh=mesh)
+            return net, _muon_adamw(net)
+
+        def full_params(net):
+            return {
+                n: (p.full_tensor() if hasattr(p, "full_tensor") else p)
+                .detach()
+                .clone()
+                for n, p in net.named_parameters()
+            }
+
+        ref_net, ref_opt = build(sharded=False)
+        net, opt = build(sharded=True)
+        _train(ref_net, ref_opt, steps=3, seed=10)
+        _train(net, opt, steps=3, seed=10)
+        ref, got = full_params(ref_net), full_params(net)
+        for n in ref:
+            torch.testing.assert_close(got[n], ref[n], rtol=1e-5, atol=1e-6, msg=n)
+
+        save_checkpoint(
+            ckpt_dir, models=net, optimizer=opt, epoch=1, optimizer_model=net
+        )
+        dist.barrier()
+        ckpt_weights = full_params(net)
+
+        # Reference continuation: three more steps of the unsharded model.
+        _train(ref_net, ref_opt, steps=3, seed=20)
+        expected = full_params(ref_net)
+
+        # Into a fresh FSDP2 model ...
+        net2, opt2 = build(sharded=True)
+        assert (
+            load_checkpoint(ckpt_dir, models=net2, optimizer=opt2, optimizer_model=net2)
+            == 1
+        )
+        _train(net2, opt2, steps=3, seed=20)
+        got = full_params(net2)
+        for n in expected:
+            torch.testing.assert_close(got[n], expected[n], rtol=1e-5, atol=1e-6, msg=n)
+
+        # ... and into an unsharded one: the format is the same.
+        if rank == 0:
+            (path,) = glob.glob(os.path.join(ckpt_dir, "checkpoint.*.pt"))
+            sd = torch.load(path, weights_only=False)["optimizer_state_dict"]
+            assert sorted(sd) == ["param_groups", "state"]
+            net3, opt3 = build(sharded=False)
+            net3.load_state_dict(ckpt_weights)
+            opt3.load_state_dict(sd)
+            _train(net3, opt3, steps=3, seed=20)
+            got = full_params(net3)
+            for n in expected:
+                torch.testing.assert_close(
+                    got[n], expected[n], rtol=1e-5, atol=1e-6, msg=n
+                )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("layout", ["shard0", "shard1", "replicate", "2d"])
+@pytest.mark.parametrize("per_param", [False, True])
+def test_muon_dtensor_matches_unsharded(world_size, layout, per_param):
+    if layout == "2d" and world_size < 4:
+        pytest.skip("2-D mesh needs 4 ranks")
+    mp.spawn(
+        _worker_dtensor,
+        args=(world_size, _free_port(), layout, per_param),
+        nprocs=world_size,
+    )
+
+
+# 1 rank: a degenerate mesh, so loading pre-fills the optimizer state with
+# checkpoint._materialize_optimizer_state_for_dcp. 2 ranks: DCP's
+# broadcast_from_rank0 path.
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_fsdp2_muon_adamw_checkpoint(world_size):
+    with tempfile.TemporaryDirectory() as d:
+        mp.spawn(_worker_fsdp2, args=(world_size, _free_port(), d), nprocs=world_size)
