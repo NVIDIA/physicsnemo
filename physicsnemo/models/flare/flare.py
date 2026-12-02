@@ -260,7 +260,7 @@ class FLARE(CoreTransolver):
         ``unified_pos=True``.
     n_layers : int, optional, default=4
         Number of blocks.
-    n_hidden : int, optional, default=256
+    n_hidden : int, optional, default=128
         Hidden width :math:`C`.
     dropout : float, optional, default=0.0
         Dropout rate.
@@ -274,7 +274,7 @@ class FLARE(CoreTransolver):
         ``"gelu"`` with ``v2=False``.
     mlp_ratio : int, optional, default=4
         Block MLP hidden width is ``mlp_ratio * n_hidden``.
-    slice_num : int, optional, default=32
+    slice_num : int, optional, default=128
         Number of latent (global) queries per head.
     unified_pos : bool, optional, default=False
         ``v2=False`` only. Use unified positional embeddings.
@@ -393,12 +393,12 @@ class FLARE(CoreTransolver):
         out_dim: int,
         embedding_dim: int | None = None,
         n_layers: int = 4,
-        n_hidden: int = 256,
+        n_hidden: int = 128,
         dropout: float = 0.0,
         n_head: int = 8,
         act: str | None = None,
         mlp_ratio: int = 4,
-        slice_num: int = 32,
+        slice_num: int = 128,
         unified_pos: bool = False,
         ref: int = 8,
         structured_shape: None | tuple[int, ...] = None,
@@ -789,7 +789,7 @@ class FLAREPlusPlus(FLARE):
         unless ``unified_pos=True``.
     n_layers : int, optional, default=4
         Number of blocks.
-    n_hidden : int, optional, default=256
+    n_hidden : int, optional, default=128
         Hidden width :math:`C`.
     dropout : float, optional, default=0.0
         Dropout rate.
@@ -801,7 +801,7 @@ class FLAREPlusPlus(FLARE):
         ``"gelu_tanh"`` with ``v2=True`` and ``"gelu"`` with ``v2=False``.
     mlp_ratio : int, optional, default=4
         Block MLP hidden width is ``mlp_ratio * n_hidden``.
-    slice_num : int, optional, default=32
+    slice_num : int, optional, default=128
         Number of routing queries per head.
     unified_pos : bool, optional, default=False
         ``v2=False`` only. Use unified positional embeddings.
@@ -875,12 +875,12 @@ class FLAREPlusPlus(FLARE):
         out_dim: int,
         embedding_dim: int | None = None,
         n_layers: int = 4,
-        n_hidden: int = 256,
+        n_hidden: int = 128,
         dropout: float = 0.0,
         n_head: int = 8,
         act: str | None = None,
         mlp_ratio: int = 4,
-        slice_num: int = 32,
+        slice_num: int = 128,
         unified_pos: bool = False,
         ref: int = 8,
         structured_shape: None | tuple[int, ...] = None,

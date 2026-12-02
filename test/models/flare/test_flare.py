@@ -128,7 +128,8 @@ def test_flare_constructor(config):
             structured_shape=(64, 64),
             unified_pos=True,
         )
-        assert model.n_hidden == 256, "Default n_hidden should be 256"
+        assert model.n_hidden == 128, "Default n_hidden should be 128"
+        assert model.blocks[0].Attn.q_global.shape[2] == 128  # default slice_num
         assert model.time_input is False, "Default time_input should be False"
         assert model.unified_pos is True
         assert model.structured_shape == (64, 64)
@@ -174,7 +175,7 @@ def test_flare_constructor(config):
                 "structured_shape": (8, 8),
                 "unified_pos": True,
             },
-            (4, 256, 8, 32),
+            (4, 128, 8, 128),
         ),
         (
             {
@@ -967,21 +968,22 @@ def test_v2_constructor_defaults():
     model = FLARE(functional_dim=3, out_dim=1)
     assert isinstance(model, Module)
     assert model.v2 is True
-    assert model.n_hidden == 256
+    assert model.n_hidden == 128
     assert len(model.blocks) == 4
     assert model.embedding_dim is None
     block = model.blocks[0]
     assert isinstance(block.mixer, FLAREAttention)
-    assert block.mixer.heads == 8 and block.mixer.n_global_queries == 32
+    assert block.mixer.heads == 8 and block.mixer.n_global_queries == 128
+    assert block.mixer.dim_head == 16
     assert isinstance(block.mixer.q_norm, nn.RMSNorm)  # qk_norm=True by default
     # PN input projection C_in -> 2C -> C, tanh-GELU, block MLP ratio 4.
     linears = [m for m in model.preprocess.modules() if isinstance(m, nn.Linear)]
     assert [(m.in_features, m.out_features) for m in linears] == [
-        (3, 512),
-        (512, 256),
+        (3, 256),
+        (256, 128),
     ]
     assert model.preprocess.layers[1].approximate == "tanh"
-    assert block.mlp.layers[0].out_features == 1024
+    assert block.mlp.layers[0].out_features == 512
     # Norm + Linear head.
     assert isinstance(model.head[0], nn.RMSNorm)
     assert model.head[1].out_features == 1

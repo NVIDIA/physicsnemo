@@ -43,8 +43,11 @@ a non-default value with the other: ``unified_pos``, ``ref``,
 
 Checkpoints (``.mdlus``) saved before the ``v2`` option existed load with
 ``v2=False`` through :meth:`~physicsnemo.core.module.Module.from_checkpoint`,
-the architecture they were trained with. To load such weights with
-``load_state_dict``, build the model with ``v2=False``.
+the architecture they were trained with (they store every constructor
+argument). To load such weights with ``load_state_dict``, build the model with
+``v2=False`` and the sizes it was trained with: the defaults are now
+``n_hidden=128`` and ``slice_num=128`` (head dimension 16 with ``n_head=8``),
+previously 256 and 32.
 
 The FLARE++ attention mechanism is also available to GeoTransolver through its
 ``"GALE_FPP"`` backend, which uses the ``v2=False`` layer.
