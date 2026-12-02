@@ -532,7 +532,7 @@ def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator
     compiled = torch.compile(model, backend="eager")
     restored = torch.compile(model_generator(), backend="eager")
     # Saving and loading must not depend on torch's private wrapper class
-    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule")
+    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule", raising=False)
     save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
     save_checkpoint(str(tmp_path / "compiled"), models=compiled, epoch=1)
 

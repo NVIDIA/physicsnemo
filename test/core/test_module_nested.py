@@ -218,7 +218,7 @@ def test_save_compiled_module(tmp_path, monkeypatch):
     """``save`` on a compiled module writes the module it wraps."""
     compiled = torch.compile(M1(3.0), backend="eager")
     # ``save`` must not depend on where torch keeps its private wrapper class
-    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule")
+    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule", raising=False)
     compiled.save(tmp_path / "bound.mdlus")
     physicsnemo.core.Module.save(compiled, tmp_path / "unbound.mdlus")
     for name in ("bound", "unbound"):
