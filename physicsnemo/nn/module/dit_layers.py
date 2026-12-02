@@ -951,7 +951,7 @@ class ProjLayer(nn.Module):
         The number of embedding channels for final projection.
     layernorm_backend : Literal["apex", "torch"], optional, default="torch"
         The layer normalization implementation.
-    condition_embed_dim : int, optional
+    condition_embed_dim : int, optional, default=None
         Input dimension of the adaptive modulation. If ``None``, defaults to ``hidden_size``.
         Should match the output dimension of the conditioning embedder.
 
@@ -1234,7 +1234,7 @@ class ProjReshape2DDetokenizer(DetokenizerModuleBase):
         The size of the transformer latent space to project from.
     layernorm_backend : Literal["apex", "torch"], optional, default="torch"
         The layer normalization implementation.
-    condition_embed_dim : int, optional
+    condition_embed_dim : int, optional, default=None
         Dimension of the conditioning tensor. If ``None``, defaults to ``hidden_size``.
         Should match the output dimension of the conditioning embedder.
 
@@ -1356,7 +1356,7 @@ class ConvDetokenizer(DetokenizerModuleBase):
         Number of feature maps in intermediate conv layers.
     conv_kernel : int, optional, default=3
         Spatial kernel size (same-padding is applied).
-    condition_embed_dim : int, optional
+    condition_embed_dim : int, optional, default=None
         Dimension of the conditioning tensor. If ``None``, defaults to ``hidden_size``.
         Should match the output dimension of the conditioning embedder.
 
