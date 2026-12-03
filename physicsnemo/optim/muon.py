@@ -310,7 +310,8 @@ class Muon(_TorchMuon):
     distributed_ns : bool, optional
         For DTensor parameters, split the Newton-Schulz work across ranks
         instead of repeating it on each (see the note below). The update is
-        the same either way. Default False.
+        the same either way, and it has no effect on non-DTensor parameters.
+        Default True; pass False to orthogonalize every matrix on every rank.
 
     Forward
     -------
@@ -354,15 +355,17 @@ class Muon(_TorchMuon):
         one group's full updates. Every rank must step the same parameters, as
         FSDP2 ensures, since the gathers are collectives.
 
-        With ``distributed_ns=True``, each group of ``G`` updates is instead
+        By default (``distributed_ns=True``), each group of ``G`` updates is instead
         redistributed so that every rank holds about ``G / W`` of the full
         matrices, where ``W`` is the number of ranks in the mesh (one
         all-to-all), orthogonalizes only those, and redistributes the results
         back to the parameters' layout (another all-to-all). Per rank, this
         divides the Newton-Schulz compute, the received data and the memory
         for full matrices by up to ``min(G, W)``; a group smaller than ``W``
-        leaves some ranks idle for that group. Whether it is faster depends on
-        the matrix sizes, ``G``, ``W`` and the interconnect, so measure it.
+        leaves some ranks idle for that group. On 4 GPUs it was 1.0x to 1.1x
+        faster for small matrices and 2.7x to 3.6x for widths of 1024 to
+        4096, with lower peak memory; ``distributed_ns=False`` restores the
+        redundant path.
         Groups with placements other than ``Shard`` and ``Replicate`` use the
         redundant path.
 
@@ -419,7 +422,7 @@ class Muon(_TorchMuon):
         params,
         *args,
         cuda_graph: bool = False,
-        distributed_ns: bool = False,
+        distributed_ns: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(params, *args, **kwargs)

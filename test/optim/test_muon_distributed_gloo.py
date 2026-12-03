@@ -112,6 +112,7 @@ def _worker_dtensor(
         kwargs = dict(lr=0.02, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
         ref_opt = Muon(ref, **kwargs)
         opt = Muon(sharded, distributed_ns=(mode == "distributed"), **kwargs)
+        assert Muon(sharded, **kwargs).distributed_ns  # on by default
         with pytest.raises(ValueError, match="does not support DTensor"):
             Muon(sharded, cuda_graph=True, **kwargs)
 
@@ -267,7 +268,8 @@ def _worker_fsdp2(
 
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("layout", ["shard0", "shard1", "replicate", "2d"])
-# "stacked": one gather per shape group; "per_param": one gather per parameter
+# "stacked": one gather per shape group (distributed_ns=False); "per_param":
+# one gather per parameter
 # (placements such as _StridedShard); "distributed": distributed_ns=True, each
 # rank orthogonalizing its share of a group (groups of 1 and 2 matrices leave
 # ranks idle on 4 ranks).
