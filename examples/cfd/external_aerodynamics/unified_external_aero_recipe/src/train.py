@@ -68,6 +68,7 @@ from utils import (
     make_jsonl_logger,
     recursive_to_device,
     resolve_field_weights,
+    resolve_scheduler,
     set_seed,
 )
 
@@ -81,6 +82,7 @@ from physicsnemo.utils.logging import (
     NonBlockingLogger,
     PythonLogger,
     RankZeroLoggingWrapper,
+    write_tensorboard_scalars,
 )
 from physicsnemo.utils.profiling import Profiler, profile
 
@@ -244,6 +246,21 @@ def _log_to_tensorboard(
         return
     for k, v in values.items():
         writer.add_scalar(f"{tag_prefix}/{k}", v, global_step=global_step)
+
+
+def _log_step_to_tensorboard(
+    writer: SummaryWriter | None,
+    values: Mapping[str, float],
+    global_step: int,
+) -> None:
+    """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event
+    (:func:`~physicsnemo.utils.logging.write_tensorboard_scalars`), not one per tag, so the
+    training loop waits less for the file system. No-op when *writer* is
+    ``None``.
+    """
+    if writer is None:
+        return
+    write_tensorboard_scalars(writer, values, global_step)
 
 
 ### ---------------------------------------------------------------------------
@@ -426,18 +443,20 @@ def _run_epoch(
         if is_rank0:
             if is_train:
                 global_step = epoch * num_steps + i
-                if writer is not None:
-                    ### Tags: iteration/loss/... and iteration/metrics/...
-                    _log_to_tensorboard(writer, step_losses, "iteration", global_step)
-                    _log_to_tensorboard(
-                        writer, step_metrics, "iteration/metrics", global_step
-                    )
-                    for tag, value in (
-                        ("lr", lr),
-                        ("performance/mem_gb", mem_gb),
-                        ("performance/step_time_s", step_dt),
-                    ):
-                        writer.add_scalar(f"iteration/{tag}", value, global_step)
+                ### Tags: iteration/loss/... and iteration/metrics/...
+                _log_step_to_tensorboard(
+                    writer,
+                    {
+                        **{f"iteration/{k}": v for k, v in step_losses.items()},
+                        **{
+                            f"iteration/metrics/{k}": v for k, v in step_metrics.items()
+                        },
+                        "iteration/lr": lr,
+                        "iteration/performance/mem_gb": mem_gb,
+                        "iteration/performance/step_time_s": step_dt,
+                    },
+                    global_step,
+                )
                 if log_jsonl is not None:
                     log_jsonl(
                         {
@@ -846,6 +865,7 @@ def main(cfg: DictConfig) -> None:
         data_parallel_mesh=data_parallel_mesh,
     )
     target_config: dict[str, FieldType] = dataset_info["targets"]
+    resolve_scheduler(cfg, updates_per_epoch=len(train_loader))
     ### `metrics_list` is derived later from cfg.metrics (recipe-side);
     ### build_dataloaders no longer ships a "metrics" key in dataset_info.
 
