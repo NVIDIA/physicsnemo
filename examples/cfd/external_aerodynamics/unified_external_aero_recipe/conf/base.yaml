@@ -50,9 +50,9 @@ training:
   # every optimizer update; "epoch": once per epoch). Set "step" or "epoch"
   # here to force one; train.py writes the mode in use back here.
   scheduler_update_mode: null
-  # An exponential moving average of the weights, updated after every optimizer
-  # step (average = decay * average + (1 - decay) * weights; for example 0.9999),
-  # or null for none. Validation reads the averages, and so does infer.py with
+  # The decay of an exponential moving average of the weights, updated after
+  # every optimizer step with Adam's bias correction (for example 0.9999), or
+  # null for none. Validation reads the averages, and so does infer.py with
   # training.ema_decay set. Each checkpoint saves them in a file of their own; the
   # model's file keeps the trained weights.
   ema_decay: null

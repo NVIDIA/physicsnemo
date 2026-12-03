@@ -835,12 +835,12 @@ def _ema_epoch(monkeypatch, model, mode, ks, ema, optimizer=None, scheduler=None
 def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
     """Training with an EMA of the weights trains the weights it trains without one
     (``ema=None``, the path of ``ema_decay: null``), bitwise at every step, and its
-    averages follow ``decay * average + (1 - decay) * weights`` after each
-    optimizer step."""
+    averages are the bias-corrected EMA of the weights after each optimizer step:
+    after ``t`` steps, the weights after step ``s`` weigh
+    ``(1 - decay) * decay**(t - s)``, normalized to sum to one."""
     weights = []
     for decay in (None, 0.9):
         model, optimizer, scheduler, after = _ema_setup()
-        start = [p.detach().clone() for p in model.parameters()]
         ema = None if decay is None else train.ExponentialMovingAverage(model, decay)
         _ema_epoch(monkeypatch, model, "train", range(5), ema, optimizer, scheduler)
         weights.append(after)
@@ -849,9 +849,11 @@ def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
         for x, y in zip(*weights, strict=True)
         for a, b in zip(x, y, strict=True)
     )
-    hand = [s.double() for s in start]
-    for step in after:
-        hand = [0.9 * h + 0.1 * w.double() for h, w in zip(hand, step)]
+    w = [0.1 * 0.9 ** (len(after) - s) for s in range(1, len(after) + 1)]
+    hand = [
+        sum(ws * step[i].double() for ws, step in zip(w, after)) / sum(w)
+        for i in range(len(after[0]))
+    ]
     for got, want in zip(ema.buffers(), hand, strict=True):
         torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-7)
 

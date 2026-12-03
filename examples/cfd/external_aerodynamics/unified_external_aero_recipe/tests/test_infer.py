@@ -256,11 +256,13 @@ def test_load_weights_reads_the_averages_with_ema_decay(tmp_path):
     torch.manual_seed(0)
     model = torch.nn.Linear(2, 1)
     ema = infer.ExponentialMovingAverage(model, 0.5)
+    ema.update()
     with torch.no_grad():
         model.weight.add_(1.0)
     ema.update()
     weights = [p.detach().clone() for p in model.parameters()]
     averages = [a.clone() for a in ema.buffers()]
+    assert not torch.equal(weights[0], averages[0])
     save_checkpoint(tmp_path, models=[model, ema], epoch=3)
     for ema_decay, want in ((0.5, averages), (None, weights)):
         fresh = torch.nn.Linear(2, 1)

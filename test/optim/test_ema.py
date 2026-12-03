@@ -38,23 +38,31 @@ def _averages(ema: ExponentialMovingAverage) -> list[torch.Tensor]:
 
 
 def test_update_is_the_hand_computation(device):
-    """Each update moves every average by ``1 - decay`` toward its parameter, in the
-    parameter's dtype: at decay 0.75, with values a quarter step represents exactly,
-    the averages are the hand computation bitwise. Buffers are not averaged."""
+    """After ``t`` updates each average is the bias-corrected exponential moving
+    average of its parameter, in the parameter's dtype: the parameter after update
+    ``s`` weighs ``(1 - decay) * decay**(t - s)``, normalized to sum to one. So the
+    first update copies the parameters, and the weights at construction take no
+    part. Buffers are not averaged."""
     model = _model(device)
     ema = ExponentialMovingAverage(model, 0.75)
     assert ema.names == ["a", "b"]
-    with torch.no_grad():
-        model.a.copy_(torch.tensor([5.0, 2.0]))
-        model.b.fill_(0.0)
-    ema.update()
-    a, b = _averages(ema)
-    assert torch.equal(a, torch.tensor([2.0, -1.0], device=device))
-    assert torch.equal(b, torch.tensor([[3.0]], dtype=torch.float64, device=device))
-    ema.update()
-    a, b = _averages(ema)
-    assert torch.equal(a, torch.tensor([2.75, -0.25], device=device))
-    assert torch.equal(b, torch.tensor([[2.25]], dtype=torch.float64, device=device))
+    seen = []
+    for a, b in [([5.0, 2.0], 0.0), ([1.0, 6.0], 8.0), ([-3.0, 2.0], 4.0)]:
+        with torch.no_grad():
+            model.a.copy_(torch.tensor(a))
+            model.b.fill_(b)
+        ema.update()
+        seen.append([p.detach().clone() for p in model.parameters()])
+        averages = _averages(ema)
+        assert len(averages) == 2
+        if len(seen) == 1:
+            assert all(torch.equal(x, y) for x, y in zip(averages, seen[0]))
+        w = [0.25 * 0.75 ** (len(seen) - s) for s in range(1, len(seen) + 1)]
+        for i, got in enumerate(averages):
+            want = sum(ws * x[i].double() for ws, x in zip(w, seen)) / sum(w)
+            assert got.dtype == seen[0][i].dtype
+            torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-6)
+    assert ema.num_updates == 3
     assert all(not a.requires_grad for a in ema.buffers())
     assert list(ema.parameters()) == []
 
@@ -64,11 +72,13 @@ def test_swap_round_trip_and_copy_to():
     again, bitwise. ``copy_to`` leaves the averages in the model."""
     model = _model()
     ema = ExponentialMovingAverage(model, 0.5)
+    ema.update()
     with torch.no_grad():
         model.a.add_(2.0)
     ema.update()
     weights = [p.detach().clone() for p in model.parameters()]
     averages = _averages(ema)
+    assert not torch.equal(weights[0], averages[0])
     with ema.swapped():
         assert all(torch.equal(p, a) for p, a in zip(model.parameters(), averages))
     assert all(torch.equal(p, w) for p, w in zip(model.parameters(), weights))
@@ -84,8 +94,9 @@ def test_swap_round_trip_and_copy_to():
 
 
 def test_state_dict_round_trip_and_refusal():
-    """The state holds only the averages and the parameter names. Another EMA of
-    the same model loads it, and an EMA of another model refuses it."""
+    """The state holds only the averages, the parameter names and the number of
+    updates. Another EMA of the same model loads it, and an EMA of another model
+    refuses it."""
     model = _model()
     ema = ExponentialMovingAverage(model, 0.5)
     with torch.no_grad():
@@ -95,6 +106,7 @@ def test_state_dict_round_trip_and_refusal():
     assert sorted(state) == ["_extra_state", "average_0", "average_1"]
     twin = ExponentialMovingAverage(_model(), 0.5)
     twin.load_state_dict(state)
+    assert twin.num_updates == 1
     assert all(torch.equal(a, b) for a, b in zip(twin.buffers(), ema.buffers()))
     renamed = torch.nn.Module()
     renamed.x, renamed.y = model.a, model.b
@@ -170,7 +182,7 @@ def test_save_and_resume_through_the_checkpoint_api_continue_bitwise(tmp_path):
     saved = torch.load(tmp_path / "Linear.0.1.pt")
     assert all(torch.equal(saved[n], p) for n, p in first.named_parameters())
     saved = torch.load(tmp_path / "ExponentialMovingAverage.0.1.pt")
-    assert saved["_extra_state"] == {"names": ["weight", "bias"]}
+    assert saved["_extra_state"] == {"names": ["weight", "bias"], "num_updates": 3}
     assert all(
         torch.equal(saved[f"average_{i}"], a) for i, a in enumerate(ema1.buffers())
     )
