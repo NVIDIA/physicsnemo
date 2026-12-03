@@ -521,7 +521,16 @@ def test_gc_survivors_are_frozen_once_after_the_first_epoch(
         rank, world_size, device = 0, 1, torch.device("cpu")
         initialize = staticmethod(lambda: None)
 
-    loader = SimpleNamespace(sampler=[0], dataset=[0], set_epoch=lambda epoch: None)
+    class Loader:
+        """A loader of one batch."""
+
+        sampler, dataset = [0], [0]
+        set_epoch = staticmethod(lambda epoch: None)
+
+        def __len__(self) -> int:
+            return 1
+
+    loader = Loader()
     data = (loader, loader, None, {"targets": {"pressure": "scalar"}})
     for name, value in {
         "DistributedManager": Dist,
