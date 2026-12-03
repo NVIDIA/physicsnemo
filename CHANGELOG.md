@@ -43,8 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Unified external aero recipe: training steps no longer wait for the GPU to
-  log their values (with `precision: float16`, `GradScaler` still waits once
-  per step), so the datapipe's prefetch overlaps compute. The logged
+  log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
