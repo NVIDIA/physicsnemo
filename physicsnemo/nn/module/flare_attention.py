@@ -43,19 +43,14 @@ aten = torch.ops.aten
 
 
 def _flare_any_sharded(*tensors: torch.Tensor) -> bool:
-    r"""Return whether any tensor is a ``ShardTensor`` or ``DTensor``.
+    r"""Return whether any tensor defines custom ``__torch_function__`` dispatch.
 
-    Uses ``isinstance`` rather than probing for a ``_spec`` attribute: under
-    ``torch.compile(fullgraph=True)`` Dynamo cannot wrap a ``ShardTensorSpec``
-    that an attribute probe would surface.
+    Matches ``ShardTensor``, ``DTensor``, and other tensor subclasses without
+    importing ``physicsnemo.domain_parallel`` (preserving the module layer
+    hierarchy) or probing for a ``_spec`` attribute that Dynamo cannot wrap
+    under ``torch.compile(fullgraph=True)``.
     """
-    if all(type(t) is torch.Tensor for t in tensors):
-        return False
-    from torch.distributed.tensor import DTensor
-
-    from physicsnemo.domain_parallel import ShardTensor
-
-    return any(isinstance(t, (ShardTensor, DTensor)) for t in tensors)
+    return torch.overrides.has_torch_function(tensors)
 
 
 @functools.lru_cache(maxsize=None)
@@ -197,6 +192,8 @@ def _flare_sdpa_backend_supported(
         probe = getattr(torch.backends.cuda, "can_use_cudnn_attention", None)
     elif backend == "flash":
         probe = getattr(torch.backends.cuda, "can_use_flash_attention", None)
+    elif backend == "efficient":
+        probe = getattr(torch.backends.cuda, "can_use_efficient_attention", None)
     else:
         return False
     if probe is None:
@@ -251,6 +248,7 @@ def _flare_select_encode_backend(
         if autocast_dtype is not None
         else dtypes
     )
+    index = torch.cuda.current_device() if device_index is None else device_index
     half_eligible = (
         eff_dtypes[0] == eff_dtypes[1] == eff_dtypes[2]
         and eff_dtypes[0] in (torch.float16, torch.bfloat16)
@@ -259,7 +257,6 @@ def _flare_select_encode_backend(
         and len(set(head_dims)) == 1
     )
     if half_eligible:
-        index = torch.cuda.current_device() if device_index is None else device_index
         if hasattr(
             torch.backends.cuda, "cudnn_sdp_enabled"
         ) and _flare_sdpa_backend_supported(
@@ -278,8 +275,20 @@ def _flare_select_encode_backend(
             torch.backends.cuda.flash_sdp_enabled(),
         ):
             return "flash"
-    if allow_fallback_none and not torch.backends.cuda.mem_efficient_sdp_enabled():
-        return "none"
+    if allow_fallback_none:
+        efficient_eligible = (
+            eff_dtypes[0] == eff_dtypes[1] == eff_dtypes[2]
+            and eff_dtypes[0] in (torch.float16, torch.bfloat16, torch.float32)
+            and _flare_sdpa_backend_supported(
+                "efficient",
+                index,
+                eff_dtypes[0],
+                head_dims[0],
+                torch.backends.cuda.mem_efficient_sdp_enabled(),
+            )
+        )
+        if not efficient_eligible:
+            return "none"
     return "efficient"
 
 

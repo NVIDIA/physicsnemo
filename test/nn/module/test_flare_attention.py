@@ -521,6 +521,47 @@ def test_flare_decode_num_chunks_heuristic():
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_flare_encode_sdpa_float64_fallback():
+    """``_flare_encode_sdpa`` and ``FLARE`` fall back to public SDPA for float64."""
+    batch_size, heads, n_queries, seq_len, head_dim = 1, 8, 64, 16384, 16
+    assert (
+        _flare_num_chunks(batch_size, heads, seq_len, n_queries, torch.device("cuda"))
+        > 1
+    )
+
+    q = torch.randn(
+        batch_size, heads, n_queries, head_dim, device="cuda", dtype=torch.float64
+    )
+    k = torch.randn(
+        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.float64
+    )
+    v = torch.randn(
+        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.float64
+    )
+    grad_out = torch.randn_like(q)
+
+    got = _sdpa_forward_backward(_flare_encode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    for g, r in zip(got, ref):
+        torch.testing.assert_close(g, r, atol=1e-12, rtol=1e-12)
+
+    dim = heads * head_dim
+    model = FLARE(
+        dim=dim, heads=heads, dim_head=head_dim, n_global_queries=n_queries, dropout=0.0
+    ).to(device="cuda", dtype=torch.float64)
+    x = torch.randn(
+        batch_size, seq_len, dim, device="cuda", dtype=torch.float64, requires_grad=True
+    )
+    out = model(x)
+    assert out.dtype == torch.float64 and out.shape == x.shape
+    out.sum().backward()
+    assert x.grad is not None and x.grad.dtype == torch.float64
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
 )
