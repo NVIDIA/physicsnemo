@@ -211,7 +211,7 @@ geometric embeddings.
 | Output | Pressure (1) + wall shear stress (3) = 4 channels |
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
-| Scheduler | StepLR (step=100, gamma=0.1) |
+| Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
 | Precision | bfloat16 (float16/float32 also supported) |
 | Batch size | 1 |
 
@@ -538,8 +538,8 @@ unified_external_aero_recipe/
     train.yaml                 # the training entry point
     infer.yaml                 # the inference entry point (companion)
     scheduler/                 # learning-rate schedules (Hydra group)
-      step_lr.yaml             # the default
-      warmup_cosine.yaml
+      step_lr.yaml
+      warmup_cosine.yaml       # the default
     model/                     # model templates (Hydra group)
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
@@ -580,7 +580,7 @@ unified_external_aero_recipe/
 ```yaml
 defaults:
   - base
-  - scheduler@training.scheduler: step_lr   # conf/scheduler/step_lr.yaml
+  - scheduler@training.scheduler: warmup_cosine   # conf/scheduler/warmup_cosine.yaml
   - _self_
   - model: geotransolver_volume
 
@@ -609,19 +609,57 @@ training:
     lr: 3.0e-3
 ```
 
-The schedule is the `scheduler` config group in `conf/scheduler/`.
-`step_lr` (the default) is StepLR with `step_size: 100` and `gamma: 0.1`.
-`warmup_cosine` is a warmup to the peak learning rate over the first 5 of 500
-epochs, then a cosine decay to 1e-6 (at the ISLA learning rate of 3.75e-4).
-Its default `pct_start: 0.01` assumes about 500 epochs:
-`training.num_epochs=100` raises, and fewer epochs get no warmup. For another
-length, set `training.scheduler.pct_start=<5/num_epochs>`. Under
-`scheduler_update_mode: step`, also set `training.scheduler.total_steps` to
-the number of optimizer updates.
-Pick one on the CLI (`scheduler@training.scheduler=warmup_cosine`) or in a
+### Learning-rate schedules
+
+The schedule is the `scheduler` config group in `conf/scheduler/`, one file per
+schedule. Over the default run (`lr=3e-3`, 500 epochs), they give these learning
+rates, on linear (left) and log (right) axes:
+
+![Learning rate over 500 epochs for warmup_cosine and step_lr, on linear and log axes](../../../../docs/img/unified_external_aero_recipe/lr_schedules.png)
+
+- `warmup_cosine` (the default) is torch's `OneCycleLR`: a half-cosine warmup
+  from the peak learning rate / 5 to the peak over the first 1% of the run, then
+  a half-cosine decay to the peak / 375 (1e-6 at the ISLA learning rate of
+  3.75e-4). It steps after every optimizer update, and `train.py` sets its
+  length from the train loader, so it fits any `training.num_epochs`.
+- `step_lr` is `StepLR`: the learning rate drops tenfold every 100 epochs
+  (`step_size: 100`, `gamma: 0.1`). It steps once per epoch.
+
+Pick one on the CLI (`scheduler@training.scheduler=step_lr`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
-still take CLI overrides, such as `training.scheduler.gamma=0.5`.
+still take CLI overrides, such as `training.scheduler.gamma=0.5` after
+`scheduler@training.scheduler=step_lr`. A key that the chosen schedule
+lacks fails to compose.
+
+To bring your own schedule:
+
+1. Add a file to `conf/scheduler/`, such as `conf/scheduler/cosine.yaml`:
+
+   ```yaml
+   _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+   update_mode: epoch
+   T_max: ${training.num_epochs}
+   eta_min: 1.0e-6
+   ```
+
+   `update_mode` sets when the schedule steps: `epoch` once per epoch, or
+   `step` after every optimizer update. A `steps_per_epoch: ???` key gets the
+   number of optimizer updates per epoch, or 1 under `update_mode: epoch`.
+   `train.py` passes the optimizer and every key but `_target_` and
+   `update_mode` to the `_target_` class, then calls its `step()` with no
+   arguments, so `ReduceLROnPlateau` does not fit. A class of your own works
+   too: subclass `torch.optim.lr_scheduler.LRScheduler` in
+   `src/my_schedules.py` and set `_target_: my_schedules.MySchedule`.
+2. Train with it: `python src/train.py scheduler@training.scheduler=cosine`.
+
+`training.scheduler_update_mode=step` or `=epoch` forces one mode on any
+schedule. A `OneCycleLR` warmup of one step or less becomes none, since
+`OneCycleLR` raises `ZeroDivisionError` on a one-step warmup. A checkpoint
+keeps its schedule's length in updates, so resume on the same number of GPUs.
+Resume a `warmup_cosine` run trained before it stepped per update with
+`training.scheduler_update_mode=epoch`, and a StepLR run with
+`scheduler@training.scheduler=step_lr`.
 
 ### How the pieces compose
 
@@ -674,7 +712,10 @@ Notes on the composition:
 
 ### Recipe Gallery
 
-Canonical CLI invocations for every named recipe the recipe ships with:
+Canonical CLI invocations for every named recipe the recipe ships with.
+Those that set `training.scheduler.step_size` or `gamma` keep StepLR with
+`scheduler@training.scheduler=step_lr`, and SMART selects it in its model
+templates. Every other recipe trains with the default `warmup_cosine`.
 
 ```bash
 # Default (GeoTransolver + DrivAerML volume)
@@ -693,6 +734,7 @@ python src/train.py model=geotransolver_volume dataset=drivaer_ml_volume \
     +model.attention_type=GALE_FA model.n_layers=20 \
     model.state_mixing_mode=concat_project \
     sampling_resolution=100000 'metrics=[l2,l1]' \
+    scheduler@training.scheduler=step_lr \
     training.scheduler.step_size=50 training.scheduler.gamma=0.05 \
     dataloader.pin_memory=false
 
@@ -703,20 +745,25 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 
 # Transolver
 python src/train.py model=transolver_surface dataset=drivaer_ml_surface \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=transolver_volume dataset=drivaer_ml_volume \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # Transolver across DrivAerML + SHIFT SUV (multi-dataset)
 python src/train.py model=transolver_surface dataset=drivaer_ml_surface \
     'extra_datasets=[shift_suv_estate_surface, shift_suv_fastback_surface]' \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # FLARE
 python src/train.py model=flare_surface dataset=drivaer_ml_surface \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=flare_volume dataset=drivaer_ml_volume \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # SMART (experimental, separate surface and volume models)
 python src/train.py model=smart_surface dataset=drivaer_ml_surface
@@ -751,9 +798,11 @@ python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
 # DoMINO (DRAFT, doesn't run end-to-end)
 python src/train.py model=domino_surface dataset=drivaer_ml_surface \
-    compile=false training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    compile=false training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=domino_volume dataset=drivaer_ml_volume \
-    compile=false training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    compile=false training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 ```
 
 Note the `+` prefix on `+model.attention_type=...` — Hydra requires `+`
