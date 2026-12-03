@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
   wall time.
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
 
 ### Deprecated
 
@@ -98,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `forward_kwargs` paths now resolve a
   TensorDict key before its attributes, so a boundary or field named like a
   TensorDict method, such as `floor`, gives its value instead of the method.
+- `save_checkpoint` and `load_checkpoint` accept a single compiled model,
+  where they raised a `TypeError`, and save a model compiled around DDP under
+  the model's class name, so a resume finds it. They also save and load an
+  empty container module, such as an empty `nn.ModuleList`, which they
+  silently skipped.
 - The unified external aero recipe reads a config key set to `null`, such as
   `+training.field_weights=null`, as unset. It raised a `ValueError` before.
 

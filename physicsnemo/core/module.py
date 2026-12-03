@@ -592,7 +592,7 @@ class Module(torch.nn.Module):
                 )
 
         # Strip out torch dynamo wrapper
-        if isinstance(self, torch._dynamo.eval_frame.OptimizedModule):
+        if isinstance(self, torch._dynamo.OptimizedModule):
             self._orig_mod.save(file_name, verbose)
             return
 
