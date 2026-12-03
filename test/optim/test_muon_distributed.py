@@ -50,11 +50,16 @@ _SHAPES = [(8, 8), (8, 8), (8, 16), (16, 8), (10, 6), (10, 6), (2, 12)]
 # Parameter layouts. "partial_grad" and "shardtensor_partial_grad": replicated
 # DTensor and ShardTensor weights with Partial gradients, which Muon must
 # combine across ranks before using.
+# "hsdp": a 2-D mesh replicated over its first dim and sharded over its second.
+# "strided": a real _StridedShard (as FSDP2 + tensor parallelism makes), which
+# takes the one-gather-per-parameter path.
 _LAYOUTS = [
     "shard0",
     "shard1",
     "replicate",
     "2d",
+    "hsdp",
+    "strided",
     "partial_grad",
     "shardtensor_partial_grad",
 ]
@@ -125,6 +130,7 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
         Shard,
         distribute_tensor,
     )
+    from torch.distributed.tensor.placement_types import _StridedShard
 
     import physicsnemo.optim.muon as muon_mod
     from physicsnemo.domain_parallel import ShardTensor
@@ -150,15 +156,18 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
                 _patched(muon_mod, "_stack_placements", lambda placements: None)
             )
 
-        if layout == "2d":
+        if layout in ("2d", "hsdp"):
             mesh = init_device_mesh(device_type, (2, world_size // 2))
-            placements = [Shard(0), Shard(1)]
+            placements = {"2d": [Shard(0), Shard(1)], "hsdp": [Replicate(), Shard(0)]}[
+                layout
+            ]
         else:
             mesh = init_device_mesh(device_type, (world_size,))
             placements = {
                 "shard0": [Shard(0)],
                 "shard1": [Shard(1)],
                 "replicate": [Replicate()],
+                "strided": [_StridedShard(0, split_factor=2)],
                 "partial_grad": [Replicate()],
                 "shardtensor_partial_grad": [Replicate()],
             }[layout]
@@ -177,7 +186,11 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             cls = ShardTensor if layout.startswith("shardtensor") else DTensor
             return cls.from_local(local, mesh, [Partial()])
 
-        init = _tensors(_SHAPES, seed=0, device=device)
+        # _StridedShard(0, split_factor=2) needs rows divisible by 2 * ranks.
+        shapes = [
+            sh for sh in _SHAPES if layout != "strided" or sh[0] % (2 * world_size) == 0
+        ]
+        init = _tensors(shapes, seed=0, device=device)
         ref = [torch.nn.Parameter(t.clone()) for t in init]
         sharded = [torch.nn.Parameter(make_param(t.clone())) for t in init]
         kwargs = dict(lr=0.02, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
@@ -188,7 +201,7 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             Muon(sharded, cuda_graph=True, **kwargs)
 
         for step in range(3):
-            grads = _tensors(_SHAPES, seed=100 + step, device=device)
+            grads = _tensors(shapes, seed=100 + step, device=device)
             for p, g in zip(ref, grads):
                 p.grad = g.clone()
             for p, g in zip(sharded, grads):
@@ -198,11 +211,15 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             opt.step()
             # Redundant modes orthogonalize every matrix on every rank;
             # distributed_ns orthogonalizes each on exactly one rank. Replicated
-            # ShardTensors take the plain path, which needs no collectives.
+            # ShardTensors take the plain path, which needs no collectives, and
+            # _StridedShard the redundant one.
             total = torch.tensor(ns_count[0], device=device)
             dist.all_reduce(total)
-            split = mode == "distributed" and not layout.startswith("shardtensor")
-            expected = len(_SHAPES) * (1 if split else world_size)
+            split = mode == "distributed" and layout not in (
+                "shardtensor_partial_grad",
+                "strided",
+            )
+            expected = len(shapes) * (1 if split else world_size)
             assert total.item() == expected, (total.item(), expected)
 
         rtol, atol = _tolerances(device)
@@ -367,7 +384,7 @@ def _worker_fsdp2(
 # ranks idle on 4 ranks).
 @pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
 def test_muon_dtensor_matches_unsharded(world_size, layout, mode):
-    if layout == "2d" and world_size < 4:
+    if layout in ("2d", "hsdp") and world_size < 4:
         pytest.skip("2-D mesh needs 4 ranks")
     mp.spawn(
         _worker_dtensor,
@@ -419,7 +436,9 @@ def _static_device() -> str:
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
 def test_muon_dtensor_matches_unsharded_nccl(layout, mode):
-    if layout == "2d" and (dist.get_world_size() < 4 or dist.get_world_size() % 2):
+    if layout in ("2d", "hsdp") and (
+        dist.get_world_size() < 4 or dist.get_world_size() % 2
+    ):
         pytest.skip("2-D mesh needs an even number of at least 4 ranks")
     if dist.get_world_size() < 2:
         pytest.skip("Need at least 2 ranks")

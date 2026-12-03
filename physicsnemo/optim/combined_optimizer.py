@@ -52,6 +52,17 @@ class _CombinedState(MutableMapping):
     def __getitem__(self, param: Tensor) -> Any:
         return self._state_of(param)[param]
 
+    # MutableMapping derives these from __getitem__, which would create an
+    # empty entry in the owner's defaultdict; like a single optimizer's state,
+    # membership and get() must not. (DCP's _init_optim_state checks
+    # bool(state), and dynamo checks `p not in optimizer.state`.)
+    def __contains__(self, param: object) -> bool:
+        opt = self._owner.get(id(param))
+        return opt is not None and param in opt.state
+
+    def get(self, param: Tensor, default: Any = None) -> Any:
+        return self[param] if param in self else default
+
     def __setitem__(self, param: Tensor, value: Any) -> None:
         self._state_of(param)[param] = value
 
@@ -115,7 +126,9 @@ class CombinedOptimizer(Optimizer):
       ``{"state", "param_groups"}`` format of a single optimizer, so the
       distributed checkpoint utilities (for example with FSDP2) handle a
       CombinedOptimizer like any other optimizer, and a checkpoint saved with
-      or without distributed training loads in either.
+      FSDP2 also loads without distributed training. (The other direction,
+      a checkpoint saved without distributed training loaded under FSDP2, is
+      limited by DCP's handling of integer keys, as for any optimizer.)
     * **Serialization**: The optimizer can be pickled and unpickled. When
       ``torch_compile_kwargs`` is provided, the compiled step functions are
       reconstructed during unpickling.
@@ -292,8 +305,8 @@ class CombinedOptimizer(Optimizer):
         :meth:`~torch.optim.Optimizer.state_dict` is used, so their packing
         rules and hooks apply. The format is what
         :func:`torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`
-        expects, so a checkpoint looks the same whether it is saved with or
-        without distributed training, and loads in either.
+        expects, so a checkpoint saved with FSDP2 looks the same as one saved
+        without distributed training, and also loads without it.
 
         Returns
         -------

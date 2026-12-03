@@ -28,11 +28,12 @@ the same as the per-parameter loop; only the number of kernel launches changes,
 from ``O(num_params * ns_steps)`` to ``O(num_shape_groups * ns_steps)``.
 
 This module provides :class:`Muon`, a subclass of :class:`torch.optim.Muon` that
-replaces the per-step orthogonalization with a batched implementation and adds one
-constructor keyword, ``cuda_graph``, which replays the step as a CUDA graph. The
-other constructor arguments, hyperparameter semantics, validation, and
+replaces the per-step orthogonalization with a batched implementation and adds two
+constructor keywords: ``cuda_graph``, which replays the step as a CUDA graph, and
+``distributed_ns``, which splits Newton-Schulz across ranks for DTensor parameters.
+The other constructor arguments, hyperparameter semantics, validation, and
 ``momentum_buffer`` optimizer-state key are all inherited from
-:class:`torch.optim.Muon`, and ``cuda_graph`` stays out of the ``state_dict``, so
+:class:`torch.optim.Muon`, and both keywords stay out of the ``state_dict``, so
 checkpoints remain interchangeable.
 
 Parameters may also be DTensors, as FSDP2 (``fully_shard``) and tensor
@@ -120,12 +121,14 @@ def _check_one_cuda_device(params: Iterable[Tensor]) -> None:
 def _is_sharded_type(t: Tensor) -> bool:
     """Whether *t* is a DTensor or a :class:`~physicsnemo.domain_parallel.ShardTensor`.
 
-    ShardTensor is matched by its interface so that this module does not
-    import :mod:`physicsnemo.domain_parallel`.
+    ShardTensor is looked up in :data:`sys.modules` so that this module does
+    not import :mod:`physicsnemo.domain_parallel` (which is slow to import): a
+    ShardTensor can only exist once its module has been imported.
     """
-    return isinstance(t, DTensor) or (
-        hasattr(t, "device_mesh") and hasattr(t, "placements")
-    )
+    if isinstance(t, DTensor):
+        return True
+    st = sys.modules.get("physicsnemo.domain_parallel.shard_tensor")
+    return st is not None and isinstance(t, st.ShardTensor)
 
 
 def _local(t: Tensor) -> Tensor:
@@ -268,8 +271,10 @@ class Muon(_TorchMuon):
     Subclass of :class:`torch.optim.Muon` that batches the Newton-Schulz
     orthogonalization across parameters of the same shape using ``torch.bmm`` /
     ``torch.baddbmm``, and applies the momentum and weight-decay updates with the
-    ``torch._foreach_*`` fused kernels. It adds one constructor keyword,
-    ``cuda_graph``, which replays the step as a CUDA graph. Everything else
+    ``torch._foreach_*`` fused kernels. It adds two constructor keywords,
+    ``cuda_graph``, which replays the step as a CUDA graph, and
+    ``distributed_ns``, which splits Newton-Schulz across ranks for DTensor
+    parameters. Everything else
     about construction, validation, hyperparameter defaults, and the
     ``momentum_buffer`` state key is inherited from :class:`torch.optim.Muon`,
     so it is numerically equivalent (batched matmuls compute each matrix
@@ -362,10 +367,8 @@ class Muon(_TorchMuon):
         back to the parameters' layout (another all-to-all). Per rank, this
         divides the Newton-Schulz compute, the received data and the memory
         for full matrices by up to ``min(G, W)``; a group smaller than ``W``
-        leaves some ranks idle for that group. On 4 GPUs it was 1.0x to 1.1x
-        faster for small matrices and 2.7x to 3.6x for widths of 1024 to
-        4096, with lower peak memory; ``distributed_ns=False`` restores the
-        redundant path.
+        leaves some ranks idle for that group. ``distributed_ns=False``
+        restores the redundant path.
         Groups with placements other than ``Shard`` and ``Replicate`` use the
         redundant path.
 
@@ -444,7 +447,7 @@ class Muon(_TorchMuon):
         super().__setstate__(state)
         # load_state_dict also lands here, with a state lacking cuda_graph.
         self.__dict__.setdefault("cuda_graph", False)
-        self.__dict__.setdefault("distributed_ns", False)
+        self.__dict__.setdefault("distributed_ns", True)
         self.__dict__.setdefault("_graph_stream", None)
         # A graph cannot be copied, so a copy captures its own.
         self._key = self._graph = self._graph_grads = self._graph_updates = None

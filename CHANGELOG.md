@@ -30,14 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
-- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters. Each
-  group of equally-shaped updates is all-gathered in bfloat16 in one
-  collective, orthogonalized on every rank, and sliced back to the local
-  shard, so the update equals the unsharded one.
-  By default (`distributed_ns=True`) each group's Newton-Schulz work is
-  instead split across the ranks with two all-to-alls, so that each rank
-  orthogonalizes about `1 / world_size` of the matrices; pass
-  `distributed_ns=False` to repeat it on every rank.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
 - `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
@@ -46,13 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
-  `{"state", "param_groups"}` format of a single optimizer instead of
-  `{"optimizers": [...]}`, so FSDP2 and the other distributed checkpoint paths
-  of `save_checkpoint` / `load_checkpoint` handle it, and a checkpoint saved
-  with or without distributed training loads in either. `load_state_dict`
-  still accepts the earlier format. `CombinedOptimizer.state[p]` now reads the
-  state of `p` in the optimizer that owns it.
-
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values (with `precision: float16`, `GradScaler` still waits once
   per step), so the datapipe's prefetch overlaps compute. The logged

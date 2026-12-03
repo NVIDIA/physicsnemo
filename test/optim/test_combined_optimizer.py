@@ -297,6 +297,20 @@ class TestStateDict:
         with pytest.raises(KeyError):
             state[torch.nn.Parameter(torch.zeros(1))]
 
+    def test_state_membership_creates_nothing(self, combined_optimizer, model):
+        """Verify `in` and get() on combined.state, like a single optimizer's
+        state, leave no empty entries behind."""
+        state = combined_optimizer.state
+        w = model.layer1.weight
+        assert w not in state
+        assert state.get(w, "missing") == "missing"
+        assert torch.nn.Parameter(torch.zeros(1)) not in state
+        assert not state and len(state) == 0
+        model(torch.randn(4, 10)).sum().backward()
+        combined_optimizer.step()
+        assert model.layer2.weight in state
+        assert state.get(model.layer2.weight) is not None
+
     def test_load_state_dict(self, combined_optimizer, model):
         """Verify a saved state_dict can be loaded into a new CombinedOptimizer."""
         model(torch.randn(4, 10)).sum().backward()
