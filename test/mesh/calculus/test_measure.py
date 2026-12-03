@@ -440,6 +440,11 @@ class TestWeightsUnderTransforms:
             torch.tensor([0.5, torch.nan], device=device),
             equal_nan=True,
         )
+        ### A zero measure stays zero under any map, as on ``main``.
+        set_cell_measures(mesh, torch.tensor([0.5, 0.0], device=device))
+        expected = torch.tensor([0.5, 0.0], device=device)
+        torch.testing.assert_close(move(mesh, shear), expected)
+        torch.testing.assert_close(compiled(mesh, shear), expected)
 
     @staticmethod
     def _flip(mesh: Mesh, order: tuple[int, ...] = (0, 2, 1)) -> Mesh:

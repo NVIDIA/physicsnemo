@@ -246,7 +246,7 @@ def _transfer_cell_measures(
     dtype = torch.promote_types(out_dtype, torch.float32)
     ratio = new_areas.to(dtype) / denominator.to(dtype)
     if zero_area_factor is not None:
-        ratio = torch.where(old_areas != 0, ratio, zero_area_factor.to(dtype))
+        ratio = torch.where(degenerate, zero_area_factor.to(dtype), ratio)
     transferred = (measures.to(dtype) * ratio).to(out_dtype)
     if unchanged is not None:
         transferred = torch.where(unchanged, measures.to(out_dtype), transferred)
