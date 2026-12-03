@@ -98,9 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `forward_kwargs` paths now resolve a
   TensorDict key before its attributes, so a boundary or field named like a
   TensorDict method, such as `floor`, gives its value instead of the method.
-- `save_checkpoint` and `load_checkpoint` accept a single `torch.compile`d
-  model, where they raised a `TypeError`, and name a model compiled around DDP
-  after the model, not `DistributedDataParallel`. They also save and load an
+- `save_checkpoint` and `load_checkpoint` accept a single compiled model,
+  where they raised a `TypeError`, and save a model compiled around DDP under
+  the model's class name, so a resume finds it. They also save and load an
   empty container module, such as an empty `nn.ModuleList`, which they
   silently skipped.
 
