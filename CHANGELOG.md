@@ -104,8 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'FakeTensor' object has no attribute '_spec'`.
 - On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
   while other kernels ran, from a race in CCCL's merge sort. The mesh library,
-  ISLA and the point tokenizer now find unique rows with radix sorts, with the
-  same results.
+  the remesher, ISLA and the point tokenizer now find unique rows with radix
+  sorts, with the same results.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
