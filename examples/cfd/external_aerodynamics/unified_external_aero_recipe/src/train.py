@@ -68,6 +68,7 @@ from utils import (
     make_jsonl_logger,
     recursive_to_device,
     resolve_field_weights,
+    resolve_scheduler,
     set_seed,
 )
 
@@ -875,6 +876,7 @@ def main(cfg: DictConfig) -> None:
         data_parallel_mesh=data_parallel_mesh,
     )
     target_config: dict[str, FieldType] = dataset_info["targets"]
+    resolve_scheduler(cfg, updates_per_epoch=len(train_loader))
     ### `metrics_list` is derived later from cfg.metrics (recipe-side);
     ### build_dataloaders no longer ships a "metrics" key in dataset_info.
 

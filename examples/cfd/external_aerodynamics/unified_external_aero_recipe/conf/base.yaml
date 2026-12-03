@@ -46,7 +46,10 @@ training:
   # out of the loss and metrics.
   mask_nonfinite_targets: false
   batch_size: 1
-  scheduler_update_mode: "epoch"
+  # Each schedule in conf/scheduler/ sets its own update_mode ("step": after
+  # every optimizer update; "epoch": once per epoch). Set "step" or "epoch"
+  # here to force one; train.py writes the mode in use back here.
+  scheduler_update_mode: null
   # An exponential moving average of the weights, updated after every optimizer
   # step (average = decay * average + (1 - decay) * weights; for example 0.9999),
   # or null for none. Validation reads the averages, and so does infer.py with
