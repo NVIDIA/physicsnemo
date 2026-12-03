@@ -32,6 +32,7 @@ import importlib
 import importlib.util
 import pathlib
 import random
+import warnings
 from collections import defaultdict
 from importlib import metadata
 
@@ -282,3 +283,34 @@ def reset_dynamo_state():
     # Reset after test completes
     torch._dynamo.reset()
     torch._dynamo.config.error_on_recompile = False
+
+
+@pytest.fixture(autouse=True, scope="function")
+def destroy_leaked_process_group(request):
+    """Destroy a torch.distributed process group that a test left behind.
+
+    Outside ``--multigpu-static`` each test should end with no process group.
+    A leftover group breaks later tests that create their own, and an NCCL
+    group's watchdog can invalidate CUDA graph capture in later tests. The
+    warning names the test that leaked it.
+    """
+    yield
+    if request.config.getoption("--multigpu-static"):
+        return
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    warnings.warn(
+        f"{request.node.nodeid} left a torch.distributed process group "
+        "initialized; destroying it so later tests start clean.",
+        stacklevel=1,
+    )
+    try:
+        from physicsnemo.distributed import DistributedManager
+    except ImportError:  # physicsnemo core not installed
+        pass
+    else:
+        DistributedManager.cleanup()
+    if dist.is_initialized():
+        dist.destroy_process_group()
