@@ -47,6 +47,19 @@ needs_gloo = pytest.mark.skipif(
 _SHAPES = [(8, 8), (8, 8), (8, 16), (16, 8), (10, 6), (10, 6), (2, 12)]
 
 
+# Parameter layouts. "partial_grad" and "shardtensor_partial_grad": replicated
+# DTensor and ShardTensor weights with Partial gradients, which Muon must
+# combine across ranks before using.
+_LAYOUTS = [
+    "shard0",
+    "shard1",
+    "replicate",
+    "2d",
+    "partial_grad",
+    "shardtensor_partial_grad",
+]
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -54,6 +67,9 @@ def _free_port() -> int:
 
 
 def _init(rank: int, world_size: int, port: int, manager: bool = False) -> None:
+    # Hide the GPUs before anything queries them, so that DistributedManager
+    # picks gloo and CPU devices on a GPU host too (these workers run on CPU).
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
@@ -102,9 +118,16 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
     Assumes the default process group exists, on *device*'s backend.
     """
     from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+    from torch.distributed.tensor import (
+        DTensor,
+        Partial,
+        Replicate,
+        Shard,
+        distribute_tensor,
+    )
 
     import physicsnemo.optim.muon as muon_mod
+    from physicsnemo.domain_parallel import ShardTensor
     from physicsnemo.optim import Muon
 
     world_size = dist.get_world_size()
@@ -136,14 +159,27 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
                 "shard0": [Shard(0)],
                 "shard1": [Shard(1)],
                 "replicate": [Replicate()],
+                "partial_grad": [Replicate()],
+                "shardtensor_partial_grad": [Replicate()],
             }[layout]
+
+        def make_param(t):
+            if layout == "shardtensor_partial_grad":
+                return ShardTensor.from_local(t, mesh, placements)
+            return distribute_tensor(t, mesh, placements)
+
+        def make_grad(g):
+            if not layout.endswith("partial_grad"):
+                return distribute_tensor(g, mesh, placements)
+            # Replicated weights whose gradient is a per-rank partial sum, as
+            # domain-parallel ops leave it: rank 0 holds the whole gradient.
+            local = g if dist.get_rank() == 0 else torch.zeros_like(g)
+            cls = ShardTensor if layout.startswith("shardtensor") else DTensor
+            return cls.from_local(local, mesh, [Partial()])
 
         init = _tensors(_SHAPES, seed=0, device=device)
         ref = [torch.nn.Parameter(t.clone()) for t in init]
-        sharded = [
-            torch.nn.Parameter(distribute_tensor(t.clone(), mesh, placements))
-            for t in init
-        ]
+        sharded = [torch.nn.Parameter(make_param(t.clone())) for t in init]
         kwargs = dict(lr=0.02, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
         ref_opt = Muon(ref, **kwargs)
         assert Muon(sharded, **kwargs).distributed_ns  # on by default
@@ -156,15 +192,17 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             for p, g in zip(ref, grads):
                 p.grad = g.clone()
             for p, g in zip(sharded, grads):
-                p.grad = distribute_tensor(g.clone(), mesh, placements)
+                p.grad = make_grad(g.clone())
             ref_opt.step()
             ns_count[0] = 0
             opt.step()
             # Redundant modes orthogonalize every matrix on every rank;
-            # distributed_ns orthogonalizes each on exactly one rank.
+            # distributed_ns orthogonalizes each on exactly one rank. Replicated
+            # ShardTensors take the plain path, which needs no collectives.
             total = torch.tensor(ns_count[0], device=device)
             dist.all_reduce(total)
-            expected = len(_SHAPES) * (1 if mode == "distributed" else world_size)
+            split = mode == "distributed" and not layout.startswith("shardtensor")
+            expected = len(_SHAPES) * (1 if split else world_size)
             assert total.item() == expected, (total.item(), expected)
 
         rtol, atol = _tolerances(device)
@@ -321,7 +359,7 @@ def _worker_fsdp2(
 
 @needs_gloo
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("layout", ["shard0", "shard1", "replicate", "2d"])
+@pytest.mark.parametrize("layout", _LAYOUTS)
 # "stacked": one gather per shape group (distributed_ns=False); "per_param":
 # one gather per parameter
 # (placements such as _StridedShard); "distributed": distributed_ns=True, each
@@ -378,7 +416,7 @@ def _static_device() -> str:
 
 @pytest.mark.timeout(120)
 @pytest.mark.multigpu_static
-@pytest.mark.parametrize("layout", ["shard0", "shard1", "replicate", "2d"])
+@pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
 def test_muon_dtensor_matches_unsharded_nccl(layout, mode):
     if layout == "2d" and (dist.get_world_size() < 4 or dist.get_world_size() % 2):

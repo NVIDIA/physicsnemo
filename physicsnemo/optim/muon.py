@@ -617,12 +617,21 @@ class Muon(_TorchMuon):
                         f"over the domain mesh (placements {tuple(p.placements)}); "
                         "optimize them with a standard optimizer such as AdamW"
                     )
+                grad = p.grad
+                if _is_sharded_type(grad) and tuple(grad.placements) != tuple(
+                    p.placements
+                ):
+                    # Combine a gradient laid out unlike its parameter before
+                    # taking the local tensor: a replicated ShardTensor weight,
+                    # for one, gets Partial gradients (per-rank partial sums)
+                    # from the domain-parallel ops.
+                    grad = grad.redistribute(p.device_mesh, p.placements)
                 params.append(p)
-                grads.append(_local(p.grad))
+                grads.append(_local(grad))
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(
-                        p.grad, memory_format=torch.preserve_format
+                        grad, memory_format=torch.preserve_format
                     )
                 momentum_bufs.append(_local(state["momentum_buffer"]))
 

@@ -365,7 +365,8 @@ def _redistribute_optim_sd_for_dtensor(
 
 def _materialize_optimizer_state_for_dcp(
     optimizer: torch.optim.Optimizer,
-    loaded_sd: dict[str, Any],
+    loaded_state: dict[Any, Any],
+    loaded_param_groups: list[dict[str, Any]] | None = None,
 ) -> None:
     """
     Pre-fills optimizer.state[p] with zero placeholders (step, exp_avg, etc.) before set_optimizer_state_dict.
@@ -374,21 +375,21 @@ def _materialize_optimizer_state_for_dcp(
     constructed FSDP2 optimizer raises ``KeyError: 'state.0.step'``
     inside DCP's ``_unflatten_state_dict``.
 
-    Each parameter gets the state keys of its own entry in ``loaded_sd``,
+    Given ``loaded_param_groups`` (the state dict's ``param_groups``), each
+    parameter gets the state keys of its own entry in ``loaded_state``,
     matched by position in ``param_groups`` as
     :meth:`torch.optim.Optimizer.load_state_dict` matches them, so optimizers
     whose parameters hold different state (for example a
     :class:`~physicsnemo.optim.CombinedOptimizer` of Muon, with
     ``momentum_buffer``, and AdamW, with ``exp_avg`` and ``exp_avg_sq``) load
-    too. If the parameter groups do not line up, every parameter gets the keys
-    of one sample entry instead.
+    too. Without it, or if the parameter groups do not line up, every
+    parameter gets the keys of one sample entry instead.
     """
-    loaded_state = loaded_sd.get("state", {})
     if not loaded_state:
         return
 
     live_params = [p for g in optimizer.param_groups for p in g["params"]]
-    loaded_groups = loaded_sd.get("param_groups", [])
+    loaded_groups = loaded_param_groups or []
     loaded_keys = [k for g in loaded_groups for k in g["params"]]
     if len(loaded_groups) == len(optimizer.param_groups) and all(
         len(lg["params"]) == len(g["params"])
@@ -1533,7 +1534,9 @@ def _load_checkpoint_distributed(
                 # ``KeyError: 'state.0.step'`` inside DCP's
                 # ``_unflatten_state_dict``.  The placeholders are
                 # overwritten by the following ``set_optimizer_state_dict``.
-                _materialize_optimizer_state_for_dcp(optimizer, optim_sd)
+                _materialize_optimizer_state_for_dcp(
+                    optimizer, optim_sd.get("state", {}), optim_sd.get("param_groups")
+                )
                 set_optimizer_state_dict(
                     opt_model, optimizer, optim_sd, options=full_options
                 )
@@ -1551,7 +1554,9 @@ def _load_checkpoint_distributed(
                 torch.distributed.broadcast_object_list(osd_list, src=0)
                 optim_sd = _redistribute_optim_sd_for_dtensor(dtensor_plc, osd_list[0])
                 optim_sd = _remap_channels_last_optim_sd(opt_model, optim_sd)
-                _materialize_optimizer_state_for_dcp(optimizer, optim_sd)
+                _materialize_optimizer_state_for_dcp(
+                    optimizer, optim_sd.get("state", {}), optim_sd.get("param_groups")
+                )
                 set_optimizer_state_dict(
                     opt_model, optimizer, optim_sd, options=full_options
                 )
