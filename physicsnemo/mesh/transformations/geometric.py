@@ -443,18 +443,21 @@ def _is_similarity_transform(matrix: torch.Tensor, atol: float = 1e-6) -> bool:
     The test divides :math:`M` by its largest absolute entry, then compares
     :math:`M^\top M / c` with :math:`I`, so its outcome is independent of the
     overall scale. The zero map (:math:`c = 0`) passes, as a uniform scale by
-    zero; maps with non-finite entries fail. The test computes in at least
-    float32. Float16 and bfloat16 rounding moves the Gram matrix of a
-    similarity by up to about 1.5 epsilons, so for those dtypes ``atol`` is
-    raised to two epsilons; float32 and float64 keep ``atol``.
+    zero, and so does the empty map; maps with non-finite entries fail. The
+    test computes in at least float32, with no matrix product to run in TF32.
+    Float16 and bfloat16 rounding moves the Gram matrix of a similarity by up
+    to about 1.5 epsilons, so for those dtypes ``atol`` is raised to two
+    epsilons; float32 and float64 keep ``atol``.
     """
+    if matrix.numel() == 0:
+        return True
     n = matrix.shape[-1]
     if matrix.is_floating_point():
         atol = max(atol, 2 * torch.finfo(matrix.dtype).eps)
     matrix = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
     peak = matrix.abs().amax()
     matrix = matrix / torch.where(peak > 0, peak, 1)
-    gram = matrix.T @ matrix
+    gram = thin_matmul(matrix.T, matrix)
     scale = gram.diagonal(dim1=-2, dim2=-1).mean()
     nonzero = scale != 0
     identity = torch.eye(n, device=matrix.device, dtype=matrix.dtype)
@@ -573,13 +576,16 @@ def transform(
         - ``True``: assume a similarity (compile-safe). This is a promise, not
           a check: for any other matrix the propagated point normals are
           silently inexact, and cell and point measures scale incorrectly.
+          For a matrix that requires a gradient, cell measures take the
+          isotropic gradient of the uniform scale, not the geometric gradient
+          of the area ratio.
         - ``False``: assume not a similarity (compile-safe). The point-normal
           cache is dropped and recomputed lazily on demand.
-        - ``None`` (default): test ``M.T @ M == c * I`` at runtime when the
-          answer is needed. The test reads a device scalar back to the host,
-          which synchronizes on CUDA; under ``torch.compile`` it is skipped,
-          the point-normal cache is dropped, and cell measures follow
-          geometric measure ratios.
+        - ``None`` (default): test ``M.T @ M == c * I`` at runtime, at most
+          once, when the answer is needed. The test reads a device scalar back
+          to the host, which synchronizes on CUDA; under ``torch.compile`` it
+          is skipped, the point-normal cache is dropped, and cell measures
+          follow geometric measure ratios.
 
     Returns
     -------
@@ -625,6 +631,16 @@ def transform(
 
     ### As column products: a float32 GEMM would run in TF32 where that is allowed
     new_points = thin_matmul(mesh.points, matrix.T)
+
+    ### The similarity test reads a device scalar back to the host: run it at
+    # most once, for whichever of normals and measures first needs it
+    similarity = assume_similarity
+
+    def is_similarity() -> bool:
+        nonlocal similarity
+        if similarity is None:
+            similarity = _is_similarity_transform(matrix)
+        return similarity
 
     ### Start from the cache policy for coordinate replacement: retain topology,
     # invalidate geometry, then opt individual transformed values back in below.
@@ -698,7 +714,7 @@ def transform(
                     or (
                         assume_similarity
                         if assume_similarity is not None
-                        else (not is_tracing() and _is_similarity_transform(matrix))
+                        else (not is_tracing() and is_similarity())
                     )
                 ):
                     transformed = thin_matmul(v.to(solve_dtype), inverse)
@@ -743,8 +759,12 @@ def transform(
         _transform_point_measures,
     )
 
-    _transform_cell_measures(mesh, transformed_mesh, matrix, assume_similarity)
-    _transform_point_measures(mesh, transformed_mesh, matrix, assume_similarity)
+    _transform_cell_measures(
+        mesh, transformed_mesh, matrix, assume_similarity, is_similarity
+    )
+    _transform_point_measures(
+        mesh, transformed_mesh, matrix, assume_similarity, is_similarity
+    )
     return transformed_mesh
 
 

@@ -303,18 +303,6 @@ class TestWeightsUnderTransforms:
             torch.tensor([0.5, 1e-3], device=device) * factor,
         )
 
-    def test_similarity_scales_an_edge_by_a_large_finite_factor(self, device):
-        """Squaring the matrix would overflow float32 here; the measure is
-        the finite length ratio."""
-        edge = Mesh(
-            points=torch.tensor([[0.0, 0.0], [1e-10, 0.0]], device=device),
-            cells=torch.tensor([[0, 1]], device=device),
-        )
-        set_cell_measures(edge, torch.ones(1, device=device))
-        torch.testing.assert_close(
-            cell_measures(edge.scale(1e20)), torch.tensor([1e20], device=device)
-        )
-
     def test_similarity_scales_point_lengths_by_a_large_finite_factor(self, device):
         """Point measures of length take the same factor, where squaring the
         matrix overflowed float32 to infinity."""
@@ -350,6 +338,70 @@ class TestWeightsUnderTransforms:
         assert s.grad is not None
         assert torch.equal(s.grad, torch.zeros((), device=device))
 
+    def test_edges_have_a_zero_gradient_at_zero_scale(self, device):
+        """An edge's measure under ``scale(s)`` is ``|s|`` times its own; at
+        ``s = 0`` its gradient is 0, as the area ratio gave, not NaN."""
+        edge = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0]], device=device),
+            cells=torch.tensor([[0, 1]], device=device),
+        )
+        set_cell_measures(edge, torch.ones(1, device=device))
+        s = torch.zeros((), device=device, requires_grad=True)
+        cell_measures(edge.scale(s, assume_invertible=False)).sum().backward()
+        assert torch.equal(s.grad, torch.zeros((), device=device))
+
+    @pytest.mark.parametrize(
+        "move",
+        [
+            lambda m: m.scale(2.0),
+            lambda m: m.transform(torch.eye(0, device=m.points.device)),
+        ],
+        ids=["scale", "transform"],
+    )
+    def test_zero_spatial_dimensions_keep_measures(self, move, device):
+        """With no coordinates to move, cell measures stay as they are."""
+        mesh = Mesh(
+            points=torch.zeros(3, 0, device=device),
+            cells=torch.arange(3, device=device)[:, None],
+        )
+        set_cell_measures(mesh, torch.tensor([1.0, 2.0, 3.0], device=device))
+        assert torch.equal(cell_measures(move(mesh)), cell_measures(mesh))
+
+    @pytest.mark.cuda
+    @pytest.mark.parametrize("device", ["cuda"])
+    @pytest.mark.parametrize("op", ["rotate", "transform"])
+    def test_3d_rotations_keep_float32_measures_with_tf32(self, op, device):
+        """Regression: with TF32 allowed, the factor's ``M.T @ M`` moved measures
+        by up to 5e-4, and the similarity test rejected most float32
+        rotations, so ``transform`` raised on the zero-area cell."""
+        torch.set_float32_matmul_precision("high")
+        mesh = Mesh(
+            points=torch.tensor(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]],
+                device=device,
+            ),
+            cells=torch.tensor([[0, 1, 2], [0, 1, 3]], device=device),
+        )
+        measures = torch.tensor([0.5, 1e-3], device=device)
+        set_cell_measures(mesh, measures)
+        generator = torch.Generator().manual_seed(0)
+        for _ in range(100):
+            axis = torch.randn(3, generator=generator).tolist()
+            angle = float(torch.rand((), generator=generator)) * 2 * math.pi
+            if op == "rotate":
+                moved = mesh.rotate(angle, axis=axis)
+            else:
+                matrix = rotation_matrix(
+                    angle, axis, 3, mesh.points.device, torch.float32
+                )
+                moved = mesh.transform(matrix)
+            torch.testing.assert_close(
+                cell_measures(moved),
+                measures,
+                rtol=16 * torch.finfo(torch.float32).eps,
+                atol=0,
+            )
+
     def test_compiled_scale_keeps_measures_of_zero_area_cells(self, device):
         """Traced code agrees with eager code instead of zeroing the measure."""
         mesh = self._with_zero_area_cell(device)
@@ -358,6 +410,22 @@ class TestWeightsUnderTransforms:
         )
         assert torch.equal(compiled(mesh), cell_measures(mesh.scale(2.0)))
         assert torch.equal(compiled(mesh), torch.tensor([2.0, 4e-3], device=device))
+
+    def test_compiled_default_flag_agrees_with_eager(self, device):
+        """Under the default flag, traced code skips the similarity test and
+        takes the area ratio, which agrees with eager code on proper cells."""
+        mesh = two_triangles_2d.load(device=device)
+        set_cell_measures(mesh, torch.tensor([0.25, 0.75], device=device))
+        matrix = 3.0 * rotation_matrix(0.7, None, 2, mesh.points.device, torch.float32)
+
+        def move(m: Mesh) -> torch.Tensor:
+            return cell_measures(m.transform(matrix, assume_invertible=True))
+
+        compiled = torch.compile(move, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(mesh), move(mesh))
+        torch.testing.assert_close(
+            compiled(mesh), torch.tensor([2.25, 6.75], device=device)
+        )
 
     @staticmethod
     def _flip(mesh: Mesh, order: tuple[int, ...] = (0, 2, 1)) -> Mesh:

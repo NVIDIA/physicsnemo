@@ -29,10 +29,12 @@ Point quadrature also records its represented dimension in ``global_data``:
 zero for counting, one for length, two for area, etc. This describes the measure,
 not the topology of the point cloud. It suffices for uniform scaling; arbitrary
 changes of point positions require support geometry or an explicit decision to
-preserve the measure. Cell measures follow the ratio of new to old geometric
-measure when geometry changes, preserving their represented/geometric ratio.
+preserve the measure. When geometry changes, cell measures follow the ratio of
+new to old geometric measure, preserving their represented/geometric ratio;
+under a similarity, every k-dimensional measure scales by ``length_scale**k``.
 """
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -254,37 +256,46 @@ def _similarity_measure_factor(
 
     It is computed in at least float32, in which it cannot overflow float16.
     ``M`` is divided by its largest entry before it is squared, so a finite
-    factor is computed without overflow. The square root is never taken
-    alone, so a zero map has a finite gradient for ``dimension`` >= 2.
+    factor is computed without overflow, and ``c`` is the mean squared column
+    norm, with no matrix product to run in TF32. The zero map has the factor 0
+    (1 for ``dimension`` 0) and a finite gradient; a map of zero spatial
+    dimensions has the factor 1.
     """
     promoted = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
+    if promoted.numel() == 0:
+        return promoted.new_ones(())
     largest = promoted.abs().amax().clamp_min(torch.finfo(promoted.dtype).tiny)
     unit = promoted / largest
-    c = (unit.T @ unit).diagonal().mean()
-    return largest**dimension * c ** (dimension / 2)
+    c = unit.square().sum() / unit.shape[-1]
+    nonzero = c > 0
+    safe = torch.where(nonzero, c, torch.ones_like(c))
+    return torch.where(
+        nonzero,
+        largest**dimension * safe ** (dimension / 2),
+        torch.zeros_like(c) + (dimension == 0),
+    )
 
 
 def _transform_cell_measures(
     source: "Mesh",
     result: "Mesh",
     matrix: torch.Tensor,
-    assume_similarity: bool | None = None,
+    assume_similarity: bool | None,
+    is_similarity: Callable[[], bool],
 ) -> None:
     """Transform explicit cell measures through the linear map ``matrix``.
 
     A similarity scales every k-dimensional measure by ``length_scale**k``. That
     needs no area, so it also holds for zero-area cells. Other maps follow the
     area ratio of :func:`_transfer_cell_measures`. ``assume_similarity=None``
-    tests ``matrix``, except under tracing or for a matrix that requires a
-    gradient, which take the area ratio: a matrix that is a similarity now may
-    not stay one, so only the area ratio has the right derivative.
+    calls ``is_similarity``, except under tracing or for a matrix that requires
+    a gradient, which take the area ratio: a matrix that is a similarity now
+    may not stay one, so only the area ratio has the right derivative.
     """
     if EFFECTIVE_MEASURE_KEY not in source.cell_data:
         return
     if assume_similarity is None and not (is_tracing() or matrix.requires_grad):
-        from physicsnemo.mesh.transformations.geometric import _is_similarity_transform
-
-        assume_similarity = _is_similarity_transform(matrix)
+        assume_similarity = is_similarity()
     if not assume_similarity:
         return _transfer_cell_measures(source, result)
     measures = cell_measures(source)
@@ -308,12 +319,13 @@ def _transform_point_measures(
     source: "Mesh",
     result: "Mesh",
     matrix: torch.Tensor,
-    assume_similarity: bool | None = None,
+    assume_similarity: bool | None,
+    is_similarity: Callable[[], bool],
 ) -> None:
     """Transform counting, full-dimensional, or similarity-mapped point measures.
 
     ``assume_similarity`` follows :func:`~physicsnemo.mesh.transformations.geometric.transform`;
-    ``None`` tests ``matrix`` when the answer is needed.
+    ``None`` calls ``is_similarity`` when the answer is needed.
     """
     if EFFECTIVE_MEASURE_KEY not in source.point_data:
         return
@@ -326,10 +338,8 @@ def _transform_point_measures(
     if matrix.shape[0] == matrix.shape[1] and bool(dimension == source.n_spatial_dims):
         factor = promoted.det().abs()
     else:
-        from physicsnemo.mesh.transformations.geometric import _is_similarity_transform
-
         if assume_similarity is None:
-            assume_similarity = _is_similarity_transform(matrix)
+            assume_similarity = is_similarity()
         if not assume_similarity:
             raise ValueError(
                 "Anisotropic transformation of point measures requires support geometry; transform the source cells before constructing quadrature, or explicitly preserve reference measures"
