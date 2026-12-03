@@ -190,12 +190,23 @@ def test_combined_forwards_attrs(device):
 
 def test_combined_found_inf_skips_muon(device):
     params = _make_params(device)
-    before = [p.detach().clone() for p in params]
     opt = CombinedOptimizer([_muon(params[:2]), _muon(params[2:])])
     _set_grads(params, seed=1)
+    opt.step()  # populate momentum state
+    before = [p.detach().clone() for p in params]
+    _set_grads(params, seed=2)
+    state_before = copy.deepcopy(opt.state_dict()["optimizers"])
     _step_with(opt, found_inf=torch.ones((), device=device))
     for p, ref in zip(params, before):
         torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
+    state_after = opt.state_dict()["optimizers"]
+    for sub_before, sub_after in zip(state_before, state_after):
+        assert sub_before["state"].keys() == sub_after["state"].keys()
+        for k, st in sub_before["state"].items():
+            for name, v in st.items():
+                torch.testing.assert_close(
+                    sub_after["state"][k][name], v, rtol=0, atol=0
+                )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -255,6 +266,136 @@ def test_grad_scaler_fp16_no_sync(combined):
             )
     run_step(False)
     assert any(not torch.equal(p, ref) for p, ref in zip(model.parameters(), before))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("combined", [False, True])
+def test_grad_scaler_unscale_clip_no_sync(combined):
+    """unscale_ + clip_grad_norm_ + step: inf step skipped, finite step exact."""
+    device = "cuda"
+
+    def build():
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
+        ).to(device)
+        weights = [p for p in model.parameters() if p.ndim == 2]
+        others = [p for p in model.parameters() if p.ndim != 2]
+        if combined:
+            opt = CombinedOptimizer(
+                [_muon(weights), torch.optim.Adam(others, lr=1e-3, fused=True)]
+            )
+        else:
+            for p in others:
+                p.requires_grad_(False)
+            opt = _muon(weights)
+        return model, weights, opt
+
+    model, weights, opt = build()
+    ref_model, _, ref_opt = build()
+    scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
+    x = torch.randn(8, 16, device=device)
+
+    def run_step(inject_inf):
+        opt.zero_grad()
+        loss = model(x).pow(2).mean()
+        scaler.scale(loss).backward()
+        if inject_inf:
+            weights[0].grad[0, 0] = float("inf")
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 0.5, error_if_nonfinite=False, foreach=True
+            )
+            scaler.step(opt)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        scaler.update()
+
+    def ref_step():
+        ref_opt.zero_grad()
+        ref_model(x).pow(2).mean().backward()
+        torch.nn.utils.clip_grad_norm_(ref_model.parameters(), 0.5)
+        ref_opt.step()
+
+    run_step(True)
+    for p, q in zip(model.parameters(), ref_model.parameters()):
+        torch.testing.assert_close(p, q, rtol=0, atol=0)
+    run_step(False)
+    ref_step()
+    for p, q in zip(model.parameters(), ref_model.parameters()):
+        torch.testing.assert_close(p, q, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_grad_scaler_fp16_cuda_graph_no_sync():
+    """Muon(cuda_graph=True) under GradScaler: captures, skips inf, matches eager."""
+    device = "cuda"
+
+    def build(cuda_graph):
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
+        ).to(device)
+        weights = [p for p in model.parameters() if p.ndim == 2]
+        others = [p for p in model.parameters() if p.ndim != 2]
+        muon = Muon(
+            weights, lr=0.02, weight_decay=0.01, momentum=0.95, cuda_graph=cuda_graph
+        )
+        opt = CombinedOptimizer(
+            [muon, torch.optim.AdamW(others, lr=1e-3, fused=True)]
+        )
+        scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
+        return model, weights, muon, opt, scaler
+
+    g_model, g_weights, g_muon, g_opt, g_scaler = build(cuda_graph=True)
+    e_model, e_weights, _, e_opt, e_scaler = build(cuda_graph=False)
+    x = torch.randn(8, 16, device=device)
+
+    def run_step(model, weights, opt, scaler, inject_inf, check_sync):
+        opt.zero_grad()
+        with torch.autocast("cuda", dtype=torch.float16):
+            loss = model(x).float().pow(2).mean()
+        scaler.scale(loss).backward()
+        if inject_inf:
+            weights[0].grad[0, 0] = float("inf")
+        torch.cuda.synchronize()
+        if check_sync:
+            torch.cuda.set_sync_debug_mode("error")
+        try:
+            scaler.step(opt)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        scaler.update()
+
+    # Steps 1-3: warmup + capture on step 3 (capture itself may sync).
+    for _ in range(3):
+        run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=False)
+        run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+    assert g_muon._graph is not None
+    graph = g_muon._graph
+
+    # Step 4: finite replay without host sync.
+    run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=True)
+    run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+
+    # Step 5: injected inf replay without host sync leaves params/state untouched.
+    before = [p.detach().clone() for p in g_model.parameters()]
+    scale = g_scaler.get_scale()
+    run_step(g_model, g_weights, g_opt, g_scaler, True, check_sync=True)
+    run_step(e_model, e_weights, e_opt, e_scaler, True, check_sync=True)
+    for p, ref in zip(g_model.parameters(), before):
+        torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
+    assert g_scaler.get_scale() == scale * 0.5
+
+    # Step 6: finite replay after skipped step matches eager bit for bit, same graph.
+    run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=True)
+    run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+    assert g_muon._graph is graph
+    for gp, ep in zip(g_model.parameters(), e_model.parameters()):
+        torch.testing.assert_close(gp.detach(), ep.detach(), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
