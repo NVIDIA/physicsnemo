@@ -302,3 +302,50 @@ def test_build_muon_optimizer_passes_muon_cuda_graph():
         model(torch.randn(32, 8, device="cuda")).square().mean().backward()
         opt.step()
     assert opt.optimizers[0]._graph is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("with_muon", [True, False])
+def test_build_muon_optimizer_resumes_unfused_fp16_checkpoint(with_muon):
+    """Loading a checkpoint saved by an unfused AdamW keeps fused AdamW working
+    under fp16 GradScaler without a host sync or CPU state_steps error."""
+    from physicsnemo.optim import CombinedOptimizer, Muon
+
+    if with_muon:
+        model = torch.nn.Sequential(
+            torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 4)
+        ).cuda()
+        muon_params = [p for p in model.parameters() if p.ndim == 2]
+        other_params = [p for p in model.parameters() if p.ndim != 2]
+        old_opt = CombinedOptimizer(
+            [
+                Muon(muon_params, lr=1e-3, adjust_lr_fn="match_rms_adamw"),
+                torch.optim.AdamW(other_params, lr=1e-3),
+            ]
+        )
+    else:
+        model = torch.nn.LayerNorm(8).cuda()
+        old_opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    x = torch.randn(16, 8, device="cuda")
+    old_opt.zero_grad()
+    model(x).square().mean().backward()
+    old_opt.step()
+    old_sd = old_opt.state_dict()
+
+    cfg = OmegaConf.create({"training": {"optimizer": {"lr": 1e-3}}})
+    opt = build_muon_optimizer(model, cfg)
+    opt.load_state_dict(old_sd)
+
+    scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
+    opt.zero_grad()
+    with torch.autocast("cuda", dtype=torch.float16):
+        loss = model(x).float().square().mean()
+    scaler.scale(loss).backward()
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        scaler.step(opt)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    scaler.update()

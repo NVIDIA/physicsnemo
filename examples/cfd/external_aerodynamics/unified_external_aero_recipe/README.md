@@ -1083,14 +1083,17 @@ No Python code changes are needed.
 Training and validation metrics are logged in two places per run:
 
 - **TensorBoard** under `${output_dir}/${run_id}/tb/{train,val}/`. Per-step
-  loss / per-field loss / per-field metrics / learning rate / step time /
-  GPU memory go in the `train/` writer; per-epoch summaries (loss + metrics)
-  go in both writers.
+  loss / per-field loss / per-field metrics / learning rate / step and
+  iteration times / GPU memory go in the `train/` writer; per-epoch summaries
+  (loss + metrics) go in both writers.
 - **JSONL** at `${output_dir}/${run_id}/metrics.jsonl`. One record per
   line, tagged by a `phase` field: `config` (resolved run config),
   `dataset` (split sizes + targets), `train_step` / `val_step` (per-step
-  loss + metrics), and `train_summary` / `val_summary` (per-epoch loss +
-  metrics). Easy to grep, easy to ship to an external store.
+  loss + metrics; `train_step` adds the learning rate `lr`), and
+  `train_summary` / `val_summary` (per-epoch loss + metrics, `lr` on
+  `train_summary`, `epoch_seconds`, and on GPU `peak_memory_gib`, the epoch's
+  peak allocated memory, maximum over ranks). Easy to grep, easy to ship to an
+  external store.
 
 Under multi-GPU (DDP), all logged loss and metric values -- per-step and
 per-epoch alike -- are global all-rank means (reduced across ranks with a
@@ -1099,9 +1102,13 @@ TensorBoard / JSONL files; no external tracker required.
 
 The training loop does not wait for the GPU to read back each step's values:
 a step's console line, TensorBoard scalars and JSONL record are written once
-its values reach the host, usually about one step later. `step_time_s` is the
-host's time for the step, including any wait for the GPU inside it, so compare
-speed by the epoch's wall time per step.
+its values reach the host, usually about one step later. Each step logs two
+times (console `Step:` and `Iter:`). `step_time_s` is the host's time for the
+step, including any wait for the GPU inside it, but not the device work still
+queued. `iter_time_s` is the time per iteration on the GPU's stream, between
+consecutive steps' logs, and is read once the step's values have landed, so it
+adds no host sync. Off GPU it equals `step_time_s`. Compare speed by
+`iter_time_s` or by the epoch's wall time per step.
 
 ## Source modules
 

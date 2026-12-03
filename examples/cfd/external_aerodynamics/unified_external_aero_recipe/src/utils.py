@@ -114,6 +114,26 @@ def build_distributed_meshes(
     return domain_parallel_mesh, data_parallel_mesh
 
 
+def _can_fuse(params: list[torch.Tensor]) -> bool | None:
+    """``True`` if fused AdamW applies to *params* (all CUDA floating point).
+
+    Fused AdamW consumes ``torch.amp.GradScaler``'s scale and inf flag on
+    device, so with Muon (which does too) the combined optimizer steps under
+    fp16 without a per-step host sync. ``None`` keeps PyTorch's default.
+    """
+    if params and all(p.is_cuda and torch.is_floating_point(p) for p in params):
+        return True
+    return None
+
+
+def _keep_fused(optimizer: torch.optim.Optimizer, state_dict: dict) -> dict:
+    """Keep AdamW fused when it loads a checkpoint saved by an unfused AdamW."""
+    return {
+        **state_dict,
+        "param_groups": [{**g, "fused": True} for g in state_dict["param_groups"]],
+    }
+
+
 def build_muon_optimizer(
     model: torch.nn.Module, cfg: DictConfig, *, compile_optimizer: bool = False
 ) -> torch.optim.Optimizer:
@@ -143,6 +163,16 @@ def build_muon_optimizer(
     compile_kwargs = {} if compile_optimizer else None
 
     if muon_params and other_params:
+        adamw = torch.optim.AdamW(
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
+        )
+        if adamw.defaults["fused"]:
+            adamw.register_load_state_dict_pre_hook(_keep_fused)
         return CombinedOptimizer(
             [
                 Muon(
@@ -152,13 +182,7 @@ def build_muon_optimizer(
                     adjust_lr_fn="match_rms_adamw",
                     cuda_graph=cuda_graph,
                 ),
-                torch.optim.AdamW(
-                    other_params,
-                    lr=lr,
-                    weight_decay=weight_decay,
-                    betas=betas,
-                    eps=eps,
-                ),
+                adamw,
             ],
             torch_compile_kwargs=compile_kwargs,
         )
@@ -175,8 +199,15 @@ def build_muon_optimizer(
         return opt
     else:
         opt = torch.optim.AdamW(
-            other_params, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
         )
+        if opt.defaults["fused"]:
+            opt.register_load_state_dict_pre_hook(_keep_fused)
         if compile_optimizer:
             opt.step = torch.compile(opt.step)
         return opt
