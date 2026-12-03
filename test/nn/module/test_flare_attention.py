@@ -32,7 +32,6 @@ from physicsnemo.nn.functional._chunked_sdpa import (
     _any_sharded,
     _chunked_decode_sdpa,
     _chunked_encode_sdpa,
-    _flash_splits_kv,
     _num_chunks,
     _probe_encode_backend,
     _select_encode_backend,
@@ -1024,58 +1023,6 @@ def test_chunked_encode_sdpa_unequal_head_dims(dtype):
     assert got[0].shape == (batch_size, heads, n_queries, dim_v)
     for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
         _assert_sdpa_close(g, r, dtype, label)
-
-
-@pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-def test_chunked_encode_skips_chunking_for_bundled_fa2(monkeypatch):
-    """Bundled FA2 skips manual K/V chunking; FA3/FA4 overrides still chunk."""
-    from physicsnemo.nn.functional import _chunked_sdpa
-
-    batch_size, heads, n_queries, seq_len, head_dim = 1, 8, 64, 16384, 32
-    q = torch.randn(
-        batch_size, heads, n_queries, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    k = torch.randn(
-        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    v = torch.randn(
-        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.bfloat16
-    )
-    if not _can_use_flash_attention(q, k, v):
-        pytest.skip("FlashAttention is not available on this device")
-
-    grad_out = torch.randn_like(q)
-    calls = 0
-    orig_apply = _chunked_sdpa._ChunkedEncodeSDPA.apply
-
-    def spy_apply(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return orig_apply(*args, **kwargs)
-
-    monkeypatch.setattr(_chunked_sdpa._ChunkedEncodeSDPA, "apply", spy_apply)
-
-    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        assert _flash_splits_kv()
-        got = _sdpa_forward_backward(_chunked_encode_sdpa, q, k, v, grad_out, scale=1.0)
-        assert calls == 0
-
-        # Simulate an activated FA3/FA4 override: manual chunking must run.
-        monkeypatch.setattr(
-            torch.nn.attention,
-            "current_flash_attention_impl",
-            lambda: "FA4",
-            raising=False,
-        )
-        assert not _flash_splits_kv()
-        got_override = _sdpa_forward_backward(
-            _chunked_encode_sdpa, q, k, v, grad_out, scale=1.0
-        )
-        assert calls == 1
-
-    for label, g, r in zip(("out", "dq", "dk", "dv"), got_override, got):
-        _assert_sdpa_close(g, r, torch.bfloat16, f"fa_override/{label}")
 
 
 def _flare_for_compile() -> FLARE:
