@@ -46,7 +46,10 @@ from physicsnemo.domain_parallel.shard_utils.halo import (
     halo_padding,
     unhalo_padding,
 )
-from physicsnemo.nn.module.flare_attention import _flare_decode_num_chunks
+from physicsnemo.nn.module.flare_attention import (
+    _flare_decode_num_chunks,
+    _flare_num_chunks,
+)
 
 
 def _scalar_loss(out: Any) -> torch.Tensor:
@@ -875,12 +878,18 @@ def _compile_recording(module: torch.nn.Module, backend: str):
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend):
+@pytest.mark.parametrize("large_n", [False, True], ids=["small_n", "large_n"])
+def test_compile_sdpa_plain_q_sharded_kv_flash(
+    distributed_mesh, dtype, backend, large_n
+):
     r"""Half-precision ``torch.compile`` of plain ``q`` vs Shard(2) ``k``/``v``.
 
-    The selector must pick the flash kernel (forward and backward) inside the
-    compiled graph, with no graph break (``fullgraph=True``), and the compiled
-    output and ``q``/``k``/``v`` gradients must match eager.
+    The selector must pick a fused kernel, cuDNN or flash, and the compiled
+    graph must contain that kernel's forward and backward and no other
+    backend's, with no graph break (``fullgraph=True``). The compiled output and
+    ``q``/``k``/``v`` gradients must match eager. ``large_n`` uses
+    ``8192 * world_size + 3`` keys, so every local shard is split into chunks in
+    the forward (with an exact tail chunk) and the chunked path is compiled too.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
@@ -889,7 +898,8 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend)
     )
 
     dm = DistributedManager()
-    batch_size, num_heads, n_latents, seq_len, head_dim = 2, 4, 16, 1001, 32
+    batch_size, num_heads, n_latents, head_dim = 2, 4, 16, 32
+    seq_len = 8192 * distributed_mesh.size(0) + 3 if large_n else 1001
     torch.manual_seed(11)
     mk = lambda b, s: torch.randn(  # noqa: E731
         b, num_heads, s, head_dim, device=dm.device, dtype=dtype
@@ -900,8 +910,16 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend)
 
     k_loc = k_s.to_local()
     q_loc = q.expand(batch_size, -1, -1, -1)
-    if _replicated_q_sdpa_backend(q_loc, k_loc, k_loc) != "flash":
-        pytest.skip(f"flash-ineligible on this device/build for {dtype}")
+    chosen = _replicated_q_sdpa_backend(q_loc, k_loc, k_loc)
+    if chosen == "efficient":
+        pytest.skip(f"cuDNN- and flash-ineligible on this device/build for {dtype}")
+    if large_n:
+        assert (
+            _flare_num_chunks(
+                batch_size, num_heads, k_loc.shape[2], n_latents, dm.device
+            )
+            > 1
+        )
 
     module = PlainQuerySDPA(q).to(dm.device)
 
@@ -923,9 +941,11 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend)
         functorch_config.patch(enable_autograd_cache=False),
     ):
         _, code = run_and_record(lambda: run(compiled))
-    assert "_scaled_dot_product_flash_attention" in code
-    assert "_scaled_dot_product_flash_attention_backward" in code
-    assert "_scaled_dot_product_efficient_attention" not in code
+    fwd_op = f"_scaled_dot_product_{chosen}_attention"
+    assert fwd_op in code
+    assert f"{fwd_op}_backward" in code
+    for other in {"cudnn", "flash", "efficient"} - {chosen}:
+        assert f"_scaled_dot_product_{other}_attention" not in code
     # Second call exercises guards on the compiled graph.
     compiled_out, compiled_grads = run(compiled)
 

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import functools
 from typing import Any, Callable
 
 import torch
@@ -25,7 +24,6 @@ import torch.distributed._functional_collectives as funcol
 from torch.autograd.profiler import record_function
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor.placement_types import Replicate
-from torch.utils._python_dispatch import _disable_current_modes
 
 from physicsnemo.domain_parallel import ShardTensor
 from physicsnemo.domain_parallel._shard_tensor_spec import validate_aligned_sharding
@@ -910,86 +908,21 @@ def ring_sdpa(
     return x
 
 
-@functools.lru_cache(maxsize=None)
-def _flash_attention_supported(
-    device_index: int,
-    dtype: torch.dtype,
-    head_dim: int,
-    flash_enabled: bool,
-) -> bool:
-    r"""Ask PyTorch whether its flash kernel runs for this configuration.
-
-    Probes :func:`torch.backends.cuda.can_use_flash_attention` once per key
-    with tiny real tensors of the same device, dtype and head dim (requiring
-    grad, as the backward kernel runs too), for the only case
-    :class:`ReplicatedQSDPA` handles: no mask, no dropout, not causal.
-    ``flash_enabled`` (:func:`torch.backends.cuda.flash_sdp_enabled`) is not
-    used directly; it is part of the cache key so a ``sdpa_kernel`` context
-    that toggles flash gets its own answer.
-    """
-    if not flash_enabled:
-        return False
-    if not hasattr(torch.backends.cuda, "can_use_flash_attention"):
-        return False
-    device = torch.device("cuda", device_index)
-
-    def mk(s: int) -> torch.Tensor:
-        return torch.zeros(
-            1, 1, s, head_dim, device=device, dtype=dtype, requires_grad=True
-        )
-
-    # Real tensors even if reached while a fake / proxy dispatch mode is active.
-    with _disable_current_modes():
-        q, k, v = mk(8), mk(16), mk(16)
-        params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
-        return bool(torch.backends.cuda.can_use_flash_attention(params, False))
-
-
-@torch.compiler.assume_constant_result
-def _select_replicated_q_backend(
-    device_type: str,
-    device_index: int | None,
-    dtypes: tuple[torch.dtype, torch.dtype, torch.dtype],
-    head_dims: tuple[int, int, int],
-) -> str:
-    r"""Resolve the backend from metadata only (a compile-time constant).
-
-    Marked :func:`torch.compiler.assume_constant_result`: under
-    ``torch.compile`` it runs once at trace time on Python values and the
-    resulting string is baked into the graph, so the flag query and the
-    capability probe never enter the graph.
-    """
-    dtype = dtypes[0]
-    head_dim = head_dims[0]
-    if device_type != "cuda":
-        return "efficient"
-    if not (
-        dtypes[0] == dtypes[1] == dtypes[2] and dtype in (torch.float16, torch.bfloat16)
-    ):
-        return "efficient"
-    # The raw flash op does not pad the head dim (the public SDPA does).
-    if head_dim > 256 or head_dim % 8 != 0 or len(set(head_dims)) != 1:
-        return "efficient"
-    index = torch.cuda.current_device() if device_index is None else device_index
-    if _flash_attention_supported(
-        index, dtype, head_dim, torch.backends.cuda.flash_sdp_enabled()
-    ):
-        return "flash"
-    return "efficient"
-
-
 def _replicated_q_sdpa_backend(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> str:
     r"""Choose the local kernel for :class:`ReplicatedQSDPA`.
 
-    Flash is eligible when the inputs are CUDA fp16/bf16 with equal head dims
-    (<= 256, a multiple of 8), flash SDPA is enabled
-    (:func:`torch.backends.cuda.flash_sdp_enabled`, so an enclosing
-    ``sdpa_kernel`` context that excludes flash is honored), and PyTorch's own
-    :func:`torch.backends.cuda.can_use_flash_attention` accepts the
+    The backend is picked by the shared FLARE encode selector, in priority
+    order ``"cudnn"``, ``"flash"``, ``"efficient"``. cuDNN and flash are
+    eligible when the inputs are CUDA fp16/bf16 with equal head dims
+    (<= 256, a multiple of 8), the backend is enabled
+    (:func:`torch.backends.cuda.cudnn_sdp_enabled` /
+    :func:`torch.backends.cuda.flash_sdp_enabled`, so an enclosing
+    ``sdpa_kernel`` context that excludes a backend is honored), and PyTorch's
+    own ``can_use_cudnn_attention`` / ``can_use_flash_attention`` accepts the
     configuration on this device (e.g. not on pre-sm80 GPUs or builds without
-    flash). Otherwise the memory-efficient kernel is used.
+    the backend). Otherwise the memory-efficient kernel is used.
 
     The decision uses tensor metadata only and is cached per configuration;
     under ``torch.compile`` it is a trace-time constant (no graph break).
@@ -997,9 +930,13 @@ def _replicated_q_sdpa_backend(
     Returns
     -------
     str
-        ``"flash"`` or ``"efficient"``.
+        ``"cudnn"``, ``"flash"`` or ``"efficient"``.
     """
-    return _select_replicated_q_backend(
+    # Imported lazily: ``physicsnemo.nn`` and ``physicsnemo.domain_parallel``
+    # reference each other, so a module-level import would be circular.
+    from physicsnemo.nn.module.flare_attention import _flare_select_encode_backend
+
+    return _flare_select_encode_backend(
         q.device.type,
         q.device.index,
         (q.dtype, k.dtype, v.dtype),
@@ -1016,10 +953,13 @@ class ReplicatedQSDPA(torch.autograd.Function):
     flash-attention reduction: gather the per-block normalizers, form the
     global log-sum-exp, rescale each partial output, and all-reduce.
 
-    The local kernel is flash attention or memory-efficient attention, per
-    :func:`_replicated_q_sdpa_backend`. The backward mirrors
-    :class:`RingSDPABlocking`'s per-block step: the matching backward kernel
-    with the *global* output and
+    The local kernel is cuDNN, flash or memory-efficient attention, per
+    :func:`_replicated_q_sdpa_backend`. The local block is itself split along
+    its K/V length into chunks that run as extra heads and are merged with the
+    same log-sum-exp combine (see ``_flare_encode_local_fwd``), so a long
+    local block keeps the GPU busy even when the number of queries is small.
+    The backward mirrors :class:`RingSDPABlocking`'s per-block step: the
+    matching backward kernel, run unchunked, with the *global* output and
     log-sum-exp against the *local* K/V block yields exact block gradients.
     ``grad_q`` is a sum of per-block contributions (all-reduce); ``grad_k`` /
     ``grad_v`` stay local to the block.
@@ -1039,39 +979,35 @@ class ReplicatedQSDPA(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         r"""Compute the combined attention output over all K/V blocks.
 
-        ``backend`` is ``"flash"`` or ``"efficient"``, chosen by the caller
-        with :func:`_replicated_q_sdpa_backend`.
+        ``backend`` is ``"cudnn"``, ``"flash"`` or ``"efficient"``, chosen by
+        the caller with :func:`_replicated_q_sdpa_backend`.
 
         Returns ``(output, global_log_sumexp, philox_seed, philox_offset)``;
         the extras are consumed by backward and marked non-differentiable.
         """
-        if backend == "flash":
-            # flash lse is (B, H, S_q) fp32, unpadded; philox state is returned
-            # as tensors (dropout is rejected upstream).
-            flash_out = aten._scaled_dot_product_flash_attention(
-                q, k, v, return_debug_mask=False, **attn_args
-            )
-            output, log_sumexp = flash_out[0], flash_out[1]
-            philox_seed, philox_offset = flash_out[6], flash_out[7]
-        else:
-            (
-                output,
-                log_sumexp,
-                philox_seed,
-                philox_offset,
-            ) = aten._scaled_dot_product_efficient_attention(
-                q,
-                k,
-                v,
-                None,
-                compute_log_sumexp=True,
-                **attn_args,
-            )
+        # Imported lazily: ``physicsnemo.nn`` and ``physicsnemo.domain_parallel``
+        # reference each other, so a module-level import would be circular.
+        from physicsnemo.nn.module.flare_attention import (
+            _flare_encode_local_fwd,
+            _flare_num_chunks,
+        )
 
-        # The efficient kernel pads log_sumexp's sequence dim to an alignment
-        # multiple; combine over the valid region only.
+        # Dropout and causal masking are rejected upstream, so splitting the
+        # local K/V block into chunks is always valid here.
+        num_chunks = _flare_num_chunks(
+            q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
+        )
+        output, log_sumexp, philox_seed, philox_offset = _flare_encode_local_fwd(
+            q, k, v, backend, num_chunks, **attn_args
+        )
+
+        # The cuDNN kernel returns log_sumexp as (B, H, S_q, 1) and the
+        # efficient kernel pads its sequence dim to an alignment multiple;
+        # combine over the valid (B, H, S_q) region only.
         s_q = q.shape[2]
-        valid_lse = log_sumexp[..., :s_q]
+        lse_4d = log_sumexp.ndim == 4
+        lse_flat = log_sumexp.squeeze(-1) if lse_4d else log_sumexp
+        valid_lse = lse_flat[..., :s_q]
 
         mesh_size = mesh.size(0)
         gathered_lse = funcol.all_gather_single(
@@ -1095,9 +1031,12 @@ class ReplicatedQSDPA(torch.autograd.Function):
         global_output = _kernel_output_layout(global_output.to(output.dtype))
 
         # The backward kernel expects log_sumexp in the forward kernel's
-        # (padded) layout: embed the combined values in the valid region and
-        # leave the padding as-is.
-        if log_sumexp.shape[-1] != s_q:
+        # layout: (B, H, S_q, 1) for cuDNN, the padded (B, H, S_pad) for the
+        # efficient kernel (embed the combined values in the valid region and
+        # leave the padding as-is), and plain (B, H, S_q) otherwise.
+        if lse_4d:
+            lse_for_backward = global_log_sumexp.unsqueeze(-1).contiguous()
+        elif lse_flat.shape[-1] != s_q:
             lse_for_backward = log_sumexp.clone()
             lse_for_backward[..., :s_q] = global_log_sumexp
         else:
@@ -1115,7 +1054,7 @@ class ReplicatedQSDPA(torch.autograd.Function):
         )
         ctx.mesh = mesh
         ctx.attn_args = attn_args
-        ctx.use_flash = backend == "flash"
+        ctx.backend = backend
         ctx.mark_non_differentiable(global_log_sumexp, philox_seed, philox_offset)
 
     @staticmethod
@@ -1126,45 +1065,26 @@ class ReplicatedQSDPA(torch.autograd.Function):
         _grad_philox_seed: torch.Tensor | None = None,
         _grad_philox_offset: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None]:
+        # Imported lazily: see ``forward``.
+        from physicsnemo.nn.module.flare_attention import _flare_encode_local_bwd
+
         q, k, v, output, log_sumexp, philox_seed, philox_offset = ctx.saved_tensors
 
-        if ctx.use_flash:
-            grad_q, grad_k, grad_v = aten._scaled_dot_product_flash_attention_backward(
-                grad_output.contiguous(),
-                q,
-                k,
-                v,
-                output,
-                log_sumexp,
-                None,
-                None,
-                q.shape[2],
-                k.shape[2],
-                ctx.attn_args.get("dropout_p", 0.0),
-                ctx.attn_args.get("is_causal", False),
-                philox_seed,
-                philox_offset,
-                scale=ctx.attn_args.get("scale"),
-            )
-        else:
-            (
-                grad_q,
-                grad_k,
-                grad_v,
-                _grad_attn_mask,
-            ) = aten._scaled_dot_product_efficient_attention_backward(
-                grad_output.contiguous(),
-                q,
-                k,
-                v,
-                None,
-                output,
-                log_sumexp,
-                philox_seed,
-                philox_offset,
-                grad_input_mask=(True, True, True, False),
-                **ctx.attn_args,
-            )
+        # Unchunked: the backward kernels already parallelize over the K/V
+        # blocks, and the global output / log-sum-exp make each local block's
+        # gradient exact.
+        grad_q, grad_k, grad_v = _flare_encode_local_bwd(
+            grad_output,
+            q,
+            k,
+            v,
+            output,
+            log_sumexp,
+            philox_seed,
+            philox_offset,
+            ctx.backend,
+            **ctx.attn_args,
+        )
 
         # Every K/V block contributes to the (replicated) queries' gradient.
         grad_q = funcol.all_reduce(grad_q.contiguous(), "sum", (ctx.mesh, 0))

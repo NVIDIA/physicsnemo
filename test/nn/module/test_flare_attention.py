@@ -32,6 +32,8 @@ from physicsnemo.nn.module.flare_attention import (
     _flare_decode_num_chunks,
     _flare_decode_sdpa,
     _flare_encode_sdpa,
+    _flare_num_chunks,
+    _flare_select_encode_backend,
 )
 from test.conftest import requires_module
 
@@ -408,6 +410,52 @@ def _can_use_flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) 
     return torch.backends.cuda.can_use_flash_attention(params)
 
 
+def _can_use_cudnn_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Return whether PyTorch's cuDNN SDPA backend is enabled and eligible."""
+    if (
+        not q.is_cuda
+        or not hasattr(torch.backends.cuda, "can_use_cudnn_attention")
+        or not torch.backends.cuda.cudnn_sdp_enabled()
+    ):
+        return False
+    params = torch.backends.cuda.SDPAParams(
+        *(t.detach().requires_grad_(True) for t in (q, k, v)),
+        None,
+        0.0,
+        False,
+        False,
+    )
+    return torch.backends.cuda.can_use_cudnn_attention(params)
+
+
+# aten forward op each encode backend emits in a traced graph.
+_BACKEND_KERNELS = {
+    "cudnn": "_scaled_dot_product_cudnn_attention",
+    "flash": "_scaled_dot_product_flash_attention",
+    "efficient": "_scaled_dot_product_efficient_attention",
+}
+
+
+def _select_encode_backend(dtype: torch.dtype, head_dim: int) -> str:
+    """Backend ``_flare_encode_sdpa`` picks for CUDA ``dtype`` inputs (or ``none``)."""
+    return _flare_select_encode_backend(
+        "cuda",
+        torch.cuda.current_device(),
+        (dtype, dtype, dtype),
+        (head_dim, head_dim, head_dim),
+        None,
+        allow_fallback_none=True,
+    )
+
+
+def _assert_graph_uses_only(graph: str, backend: str) -> None:
+    """Assert ``graph`` emits ``backend``'s forward kernel and no other fused one."""
+    assert _BACKEND_KERNELS[backend] in graph, f"{backend} kernel missing from graph"
+    for other, kernel in _BACKEND_KERNELS.items():
+        if other != backend:
+            assert kernel not in graph, f"unexpected {other} kernel in graph"
+
+
 def _record_aot_forward_graphs(fn, *args) -> list[str]:
     """Trace ``fn(*args)`` with ``aot_autograd`` and return forward graph code."""
     from functorch.compile import make_boxed_func
@@ -464,16 +512,35 @@ def test_flare_decode_num_chunks_heuristic():
     assert k_prime > 1
     assert 16_387 // k_prime >= 2048
 
+    # Encode and decode share one heuristic (``_flare_decode_num_chunks`` is an alias).
+    for n_long in (200_000, 16_387, 128):
+        assert _flare_num_chunks(1, 8, n_long, 64, cuda) == _flare_decode_num_chunks(
+            1, 8, n_long, 64, cuda
+        )
+
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
 )
-@pytest.mark.parametrize("seq_len", [128, 16384])
+@pytest.mark.parametrize("seq_len", [128, 16384, 16387])
 def test_flare_encode_sdpa_parity(dtype, seq_len):
-    """``_flare_encode_sdpa`` matches unchunked SDPA and honors ``sdpa_kernel``."""
+    """Chunked ``_flare_encode_sdpa`` matches unchunked SDPA on every backend.
+
+    ``seq_len`` covers a small ``N`` (no chunking), a divisible ``N`` and a
+    prime ``N`` (exact tail chunk). For bf16 and the prime ``N`` the cuDNN, flash,
+    efficient and math backends are each forced with ``sdpa_kernel``.
+    """
     batch_size, heads, n_queries, head_dim = 2, 4, 64, 32
+    if seq_len >= 16384:
+        # The chunked forward must really run (K=8 for 16384, K=7 for 16387).
+        assert (
+            _flare_num_chunks(
+                batch_size, heads, seq_len, n_queries, torch.device("cuda")
+            )
+            > 1
+        )
     inv_scale = head_dim**-0.25
     q = (
         torch.randn(batch_size, heads, n_queries, head_dim, device="cuda", dtype=dtype)
@@ -486,6 +553,16 @@ def test_flare_encode_sdpa_parity(dtype, seq_len):
     v = torch.randn(batch_size, heads, seq_len, head_dim, device="cuda", dtype=dtype)
     grad_out = torch.randn_like(q)
 
+    # Probe backend availability in the default context, before forcing any.
+    overrides = [SDPBackend.EFFICIENT_ATTENTION]
+    if dtype == torch.bfloat16 and seq_len == 16387:
+        if _can_use_cudnn_attention(q, k, v):
+            overrides.append(SDPBackend.CUDNN_ATTENTION)
+        if _can_use_flash_attention(q, k, v):
+            overrides.append(SDPBackend.FLASH_ATTENTION)
+        # With every fused backend off, encode falls back to plain SDPA.
+        overrides.append(SDPBackend.MATH)
+
     got = _sdpa_forward_backward(_flare_encode_sdpa, q, k, v, grad_out, scale=1.0)
     ref = _sdpa_forward_backward(
         F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
@@ -493,27 +570,37 @@ def test_flare_encode_sdpa_parity(dtype, seq_len):
     for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
         _assert_sdpa_close(g, r, dtype, label)
 
-    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-        assert not torch.backends.cuda.flash_sdp_enabled()
-        got_eff = _sdpa_forward_backward(
-            _flare_encode_sdpa, q, k, v, grad_out, scale=1.0
-        )
-        ref_eff = _sdpa_forward_backward(
-            F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
-        )
-        for label, g, r in zip(("out", "dq", "dk", "dv"), got_eff, ref_eff):
-            _assert_sdpa_close(g, r, dtype, f"efficient/{label}")
-
-        # seq_len=16384 satisfies the N >= 4 * M gate, so flash would be
-        # selected here were the enclosing sdpa_kernel context not honored.
-        if dtype == torch.bfloat16 and seq_len == 16384:
-            graphs = _record_aot_forward_graphs(
-                lambda q_, k_, v_: _flare_encode_sdpa(q_, k_, v_, scale=1.0),
-                q,
-                k,
-                v,
+    for override in overrides:
+        with sdpa_kernel(override):
+            got_o = _sdpa_forward_backward(
+                _flare_encode_sdpa, q, k, v, grad_out, scale=1.0
             )
-            assert "_scaled_dot_product_flash_attention" not in "\n".join(graphs)
+            ref_o = _sdpa_forward_backward(
+                F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+            )
+        for label, g, r in zip(("out", "dq", "dk", "dv"), got_o, ref_o):
+            _assert_sdpa_close(g, r, dtype, f"{override.name}/{label}")
+
+    if dtype == torch.bfloat16 and seq_len == 16384:
+
+        def encode(q_, k_, v_):
+            return _flare_encode_sdpa(q_, k_, v_, scale=1.0)
+
+        q_g, k_g, v_g = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+
+        # seq_len=16384 satisfies the chunking gate, so a fused kernel is traced.
+        # Default context: the kernel of the selected backend, and no other.
+        chosen = _select_encode_backend(dtype, head_dim)
+        if chosen != "none":
+            graph = "\n".join(_record_aot_forward_graphs(encode, q_g, k_g, v_g))
+            _assert_graph_uses_only(graph, chosen)
+
+        # An enclosing sdpa_kernel excluding cuDNN and flash must be honored.
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            assert not torch.backends.cuda.flash_sdp_enabled()
+            assert _select_encode_backend(dtype, head_dim) == "efficient"
+            graph = "\n".join(_record_aot_forward_graphs(encode, q_g, k_g, v_g))
+            _assert_graph_uses_only(graph, "efficient")
 
 
 @pytest.mark.cuda
@@ -629,7 +716,7 @@ def test_flare_encode_sdpa_autocast():
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
 def test_flare_compile_fullgraph(batch_size, dtype):
-    """FLARE compiles with ``fullgraph=True`` for B=1,2 and emits flash on bf16."""
+    """FLARE compiles with ``fullgraph=True`` for B=1,2 and emits the encode backend."""
     seq_len, heads, dim_head, n_queries = 16387, 8, 32, 64
     dim = heads * dim_head
 
@@ -675,15 +762,29 @@ def test_flare_compile_fullgraph(batch_size, dtype):
         assert_match(compiled_param_grads[name], eager_grad, f"param/{name}")
 
     if dtype == torch.bfloat16:
-        q_probe = torch.empty(
-            batch_size, heads, n_queries, dim_head, device="cuda", dtype=dtype
+        chosen = _select_encode_backend(dtype, dim_head)
+        if chosen == "none":
+            pytest.skip("no fused SDPA backend is eligible for bf16 encode")
+
+        # The whole model emits the encode backend's kernel. (Decode runs on
+        # PyTorch's default backend, which differs by GPU, so only the encode
+        # backend's presence is asserted here.)
+        graph = "\n".join(_record_aot_forward_graphs(model, x_base))
+        assert _BACKEND_KERNELS[chosen] in graph
+
+        # The encode alone, traced in isolation, emits exactly the chosen backend.
+        q_probe, k_probe, v_probe = (
+            torch.randn(
+                batch_size, heads, length, dim_head, device="cuda", dtype=dtype
+            ).requires_grad_(True)
+            for length in (n_queries, seq_len, seq_len)
         )
-        k_probe = torch.empty(
-            batch_size, heads, seq_len, dim_head, device="cuda", dtype=dtype
+        graph_enc = "\n".join(
+            _record_aot_forward_graphs(
+                lambda q_, k_, v_: _flare_encode_sdpa(q_, k_, v_, scale=1.0),
+                q_probe,
+                k_probe,
+                v_probe,
+            )
         )
-        v_probe = torch.empty(
-            batch_size, heads, seq_len, dim_head, device="cuda", dtype=dtype
-        )
-        if _can_use_flash_attention(q_probe, k_probe, v_probe):
-            graphs = _record_aot_forward_graphs(model, x_base)
-            assert "_scaled_dot_product_flash_attention" in "\n".join(graphs)
+        _assert_graph_uses_only(graph_enc, chosen)
