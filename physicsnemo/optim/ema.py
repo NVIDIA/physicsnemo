@@ -30,11 +30,14 @@ __all__ = ["ExponentialMovingAverage"]
 class ExponentialMovingAverage(torch.nn.Module):
     r"""An exponential moving average of a model's parameters.
 
-    After each optimizer step, :meth:`update` sets
-    ``average = decay * average + (1 - decay) * parameter`` for every parameter
-    of ``model``, in place and in the parameter's dtype. It is one foreach lerp
-    over all parameters, without a host sync. Keep the parameters in float32,
-    because a low-precision average cannot follow small steps.
+    After each optimizer step, :meth:`update` sets, for every parameter of
+    ``model``, in place and in the parameter's dtype::
+
+        average = decay * average + (1 - decay) * parameter
+
+    It is one foreach lerp over all parameters, without a host sync. Keep the
+    parameters in float32, because a low-precision average cannot follow small
+    steps.
 
     The averages are buffers of this module, so :meth:`state_dict` holds only
     the averages and the parameter names they belong to. The module keeps
@@ -55,16 +58,76 @@ class ExponentialMovingAverage(torch.nn.Module):
         module's own. Under DDP every rank holds the same parameters after a
         step, so the same averages.
     decay : float
-        The weight of the old average in each update, in ``[0, 1)``.
+        The weight of the old average in each update, in ``[0, 1)``. The
+        Notes section says how to choose it.
 
     Forward
     -------
-    This module has no forward pass. Call :meth:`update` after each
-    ``optimizer.step()``.
+    None
+        This module has no forward pass. Call :meth:`update` after each
+        ``optimizer.step()``.
 
     Outputs
     -------
     None.
+
+    Notes
+    -----
+    Polyak-Ruppert averaging, the uniform average of the weights over all steps
+    of stochastic gradient descent, goes back to Ruppert (1988) and Polyak and
+    Juditsky (1992). The exponential average used here weights recent steps
+    more. Kingma and Ba (2015, section 7.2) suggest it for Adam, and
+    Morales-Brotons et al. (2024) study its dynamics and benefits in deep
+    learning.
+
+    Adam keeps exponential moving averages of the gradient and of its square,
+    and SGD with momentum keeps an exponentially weighted sum of the gradient.
+    Those set the optimizer's steps. Sebbouh et al. (2021) show that SGD with
+    ``momentum=0.9`` is itself an average of weights. The model's weights are
+    an exponential moving average, with decay 0.9, of a second SGD sequence,
+    which steps with the learning rate ``lr / (1 - momentum)`` along gradients
+    taken at the model's weights. No gradient is taken at this module's
+    averages, as in Polyak-Ruppert averaging, so the optimizer takes the same
+    steps with or without them. They also cover about ``1 / (1 - decay)``
+    steps: 10,000 at ``decay=0.9999``, far more than the 10 and 1,000 steps of
+    Adam's default ``betas=(0.9, 0.999)``.
+
+    In practice:
+
+    - Choose ``decay`` so that the run lasts at least five times
+      ``1 / (1 - decay)`` optimizer steps. After ``t`` updates, the weights at
+      construction still make up a share ``decay**t`` of the averages: about
+      37% after ``1 / (1 - decay)`` updates, and under 1% after five times as
+      many.
+    - ``decay`` applies per optimizer step. When the batch size grows
+      ``k``-fold, for example with ``k`` times as many GPUs under DDP,
+      ``decay**k`` keeps the average over the same number of samples
+      (Busbridge et al., 2023).
+    - Averaging reduces noise in the weights, as annealing the learning rate
+      does. It can stand in for part of the annealing but not all of it, and
+      the two together do best (Morales-Brotons et al., 2024; Ajroldi et al.,
+      2025).
+
+    References
+    ----------
+    - Ajroldi, N., Orvieto, A., and Geiping, J. (2025). When, where and why to
+      average weights? *ICML*. https://arxiv.org/abs/2502.06761
+    - Busbridge, D., et al. (2023). How to scale your EMA. *NeurIPS*.
+      https://arxiv.org/abs/2307.13813
+    - Kingma, D. P., and Ba, J. (2015). Adam: a method for stochastic
+      optimization. *ICLR*. https://arxiv.org/abs/1412.6980
+    - Morales-Brotons, D., Vogels, T., and Hendrikx, H. (2024). Exponential
+      moving average of weights in deep learning: dynamics and benefits.
+      *TMLR*. https://arxiv.org/abs/2411.18704
+    - Polyak, B. T., and Juditsky, A. B. (1992). Acceleration of stochastic
+      approximation by averaging. *SIAM Journal on Control and Optimization*,
+      30(4), 838-855. https://doi.org/10.1137/0330046
+    - Ruppert, D. (1988). Efficient estimations from a slowly convergent
+      Robbins-Monro process. Technical Report 781, Cornell University.
+      https://hdl.handle.net/1813/8664
+    - Sebbouh, O., Gower, R. M., and Defazio, A. (2021). Almost sure
+      convergence rates for stochastic gradient descent and stochastic heavy
+      ball. *COLT*. https://arxiv.org/abs/2006.07867
 
     Examples
     --------

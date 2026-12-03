@@ -44,4 +44,3 @@ averages are saved as a file of their own, and the model's file keeps the traine
 .. autoclass:: physicsnemo.optim.ExponentialMovingAverage
     :members:
     :show-inheritance:
-    :special-members: __init__
