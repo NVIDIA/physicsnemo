@@ -312,10 +312,13 @@ class TestWeightsUnderTransforms:
             point_measures(points.scale(1e20)), torch.full((2,), 1e20, device=device)
         )
 
-    def test_a_trainable_matrix_keeps_the_geometric_gradient(self, device):
-        """A matrix that requires a gradient takes the area ratio even while it
-        is a similarity, since it need not stay one: at the identity an
-        xy-plane triangle's measure moves with the x and y scales only."""
+    @pytest.mark.parametrize("assume_similarity", [None, True])
+    def test_a_trainable_matrix_keeps_the_geometric_gradient(
+        self, assume_similarity, device
+    ):
+        """A proper cell takes the area ratio even under a similarity, which a
+        trainable matrix need not stay: at the identity an xy-plane triangle's
+        measure moves with the x and y scales only."""
         mesh = Mesh(
             points=torch.tensor(
                 [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=device
@@ -324,7 +327,8 @@ class TestWeightsUnderTransforms:
         )
         set_cell_measures(mesh, torch.tensor([0.5], device=device))
         matrix = torch.eye(3, device=device, requires_grad=True)
-        cell_measures(mesh.transform(matrix)).sum().backward()
+        moved = mesh.transform(matrix, assume_similarity=assume_similarity)
+        cell_measures(moved).sum().backward()
         torch.testing.assert_close(
             matrix.grad.diagonal(), torch.tensor([0.5, 0.5, 0.0], device=device)
         )
@@ -412,19 +416,29 @@ class TestWeightsUnderTransforms:
         assert torch.equal(compiled(mesh), torch.tensor([2.0, 4e-3], device=device))
 
     def test_compiled_default_flag_agrees_with_eager(self, device):
-        """Under the default flag, traced code skips the similarity test and
-        takes the area ratio, which agrees with eager code on proper cells."""
-        mesh = two_triangles_2d.load(device=device)
-        set_cell_measures(mesh, torch.tensor([0.25, 0.75], device=device))
-        matrix = 3.0 * rotation_matrix(0.7, None, 2, mesh.points.device, torch.float32)
+        """Under the default flag, traced code tests for a similarity on the
+        device, so it scales a zero-area cell as eager code does. For another
+        map, eager code raises and traced code gives that cell NaN."""
+        mesh = self._with_zero_area_cell(device)
+        rotation = 3.0 * rotation_matrix(
+            0.7, None, 2, mesh.points.device, torch.float32
+        )
+        shear = torch.tensor([[1.0, 0.5], [0.0, 1.0]], device=device)
 
-        def move(m: Mesh) -> torch.Tensor:
+        def move(m: Mesh, matrix: torch.Tensor) -> torch.Tensor:
             return cell_measures(m.transform(matrix, assume_invertible=True))
 
         compiled = torch.compile(move, backend="eager", fullgraph=True)
-        torch.testing.assert_close(compiled(mesh), move(mesh))
+        assert torch.equal(compiled(mesh, rotation), move(mesh, rotation))
         torch.testing.assert_close(
-            compiled(mesh), torch.tensor([2.25, 6.75], device=device)
+            compiled(mesh, rotation), torch.tensor([4.5, 9e-3], device=device)
+        )
+        with pytest.raises(ValueError, match="zero-measure cell"):
+            move(mesh, shear)
+        torch.testing.assert_close(
+            compiled(mesh, shear),
+            torch.tensor([0.5, torch.nan], device=device),
+            equal_nan=True,
         )
 
     @staticmethod

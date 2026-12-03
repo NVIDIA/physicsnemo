@@ -449,8 +449,14 @@ def _is_similarity_transform(matrix: torch.Tensor, atol: float = 1e-6) -> bool:
     to about 1.5 epsilons, so for those dtypes ``atol`` is raised to two
     epsilons; float32 and float64 keep ``atol``.
     """
+    return bool(_similarity_test(matrix, atol))
+
+
+def _similarity_test(matrix: torch.Tensor, atol: float = 1e-6) -> torch.Tensor:
+    """:func:`_is_similarity_transform` as a boolean device scalar, which
+    neither synchronizes on CUDA nor breaks a ``torch.compile`` graph."""
     if matrix.numel() == 0:
-        return True
+        return torch.ones((), dtype=torch.bool, device=matrix.device)
     n = matrix.shape[-1]
     if matrix.is_floating_point():
         atol = max(atol, 2 * torch.finfo(matrix.dtype).eps)
@@ -461,14 +467,12 @@ def _is_similarity_transform(matrix: torch.Tensor, atol: float = 1e-6) -> bool:
     scale = gram.diagonal(dim1=-2, dim2=-1).mean()
     nonzero = scale != 0
     identity = torch.eye(n, device=matrix.device, dtype=matrix.dtype)
-    return bool(
-        torch.allclose(
-            gram / torch.where(nonzero, scale, 1),
-            nonzero * identity,
-            atol=atol,
-            rtol=1e-5,
-        )
-    )
+    return torch.isclose(
+        gram / torch.where(nonzero, scale, 1),
+        nonzero * identity,
+        atol=atol,
+        rtol=1e-5,
+    ).all()
 
 
 def _scale_assumptions(
@@ -571,21 +575,19 @@ def transform(
         (rotations, reflections, isotropic scales, and their compositions).
         Similarities preserve angles, so they exactly carry over the cached
         angle-weighted point normals of 2+ manifolds and the point measures of
-        lower-dimensional quadrature, and scale all cell measures alike:
+        lower-dimensional quadrature, and the cell measures of zero-area cells:
 
         - ``True``: assume a similarity (compile-safe). This is a promise, not
           a check: for any other matrix the propagated point normals are
-          silently inexact, and cell and point measures scale incorrectly.
-          For a matrix that requires a gradient, cell measures take the
-          isotropic gradient of the uniform scale, not the geometric gradient
-          of the area ratio.
+          silently inexact, and point measures and the measures of zero-area
+          cells scale incorrectly.
         - ``False``: assume not a similarity (compile-safe). The point-normal
           cache is dropped and recomputed lazily on demand.
         - ``None`` (default): test ``M.T @ M == c * I`` at runtime, at most
           once, when the answer is needed. The test reads a device scalar back
-          to the host, which synchronizes on CUDA; under ``torch.compile`` it
-          is skipped, the point-normal cache is dropped, and cell measures
-          follow geometric measure ratios.
+          to the host, which synchronizes on CUDA. Under ``torch.compile``,
+          the point-normal cache is dropped, and cell measures test on the
+          device: a zero-area cell of another map gets a NaN measure.
 
     Returns
     -------
@@ -595,9 +597,9 @@ def transform(
     Notes
     -----
     Explicit effective measures follow geometry independently of the ordinary
-    field-transformation flags. Cell measures scale by a constant for
-    similarities, which keeps zero-area cells valid, and otherwise follow
-    geometric measure ratios. Point measures use their represented dimension
+    field-transformation flags. Cell measures follow geometric measure ratios.
+    Zero-area cells have none: a similarity scales them by a constant, and
+    other maps raise ValueError. Point measures use their represented dimension
     for similarities and the determinant for full-dimensional square maps.
     Other point-measure maps require support geometry and raise ValueError. To
     retain reference measures explicitly, use
