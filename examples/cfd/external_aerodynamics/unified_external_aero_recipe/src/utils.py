@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from tensordict import TensorDict
 from torch.amp import autocast
 
@@ -185,6 +185,54 @@ def build_muon_optimizer(
 # ---------------------------------------------------------------------------
 # Field type helpers for target configurations
 # ---------------------------------------------------------------------------
+
+
+def resolve_scheduler(cfg: DictConfig, updates_per_epoch: int) -> None:
+    """Set how often ``training.scheduler`` steps, and fill its step count.
+
+    Each schedule in ``conf/scheduler/`` names the ``update_mode`` it is
+    designed for: ``"step"`` after every optimizer update (OneCycleLR) or
+    ``"epoch"`` once per epoch (StepLR). A ``training.scheduler_update_mode``
+    other than null overrides it. The mode in use replaces
+    ``training.scheduler_update_mode``, which the training loop reads, and
+    ``update_mode`` leaves the schedule's constructor arguments. A schedule's
+    ``steps_per_epoch: ???`` becomes ``updates_per_epoch`` under ``"step"``
+    and 1 under ``"epoch"``. A OneCycleLR warmup (``pct_start``) of one step
+    or less becomes none.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The composed training config, updated in place.
+    updates_per_epoch : int
+        Optimizer updates per epoch: the train loader's length, since the
+        recipe trains one sample per update.
+
+    Raises
+    ------
+    ValueError
+        If the update mode in use is neither ``"step"`` nor ``"epoch"``.
+    """
+    with open_dict(cfg):
+        own = cfg.training.scheduler.pop("update_mode", "epoch")
+        mode = cfg.training.get("scheduler_update_mode") or own
+        if mode not in ("step", "epoch"):
+            raise ValueError(
+                f"scheduler update mode must be 'step' or 'epoch', got {mode!r}"
+            )
+        cfg.training.scheduler_update_mode = mode
+        if OmegaConf.is_missing(cfg.training.scheduler, "steps_per_epoch"):
+            cfg.training.scheduler.steps_per_epoch = (
+                updates_per_epoch if mode == "step" else 1
+            )
+        sched = cfg.training.scheduler
+        if "pct_start" in sched:
+            ### OneCycleLR divides by its warmup's length minus one step, so a
+            ### one-step warmup raises ZeroDivisionError. A warmup of one step or
+            ### less is no warmup, so start at the peak instead.
+            total = sched.get("total_steps") or sched.epochs * sched.steps_per_epoch
+            if sched.pct_start * total <= 1:
+                sched.pct_start = 0.0
 
 
 def field_dim(field_type: FieldType, n_spatial_dims: int = 3) -> int:
