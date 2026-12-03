@@ -34,7 +34,6 @@ from physicsnemo.datapipes._domain_parallel import (
     DomainParallelConfig,
     ShardedProto,
     assemble_if_proto,
-    is_shard_tensor,
     resolve_leaf_placements,
 )
 from physicsnemo.datapipes.readers.base import Reader
@@ -452,30 +451,30 @@ def test_unsupported_reader_rejects_domain_parallel():
 # release may. Torch's own modules load first, as they would be updated along
 # with it.
 _MISSING_TORCH_INTERNAL_SNIPPET = """
+import warnings
+
 import torch
 import torch._dynamo
 import torch.distributed.tensor._redistribute as redistribute
 
 del redistribute._gen_transform_infos
 
-import physicsnemo.datapipes
-import physicsnemo.datapipes.cae
-import physicsnemo.diffusion.samplers
-from physicsnemo.datapipes._domain_parallel import is_shard_tensor
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    import physicsnemo.datapipes
+    import physicsnemo.datapipes.cae
+    import physicsnemo.diffusion.samplers
+    import physicsnemo.domain_parallel as dp
 
-assert not is_shard_tensor(torch.zeros(3))
-try:
-    import physicsnemo.domain_parallel
-except ImportError as e:
-    assert "_gen_transform_infos" in str(e), e
-else:
-    raise AssertionError("physicsnemo.domain_parallel imported")
+assert not dp.ST_AVAILABLE and dp.ShardTensor is None
+assert any("_gen_transform_infos" in str(w.message) for w in caught), caught
 """
 
 
-def test_missing_torch_internal_spares_generic_imports():
-    """Without a private torch API that domain parallelism needs, datapipes and
-    samplers still import, and only ``physicsnemo.domain_parallel`` fails."""
+def test_missing_torch_internal_turns_domain_parallel_off():
+    """Without a private torch API that ShardTensor needs,
+    ``physicsnemo.domain_parallel`` warns and turns off, and the modules that
+    import it still import."""
     result = subprocess.run(  # noqa: S603 - interpreter and snippet are test constants
         [sys.executable, "-c", _MISSING_TORCH_INTERNAL_SNIPPET],
         capture_output=True,
@@ -483,9 +482,3 @@ def test_missing_torch_internal_spares_generic_imports():
         timeout=300,
     )
     assert result.returncode == 0, result.stderr
-
-
-def test_is_shard_tensor_plain_tensor():
-    """A plain tensor is not a ShardTensor."""
-    assert not is_shard_tensor(torch.zeros(3))
-    assert not is_shard_tensor(None)
