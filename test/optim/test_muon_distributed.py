@@ -200,15 +200,35 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
         with pytest.raises(ValueError, match="does not support DTensor"):
             Muon(sharded, cuda_graph=True, **kwargs)
 
-        for step in range(3):
+        def step_with(o, amp):
+            # As GradScaler.step does: set the attributes, step, delete them.
+            if amp is None:
+                return o.step()
+            o.grad_scale, o.found_inf = amp
+            try:
+                o.step()
+            finally:
+                del o.grad_scale, o.found_inf
+
+        # Step 1 has gradients scaled by GradScaler; step 3 found an inf, so
+        # it must change nothing.
+        scale = 1024.0
+        amp_of_step = {
+            1: (torch.tensor(scale, device=device), torch.zeros((), device=device)),
+            3: (None, torch.ones((), device=device)),
+        }
+        for step in range(4):
+            amp = amp_of_step.get(step)
             grads = _tensors(shapes, seed=100 + step, device=device)
+            if step == 1:
+                grads = [g * scale for g in grads]
             for p, g in zip(ref, grads):
                 p.grad = g.clone()
             for p, g in zip(sharded, grads):
                 p.grad = make_grad(g.clone())
-            ref_opt.step()
+            step_with(ref_opt, amp)
             ns_count[0] = 0
-            opt.step()
+            step_with(opt, amp)
             # Redundant modes orthogonalize every matrix on every rank;
             # distributed_ns orthogonalizes each on exactly one rank. Replicated
             # ShardTensors take the plain path, which needs no collectives, and

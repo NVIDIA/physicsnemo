@@ -198,6 +198,41 @@ def _local_slice(full: Tensor, like: DTensor, placements) -> Tensor:
     ).to_local()
 
 
+def _new_momentum_buffer(p: Tensor) -> Tensor:
+    """A zero momentum buffer for *p*, laid out like its gradient.
+
+    For a DTensor or ShardTensor, laid out like *p* itself: its gradient may
+    be ``Partial``, which a buffer must not be.
+    """
+    like = p if _is_sharded_type(p) else p.grad
+    return torch.zeros_like(like, memory_format=torch.preserve_format)
+
+
+def _unscale_grads(grads: list[Tensor], grad_scale: Tensor) -> None:
+    """Unscale gradients in place on device, grouped by device for foreach."""
+    inv_scale = grad_scale.double().reciprocal().float()
+    grads_by_device: dict[torch.device, list[Tensor]] = defaultdict(list)
+    for g in grads:
+        grads_by_device[g.device].append(g)
+    for device, device_grads in grads_by_device.items():
+        torch._foreach_mul_(device_grads, inv_scale.to(device))
+
+
+def _restore_on_inf(
+    tensors: Iterable[Tensor], old_tensors: Iterable[Tensor], found_inf: Tensor
+) -> None:
+    """Restore *tensors* in place from *old_tensors* where ``found_inf > 0``.
+
+    Uses ``torch.where`` rather than interpolation so inf/NaN in the discarded
+    update cannot leak through.
+    """
+    skips: dict[torch.device, Tensor] = {}
+    for new, old in zip(tensors, old_tensors):
+        if new.device not in skips:
+            skips[new.device] = found_inf.to(new.device) > 0
+        torch.where(skips[new.device], old, new, out=new)
+
+
 def _batched_newton_schulz(
     updates: Tensor,
     ns_coefficients: tuple[float, float, float],
@@ -388,6 +423,12 @@ class Muon(_TorchMuon):
     >>> _ = opt.step()
     """
 
+    # Opt in to torch.amp.GradScaler's sync-free protocol: GradScaler.step sets
+    # ``self.grad_scale`` (None if ``unscale_`` already ran) and ``self.found_inf``
+    # before calling step() and deletes them afterwards, instead of unscaling the
+    # gradients itself and calling ``found_inf.item()`` to decide whether to step.
+    _step_supports_amp_scaling = True
+
     @staticmethod
     def _group_params_by_shape(params: list[Tensor]) -> dict[tuple, list[int]]:
         """Bucket parameter indices by shape, dtype, device and sharding.
@@ -468,10 +509,46 @@ class Muon(_TorchMuon):
         -------
         float or None
             The loss returned by *closure*, or ``None`` if no closure was given.
+
+        Notes
+        -----
+        When driven by :class:`torch.amp.GradScaler`, the scaler sets the
+        attributes ``grad_scale`` and ``found_inf`` before calling this method.
+        A non-None ``grad_scale`` unscales the gradients in place on device. A
+        non-None ``found_inf`` makes the update conditional without a host sync:
+        the step is computed and then, where ``found_inf > 0``, the parameters
+        and momentum buffers are restored from a snapshot taken before the step.
+        Holding that snapshot uses extra memory equal to twice the size of the
+        Muon parameters for the duration of the step. Without these attributes
+        the step is unchanged.
         """
         if closure is None and self.cuda_graph:
             return self._graph_step()
         return self._step(closure)
+
+    def _amp_prepare(
+        self, params: list[Tensor]
+    ) -> tuple[list[Tensor], tuple[Tensor, ...], Tensor] | None:
+        """Unscale by GradScaler's ``grad_scale`` and, if it set ``found_inf``,
+        snapshot the parameters and momentum buffers (see :meth:`step`)."""
+        grad_scale: Tensor | None = getattr(self, "grad_scale", None)
+        found_inf: Tensor | None = getattr(self, "found_inf", None)
+        if not params:
+            return None
+        # On the local shards of DTensor and ShardTensor parameters (unscaling
+        # is linear, so it commutes with combining Partial gradients later).
+        if grad_scale is not None:
+            _unscale_grads([_local(p.grad) for p in params], grad_scale)
+        if found_inf is None:
+            return None
+        for p in params:
+            if "momentum_buffer" not in self.state[p]:
+                self.state[p]["momentum_buffer"] = _new_momentum_buffer(p)
+        tensors = [
+            _local(t)
+            for t in (*params, *(self.state[p]["momentum_buffer"] for p in params))
+        ]
+        return tensors, torch._foreach_mul(tensors, 1.0), found_inf
 
     @torch.compiler.disable
     def _graph_step(self) -> None:
@@ -509,10 +586,13 @@ class Muon(_TorchMuon):
             return self._step()
         if self._graph is None and not self._capture(params):
             return self._step()
+        amp = self._amp_prepare(params)
         torch._foreach_copy_(self._graph_grads, [p.grad for p in params])
         self._graph.replay()
         for update in self._graph_updates:
             self._apply(*update)
+        if amp is not None:
+            _restore_on_inf(*amp)
         return None
 
     def _capture(self, params: list[Tensor]) -> bool:
@@ -633,9 +713,7 @@ class Muon(_TorchMuon):
                 grads.append(_local(grad))
                 state = self.state[p]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(
-                        grad, memory_format=torch.preserve_format
-                    )
+                    state["momentum_buffer"] = _new_momentum_buffer(p)
                 momentum_bufs.append(_local(state["momentum_buffer"]))
 
             if not params:
@@ -787,8 +865,14 @@ class Muon(_TorchMuon):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        params = [
+            p for g in self.param_groups for p in g["params"] if p.grad is not None
+        ]
+        amp = self._amp_prepare(params)
         for update in self._updates():
             self._apply(*update)
+        if amp is not None:
+            _restore_on_inf(*amp)
         return loss
 
     def __repr__(self) -> str:

@@ -14,16 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 from contextlib import nullcontext
-from typing import Tuple
+from typing import TYPE_CHECKING, Tuple
 
 import torch
 from torch._dynamo.backends.debugging import ExplainWithBackend
 
-import physicsnemo
-
 from .utils import compare_output, dummy_loss_fn
+
+if TYPE_CHECKING:
+    # Annotation only: this package must import without any PhysicsNeMo library.
+    import physicsnemo.core
 
 Tensor = torch.Tensor
 logger = logging.getLogger("__name__")
