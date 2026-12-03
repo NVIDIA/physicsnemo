@@ -651,10 +651,7 @@ To bring your own schedule:
    arguments, so `ReduceLROnPlateau` does not fit. A class of your own works
    too: subclass `torch.optim.lr_scheduler.LRScheduler` in
    `src/my_schedules.py` and set `_target_: my_schedules.MySchedule`.
-2. Plot it beside the others with `python src/plot_lr_schedules.py`, which
-   draws the figure above into `lr_schedules.png`. It takes the same overrides
-   as `train.py`, such as `model=isla_surface` or `training.num_epochs=100`.
-3. Train with it: `python src/train.py scheduler@training.scheduler=cosine`.
+2. Train with it: `python src/train.py scheduler@training.scheduler=cosine`.
 
 `training.scheduler_update_mode=step` or `=epoch` forces one mode on any
 schedule. A `OneCycleLR` warmup of one step or less becomes none, since
@@ -1121,7 +1118,6 @@ speed by the epoch's wall time per step.
 | `src/utils.py` | Shared helpers: `build_muon_optimizer` (Muon+AdamW via `CombinedOptimizer`), `field_dim`, `align_scalar_shapes`, `validate_field_coverage`, `set_seed`, plus the cross-cutting runtime helpers `get_autocast_context` (+ `Precision`), `recursive_to_device`, `resolve_dict`, and `make_jsonl_logger`. |
 | `src/train.py` | Training loop with DDP, mixed precision, checkpointing, TensorBoard + JSONL logging, I/O benchmarking (`benchmark_io=true`), and profiling. (Dataloader assembly now lives in `datasets.build_dataloaders`.) |
 | `src/infer.py` | Inference companion: loads a checkpoint, runs a split, writes physical-unit predictions back as native `.pdmsh` `DomainMesh`es, reports training-space metrics, and (surface cases) integrated CD/CL/CM force coefficients. Imports nothing from `train.py`. |
-| `src/plot_lr_schedules.py` | Plots the learning rate over a run for each schedule in `conf/scheduler/`, built and stepped as `train.py` does. See [Learning-rate schedules](#learning-rate-schedules). |
 
 ## Design decisions
 
