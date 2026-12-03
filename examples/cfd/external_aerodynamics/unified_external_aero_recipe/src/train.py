@@ -74,7 +74,7 @@ from utils import (
 
 from physicsnemo import datapipes  # noqa: F401 - registers ${dp:...} resolver
 from physicsnemo.datapipes import DataLoader
-from physicsnemo.distributed import DistributedManager
+from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.domain_parallel import sync_module_over_mesh
 from physicsnemo.mesh import MESH_FIELD_ASSOCIATIONS, DomainMesh, Mesh
 from physicsnemo.utils import load_checkpoint, save_checkpoint
@@ -378,11 +378,24 @@ def _run_epoch(
     step and emits per-step TensorBoard + JSONL entries (``phase:
     "train_step"``); val mode wraps the loop in ``torch.no_grad()``, skips
     TensorBoard per-step logging, and emits a JSONL record per step (``phase:
-    "val_step"``) carrying ``epoch``, ``val_step``, ``loss``, ``step_time_s``
-    and the per-field losses and metrics (no ``mem_gb``). Each step's records
-    are logged once its values reach the host
+    "val_step"``) carrying ``epoch``, ``val_step``, ``loss``, ``step_time_s``,
+    ``iter_time_s`` and the per-field losses and metrics (no ``mem_gb``).
+    Each step's records are logged once its values reach the host
     (:class:`~physicsnemo.utils.logging.NonBlockingLogger`), so logging never
-    makes a step wait for the GPU.
+    makes a step wait for the GPU. Epoch summaries carry ``epoch_seconds``
+    and, on GPU, ``peak_memory_gib``: the epoch's peak allocated memory, the
+    maximum over ranks.
+
+    The two per-step times (console ``Step:`` and ``Iter:``):
+
+    - ``step_time_s``: host time from the end of the previous step, the
+      loader's fetch included, to just before this step's log; it misses the
+      device work still queued.
+    - ``iter_time_s``: the time per iteration on the device's stream, between
+      consecutive steps' logs (the first from the start of the loop), read
+      once the step's values have landed, so it adds no host sync
+      (``NonBlockingLogger(device_time=True)``). The iteration times sum to
+      the loop's time. Off CUDA it is ``step_time_s``.
 
     Args:
         mode: ``"train"`` or ``"val"``. ``"train"`` requires *optimizer*
@@ -422,9 +435,17 @@ def _run_epoch(
     output_layout = resolve_output_layout(cfg)
 
     def log_step(
-        values: dict[str, Any], i: int, step_dt: float, mem_gb: float, lr: float | None
+        values: dict[str, Any],
+        i: int,
+        step_dt: float,
+        mem_gb: float,
+        lr: float | None,
+        device_seconds: float | None = None,
     ) -> None:
-        """Log one step once its values, global all-rank means, reach the host."""
+        """Log one step once its values, global all-rank means, reach the host.
+        ``device_seconds`` is the step's time on the device's stream, or
+        ``None`` off CUDA, where the host's step time is the iteration's."""
+        iter_dt = step_dt if device_seconds is None else device_seconds
         step_loss, step_losses, step_metrics = _step_means(values)
         ### Train mode includes Mem in the per-step line; val drops it
         ### because the no_grad path is the lowest-noise place to look.
@@ -432,7 +453,8 @@ def _run_epoch(
         logger.info(
             f"{log_prefix} {epoch} [{i + 1}/{num_steps}] "
             f"Loss: {step_loss:.6f} "
-            f"Step: {step_dt:.3f}s"
+            f"Step: {step_dt:.3f}s "
+            f"Iter: {iter_dt:.3f}s"
             f"{mem_str}"
         )
 
@@ -454,6 +476,7 @@ def _run_epoch(
                         "iteration/lr": lr,
                         "iteration/performance/mem_gb": mem_gb,
                         "iteration/performance/step_time_s": step_dt,
+                        "iteration/performance/iter_time_s": iter_dt,
                     },
                     global_step,
                 )
@@ -463,8 +486,10 @@ def _run_epoch(
                             "phase": "train_step",
                             "global_step": global_step,
                             "loss": step_loss,
+                            "lr": lr,
                             "mem_gb": mem_gb,
                             "step_time_s": step_dt,
+                            "iter_time_s": iter_dt,
                             **step_losses,
                             **step_metrics,
                         }
@@ -478,15 +503,23 @@ def _run_epoch(
                         "val_step": i,
                         "loss": step_loss,
                         "step_time_s": step_dt,
+                        "iter_time_s": iter_dt,
                         **step_losses,
                         **step_metrics,
                     }
                 )
 
+    ### Each summary's peak memory measures only its own epoch.
+    on_cuda = torch.device(dist_manager.device).type == "cuda"
+    if on_cuda:
+        torch.cuda.reset_peak_memory_stats(dist_manager.device)
+
     epoch_t0 = time.perf_counter()
     ### Each step logs once its values reach the host, usually a step later;
     ### the block's end waits for the rest.
-    step_logger = NonBlockingLogger(log_step, reduce_op=dist.ReduceOp.AVG)
+    step_logger = NonBlockingLogger(
+        log_step, reduce_op=dist.ReduceOp.AVG, device_time=on_cuda
+    )
     with grad_ctx, step_logger:
         step_t0 = time.perf_counter()
         for i, batch in enumerate(dataloader):
@@ -581,6 +614,16 @@ def _run_epoch(
         f"({n_local} steps, {epoch_dt / n:.3f}s/step avg)"
     )
 
+    ### Peak device memory of the epoch, the maximum over ranks: one
+    ### all_reduce and one host read per epoch.
+    peak_gib = None
+    if on_cuda:
+        peak = torch.tensor(
+            torch.cuda.max_memory_allocated(dist_manager.device) / 2**30,
+            device=dist_manager.device,
+        )
+        peak_gib = fused_all_reduce(peak, op=dist.ReduceOp.MAX).item()
+
     if is_rank0:
         _log_to_tensorboard(writer, avg_losses, "epoch", epoch)
         _log_to_tensorboard(writer, avg_metrics, "epoch/metrics", epoch)
@@ -591,8 +634,13 @@ def _run_epoch(
                     "phase": summary_phase,
                     "epoch": epoch,
                     "loss": avg_loss,
+                    ### group 0's lr, as the last train_step's (under per-epoch
+                    ### stepping, the lr the epoch trained at)
+                    **({"lr": scheduler.get_last_lr()[0]} if is_train else {}),
                     **avg_losses,
                     **avg_metrics,
+                    "epoch_seconds": epoch_dt,
+                    **({"peak_memory_gib": peak_gib} if peak_gib is not None else {}),
                 }
             )
 

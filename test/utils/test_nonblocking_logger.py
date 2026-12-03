@@ -19,6 +19,7 @@
 import os
 import re
 import socket
+import time
 from datetime import timedelta
 
 import pytest
@@ -230,6 +231,96 @@ def test_deleting_the_logger_logs_the_records_still_in_flight():
     assert calls == []
     del logger
     assert calls == [({"loss": step + 0.5}, (step,), {}) for step in range(2)]
+
+
+def test_device_time_is_none_without_a_cuda_event():
+    """With ``device_time``, a call without a CUDA copy gets
+    ``device_seconds=None``. By default, ``log_fn`` gets no ``device_seconds``."""
+    calls, log_fn = _recorder()
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        logger.log({"loss": torch.tensor(0.5)}, 0)
+        logger.log({}, 1)
+    assert calls == [
+        ({"loss": 0.5}, (0,), {"device_seconds": None}),
+        ({}, (1,), {"device_seconds": None}),
+    ]
+    calls, log_fn = _recorder()
+    with NonBlockingLogger(log_fn) as logger:
+        logger.log({"loss": torch.tensor(0.5)}, 0)
+    assert calls == [({"loss": 0.5}, (0,), {})]
+
+
+def test_device_time_rejects_a_callers_device_seconds():
+    """With ``device_time``, :meth:`log` raises rather than overwrite a
+    caller's ``device_seconds``. By default, it passes one on as it is."""
+    calls, log_fn = _recorder()
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        with pytest.raises(ValueError, match="device_seconds"):
+            logger.log({"loss": torch.tensor(0.5)}, 0, device_seconds=1.0)
+    assert calls == []
+    with NonBlockingLogger(log_fn) as logger:
+        logger.log({"loss": torch.tensor(0.5)}, 0, device_seconds=1.0)
+    assert calls == [({"loss": 0.5}, (0,), {"device_seconds": 1.0})]
+
+
+@requires_cuda
+def test_device_time_times_the_stream_between_calls(monkeypatch):
+    """With ``device_time``, each call's ``device_seconds`` is the stream's
+    time since the previous call, the first since entering the ``with``
+    block: GPU sleeps of 1, 2 and 3 units take times in that ratio, summing to
+    the host's wall time. The steps add no host-device sync. Outside a ``with``
+    block, the first call has no start, so its time is ``None``."""
+    calls, log_fn = _recorder()
+    cycles = _BUSY_CYCLES // 5
+    torch.cuda._sleep(cycles)  # warm up the sleep kernel
+    torch.cuda.synchronize()
+    waits = _count_waits(monkeypatch)
+    previous = torch.cuda.get_sync_debug_mode()
+    wall = time.perf_counter()
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for step in range(3):
+                torch.cuda._sleep(cycles * (step + 1))
+                logger.log({"loss": torch.full((), 0.5, device="cuda")}, step)
+            while len(calls) < 3:  # each time is read without a wait
+                logger.flush(wait=False)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        assert waits == []
+    wall = time.perf_counter() - wall
+    seconds = [kwargs["device_seconds"] for _, _, kwargs in calls]
+    assert 0.8 * wall < sum(seconds) <= wall
+    for step in range(3):
+        assert seconds[step] == pytest.approx(seconds[0] * (step + 1), rel=0.1)
+
+    calls, log_fn = _recorder()
+    logger = NonBlockingLogger(log_fn, device_time=True)
+    for step in range(2):
+        torch.cuda._sleep(cycles)
+        logger.log({"loss": torch.full((), 0.5, device="cuda")}, step)
+    logger.flush()
+    assert calls[0][2] == {"device_seconds": None}
+    assert calls[1][2]["device_seconds"] == pytest.approx(seconds[0], rel=0.1)
+
+
+@requires_cuda
+def test_device_time_restarts_on_another_stream():
+    """Times on two streams are not ordered: a copy on a side stream can land
+    before an entry event queued behind work on the current stream. So a call
+    on another stream than the previous one gets ``device_seconds=None``, and
+    the next call on that stream is timed from it."""
+    calls, log_fn = _recorder()
+    side = torch.cuda.Stream()
+    torch.cuda._sleep(_BUSY_CYCLES)  # the entry event waits behind this
+    with NonBlockingLogger(log_fn, device_time=True) as logger:
+        with torch.cuda.stream(side):
+            for step in range(2):
+                logger.log({"loss": torch.full((), 0.5, device="cuda")}, step)
+        logger.log({"loss": torch.full((), 0.5, device="cuda")}, 2)
+    seconds = [kwargs["device_seconds"] for _, _, kwargs in calls]
+    assert seconds[0] is None and seconds[2] is None
+    assert seconds[1] >= 0
 
 
 def _reduce_rank(rank, port):
