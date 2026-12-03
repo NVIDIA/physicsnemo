@@ -793,9 +793,18 @@ def _chunked_decode_local(
     ).reshape(batch_size, num_heads, main_len, dim_v)
     if main_len == seq_len_q:
         return y_main
-    y_tail = F.scaled_dot_product_attention(
-        q[:, :, main_len:, :], k, v, scale=scale, **kwargs
+    # Compute the small remainder (< num_chunks rows, <= 256 keys) directly
+    # rather than through fused SDPA: avoids a PyTorch 2.13 cuDNN SDPA
+    # backward plan-cache bug when a cached plan at the tail shape is reused
+    # with different grad_output strides, and costs negligible compute.
+    eff_scale = (dim_qk**-0.5) if scale is None else scale
+    tail_dtype = (
+        torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
     )
+    q_tail = q[:, :, main_len:, :].to(tail_dtype)
+    attn_weights = torch.matmul(q_tail, k.to(tail_dtype).transpose(-2, -1)) * eff_scale
+    attn_weights = torch.softmax(attn_weights, dim=-1)
+    y_tail = torch.matmul(attn_weights, v.to(tail_dtype)).to(y_main.dtype)
     return torch.cat([y_main, y_tail], dim=2)
 
 
