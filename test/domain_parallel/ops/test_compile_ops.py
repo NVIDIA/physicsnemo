@@ -46,10 +46,7 @@ from physicsnemo.domain_parallel.shard_utils.halo import (
     halo_padding,
     unhalo_padding,
 )
-from physicsnemo.nn.module.flare_attention import (
-    _flare_decode_num_chunks,
-    _flare_num_chunks,
-)
+from physicsnemo.nn.functional._chunked_sdpa import _num_chunks
 
 
 def _scalar_loss(out: Any) -> torch.Tensor:
@@ -888,8 +885,9 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(
     graph must contain that kernel's forward and backward and no other
     backend's, with no graph break (``fullgraph=True``). The compiled output and
     ``q``/``k``/``v`` gradients must match eager. ``large_n`` uses
-    ``8192 * world_size + 3`` keys, so every local shard is split into chunks in
-    the forward (with an exact tail chunk) and the chunked path is compiled too.
+    ``16411 * world_size`` keys: every local shard has the prime length 16411,
+    which is split into chunks in the forward and leaves an exact tail chunk
+    (asserted below), so the chunked path and its tail are compiled too.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
@@ -899,7 +897,7 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(
 
     dm = DistributedManager()
     batch_size, num_heads, n_latents, head_dim = 2, 4, 16, 32
-    seq_len = 8192 * distributed_mesh.size(0) + 3 if large_n else 1001
+    seq_len = 16411 * distributed_mesh.size(0) if large_n else 1001
     torch.manual_seed(11)
     mk = lambda b, s: torch.randn(  # noqa: E731
         b, num_heads, s, head_dim, device=dm.device, dtype=dtype
@@ -914,12 +912,11 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(
     if chosen == "efficient":
         pytest.skip(f"cuDNN- and flash-ineligible on this device/build for {dtype}")
     if large_n:
-        assert (
-            _flare_num_chunks(
-                batch_size, num_heads, k_loc.shape[2], n_latents, dm.device
-            )
-            > 1
+        n_chunks = _num_chunks(
+            batch_size, num_heads, k_loc.shape[2], n_latents, dm.device
         )
+        assert n_chunks > 1
+        assert k_loc.shape[2] % n_chunks != 0, "the tail path is not exercised"
 
     module = PlainQuerySDPA(q).to(dm.device)
 
@@ -963,13 +960,22 @@ def test_compile_sdpa_plain_q_sharded_kv_flash(
 @pytest.mark.multigpu_static
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
-def test_compile_sdpa_chunked_decode_sharded_q(distributed_mesh, dtype, backend):
+@pytest.mark.parametrize(
+    "dtype, prime_local",
+    [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)],
+    ids=["fp32", "bf16", "bf16-prime-local"],
+)
+def test_compile_sdpa_chunked_decode_sharded_q(
+    distributed_mesh, dtype, prime_local, backend
+):
     r"""``torch.compile`` of chunked decode SDPA with ``Shard(2)`` ``q`` and replicated ``k``/``v``.
 
-    Uses ``N_total = 16384 * world_size + 3`` with ``M = 64`` so every rank's
-    local query length exceeds the chunking threshold while exercising both
-    uneven per-rank shards and non-divisible ``N_local`` tail chunks. Verifies
+    With ``M = 64`` every rank's local query length exceeds the chunking
+    threshold. By default ``N_total = 16384 * world_size + 3`` gives uneven
+    per-rank shards, whose lengths split into whole chunks (the chunk search
+    finds a divisor). With ``prime_local``, ``N_total = 16411 * world_size``
+    gives every rank the prime length 16411, which no chunk count divides, so
+    the exact tail call runs on every rank (asserted below). Verifies
     ``fullgraph=True`` compilation across two calls, ``Shard(2)`` output
     placement, agreement with eager, and agreement with the unsharded
     single-GPU ``F.scaled_dot_product_attention`` reference.
@@ -980,7 +986,7 @@ def test_compile_sdpa_chunked_decode_sharded_q(distributed_mesh, dtype, backend)
     dm = DistributedManager()
     world_size = distributed_mesh.size(0)
     batch_size, num_heads, n_latents, head_dim = 1, 4, 64, 32
-    seq_len = 16384 * world_size + 3
+    seq_len = 16411 * world_size if prime_local else 16384 * world_size + 3
 
     torch.manual_seed(17)
     q = torch.randn(
@@ -997,13 +1003,13 @@ def test_compile_sdpa_chunked_decode_sharded_q(distributed_mesh, dtype, backend)
     k_s = scatter_tensor(k, 0, distributed_mesh, (Replicate(),), requires_grad=True)
     v_s = scatter_tensor(v, 0, distributed_mesh, (Replicate(),), requires_grad=True)
 
-    # The test is only meaningful if the local decode really is chunked.
-    assert (
-        _flare_decode_num_chunks(
-            batch_size, num_heads, q_s.to_local().shape[2], n_latents, dm.device
-        )
-        > 1
-    )
+    # The test is only meaningful if the local decode really is chunked, and,
+    # for ``prime_local``, if the chunks leave a tail.
+    n_local = q_s.to_local().shape[2]
+    n_chunks = _num_chunks(batch_size, num_heads, n_local, n_latents, dm.device)
+    assert n_chunks > 1
+    if prime_local:
+        assert n_local % n_chunks != 0, "the tail path is not exercised"
 
     module = SDPAWrapper()
 

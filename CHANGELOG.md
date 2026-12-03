@@ -22,9 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
-- Domain-parallel SDPA with replicated queries and sharded keys/values now uses
-  flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
-  sharded FLARE training.
 - `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
   Newton-Schulz kernels as one CUDA graph, which saves host time and matches
   the eager step bit for bit, with or without a learning-rate schedule. The
@@ -56,20 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
-- `FLARE` runs its attention faster on large point clouds, on one GPU and on
-  domain-parallel (`ShardTensor`) inputs. The encode step, where a few latent
-  queries attend to many points, now splits the points into chunks, merges the
-  chunks with their log-sum-exp, and runs the backward pass unchunked. It uses
-  the first of cuDNN, flash and memory-efficient attention that PyTorch allows
-  for the inputs, so it follows an enclosing `sdpa_kernel` context and
-  `torch.nn.attention.activate_flash_attention_impl`, and no longer depends on
-  the kernel splitting keys and values itself. The domain-parallel
-  replicated-query attention shares this code. The decode step, where every
-  point attends to the latents, now splits the points into chunks that run as
-  extra heads, which speeds up its backward pass. A point count that does not
-  divide evenly gets an exact tail chunk. Results agree with the previous path
-  up to the rounding of the kernels, and `torch.compile(fullgraph=True)` still
-  works.
+- `FLARE` attention runs faster on large point clouds, on one GPU and with
+  `ShardTensor`: its encode and decode passes split the points into chunks
+  that run as extra heads, which keeps the GPU busy when there are few latent
+  queries. Domain-parallel SDPA with replicated queries and sharded
+  keys/values uses the same chunked encode, on the fused kernel PyTorch picks
+  for plain SDPA (cuDNN, flash or memory-efficient attention).
 
 ### Deprecated
 

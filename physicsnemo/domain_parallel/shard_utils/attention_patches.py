@@ -39,6 +39,13 @@ from physicsnemo.domain_parallel.shard_utils.ring import (
     finish_ring_iteration,
     perform_ring_iteration_funcol,
 )
+from physicsnemo.nn.functional._chunked_sdpa import (
+    _chunked_decode_local,
+    _encode_local_bwd,
+    _encode_local_fwd,
+    _num_chunks,
+    _select_encode_backend,
+)
 
 aten = torch.ops.aten
 
@@ -913,16 +920,12 @@ def _replicated_q_sdpa_backend(
 ) -> str:
     r"""Choose the local kernel for :class:`ReplicatedQSDPA`.
 
-    The backend is picked by the shared FLARE encode selector, in priority
-    order ``"cudnn"``, ``"flash"``, ``"efficient"``. cuDNN and flash are
-    eligible when the inputs are CUDA fp16/bf16 with equal head dims
-    (<= 256, a multiple of 8), the backend is enabled
-    (:func:`torch.backends.cuda.cudnn_sdp_enabled` /
-    :func:`torch.backends.cuda.flash_sdp_enabled`, so an enclosing
-    ``sdpa_kernel`` context that excludes a backend is honored), and PyTorch's
-    own ``can_use_cudnn_attention`` / ``can_use_flash_attention`` accepts the
-    configuration on this device (e.g. not on pre-sm80 GPUs or builds without
-    the backend). Otherwise the memory-efficient kernel is used.
+    The backend is the one PyTorch would run for plain SDPA on these inputs
+    (``_select_encode_backend``), so it follows PyTorch's backend priority
+    order, its cuDNN and flash-attention checks for this device, deterministic
+    mode, and an enclosing ``sdpa_kernel`` context. The direct cuDNN and flash
+    kernels need CUDA fp16/bf16 inputs with equal head dims (<= 256, a
+    multiple of 8); anything else uses the memory-efficient kernel.
 
     The decision uses tensor metadata only and is cached per configuration;
     under ``torch.compile`` it is a trace-time constant (no graph break).
@@ -932,11 +935,7 @@ def _replicated_q_sdpa_backend(
     str
         ``"cudnn"``, ``"flash"`` or ``"efficient"``.
     """
-    # Imported lazily: ``physicsnemo.nn`` and ``physicsnemo.domain_parallel``
-    # reference each other, so a module-level import would be circular.
-    from physicsnemo.nn.module.flare_attention import _flare_select_encode_backend
-
-    return _flare_select_encode_backend(
+    return _select_encode_backend(
         q.device.type,
         q.device.index,
         (q.dtype, k.dtype, v.dtype),
@@ -956,7 +955,7 @@ class ReplicatedQSDPA(torch.autograd.Function):
     The local kernel is cuDNN, flash or memory-efficient attention, per
     :func:`_replicated_q_sdpa_backend`. The local block is itself split along
     its K/V length into chunks that run as extra heads and are merged with the
-    same log-sum-exp combine (see ``_flare_encode_local_fwd``), so a long
+    same log-sum-exp combine (see ``_encode_local_fwd``), so a long
     local block keeps the GPU busy even when the number of queries is small.
     The backward mirrors :class:`RingSDPABlocking`'s per-block step: the
     matching backward kernel, run unchunked, with the *global* output and
@@ -985,19 +984,12 @@ class ReplicatedQSDPA(torch.autograd.Function):
         Returns ``(output, global_log_sumexp, philox_seed, philox_offset)``;
         the extras are consumed by backward and marked non-differentiable.
         """
-        # Imported lazily: ``physicsnemo.nn`` and ``physicsnemo.domain_parallel``
-        # reference each other, so a module-level import would be circular.
-        from physicsnemo.nn.module.flare_attention import (
-            _flare_encode_local_fwd,
-            _flare_num_chunks,
-        )
-
         # Dropout and causal masking are rejected upstream, so splitting the
         # local K/V block into chunks is always valid here.
-        num_chunks = _flare_num_chunks(
+        num_chunks = _num_chunks(
             q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
         )
-        output, log_sumexp, philox_seed, philox_offset = _flare_encode_local_fwd(
+        output, log_sumexp, philox_seed, philox_offset = _encode_local_fwd(
             q, k, v, backend, num_chunks, **attn_args
         )
 
@@ -1070,15 +1062,12 @@ class ReplicatedQSDPA(torch.autograd.Function):
         _grad_philox_seed: torch.Tensor | None = None,
         _grad_philox_offset: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None]:
-        # Imported lazily: see ``forward``.
-        from physicsnemo.nn.module.flare_attention import _flare_encode_local_bwd
-
         q, k, v, output, log_sumexp, philox_seed, philox_offset = ctx.saved_tensors
 
         # Unchunked: the backward kernels already parallelize over the K/V
         # blocks, and the global output / log-sum-exp make each local block's
         # gradient exact.
-        grad_q, grad_k, grad_v = _flare_encode_local_bwd(
+        grad_q, grad_k, grad_v = _encode_local_bwd(
             grad_output,
             q,
             k,
@@ -1245,18 +1234,18 @@ def sdpa_wrapper(
             and local_mask is None
             and not kwargs["is_causal"]
             and kwargs["dropout_p"] == 0.0
-            and not kwargs.get("enable_gqa", False)
         ):
             # When N_local >> S_kv (e.g. FLARE decode), unchunked SDPA backward
             # parallelizes over K/V blocks (B * H CTAs), leaving SMs idle.
-            # _flare_decode_sdpa folds chunks of N_local into the head dim and
+            # The chunked decode folds chunks of N_local into the head dim and
             # falls back to plain SDPA when N_local is small or S_kv > 256.
             # Different ranks may pick different chunk counts on uneven shards;
             # this is safe because forward is local and GradReducer all-reduces
             # (B, H, S_kv, D) gradients after local chunk reduction.
-            from physicsnemo.nn.module.flare_attention import _flare_decode_sdpa
-
-            local_output = _flare_decode_sdpa(
+            # The local tensors are stand-ins (FakeTensor / FunctionalTensor)
+            # under torch.compile, hence the entry point without the
+            # sharded-input check.
+            local_output = _chunked_decode_local(
                 ContiguousGrad.apply(q.to_local()),
                 ContiguousGrad.apply(local_k),
                 ContiguousGrad.apply(local_v),

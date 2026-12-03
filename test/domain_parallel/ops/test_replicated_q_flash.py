@@ -15,9 +15,9 @@
 # limitations under the License.
 
 """Replicated-Q / sharded-KV SDPA: parity against unsharded SDPA across
-backends (``auto``, which prefers cuDNN, then flash, then efficient, and
+backends (``auto``, which follows PyTorch's own SDPA backend choice, and
 ``sdpa_kernel``-forced efficient), dtypes, uneven shards, head dims, and local
-chunking of long shards."""
+chunking of long shards, including the exact tail of a prime-length shard."""
 
 import contextlib
 
@@ -29,6 +29,11 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import scatter_tensor
+from physicsnemo.nn.functional._chunked_sdpa import (
+    _num_chunks,
+    _probe_encode_backend,
+    _select_encode_backend,
+)
 
 from .utils import numerical_shard_tensor_check
 
@@ -41,12 +46,6 @@ def _ap():
 
 def _backend_helper():
     return _ap()._replicated_q_sdpa_backend
-
-
-def _flare():
-    from physicsnemo.nn.module import flare_attention
-
-    return flare_attention
 
 
 def torch_can_use_flash(q, k, v) -> bool:
@@ -73,25 +72,51 @@ def torch_can_use_cudnn(q, k, v) -> bool:
     return torch.backends.cuda.can_use_cudnn_attention(params)
 
 
-def expected_backend(q, k, v) -> str:
-    r"""Backend the selector should pick: cuDNN, else flash, else efficient.
+_BACKEND_NAMES = {
+    SDPBackend.CUDNN_ATTENTION.value: "cudnn",
+    SDPBackend.FLASH_ATTENTION.value: "flash",
+    SDPBackend.EFFICIENT_ATTENTION.value: "efficient",
+}
 
-    cuDNN and flash are only candidates in half precision.
+
+def torch_backend_choice(q, k, v) -> str:
+    r"""Backend PyTorch's own SDPA dispatcher runs for these inputs (with grad).
+
+    When it picks no fused backend (math), the efficient kernel stays, as in
+    the replicated-q selector.
     """
-    if q.dtype in (torch.float16, torch.bfloat16):
-        if torch_can_use_cudnn(q, k, v):
-            return "cudnn"
-        if torch_can_use_flash(q, k, v):
-            return "flash"
-    return "efficient"
+    qg, kg, vg = (t.detach().requires_grad_(True) for t in (q, k, v))
+    choice = int(torch._fused_sdp_choice(qg, kg, vg, None, 0.0, False))
+    return _BACKEND_NAMES.get(choice, "efficient")
+
+
+def expected_backend(q, k, v) -> str:
+    r"""Backend the selector should pick: the one PyTorch's dispatcher picks.
+
+    The raw cuDNN and flash ops do not pad the head dim, so they run only for
+    equal head dims that are a multiple of 8 and at most 256, in half
+    precision. Anything else stays on the efficient kernel.
+    """
+    choice = torch_backend_choice(q, k, v)
+    if choice in ("cudnn", "flash"):
+        head_dim = q.shape[-1]
+        raw_op_ok = (
+            q.dtype in (torch.float16, torch.bfloat16)
+            and head_dim <= 256
+            and head_dim % 8 == 0
+            and head_dim == k.shape[-1] == v.shape[-1]
+        )
+        if not raw_op_ok:
+            return "efficient"
+    return choice
 
 
 @pytest.fixture
 def fresh_backend_cache():
-    r"""Clear the cached backend capability probe around a test."""
-    _flare()._flare_sdpa_backend_supported.cache_clear()
+    r"""Clear the cached backend probe around a test."""
+    _probe_encode_backend.cache_clear()
     yield
-    _flare()._flare_sdpa_backend_supported.cache_clear()
+    _probe_encode_backend.cache_clear()
 
 
 def _sum_of_squares(out):
@@ -104,7 +129,9 @@ class ReplicatedQSDPA(torch.nn.Module):
 
     Under a sharded run it also asserts that the replicated-q selector picked
     ``expected_backend`` for the local shards and, if ``expect_chunked``, that
-    the local keys/values are long enough to be split into chunks.
+    the local keys/values are long enough to be split into chunks. With
+    ``expect_tail`` the chunks must also leave a tail (the shard length is not a
+    multiple of the chunk count), so the exact tail call runs.
     """
 
     def __init__(
@@ -112,11 +139,13 @@ class ReplicatedQSDPA(torch.nn.Module):
         force_efficient: bool,
         expected_backend: str,
         expect_chunked: bool = False,
+        expect_tail: bool = False,
     ) -> None:
         super().__init__()
         self.force_efficient = force_efficient
         self.expected_backend = expected_backend
         self.expect_chunked = expect_chunked
+        self.expect_tail = expect_tail
 
     def forward(self, q, k, v):
         ctx = (
@@ -129,11 +158,13 @@ class ReplicatedQSDPA(torch.nn.Module):
                 lq, lk, lv = q.to_local(), k.to_local(), v.to_local()
                 got = _backend_helper()(lq, lk, lv)
                 assert got == self.expected_backend
-                if self.expect_chunked:
-                    n_chunks = _flare()._flare_num_chunks(
+                if self.expect_chunked or self.expect_tail:
+                    n_chunks = _num_chunks(
                         lq.shape[0], lq.shape[1], lk.shape[2], lq.shape[2], lq.device
                     )
                     assert n_chunks > 1
+                    if self.expect_tail:
+                        assert lk.shape[2] % n_chunks != 0
             return F.scaled_dot_product_attention(q, k, v)
 
 
@@ -205,36 +236,49 @@ def test_replicated_q_backend_selector(fresh_backend_cache):
 def test_replicated_q_backend_respects_torch_capability(
     monkeypatch, fresh_backend_cache
 ):
-    r"""Where PyTorch says neither cuDNN nor flash can run (e.g. sm75, a build
-    without them), the efficient kernel is kept."""
+    r"""The selector asks PyTorch's dispatcher once per configuration, and keeps
+    the efficient kernel where PyTorch picks neither cuDNN nor flash (e.g. sm75,
+    a build without them)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     helper = _backend_helper()
     q = torch.randn(1, 8, 64, 64, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(1, 8, 100, 64, device="cuda", dtype=torch.bfloat16)
-    cudnn_calls, flash_calls = [], []
+    index = torch.cuda.current_device()
+    calls = []
 
-    def no_cudnn(params, debug=False):
-        cudnn_calls.append(params)
-        return False
+    def efficient_only(*args, **kwargs):
+        calls.append(args)
+        return SDPBackend.EFFICIENT_ATTENTION.value
 
-    def no_flash(params, debug=False):
-        flash_calls.append(params)
-        return False
+    monkeypatch.setattr(torch, "_fused_sdp_choice", efficient_only)
+    assert helper(q, k, k) == "efficient"
+    assert helper(q, k, k) == "efficient"
+    assert len(calls) == 1, "the probe must be cached per configuration"
 
+    # No fused backend at all (PyTorch would run math): replicated-q keeps the
+    # efficient kernel, while the encode path reports that it has none.
+    _probe_encode_backend.cache_clear()
     monkeypatch.setattr(
-        torch.backends.cuda, "can_use_cudnn_attention", no_cudnn, raising=False
+        torch, "_fused_sdp_choice", lambda *args, **kwargs: SDPBackend.MATH.value
     )
-    monkeypatch.setattr(torch.backends.cuda, "can_use_flash_attention", no_flash)
     assert helper(q, k, k) == "efficient"
-    assert helper(q, k, k) == "efficient"
-    assert len(flash_calls) == 1, "capability probe must be cached per configuration"
-    # cuDNN is only probed when its SDPA backend is enabled.
-    assert len(cudnn_calls) == int(torch.backends.cuda.cudnn_sdp_enabled())
+    assert (
+        _select_encode_backend(
+            "cuda",
+            index,
+            (torch.bfloat16,) * 3,
+            (64,) * 3,
+            None,
+            allow_fallback_none=True,
+        )
+        == "none"
+    )
 
 
 def test_replicated_q_backend_respects_sdpa_kernel(fresh_backend_cache):
-    r"""An ``sdpa_kernel`` context steers the selector to the backends it allows."""
+    r"""An ``sdpa_kernel`` context, a user-set priority order and deterministic
+    mode steer the selector exactly as they steer plain SDPA."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
     helper = _backend_helper()
@@ -256,3 +300,64 @@ def test_replicated_q_backend_respects_sdpa_kernel(fresh_backend_cache):
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             assert helper(q, k, k) == "cudnn"
     assert helper(q, k, k) == default
+
+    # A user-set priority order: efficient first, then cuDNN, then flash.
+    order = [
+        SDPBackend.EFFICIENT_ATTENTION,
+        SDPBackend.CUDNN_ATTENTION,
+        SDPBackend.FLASH_ATTENTION,
+    ]
+    with sdpa_kernel(order, set_priority=True):
+        assert expected_backend(q, k, k) == "efficient"
+        assert helper(q, k, k) == "efficient"
+    assert helper(q, k, k) == default, "choice leaked out of the sdpa_kernel context"
+
+    # Deterministic mode, turned on after the cache is warm: cuDNN SDPA is not
+    # deterministic, so a cached cuDNN choice must not survive it.
+    previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        assert helper(q, k, k) == expected_backend(q, k, k)
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
+    assert helper(q, k, k) == default, "choice leaked out of deterministic mode"
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
+def test_replicated_q_chunked_tail_parity(distributed_mesh, dtype):
+    r"""Sharded vs unsharded when every local shard leaves a chunk tail.
+
+    ``16411 * world_size`` keys split evenly into shards of the prime length
+    16411. No chunk count divides a prime, so the chunked forward must run its
+    exact tail call on every rank (asserted on the local shard).
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    dm = DistributedManager()
+    batch_size, H, Sq, head_dim = 1, 8, 64, 16
+    seq_len_kv = 16411 * distributed_mesh.size(0)
+    mk = lambda s: torch.randn(  # noqa: E731
+        batch_size, H, s, head_dim, device=dm.device, dtype=dtype
+    )
+    q, k, v = mk(Sq), mk(seq_len_kv), mk(seq_len_kv)
+
+    sq = scatter_tensor(q, 0, distributed_mesh, (Replicate(),), requires_grad=True)
+    sk = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+    sv = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+
+    tol = 1e-4 if dtype == torch.float32 else 5e-2
+    numerical_shard_tensor_check(
+        distributed_mesh,
+        ReplicatedQSDPA(False, expected_backend(q, k, v), True, True),
+        [sq, sk, sv],
+        {},
+        check_grads=True,
+        atol=tol,
+        rtol=tol,
+        loss_fn=_sum_of_squares,
+        output_check_fn=_check_replicated,
+    )

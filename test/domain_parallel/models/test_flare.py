@@ -38,7 +38,7 @@ from torch.distributed.tensor.placement_types import Shard
 
 from physicsnemo.domain_parallel import scatter_tensor
 from physicsnemo.models.flare import FLARE
-from physicsnemo.nn.module.flare_attention import _flare_decode_num_chunks
+from physicsnemo.nn.functional._chunked_sdpa import _any_sharded, _num_chunks
 from test.domain_parallel.models.harness import (
     DomainParallelModelCase,
     run_domain_parallel_model_check,
@@ -255,7 +255,7 @@ def test_flare_compile_matches_eager(distributed_mesh, dtype, large_n):
     if large_n:
         # _build_flare: n_head=4 heads, slice_num=8 global queries.
         n_local = sharded_fx.to_local().shape[1]
-        assert _flare_decode_num_chunks(1, 4, n_local, 8, device) > 1
+        assert _num_chunks(1, 4, n_local, 8, device) > 1
     eager_out, eager_grads = run(model, model, sharded_fx, sharded_embedding)
     torch._dynamo.reset()
     compiled_out, compiled_grads = run(
@@ -294,3 +294,34 @@ def test_flare_compile_matches_eager(distributed_mesh, dtype, large_n):
             f"{name}: compiled fp16 rel err {e_c:.3e} vs eager fp16 {e_e:.3e} "
             "(both against fp32 eager)"
         )
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(300)
+def test_any_sharded_under_compile(distributed_mesh):
+    r"""FLARE's single-GPU chunking steps aside for a ShardTensor, compiled too.
+
+    The chunked encode and decode run only on plain tensors; a ShardTensor must
+    reach the domain-parallel handlers instead. The check has to say so under
+    ``torch.compile`` as well as in eager: a ``has_torch_function`` test is False
+    for a ShardTensor while tracing, which sent compiled domain-parallel FLARE
+    down the single-GPU path. The two branches below give different results, so
+    the test sees which one the compiled graph took.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    src = dist.get_global_rank(distributed_mesh.get_group(), 0)
+    plain = torch.randn(1, 64, 8, device=device)
+    sharded = scatter_tensor(
+        plain, src, distributed_mesh, (Shard(1),), requires_grad=False
+    )
+
+    def branch(x):
+        return x * 2.0 if _any_sharded(x) else x + 1.0
+
+    assert _any_sharded(sharded)
+    assert not _any_sharded(plain)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(branch, backend="aot_eager", fullgraph=True)
+    torch.testing.assert_close(compiled(sharded).to_local(), sharded.to_local() * 2.0)
+    torch.testing.assert_close(compiled(plain), plain + 1.0)
