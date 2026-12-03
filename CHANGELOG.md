@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
   and values as from `add_scalar`.
+- `NonBlockingLogger(device_time=True)` also passes `log_fn` the time on the
+  CUDA stream since the previous `log` call, as `device_seconds`. It reads the
+  time once that call's copy has landed, so it times each training step on the
+  GPU without a host sync.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights that checkpoints as a file of its own next to the model's. The
   unified external aero recipe uses it for `training.ema_decay`, off by default.
@@ -64,8 +71,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The `transformer_models` external aerodynamics example drops its unused
+  `deprecated/` folder and `src/preprocess.py`, which nothing imported.
+  `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
+
 ### Fixed
 
+- `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
+  measures of zero-area cells by a similarity's constant factor, in eager and
+  compiled code alike. Such cells raised before, and lost their measure under
+  `torch.compile`, where other maps now give them NaN.
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a
@@ -99,8 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'FakeTensor' object has no attribute '_spec'`.
 - On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
   while other kernels ran, from a race in CCCL's merge sort. The mesh library,
-  ISLA and the point tokenizer now find unique rows with radix sorts, with the
-  same results.
+  the remesher, ISLA and the point tokenizer now find unique rows with radix
+  sorts, with the same results.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
