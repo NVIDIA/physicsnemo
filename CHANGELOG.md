@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
+- If a PyTorch release moves one of the private PyTorch APIs that ShardTensor
+  uses, `physicsnemo.domain_parallel` now warns and turns itself off instead
+  of failing to import, so `physicsnemo.datapipes` and the diffusion samplers
+  still import.
 
 ### Deprecated
 

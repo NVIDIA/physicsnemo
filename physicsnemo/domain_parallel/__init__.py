@@ -30,11 +30,16 @@ Key components:
 Note
 ----
 This module requires PyTorch >= 2.6.0. Earlier versions are not supported.
+On those, or on a release that lacks a private PyTorch API that
+``ShardTensor`` uses, ``ST_AVAILABLE`` is ``False`` and these names are
+``None``.
 """
 
 # Minimum PyTorch version requirement for ShardTensor:
 # - 2.6.0+ is supported
 # - 2.5.x and earlier are not supported
+
+import warnings
 
 import torch
 
@@ -44,15 +49,6 @@ ST_AVAILABLE = check_version_spec("torch", "2.6.0a0", hard_fail=False)
 
 
 if ST_AVAILABLE:
-    # In minumum versions are met, we can import the shard tensor and spec.
-
-    from ._shard_tensor_spec import ShardTensorSpec, validate_aligned_sharding
-    from .shard_tensor import (
-        ShardTensor,
-        TensorPromotionMode,
-        scatter_tensor,
-    )
-    from .sync import sync_module_over_mesh
 
     def register_custom_ops():
         """Register all custom ShardTensor ops and shard-aware wrappers.
@@ -72,11 +68,32 @@ if ST_AVAILABLE:
 
         register_shard_wrappers()
 
-    # Protect the automatic imports by checking cuda is available.
-    if torch.cuda.is_available():
-        register_custom_ops()
+    try:
+        # If minimum versions are met, we can import the shard tensor and spec.
+        from ._shard_tensor_spec import ShardTensorSpec, validate_aligned_sharding
+        from .shard_tensor import (
+            ShardTensor,
+            TensorPromotionMode,
+            scatter_tensor,
+        )
+        from .sync import sync_module_over_mesh
 
-else:
+        # Protect the automatic imports by checking cuda is available.
+        if torch.cuda.is_available():
+            register_custom_ops()
+    except ImportError as e:
+        # ShardTensor builds on private PyTorch APIs. If a torch release moves
+        # one, domain parallelism is off, and modules that import this package
+        # but never shard still import.
+        if (e.name or "").split(".")[0] != "torch":
+            raise
+        warnings.warn(
+            f"physicsnemo.domain_parallel is unavailable: PyTorch "
+            f"{torch.__version__} lacks a private API that ShardTensor needs ({e})"
+        )
+        ST_AVAILABLE = False
+
+if not ST_AVAILABLE:
     ShardTensor = None
     ShardTensorSpec = None
     scatter_tensor = None
