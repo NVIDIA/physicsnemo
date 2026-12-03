@@ -1063,10 +1063,16 @@ def main(cfg: DictConfig) -> None:
         f"Model contract: input_type={cfg.input_type}, output_type={output_type}"
     )
 
-    ### The EMA of the weights (`training.ema_decay`) is checkpointed as a file
-    ### of its own; the model's file keeps the trained weights.
+    ### The EMA of the weights (`training.ema_decay` or
+    ### `training.ema_relative_std`) is checkpointed as a file of its own; the
+    ### model's file keeps the trained weights.
     ema_decay = cfg.training.get("ema_decay", None)
-    ema = None if ema_decay is None else ExponentialMovingAverage(model, ema_decay)
+    ema_relative_std = cfg.training.get("ema_relative_std", None)
+    ema = (
+        None
+        if ema_decay is None and ema_relative_std is None
+        else ExponentialMovingAverage(model, ema_decay, relative_std=ema_relative_std)
+    )
     ckpt_args = {
         "path": os.path.join(checkpoint_dir, cfg.run_id, "checkpoints"),
         "optimizer": optimizer,
