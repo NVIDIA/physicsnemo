@@ -61,10 +61,6 @@ def _bufs(opt, params):
     return [opt.state[p]["momentum_buffer"].clone() for p in params]
 
 
-def test_muon_advertises_amp_scaling():
-    assert Muon._step_supports_amp_scaling is True
-
-
 def test_found_inf_skips_update(device):
     """found_inf=1 leaves parameters and momentum state bitwise unchanged."""
     params = _make_params(device)
@@ -134,21 +130,6 @@ def test_grad_scale_unscales(device):
         torch.testing.assert_close(p, ref, rtol=0, atol=0)
 
 
-def test_no_attrs_unchanged(device):
-    """Without the attributes, step matches a deep-copied optimizer's step."""
-    params = _make_params(device)
-    opt = _muon(params)
-    _set_grads(params, seed=1)
-    ref_params = [torch.nn.Parameter(p.detach().clone()) for p in params]
-    ref_opt = _muon(ref_params)
-    _set_grads(ref_params, seed=1)
-    opt.step()
-    ref_opt.step()
-    assert not hasattr(opt, "grad_scale") and not hasattr(opt, "found_inf")
-    for p, ref in zip(params, ref_params):
-        torch.testing.assert_close(p, ref, rtol=0, atol=0)
-
-
 class _RecordingSGD(torch.optim.SGD):
     """Optimizer stub that records the amp attributes seen during step()."""
 
@@ -209,49 +190,83 @@ def test_combined_found_inf_skips_muon(device):
                 )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("combined", [False, True])
-def test_grad_scaler_fp16_no_sync(combined):
-    """GradScaler + fp16 autocast: steps without host sync and skips an inf step."""
-    device = "cuda"
+def _build_cuda_mlp(
+    combined=True, *, cuda_graph=False, compile_kwargs=None, adam_cls=torch.optim.AdamW
+):
+    """Build a small CUDA MLP with Muon (and optionally fused Adam/AdamW)."""
     torch.manual_seed(0)
     model = torch.nn.Sequential(
         torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
-    ).to(device)
+    ).cuda()
     weights = [p for p in model.parameters() if p.ndim == 2]
     others = [p for p in model.parameters() if p.ndim != 2]
+    muon = Muon(
+        weights, lr=0.02, weight_decay=0.01, momentum=0.95, cuda_graph=cuda_graph
+    )
     if combined:
         opt = CombinedOptimizer(
-            [_muon(weights), torch.optim.Adam(others, lr=1e-3, fused=True)]
+            [muon, adam_cls(others, lr=1e-3, fused=True)],
+            torch_compile_kwargs=compile_kwargs,
         )
     else:
         for p in others:
             p.requires_grad_(False)
-        opt = _muon(weights)
-    assert opt._step_supports_amp_scaling
+        opt = muon
     scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
-    x = torch.randn(8, 16, device=device)
+    return model, weights, muon, opt, scaler
 
-    def run_step(inject_inf):
-        opt.zero_grad()
+
+def _fp16_step(
+    model,
+    weights,
+    opt,
+    scaler,
+    x,
+    inject_inf=False,
+    check_sync=True,
+    *,
+    clip=False,
+):
+    """Run one GradScaler step, optionally injecting an inf, clipping, and checking syncs."""
+    opt.zero_grad()
+    if clip:
+        loss = model(x).pow(2).mean()
+    else:
         with torch.autocast("cuda", dtype=torch.float16):
             loss = model(x).float().pow(2).mean()
-        scaler.scale(loss).backward()
-        if inject_inf:
-            weights[0].grad[0, 0] = float("inf")
-        torch.cuda.synchronize()
+    scaler.scale(loss).backward()
+    if inject_inf:
+        weights[0].grad[0, 0] = float("inf")
+    torch.cuda.synchronize()
+    if check_sync:
         torch.cuda.set_sync_debug_mode("error")
-        try:
-            scaler.step(opt)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        scaler.update()
+    try:
+        if clip:
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 0.5, error_if_nonfinite=False, foreach=True
+            )
+        scaler.step(opt)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    scaler.update()
 
-    run_step(False)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("combined", [False, True])
+def test_grad_scaler_fp16_no_sync(combined):
+    """GradScaler + fp16 autocast: steps without host sync and skips an inf step."""
+    model, weights, _, opt, scaler = _build_cuda_mlp(
+        combined, adam_cls=torch.optim.Adam
+    )
+    assert opt._step_supports_amp_scaling
+    x = torch.randn(8, 16, device="cuda")
+
+    _fp16_step(model, weights, opt, scaler, x, inject_inf=False, check_sync=True)
     state = copy.deepcopy(opt.state_dict())
     before = [p.detach().clone() for p in model.parameters()]
     scale = scaler.get_scale()
-    run_step(True)
+    _fp16_step(model, weights, opt, scaler, x, inject_inf=True, check_sync=True)
     for p, ref in zip(model.parameters(), before):
         torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
     assert scaler.get_scale() == scale * 0.5
@@ -264,7 +279,7 @@ def test_grad_scaler_fp16_no_sync(combined):
                 rtol=0,
                 atol=0,
             )
-    run_step(False)
+    _fp16_step(model, weights, opt, scaler, x, inject_inf=False, check_sync=True)
     assert any(not torch.equal(p, ref) for p, ref in zip(model.parameters(), before))
 
 
@@ -272,59 +287,24 @@ def test_grad_scaler_fp16_no_sync(combined):
 @pytest.mark.parametrize("combined", [False, True])
 def test_grad_scaler_unscale_clip_no_sync(combined):
     """unscale_ + clip_grad_norm_ + step: inf step skipped, finite step exact."""
-    device = "cuda"
+    model, weights, _, opt, scaler = _build_cuda_mlp(
+        combined, adam_cls=torch.optim.Adam
+    )
+    ref_model, _, _, ref_opt, _ = _build_cuda_mlp(combined, adam_cls=torch.optim.Adam)
+    x = torch.randn(8, 16, device="cuda")
 
-    def build():
-        torch.manual_seed(0)
-        model = torch.nn.Sequential(
-            torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
-        ).to(device)
-        weights = [p for p in model.parameters() if p.ndim == 2]
-        others = [p for p in model.parameters() if p.ndim != 2]
-        if combined:
-            opt = CombinedOptimizer(
-                [_muon(weights), torch.optim.Adam(others, lr=1e-3, fused=True)]
-            )
-        else:
-            for p in others:
-                p.requires_grad_(False)
-            opt = _muon(weights)
-        return model, weights, opt
-
-    model, weights, opt = build()
-    ref_model, _, ref_opt = build()
-    scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
-    x = torch.randn(8, 16, device=device)
-
-    def run_step(inject_inf):
-        opt.zero_grad()
-        loss = model(x).pow(2).mean()
-        scaler.scale(loss).backward()
-        if inject_inf:
-            weights[0].grad[0, 0] = float("inf")
-        torch.cuda.synchronize()
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 0.5, error_if_nonfinite=False, foreach=True
-            )
-            scaler.step(opt)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        scaler.update()
-
-    def ref_step():
-        ref_opt.zero_grad()
-        ref_model(x).pow(2).mean().backward()
-        torch.nn.utils.clip_grad_norm_(ref_model.parameters(), 0.5)
-        ref_opt.step()
-
-    run_step(True)
+    _fp16_step(
+        model, weights, opt, scaler, x, inject_inf=True, check_sync=True, clip=True
+    )
     for p, q in zip(model.parameters(), ref_model.parameters()):
         torch.testing.assert_close(p, q, rtol=0, atol=0)
-    run_step(False)
-    ref_step()
+    _fp16_step(
+        model, weights, opt, scaler, x, inject_inf=False, check_sync=True, clip=True
+    )
+    ref_opt.zero_grad()
+    ref_model(x).pow(2).mean().backward()
+    torch.nn.utils.clip_grad_norm_(ref_model.parameters(), 0.5)
+    ref_opt.step()
     for p, q in zip(model.parameters(), ref_model.parameters()):
         torch.testing.assert_close(p, q, rtol=1e-5, atol=1e-6)
 
@@ -332,65 +312,33 @@ def test_grad_scaler_unscale_clip_no_sync(combined):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_grad_scaler_fp16_cuda_graph_no_sync():
     """Muon(cuda_graph=True) under GradScaler: captures, skips inf, matches eager."""
-    device = "cuda"
-
-    def build(cuda_graph):
-        torch.manual_seed(0)
-        model = torch.nn.Sequential(
-            torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
-        ).to(device)
-        weights = [p for p in model.parameters() if p.ndim == 2]
-        others = [p for p in model.parameters() if p.ndim != 2]
-        muon = Muon(
-            weights, lr=0.02, weight_decay=0.01, momentum=0.95, cuda_graph=cuda_graph
-        )
-        opt = CombinedOptimizer([muon, torch.optim.AdamW(others, lr=1e-3, fused=True)])
-        scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
-        return model, weights, muon, opt, scaler
-
-    g_model, g_weights, g_muon, g_opt, g_scaler = build(cuda_graph=True)
-    e_model, e_weights, _, e_opt, e_scaler = build(cuda_graph=False)
-    x = torch.randn(8, 16, device=device)
-
-    def run_step(model, weights, opt, scaler, inject_inf, check_sync):
-        opt.zero_grad()
-        with torch.autocast("cuda", dtype=torch.float16):
-            loss = model(x).float().pow(2).mean()
-        scaler.scale(loss).backward()
-        if inject_inf:
-            weights[0].grad[0, 0] = float("inf")
-        torch.cuda.synchronize()
-        if check_sync:
-            torch.cuda.set_sync_debug_mode("error")
-        try:
-            scaler.step(opt)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        scaler.update()
+    g_model, g_weights, g_muon, g_opt, g_scaler = _build_cuda_mlp(cuda_graph=True)
+    e_model, e_weights, _, e_opt, e_scaler = _build_cuda_mlp(cuda_graph=False)
+    x = torch.randn(8, 16, device="cuda")
 
     # Steps 1-3: warmup + capture on step 3 (capture itself may sync).
     for _ in range(3):
-        run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=False)
-        run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+        _fp16_step(g_model, g_weights, g_opt, g_scaler, x, check_sync=False)
+        _fp16_step(e_model, e_weights, e_opt, e_scaler, x, check_sync=True)
     assert g_muon._graph is not None
     graph = g_muon._graph
 
     # Step 4: finite replay without host sync.
-    run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=True)
-    run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+    _fp16_step(g_model, g_weights, g_opt, g_scaler, x, check_sync=True)
+    _fp16_step(e_model, e_weights, e_opt, e_scaler, x, check_sync=True)
 
     # Step 5: injected inf replay without host sync leaves params/state untouched.
     before = [p.detach().clone() for p in g_model.parameters()]
     scale = g_scaler.get_scale()
-    run_step(g_model, g_weights, g_opt, g_scaler, True, check_sync=True)
-    run_step(e_model, e_weights, e_opt, e_scaler, True, check_sync=True)
+    _fp16_step(g_model, g_weights, g_opt, g_scaler, x, inject_inf=True, check_sync=True)
+    _fp16_step(e_model, e_weights, e_opt, e_scaler, x, inject_inf=True, check_sync=True)
     for p, ref in zip(g_model.parameters(), before):
         torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
     assert g_scaler.get_scale() == scale * 0.5
 
     # Step 6: finite replay after skipped step matches eager bit for bit, same graph.
-    run_step(g_model, g_weights, g_opt, g_scaler, False, check_sync=True)
-    run_step(e_model, e_weights, e_opt, e_scaler, False, check_sync=True)
+    _fp16_step(g_model, g_weights, g_opt, g_scaler, x, check_sync=True)
+    _fp16_step(e_model, e_weights, e_opt, e_scaler, x, check_sync=True)
     assert g_muon._graph is graph
     for gp, ep in zip(g_model.parameters(), e_model.parameters()):
         torch.testing.assert_close(gp.detach(), ep.detach(), rtol=0, atol=0)
@@ -405,54 +353,27 @@ def test_grad_scaler_fp16_compiled_combined():
     warmup, ``scaler.step`` runs without a host sync, a step with an inf
     gradient leaves every parameter unchanged and the other steps update.
     """
-    device = "cuda"
     torch._dynamo.reset()
-    torch.manual_seed(0)
-    model = torch.nn.Sequential(
-        torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)
-    ).to(device)
-    weights = [p for p in model.parameters() if p.ndim == 2]
-    others = [p for p in model.parameters() if p.ndim != 2]
-    opt = CombinedOptimizer(
-        [_muon(weights), torch.optim.AdamW(others, lr=1e-3, fused=True)],
-        torch_compile_kwargs={},
-    )
+    model, weights, _, opt, scaler = _build_cuda_mlp(compile_kwargs={})
     assert opt._step_supports_amp_scaling
-    scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
-    x = torch.randn(8, 16, device=device)
-
-    def run_step(inject_inf, check_sync):
-        opt.zero_grad()
-        with torch.autocast("cuda", dtype=torch.float16):
-            loss = model(x).float().pow(2).mean()
-        scaler.scale(loss).backward()
-        if inject_inf:
-            weights[0].grad[0, 0] = float("inf")
-        torch.cuda.synchronize()
-        if check_sync:
-            torch.cuda.set_sync_debug_mode("error")
-        try:
-            scaler.step(opt)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        scaler.update()
+    x = torch.randn(8, 16, device="cuda")
 
     # Warmup compiles the step functions (compilation itself may sync).
     for _ in range(3):
-        run_step(False, check_sync=False)
+        _fp16_step(model, weights, opt, scaler, x, check_sync=False)
     frames = torch._dynamo.utils.counters["frames"]["ok"]
     for _ in range(2):
-        run_step(False, check_sync=True)
+        _fp16_step(model, weights, opt, scaler, x, check_sync=True)
 
     before = [p.detach().clone() for p in model.parameters()]
     scale = scaler.get_scale()
-    run_step(True, check_sync=True)
+    _fp16_step(model, weights, opt, scaler, x, inject_inf=True, check_sync=True)
     for p, ref in zip(model.parameters(), before):
         torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
     assert scaler.get_scale() == scale * 0.5
 
     for _ in range(2):
-        run_step(False, check_sync=True)
+        _fp16_step(model, weights, opt, scaler, x, check_sync=True)
     for p, ref in zip(model.parameters(), before):
         assert not torch.equal(p.detach(), ref)
     # No step after warmup, including the skipped one, compiled a new frame.

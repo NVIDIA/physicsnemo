@@ -359,11 +359,34 @@ class Muon(_TorchMuon):
         non-None ``found_inf`` makes the update conditional without a host sync:
         the step is computed and then, where ``found_inf > 0``, the parameters
         and momentum buffers are restored from a snapshot taken before the step.
-        Without these attributes the step is unchanged.
+        Holding that snapshot uses extra memory equal to twice the size of the
+        Muon parameters for the duration of the step. Without these attributes
+        the step is unchanged.
         """
         if closure is None and self.cuda_graph:
             return self._graph_step()
         return self._step(closure)
+
+    def _amp_prepare(
+        self, params: list[Tensor]
+    ) -> tuple[list[Tensor], tuple[Tensor, ...], Tensor] | None:
+        """Unscale by GradScaler's ``grad_scale`` and, if it set ``found_inf``,
+        snapshot the parameters and momentum buffers (see :meth:`step`)."""
+        grad_scale: Tensor | None = getattr(self, "grad_scale", None)
+        found_inf: Tensor | None = getattr(self, "found_inf", None)
+        if not params:
+            return None
+        if grad_scale is not None:
+            _unscale_grads([p.grad for p in params], grad_scale)
+        if found_inf is None:
+            return None
+        for p in params:
+            if "momentum_buffer" not in self.state[p]:
+                self.state[p]["momentum_buffer"] = torch.zeros_like(
+                    p.grad, memory_format=torch.preserve_format
+                )
+        tensors = [*params, *(self.state[p]["momentum_buffer"] for p in params)]
+        return tensors, torch._foreach_mul(tensors, 1.0), found_inf
 
     @torch.compiler.disable
     def _graph_step(self) -> None:
@@ -401,19 +424,13 @@ class Muon(_TorchMuon):
             return self._step()
         if self._graph is None and not self._capture(params):
             return self._step()
-        grad_scale: Tensor | None = getattr(self, "grad_scale", None)
-        found_inf: Tensor | None = getattr(self, "found_inf", None)
-        if grad_scale is not None:
-            _unscale_grads([p.grad for p in params], grad_scale)
-        if found_inf is not None:
-            old_params = torch._foreach_mul(params, 1.0)
-            old_bufs = torch._foreach_mul(bufs, 1.0)
+        amp = self._amp_prepare(params)
         torch._foreach_copy_(self._graph_grads, [p.grad for p in params])
         self._graph.replay()
         for update in self._graph_updates:
             self._apply(*update)
-        if found_inf is not None:
-            _restore_on_inf((*params, *bufs), (*old_params, *old_bufs), found_inf)
+        if amp is not None:
+            _restore_on_inf(*amp)
         return None
 
     def _capture(self, params: list[Tensor]) -> bool:
@@ -587,31 +604,14 @@ class Muon(_TorchMuon):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        grad_scale: Tensor | None = getattr(self, "grad_scale", None)
-        found_inf: Tensor | None = getattr(self, "found_inf", None)
         params = [
             p for g in self.param_groups for p in g["params"] if p.grad is not None
         ]
-        if params and grad_scale is not None:
-            _unscale_grads([p.grad for p in params], grad_scale)
-        if params and found_inf is not None:
-            old_params = torch._foreach_mul(params, 1.0)
-            if all("momentum_buffer" in self.state.get(p, {}) for p in params):
-                old_bufs = torch._foreach_mul(
-                    [self.state[p]["momentum_buffer"] for p in params], 1.0
-                )
-            else:
-                old_bufs = [
-                    self.state[p]["momentum_buffer"].clone()
-                    if "momentum_buffer" in self.state.get(p, {})
-                    else torch.zeros_like(p.grad, memory_format=torch.preserve_format)
-                    for p in params
-                ]
+        amp = self._amp_prepare(params)
         for update in self._updates():
             self._apply(*update)
-        if params and found_inf is not None:
-            bufs = [self.state[p]["momentum_buffer"] for p in params]
-            _restore_on_inf((*params, *bufs), (*old_params, *old_bufs), found_inf)
+        if amp is not None:
+            _restore_on_inf(*amp)
         return loss
 
     def __repr__(self) -> str:

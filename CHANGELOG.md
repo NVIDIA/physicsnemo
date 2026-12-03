@@ -10,14 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `physicsnemo.optim.Muon` and `physicsnemo.optim.CombinedOptimizer` support
-  `torch.amp.GradScaler`'s sync-free step protocol
-  (`_step_supports_amp_scaling`): gradients are unscaled on device and a step
-  with inf/NaN gradients is discarded with `torch.where`, so mixed-precision
-  (fp16) training no longer calls `found_inf.item()` every step.
-  `CombinedOptimizer` opts in only when all its sub-optimizers do.
-  The unified external aero recipe builds its AdamW fused when its parameters
-  are on CUDA, so its Muon + AdamW optimizer takes this path under fp16.
+- `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
+  step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
+  all allow this, such as Muon with fused AdamW. The unified external
+  aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
+  path.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
