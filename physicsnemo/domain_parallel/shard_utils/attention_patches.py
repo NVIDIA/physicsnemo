@@ -43,6 +43,7 @@ from physicsnemo.nn.functional._chunked_sdpa import (
     _chunked_decode_local,
     _encode_local_bwd,
     _encode_local_fwd,
+    _flash_splits_kv,
     _num_chunks,
     _select_encode_backend,
 )
@@ -985,10 +986,14 @@ class ReplicatedQSDPA(torch.autograd.Function):
         the extras are consumed by backward and marked non-differentiable.
         """
         # Dropout and causal masking are rejected upstream, so splitting the
-        # local K/V block into chunks is always valid here.
-        num_chunks = _num_chunks(
-            q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
-        )
+        # local K/V block into chunks is always valid here. Bundled FA2 splits
+        # K/V internally, so skip extra local chunking on that backend.
+        if backend == "flash" and _flash_splits_kv():
+            num_chunks = 1
+        else:
+            num_chunks = _num_chunks(
+                q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
+            )
         output, log_sumexp, philox_seed, philox_offset = _encode_local_fwd(
             q, k, v, backend, num_chunks, **attn_args
         )

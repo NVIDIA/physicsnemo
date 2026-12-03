@@ -620,6 +620,19 @@ class _ChunkedEncodeSDPA(torch.autograd.Function):
         return grad_q, grad_k.contiguous(), grad_v.contiguous(), None, None, None
 
 
+@torch.compiler.assume_constant_result
+def _flash_splits_kv() -> bool:
+    r"""Return whether PyTorch's active flash backend splits K/V internally.
+
+    PyTorch's bundled FlashAttention-2 (the default, when
+    :func:`torch.nn.attention.current_flash_attention_impl` is ``None``)
+    splits K/V internally in forward; registered overrides such as ``"FA3"``
+    and ``"FA4"`` do not.
+    """
+    current_impl = getattr(torch.nn.attention, "current_flash_attention_impl", None)
+    return current_impl is None or current_impl() is None
+
+
 def _chunked_encode_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -634,19 +647,23 @@ def _chunked_encode_sdpa(
     few queries (:math:`M \le 256`) they launch only about ``B * H`` thread
     blocks and each loops over all :math:`N` keys, leaving most SMs idle.
     Whether a kernel splits the keys/values internally depends on the
-    backend: PyTorch's bundled FlashAttention-2 does, cuDNN and
-    FlashAttention-3/4 do not.
+    backend: PyTorch's bundled FlashAttention-2 does, whereas cuDNN,
+    memory-efficient attention, and FlashAttention-3/4 do not.
 
-    To be fast on any backend, this splits ``k``/``v`` along :math:`N` into
+    When PyTorch selects a backend that does not split K/V itself (cuDNN,
+    memory-efficient attention, or an activated flash override such as
+    ``"FA3"`` / ``"FA4"``), this splits ``k``/``v`` along :math:`N` into
     chunks folded into the head dimension, runs one forward kernel, and merges
     the per-chunk results with the log-sum-exp reduction (a non-divisible
     tail runs as one extra call; no padding or mask). Backward runs unchunked
     on the full tensors, since backward kernels already parallelize over the
-    keys/values. The kernel is the one PyTorch would run for plain SDPA
-    (:func:`_select_encode_backend`), so an enclosing
-    :func:`torch.nn.attention.sdpa_kernel` context is respected;
-    :func:`torch.nn.attention.activate_flash_attention_impl` (for example
-    ``"FA3"`` / ``"FA4"``) changes the flash kernel used.
+    keys/values. When PyTorch selects its bundled FlashAttention-2, encode
+    passes straight through to plain
+    :func:`torch.nn.functional.scaled_dot_product_attention` so FA2 uses its
+    own internal split-KV without extra overhead. The backend is chosen by
+    asking PyTorch's dispatcher (:func:`_select_encode_backend`), so an
+    enclosing :func:`torch.nn.attention.sdpa_kernel` context and
+    :func:`torch.nn.attention.activate_flash_attention_impl` are respected.
 
     Small or unsupported problems (CPU, float64, :math:`M > 256`, short
     :math:`N`, broadcast shapes, symbolic shapes or scale, fused backends
@@ -712,7 +729,7 @@ def _chunked_encode_sdpa(
         autocast_dtype,
         allow_fallback_none=True,
     )
-    if backend == "none":
+    if backend == "none" or (backend == "flash" and _flash_splits_kv()):
         return F.scaled_dot_product_attention(q, k, v, scale=scale)
     if autocast_dtype is not None:
         q, k, v = (
