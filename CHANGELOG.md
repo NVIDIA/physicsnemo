@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
   wall time.
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
 
 ### Deprecated
 

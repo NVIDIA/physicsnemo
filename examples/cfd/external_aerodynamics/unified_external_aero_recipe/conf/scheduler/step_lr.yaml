@@ -14,8 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The recipe's default schedule (train.yaml): the learning rate drops tenfold
-# every 100 scheduler steps (epochs, under scheduler_update_mode: epoch).
+# StepLR: the learning rate drops tenfold every 100 epochs. Select it from a
+# model config with `defaults: [override /scheduler@training.scheduler:
+# step_lr]` (as SMART does), or with `scheduler@training.scheduler=step_lr` on
+# the CLI.
 _target_: torch.optim.lr_scheduler.StepLR
+# Read by train.py, not passed to StepLR: step once per epoch, so step_size
+# counts epochs.
+update_mode: epoch
 step_size: 100
 gamma: 0.1
