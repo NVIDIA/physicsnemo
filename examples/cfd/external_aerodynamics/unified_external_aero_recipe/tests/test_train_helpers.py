@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -503,6 +504,67 @@ def test_epoch_end_drains_records_still_in_flight(monkeypatch, device, mode):
     _check_steps(records, expected, mode, 7)
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("mode", ["train", "val"])
+def test_iter_time_is_the_whole_iteration(monkeypatch, device, mode):
+    """Every per-step record carries ``iter_time_s``, the whole iteration: on
+    CUDA it includes device work the host does not wait for (a 50M-cycle GPU
+    sleep queued by the loader, which ``step_time_s`` misses), off CUDA the
+    loader's host time. The iteration times add up to the loop's time."""
+
+    class Loader:
+        """Five batches, each after a GPU sleep (CUDA) or a host sleep."""
+
+        def __len__(self):
+            return 5
+
+        def __iter__(self):
+            for k in range(5):
+                if device == "cuda":
+                    torch.cuda._sleep(50_000_000)
+                else:
+                    time.sleep(0.02)
+                yield {"k": float(k)}
+
+    records, _ = _run_test_epoch(
+        monkeypatch, Loader(), device, mode=mode, reference=False
+    )
+    steps = [r for r in records if r["phase"] == f"{mode}_step"]
+    (summary,) = [r for r in records if r["phase"] == f"{mode}_summary"]
+    assert len(steps) == 5
+    assert all(r["iter_time_s"] > 0.005 for r in steps), steps
+    if device == "cuda":
+        assert all(r["step_time_s"] < r["iter_time_s"] for r in steps[1:]), steps
+    total = sum(r["iter_time_s"] for r in steps)
+    assert 0.5 * summary["epoch_seconds"] < total <= summary["epoch_seconds"]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_iter_time_survives_the_epoch_end_drain(monkeypatch, device):
+    """Records logged by the epoch-end drain carry ``iter_time_s`` too."""
+    _hold_records(monkeypatch)
+    loader = [{"k": float(k)} for k in range(4)]
+    records, _ = _run_test_epoch(monkeypatch, loader, device, mode="train")
+    steps = [r for r in records if r["phase"] == "train_step"]
+    assert len(steps) == 4 and all(r["iter_time_s"] > 0 for r in steps)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_summary_records_epoch_cost(monkeypatch, device):
+    """The epoch summary carries ``epoch_seconds``, and ``peak_memory_gib``
+    on CUDA only, measured from the start of the epoch."""
+    if device == "cuda":
+        ### A 256 MiB tensor, freed at once, before the epoch must not count.
+        torch.empty(2**28, dtype=torch.uint8, device=device)
+    loader = [{"k": float(k)} for k in range(2)]
+    records, _ = _run_test_epoch(monkeypatch, loader, device, mode="train")
+    (summary,) = [r for r in records if r["phase"] == "train_summary"]
+    assert summary["epoch_seconds"] > 0
+    assert ("peak_memory_gib" in summary) == (device == "cuda")
+    if device == "cuda":
+        assert 0 < summary["peak_memory_gib"] < 0.25
+
+
 def test_profile_stop_drains_its_records(monkeypatch):
     """Under ``cfg.profile`` the loop stops after step ``_PROFILE_MAX_STEPS``
     and the epoch's end still logs every step it ran."""
@@ -570,13 +632,20 @@ def test_error_does_not_wait_for_records_in_flight(monkeypatch):
 
 def test_lr_is_read_at_its_own_step(monkeypatch):
     """A record logged late carries the lr right after its own step's
-    scheduler step, not the lr when it is logged."""
+    scheduler step, not the lr when it is logged, in TensorBoard and in the
+    JSONL step records; the epoch summary carries the last step's."""
     _hold_records(monkeypatch)
     writer, scalars = _scalar_recorder(monkeypatch)
     loader = [{"k": float(k)} for k in range(7)]
-    _run_test_epoch(monkeypatch, loader, "cpu", mode="train", writer=writer)
+    records, _ = _run_test_epoch(
+        monkeypatch, loader, "cpu", mode="train", writer=writer
+    )
     lrs = [(step, value) for tag, value, step in scalars if tag == "iteration/lr"]
     assert lrs == [(i, 0.1 * 0.5 ** (i + 1)) for i in range(7)]
+    steps = [(r["global_step"], r["lr"]) for r in records if r["phase"] == "train_step"]
+    assert steps == lrs
+    (summary,) = [r for r in records if r["phase"] == "train_summary"]
+    assert summary["lr"] == lrs[-1][1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

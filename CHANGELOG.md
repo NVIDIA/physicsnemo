@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
+  step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
+  all allow this, such as Muon with fused AdamW. The unified external
+  aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
+  path.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
@@ -34,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
   and values as from `add_scalar`.
+- `NonBlockingLogger(device_time=True)` also passes `log_fn` the time on the
+  CUDA stream since the previous `log` call, as `device_seconds`. It reads the
+  time once that call's copy has landed, so it times each training step on the
+  GPU without a host sync.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
 - Unified external aero recipe: the new `isla_surface_shift_suv` config
   trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
   the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
@@ -42,8 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Unified external aero recipe: training steps no longer wait for the GPU to
-  log their values (with `precision: float16`, `GradScaler` still waits once
-  per step), so the datapipe's prefetch overlaps compute. The logged
+  log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
@@ -54,13 +65,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
   file system. Tags and values are unchanged, and a step's tags now share one
   wall time.
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
 
 ### Deprecated
 
 ### Removed
 
+- The `transformer_models` external aerodynamics example drops its unused
+  `deprecated/` folder and `src/preprocess.py`, which nothing imported.
+  `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
+
 ### Fixed
 
+- `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
+  measures of zero-area cells by a similarity's constant factor, in eager and
+  compiled code alike. Such cells raised before, and lost their measure under
+  `torch.compile`, where other maps now give them NaN.
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
   `find_dual_interaction_pairs` now give the same plan however many pairs a
   walk has. Large point walks now stay on Warp instead of falling back to a
@@ -94,14 +119,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'FakeTensor' object has no attribute '_spec'`.
 - On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
   while other kernels ran, from a race in CCCL's merge sort. The mesh library,
-  ISLA and the point tokenizer now find unique rows with radix sorts, with the
-  same results.
+  the remesher, ISLA and the point tokenizer now find unique rows with radix
+  sorts, with the same results.
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
 - Unified external aero recipe: `forward_kwargs` paths now resolve a
   TensorDict key before its attributes, so a boundary or field named like a
   TensorDict method, such as `floor`, gives its value instead of the method.
+- `save_checkpoint` and `load_checkpoint` accept a single compiled model,
+  where they raised a `TypeError`, and save a model compiled around DDP under
+  the model's class name, so a resume finds it. They also save and load an
+  empty container module, such as an empty `nn.ModuleList`, which they
+  silently skipped.
 
 ### Security
 

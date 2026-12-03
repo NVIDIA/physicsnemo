@@ -85,20 +85,24 @@ def _unwrap_ddp_compile(
     model: torch.nn.Module, loading: bool = False
 ) -> torch.nn.Module:
     """
-    Strip DDP / DataParallel / ``torch.compile`` wrappers, keep FSDP.
+    Strip DDP / DataParallel / ``torch.compile`` wrappers in any nesting, keep FSDP.
     """
-    if isinstance(
-        model,
-        (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
-    ):
-        model = model.module
-    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-        if loading:
-            checkpoint_logging.warning(
-                f"Model {type(model._orig_mod).__name__} is already compiled, "
-                "consider loading first and then compiling."
-            )
-        model = model._orig_mod
+    compiled = False
+    while True:
+        if isinstance(
+            model,
+            (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
+        ):
+            model = model.module
+        elif isinstance(model, torch._dynamo.OptimizedModule):
+            model, compiled = model._orig_mod, True
+        else:
+            break
+    if compiled and loading:
+        checkpoint_logging.warning(
+            f"Model {type(model).__name__} is already compiled, "
+            "consider loading first and then compiling."
+        )
     return model
 
 
@@ -870,7 +874,7 @@ def save_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models)
@@ -1153,7 +1157,7 @@ def load_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models, loading=True)

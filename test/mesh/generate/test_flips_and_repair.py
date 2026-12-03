@@ -240,6 +240,29 @@ def test_flip_pass_never_duplicates_cells():
     assert int(counts.max()) == 1
 
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        torch.randint(0, 50, (500, 3), generator=torch.Generator().manual_seed(0)),
+        torch.empty(0, 4, dtype=torch.int64),
+        torch.tensor([[3, 1, 2]]),
+        torch.tensor([[7, 0, 4, 1]]).repeat(5, 1),
+        torch.randint(0, 3, (300, 4), generator=torch.Generator().manual_seed(1))
+        + 40_000,  # ids past 2**15, beyond 15 bits for each of four ids
+        torch.randint(0, 3, (300, 4), generator=torch.Generator().manual_seed(2))
+        * (1 << 20),  # too large to pack four of: the row-sort fallback
+        torch.randint(0, 4, (300, 40), generator=torch.Generator().manual_seed(3)),
+    ],
+    ids=["random", "empty", "one", "duplicates", "large-ids", "unpacked", "wide"],
+)
+def test_unique_rows_matches_torch_unique(rows):
+    """Rows, inverse and counts equal ``torch.unique(dim=0)``'s, in its order."""
+    expected = torch.unique(rows, dim=0, return_inverse=True, return_counts=True)
+    for got, want in zip(_unique_rows(rows), expected, strict=True):
+        assert got.dtype == want.dtype
+        assert torch.equal(got, want)
+
+
 # ---------------------------------------------------------------------------
 # Pinch splitting
 # ---------------------------------------------------------------------------
