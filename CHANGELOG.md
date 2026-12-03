@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The `transformer_models` external aerodynamics example drops its unused
+  `deprecated/` folder and `src/preprocess.py`, which nothing imported.
+  `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
+
 ### Fixed
 
 - On CUDA, `ClusterTree.find_point_interaction_pairs` and
