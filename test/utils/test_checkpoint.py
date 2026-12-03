@@ -29,6 +29,7 @@ from physicsnemo.distributed import DistributedManager
 from physicsnemo.models.mlp import FullyConnected
 from physicsnemo.optim import CombinedOptimizer
 from physicsnemo.utils import load_checkpoint, save_checkpoint
+from physicsnemo.utils.checkpoint import _extract_mdlus_state_dict
 from test.conftest import requires_module
 
 
@@ -509,6 +510,51 @@ def test_compiled_model_checkpointing(
     new_output = uncompiled_model(sample_input).detach().cpu()
 
     assert torch.allclose(original_output, new_output, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "model_generator",
+    [lambda: FullyConnected(4, 8, 4, num_layers=2), lambda: nn.Linear(4, 4)],
+    ids=["physicsnemo", "pytorch"],
+)
+@pytest.mark.parametrize(
+    "wrap", [lambda m: m, nn.DataParallel], ids=["module", "dataparallel"]
+)
+def test_checkpoint_single_compiled_model(tmp_path, model_generator, wrap):
+    """A compiled model passed on its own saves and loads like the plain model."""
+
+    def saved_state_dicts(path):
+        return {
+            file_name: _extract_mdlus_state_dict(str(path / file_name), "cpu")
+            if file_name.endswith(".mdlus")
+            else torch.load(path / file_name, weights_only=False)
+            for file_name in sorted(os.listdir(path))
+        }
+
+    model = model_generator()
+    compiled = torch.compile(wrap(model), backend="eager")
+    restored = torch.compile(wrap(model_generator()), backend="eager")
+    save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
+    save_checkpoint(str(tmp_path / "compiled"), models=compiled, epoch=1)
+
+    plain = saved_state_dicts(tmp_path / "plain")
+    saved = saved_state_dicts(tmp_path / "compiled")
+    assert plain.keys() == saved.keys()
+    for name, state_dict in saved.items():
+        assert state_dict.keys() == plain[name].keys()
+
+    load_checkpoint(str(tmp_path / "compiled"), models=restored, epoch=1)
+    for original_parameter, restored_parameter in zip(
+        model.parameters(), restored.parameters()
+    ):
+        torch.testing.assert_close(original_parameter, restored_parameter)
+
+
+def test_checkpoint_empty_container(tmp_path):
+    """An empty container module is saved and loaded, not skipped."""
+    save_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
+    assert "ModuleList.0.1.pt" in os.listdir(tmp_path)
+    load_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

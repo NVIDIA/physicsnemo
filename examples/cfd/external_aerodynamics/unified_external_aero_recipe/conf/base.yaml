@@ -46,11 +46,20 @@ training:
   # out of the loss and metrics.
   mask_nonfinite_targets: false
   batch_size: 1
-  scheduler_update_mode: "epoch"
+  # Each schedule in conf/scheduler/ sets its own update_mode ("step": after
+  # every optimizer update; "epoch": once per epoch). Set "step" or "epoch"
+  # here to force one; train.py writes the mode in use back here.
+  scheduler_update_mode: null
   optimizer:
     weight_decay: 1.0e-4
     betas: [0.9, 0.999]
     eps: 1.0e-8
+    # Replay Muon's momentum and Newton-Schulz kernels as one CUDA graph.
+    # It is faster when the step is host-bound (small models or meshes), at the cost
+    # of extra GPU memory (about 0.2 GiB for the GeoTransolver volume model).
+    # Learning-rate schedules replay the same graph. With compile, it replaces
+    # the compiled Muon step.
+    muon_cuda_graph: false
 
 # -- DataLoader / Dataset Performance Tuning --------------------------------
 dataloader:

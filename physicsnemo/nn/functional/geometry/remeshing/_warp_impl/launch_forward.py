@@ -28,7 +28,7 @@ from physicsnemo.nn.functional.geometry.farthest_point_sampling import (
     farthest_point_sampling,
 )
 from physicsnemo.utils import weighted_multinomial
-from physicsnemo.utils._index_tuple_ops import unique_index_tuples
+from physicsnemo.utils._index_tuple_ops import unique_index_tuples, unique_rows
 
 from ._kernels import (
     accumulate_vertex_areas,
@@ -133,11 +133,7 @@ def _voxel_representatives(
         first[1:] = sorted_keys[1:] != sorted_keys[:-1]
         return order[first]
 
-    unique_coordinates, inverse = torch.unique(
-        coordinates,
-        dim=0,
-        return_inverse=True,
-    )
+    unique_coordinates, inverse = unique_rows(coordinates, return_inverse=True)
     source_indices = torch.arange(
         points.shape[0], device=points.device, dtype=torch.int64
     )
