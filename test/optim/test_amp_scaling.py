@@ -344,9 +344,7 @@ def test_grad_scaler_fp16_cuda_graph_no_sync():
         muon = Muon(
             weights, lr=0.02, weight_decay=0.01, momentum=0.95, cuda_graph=cuda_graph
         )
-        opt = CombinedOptimizer(
-            [muon, torch.optim.AdamW(others, lr=1e-3, fused=True)]
-        )
+        opt = CombinedOptimizer([muon, torch.optim.AdamW(others, lr=1e-3, fused=True)])
         scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
         return model, weights, muon, opt, scaler
 

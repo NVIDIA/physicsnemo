@@ -604,9 +604,7 @@ class Muon(_TorchMuon):
                 old_bufs = [
                     self.state[p]["momentum_buffer"].clone()
                     if "momentum_buffer" in self.state.get(p, {})
-                    else torch.zeros_like(
-                        p.grad, memory_format=torch.preserve_format
-                    )
+                    else torch.zeros_like(p.grad, memory_format=torch.preserve_format)
                     for p in params
                 ]
         for update in self._updates():
