@@ -94,9 +94,8 @@ def _unwrap_ddp_compile(
             (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
         ):
             model = model.module
-        # ``torch.compile`` registers the module it wraps as the child ``_orig_mod``
-        elif (orig_mod := dict(model.named_children()).get("_orig_mod")) is not None:
-            model, compiled = orig_mod, True
+        elif isinstance(model, torch._dynamo.OptimizedModule):
+            model, compiled = model._orig_mod, True
         else:
             break
     if compiled and loading:

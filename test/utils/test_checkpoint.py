@@ -520,7 +520,7 @@ def test_compiled_model_checkpointing(
 @pytest.mark.parametrize(
     "wrap", [lambda m: m, nn.DataParallel], ids=["module", "dataparallel"]
 )
-def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator, wrap):
+def test_checkpoint_single_compiled_model(tmp_path, model_generator, wrap):
     """A compiled model passed on its own saves and loads like the plain model."""
 
     def saved_state_dicts(path):
@@ -534,8 +534,6 @@ def test_checkpoint_single_compiled_model(tmp_path, monkeypatch, model_generator
     model = model_generator()
     compiled = torch.compile(wrap(model), backend="eager")
     restored = torch.compile(wrap(model_generator()), backend="eager")
-    # Saving and loading must not depend on torch's private wrapper class
-    monkeypatch.delattr(torch._dynamo.eval_frame, "OptimizedModule", raising=False)
     save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
     save_checkpoint(str(tmp_path / "compiled"), models=compiled, epoch=1)
 

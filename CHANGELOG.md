@@ -79,9 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
 - `save_checkpoint` and `load_checkpoint` accept a single `torch.compile`d
-  model, where they raised a `TypeError`. They also save and load an empty
-  container module, such as an empty `nn.ModuleList`, which they silently
-  skipped.
+  model, where they raised a `TypeError`, and name a model compiled around DDP
+  after the model, not `DistributedDataParallel`. They also save and load an
+  empty container module, such as an empty `nn.ModuleList`, which they
+  silently skipped.
 
 ### Security
 
