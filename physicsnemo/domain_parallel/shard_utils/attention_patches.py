@@ -1026,9 +1026,14 @@ class ReplicatedQSDPA(torch.autograd.Function):
         # log_sumexp is fp32, so ``rescaled`` is fp32 for bf16/fp16 inputs. The
         # backward kernel requires output and q in the same dtype; without this
         # cast a bf16 model gets garbage gradients.
-        # all_reduce hands back a plain contiguous tensor; the saved output
-        # must be in the kernel's layout for the half-precision backward.
-        global_output = _kernel_output_layout(global_output.to(output.dtype))
+        # all_reduce hands back a plain contiguous tensor; match the forward
+        # kernel's output layout for half-precision backward.
+        global_output = global_output.to(output.dtype)
+        global_output = (
+            global_output.contiguous()
+            if output.is_contiguous()
+            else _kernel_output_layout(global_output)
+        )
 
         # The backward kernel expects log_sumexp in the forward kernel's
         # layout: (B, H, S_q, 1) for cuDNN, the padded (B, H, S_pad) for the

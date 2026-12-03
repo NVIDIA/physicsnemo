@@ -427,10 +427,15 @@ def _flare_encode_local_fwd(
     global_lse = torch.logsumexp(all_lse, dim=2)  # (B, H, M), fp32
     weights = torch.exp(all_lse - global_lse.unsqueeze(2))
     merged_out = (all_out.float() * weights.unsqueeze(-1)).sum(dim=2).to(out_c.dtype)
-    # Fused kernels write (B, H, S, D) outputs with (B, S, H, D)-contiguous
-    # memory, and half-precision backward kernels read the saved output
-    # assuming that layout; match it.
-    merged_out = merged_out.transpose(1, 2).contiguous().transpose(1, 2)
+    # Match the forward kernel's output memory layout: some kernels (e.g.
+    # efficient attention in half precision) write (B, S, H, D)-contiguous
+    # outputs and read the saved output assuming that layout in backward,
+    # whereas others write (B, H, S, D)-contiguous outputs and expect that
+    # layout in backward.
+    if out_c.is_contiguous():
+        merged_out = merged_out.contiguous()
+    else:
+        merged_out = merged_out.transpose(1, 2).contiguous().transpose(1, 2)
 
     if lse_4d:
         lse_out = global_lse.unsqueeze(-1).contiguous()
