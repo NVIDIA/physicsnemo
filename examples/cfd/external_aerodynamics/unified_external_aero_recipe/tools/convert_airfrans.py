@@ -173,7 +173,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
 
-    cases = sorted(p for p in args.dataset.iterdir() if p.is_dir())[: args.limit]
+    ### A case is a folder with its source files, so an output folder inside the
+    ### download is not taken for one on a rerun.
+    cases = sorted(
+        p for p in args.dataset.iterdir() if (p / f"{p.name}_internal.vtu").is_file()
+    )[: args.limit]
     args.out.mkdir(parents=True, exist_ok=True)
     for i, case_dir in enumerate(cases, 1):
         dst = args.out / case_dir.name / f"{case_dir.name}.pdmsh"

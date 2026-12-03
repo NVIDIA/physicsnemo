@@ -130,6 +130,20 @@ def test_a_stopped_save_leaves_no_finished_case(converted, monkeypatch):
     assert not dst.with_name(dst.name + ".partial").exists()
 
 
+def test_an_output_folder_inside_the_download_is_not_a_case(tmp_path):
+    """Only folders holding a case's source files are cases, so a second run
+    into an output folder inside the download converts the same cases."""
+    raw = tmp_path / "Dataset"
+    raw.mkdir()
+    case, release_winding = next(iter(CASES.items()))
+    _write_case(raw, case, release_winding, 0)
+    (raw / "manifest.json").write_text(json.dumps({"full_train": [case]}))
+    out = raw / "converted"
+    for _ in range(2):
+        convert_airfrans.main([str(raw), str(out)])
+    assert sorted(p.name for p in out.iterdir()) == sorted([case, "manifest.json"])
+
+
 def test_manifest_is_copied(converted):
     """The split manifest lands beside the converted cases."""
     manifest = json.loads((converted / "manifest.json").read_text())
