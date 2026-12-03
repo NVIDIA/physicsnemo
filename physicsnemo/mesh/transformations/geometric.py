@@ -443,29 +443,36 @@ def _is_similarity_transform(matrix: torch.Tensor, atol: float = 1e-6) -> bool:
     The test divides :math:`M` by its largest absolute entry, then compares
     :math:`M^\top M / c` with :math:`I`, so its outcome is independent of the
     overall scale. The zero map (:math:`c = 0`) passes, as a uniform scale by
-    zero; maps with non-finite entries fail. The test computes in at least
-    float32. Float16 and bfloat16 rounding moves the Gram matrix of a
-    similarity by up to about 1.5 epsilons, so for those dtypes ``atol`` is
-    raised to two epsilons; float32 and float64 keep ``atol``.
+    zero, and so does the empty map; maps with non-finite entries fail. The
+    test computes in at least float32, with no matrix product to run in TF32.
+    Float16 and bfloat16 rounding moves the Gram matrix of a similarity by up
+    to about 1.5 epsilons, so for those dtypes ``atol`` is raised to two
+    epsilons; float32 and float64 keep ``atol``.
     """
+    return bool(_similarity_test(matrix, atol))
+
+
+def _similarity_test(matrix: torch.Tensor, atol: float = 1e-6) -> torch.Tensor:
+    """:func:`_is_similarity_transform` as a boolean device scalar, which
+    neither synchronizes on CUDA nor breaks a ``torch.compile`` graph."""
+    if matrix.numel() == 0:
+        return torch.ones((), dtype=torch.bool, device=matrix.device)
     n = matrix.shape[-1]
     if matrix.is_floating_point():
         atol = max(atol, 2 * torch.finfo(matrix.dtype).eps)
     matrix = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
     peak = matrix.abs().amax()
     matrix = matrix / torch.where(peak > 0, peak, 1)
-    gram = matrix.T @ matrix
+    gram = thin_matmul(matrix.T, matrix)
     scale = gram.diagonal(dim1=-2, dim2=-1).mean()
     nonzero = scale != 0
     identity = torch.eye(n, device=matrix.device, dtype=matrix.dtype)
-    return bool(
-        torch.allclose(
-            gram / torch.where(nonzero, scale, 1),
-            nonzero * identity,
-            atol=atol,
-            rtol=1e-5,
-        )
-    )
+    return torch.isclose(
+        gram / torch.where(nonzero, scale, 1),
+        nonzero * identity,
+        atol=atol,
+        rtol=1e-5,
+    ).all()
 
 
 def _scale_assumptions(
@@ -507,7 +514,7 @@ def _scale_assumptions(
     peak = max(abs(v) for v in values)
     squares = [(v / peak) * (v / peak) if peak > 0 else v * v for v in values]
     mean = sum(squares) / len(squares)
-    # _is_similarity_transform's torch.allclose(..., I, atol, rtol=1e-5) bounds
+    # _similarity_test's torch.isclose(..., I, atol, rtol=1e-5) bounds
     # each diagonal entry by atol + rtol * 1, with atol raised for 16-bit dtypes
     atol = max(1e-6, 2 * finfo.eps)
     is_similarity = mean == 0 or all(abs(s / mean - 1) <= atol + 1e-5 for s in squares)
@@ -568,17 +575,19 @@ def transform(
         (rotations, reflections, isotropic scales, and their compositions).
         Similarities preserve angles, so they exactly carry over the cached
         angle-weighted point normals of 2+ manifolds and the point measures of
-        lower-dimensional quadrature:
+        lower-dimensional quadrature, and the cell measures of zero-area cells:
 
         - ``True``: assume a similarity (compile-safe). This is a promise, not
           a check: for any other matrix the propagated point normals are
-          silently inexact, and point measures scale incorrectly.
+          silently inexact, and point measures and the measures of zero-area
+          cells scale incorrectly.
         - ``False``: assume not a similarity (compile-safe). The point-normal
           cache is dropped and recomputed lazily on demand.
-        - ``None`` (default): test ``M.T @ M == c * I`` at runtime when the
-          answer is needed. The test reads a device scalar back to the host,
-          which synchronizes on CUDA; under ``torch.compile`` it is skipped and
-          the point-normal cache is dropped.
+        - ``None`` (default): test ``M.T @ M == c * I`` at runtime, at most
+          once, when the answer is needed. The test reads a device scalar back
+          to the host, which synchronizes on CUDA. Under ``torch.compile``,
+          the point-normal cache is dropped, and cell measures test on the
+          device: a zero-area cell of another map gets a NaN measure.
 
     Returns
     -------
@@ -589,10 +598,12 @@ def transform(
     -----
     Explicit effective measures follow geometry independently of the ordinary
     field-transformation flags. Cell measures follow geometric measure ratios.
-    Point measures use their represented dimension for similarities and the
-    determinant for full-dimensional square maps. Other point-measure maps
-    require support geometry and raise ValueError. To retain reference measures
-    explicitly, use ``mesh.with_points(new_points, preserve_measures=True)``.
+    Zero-area cells have none: a similarity scales them by a constant, and
+    other maps raise ValueError. Point measures use their represented dimension
+    for similarities and the determinant for full-dimensional square maps.
+    Other point-measure maps require support geometry and raise ValueError. To
+    retain reference measures explicitly, use
+    ``mesh.with_points(new_points, preserve_measures=True)``.
 
     Cache Handling:
 
@@ -622,6 +633,16 @@ def transform(
 
     ### As column products: a float32 GEMM would run in TF32 where that is allowed
     new_points = thin_matmul(mesh.points, matrix.T)
+
+    ### The similarity test reads a device scalar back to the host: run it at
+    # most once, for whichever of normals and measures first needs it
+    similarity = assume_similarity
+
+    def is_similarity() -> bool:
+        nonlocal similarity
+        if similarity is None:
+            similarity = _is_similarity_transform(matrix)
+        return similarity
 
     ### Start from the cache policy for coordinate replacement: retain topology,
     # invalidate geometry, then opt individual transformed values back in below.
@@ -695,7 +716,7 @@ def transform(
                     or (
                         assume_similarity
                         if assume_similarity is not None
-                        else (not is_tracing() and _is_similarity_transform(matrix))
+                        else (not is_tracing() and is_similarity())
                     )
                 ):
                     transformed = thin_matmul(v.to(solve_dtype), inverse)
@@ -736,12 +757,16 @@ def transform(
         )
 
     from physicsnemo.mesh.calculus.measure import (
-        _transfer_cell_measures,
+        _transform_cell_measures,
         _transform_point_measures,
     )
 
-    _transfer_cell_measures(mesh, transformed_mesh)
-    _transform_point_measures(mesh, transformed_mesh, matrix, assume_similarity)
+    _transform_cell_measures(
+        mesh, transformed_mesh, matrix, assume_similarity, is_similarity
+    )
+    _transform_point_measures(
+        mesh, transformed_mesh, matrix, assume_similarity, is_similarity
+    )
     return transformed_mesh
 
 
