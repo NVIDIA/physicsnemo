@@ -167,10 +167,7 @@ examples/cfd/external_aerodynamics/moe/preprocessor.py:process_and_save_vtp
 examples/cfd/external_aerodynamics/moe/train.py:entropy
 examples/cfd/external_aerodynamics/moe/train.py:main
 examples/cfd/external_aerodynamics/moe/train.py:train_gating_networks
-examples/cfd/external_aerodynamics/transformer_models/deprecated/datapipe.py:DomainParallelZarrDataset.create_tensor_spec
-examples/cfd/external_aerodynamics/transformer_models/deprecated/inference_on_vtp.py:model_inference
 examples/cfd/external_aerodynamics/transformer_models/src/inference_on_zarr.py:batched_inference_loop
-examples/cfd/external_aerodynamics/transformer_models/src/preprocess.py:downsample_surface
 examples/cfd/external_aerodynamics/transformer_models/src/train.py:CombinedOptimizer.load_state_dict
 examples/cfd/external_aerodynamics/transformer_models/src/train.py:CombinedOptimizer.state_dict
 examples/cfd/external_aerodynamics/transformer_models/src/train.py:CombinedOptimizer.step
