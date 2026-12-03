@@ -14,15 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .checkpoints import validate_checkpoint
-from .fwdaccuracy import validate_forward_accuracy, validate_tensor_accuracy
-from .inference import check_ort_version, validate_onnx_export, validate_onnx_runtime
-from .optimization import (
-    torch_compile_model,
-    validate_amp,
-    validate_combo_optims,
-    validate_cuda_graphs,
-    validate_jit,
-    validate_torch_compile,
-)
-from .utils import compare_output, validate_accuracy
+# Old import path for the shared test helpers, kept until every test imports
+# from physicsnemo.testing.common. Removed at the top of this PR stack.
+from physicsnemo.testing.common import *  # noqa: F403
+from physicsnemo.testing.common import utils  # noqa: F401
