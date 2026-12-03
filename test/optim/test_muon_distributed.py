@@ -20,7 +20,7 @@ Each check runs two ways. The default tests spawn gloo/CPU processes. The
 ``multigpu_static`` tests run the same checks on the GPUs with NCCL, under::
 
     torchrun --nproc-per-node 4 -m pytest --multigpu-static \
-        test/optim/test_muon_distributed_gloo.py
+        test/optim/test_muon_distributed.py
 """
 
 from __future__ import annotations
