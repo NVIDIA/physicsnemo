@@ -137,9 +137,9 @@ def test_a_stopped_save_leaves_no_finished_case(converted, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(DomainMesh, "save", stopped_save)
         with pytest.raises(OSError, match="disk full"):
-            convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+            convert_airfrans.main([str(raw), str(converted)])
     assert not dst.exists()
-    convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+    convert_airfrans.main([str(raw), str(converted)])
     assert dst.is_dir()
     assert not dst.with_name(dst.name + ".partial").exists()
 
@@ -187,6 +187,27 @@ def test_manifest_is_copied(converted):
         "full_train": [next(iter(CASES))],
         "full_test": [list(CASES)[1]],
     }
+
+
+def test_a_limited_manifest_lists_only_the_converted_cases(converted, tmp_path):
+    """With ``--limit``, each split keeps only the cases converted, and a split
+    left without any stays as an empty list."""
+    raw = converted.parent / "Dataset"
+    convert_airfrans.main([str(raw), str(tmp_path), "--limit", "1"])
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest == {"full_train": [next(iter(CASES))], "full_test": []}
+
+
+def test_a_missing_manifest_fails_before_any_case(tmp_path):
+    """A download without ``manifest.json`` fails before it converts a case."""
+    raw = tmp_path / "Dataset"
+    raw.mkdir()
+    case, release_winding = next(iter(CASES.items()))
+    _write_case(raw, case, release_winding, 0)
+    out = tmp_path / "converted"
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        convert_airfrans.main([str(raw), str(out)])
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("case", CASES)
