@@ -25,6 +25,7 @@ Run with::
 import shutil
 import tempfile
 
+import fsspec
 import pytest
 import torch
 import torch.distributed as dist
@@ -70,9 +71,199 @@ def shared_tmp_dir():
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _forbid_nonzero_rank_file_access(monkeypatch):
+    """Require checkpoint discovery and reads to use only rank 0."""
+    if DistributedManager().rank != 0:
+        fs = fsspec.filesystem("file")
+
+        def unexpected_file_access(*args, **kwargs):
+            """Fail if a nonzero rank inspects or opens checkpoint files."""
+            pytest.fail("Only rank 0 should access checkpoint files")
+
+        for method in ("exists", "isfile", "glob", "open"):
+            monkeypatch.setattr(fs, method, unexpected_file_access)
+
+
 # ---------------------------------------------------------------------------
 # Plain FSDP (1-D mesh, no domain sharding)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.multigpu_static
+@pytest.mark.parametrize(
+    "checkpoint_kind", ["empty", "weights_only", "missing_weights", "complete"]
+)
+@pytest.mark.parametrize("epoch", [None, 3])
+def test_distributed_checkpoint_file_requirements(
+    shared_tmp_dir, monkeypatch, checkpoint_kind, epoch
+):
+    """All ranks reject missing weights using only rank 0's filesystem access."""
+    dm = DistributedManager()
+    if dm.world_size < 2:
+        pytest.skip("Need at least 2 ranks")
+
+    fs = fsspec.filesystem("file")
+    if dm.rank == 0 and checkpoint_kind != "empty":
+        source = nn.Linear(8, 8)
+        with torch.no_grad():
+            for parameter in source.parameters():
+                parameter.fill_(0.25)
+        save_checkpoint(shared_tmp_dir, models=source, epoch=3)
+        if checkpoint_kind == "missing_weights":
+            fs.mv(
+                shared_tmp_dir + "/Linear.0.3.pt",
+                shared_tmp_dir + "/FormerName.0.3.pt",
+            )
+        elif checkpoint_kind == "weights_only":
+            fs.rm(shared_tmp_dir + "/checkpoint.0.3.pt")
+    dist.barrier()
+
+    mesh = init_device_mesh(dm.device.type, (dm.world_size,))
+    model = distribute_module(nn.Linear(8, 8, device=dm.device), mesh)
+
+    _forbid_nonzero_rank_file_access(monkeypatch)
+
+    if checkpoint_kind == "missing_weights":
+        with pytest.raises(FileNotFoundError, match="uninitialized") as exc:
+            load_checkpoint(shared_tmp_dir, models=model, epoch=epoch)
+        assert "Linear" in str(exc.value)
+        assert "checkpoint.0.3.pt" in str(exc.value)
+    else:
+        expected_epoch = 3 if checkpoint_kind == "complete" else 0
+        assert (
+            load_checkpoint(shared_tmp_dir, models=model, epoch=epoch) == expected_epoch
+        )
+        if checkpoint_kind != "empty":
+            for parameter in model.parameters():
+                full = parameter.full_tensor()
+                torch.testing.assert_close(full, torch.full_like(full, 0.25))
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.multigpu_static
+@pytest.mark.parametrize("automatic_index", [False, True])
+@pytest.mark.parametrize("latest_weights", ["complete", "deleted", "newer"])
+def test_distributed_checkpoint_uses_training_checkpoint_index(
+    shared_tmp_dir, monkeypatch, automatic_index, latest_weights
+):
+    """All ranks restore one index or reject stale weights without changing state."""
+    dm = DistributedManager()
+    if dm.world_size < 2:
+        pytest.skip("Need at least 2 ranks")
+    mesh = init_device_mesh(dm.device.type, (dm.world_size,))
+    source = distribute_module(nn.Linear(8, 8, device=dm.device), mesh)
+    optimizer = torch.optim.Adam(source.parameters(), lr=0.01)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+    for epoch in (1, 2):
+        for parameter in source.parameters():
+            parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+        optimizer.zero_grad()
+        scheduler.step()
+        optimizer.param_groups[0]["lr"] = epoch * 0.01
+        with torch.no_grad():
+            for parameter in source.parameters():
+                parameter.fill_(epoch)
+        save_checkpoint(
+            shared_tmp_dir,
+            models=source,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            epoch=None if automatic_index else epoch,
+            metadata={"generation": epoch},
+        )
+    index = 1 if automatic_index else 2
+    if latest_weights == "deleted" and dm.rank == 0:
+        fsspec.filesystem("file").rm(f"{shared_tmp_dir}/Linear.0.{index}.pt")
+    elif latest_weights == "newer":
+        with torch.no_grad():
+            for parameter in source.parameters():
+                parameter.fill_(3)
+        save_checkpoint(shared_tmp_dir, models=source)
+    dist.barrier()
+
+    fresh = distribute_module(nn.Linear(8, 8, device=dm.device), mesh)
+    before = {k: v.full_tensor().clone() for k, v in fresh.state_dict().items()}
+    fresh_optimizer = torch.optim.Adam(fresh.parameters(), lr=0.5)
+    fresh_scheduler = torch.optim.lr_scheduler.StepLR(fresh_optimizer, step_size=1)
+    metadata = {}
+    _forbid_nonzero_rank_file_access(monkeypatch)
+    if latest_weights == "deleted":
+        with pytest.raises(FileNotFoundError, match=rf"checkpoint\.0\.{index}\.pt"):
+            load_checkpoint(
+                shared_tmp_dir,
+                models=fresh,
+                optimizer=fresh_optimizer,
+                scheduler=fresh_scheduler,
+                metadata_dict=metadata,
+            )
+        for name, value in fresh.state_dict().items():
+            torch.testing.assert_close(value.full_tensor(), before[name])
+        assert fresh_optimizer.param_groups[0]["lr"] == 0.5
+        assert not fresh_optimizer.state
+        assert fresh_scheduler.last_epoch == 0
+        assert metadata == {}
+    else:
+        restored_epoch = load_checkpoint(
+            shared_tmp_dir,
+            models=fresh,
+            optimizer=fresh_optimizer,
+            scheduler=fresh_scheduler,
+            metadata_dict=metadata,
+        )
+        assert restored_epoch == (0 if automatic_index else 2)
+        for parameter in fresh.parameters():
+            full = parameter.full_tensor()
+            torch.testing.assert_close(full, torch.full_like(full, 2))
+        assert fresh_optimizer.param_groups[0]["lr"] == 0.02
+        assert fresh_scheduler.last_epoch == 2
+        assert metadata == {"generation": 2}
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.multigpu_static
+@pytest.mark.parametrize("epoch", [None, 3])
+def test_distributed_checkpoint_checks_all_models_before_restoring(
+    shared_tmp_dir, monkeypatch, epoch
+):
+    """A later missing model leaves every model unchanged on every rank."""
+    dm = DistributedManager()
+    if dm.world_size < 2:
+        pytest.skip("Need at least 2 ranks")
+    if dm.rank == 0:
+        save_checkpoint(
+            shared_tmp_dir, models=[nn.Linear(8, 8), nn.Linear(8, 8)], epoch=3
+        )
+        fsspec.filesystem("file").rm(f"{shared_tmp_dir}/Linear1.0.3.pt")
+    dist.barrier()
+    mesh = init_device_mesh(dm.device.type, (dm.world_size,))
+    models = [
+        distribute_module(nn.Linear(8, 8, device=dm.device), mesh) for _ in range(2)
+    ]
+    before = [
+        {k: v.full_tensor().clone() for k, v in m.state_dict().items()} for m in models
+    ]
+    optimizer = torch.optim.Adam(models[0].parameters(), lr=0.5)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+    metadata = {}
+    _forbid_nonzero_rank_file_access(monkeypatch)
+    with pytest.raises(FileNotFoundError, match="Linear1"):
+        load_checkpoint(
+            shared_tmp_dir,
+            models=models,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            epoch=epoch,
+            metadata_dict=metadata,
+        )
+    for model, original in zip(models, before):
+        for name, value in model.state_dict().items():
+            torch.testing.assert_close(value.full_tensor(), original[name])
+    assert optimizer.param_groups[0]["lr"] == 0.5
+    assert not optimizer.state
+    assert scheduler.last_epoch == 0
+    assert metadata == {}
 
 
 @pytest.mark.timeout(30)
@@ -1844,6 +2035,123 @@ def test_fsdp2_multiple_models_checkpoint(shared_tmp_dir):
     assert torch.allclose(ref_b, loaded_b, rtol=1e-5, atol=1e-5), (
         "Model B outputs differ after multi-model FSDP2 checkpoint round-trip"
     )
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.multigpu_static
+@pytest.mark.parametrize("load_on_gpu", [False, True], ids=("cpu", "gpu"))
+def test_fsdp2_auxiliary_optimizer_model_checkpoint(
+    shared_tmp_dir, monkeypatch, load_on_gpu
+):
+    """Every rank restores the optimizer of a non-distributed optimizer model."""
+    dm = DistributedManager()
+    if dm.world_size < 2:
+        pytest.skip("Need at least 2 ranks")
+
+    device = dm.device
+    mesh = init_device_mesh("cuda", (dm.world_size,), mesh_dim_names=("world",))
+
+    def build():
+        torch.manual_seed(0)
+        main = FullyConnected(
+            in_features=8, out_features=8, num_layers=2, layer_size=16
+        ).to(device)
+        fully_shard(main, mesh=mesh["world"])
+        aux = nn.Linear(4, 4).to(device)
+        return main, aux, torch.optim.AdamW(aux.parameters(), lr=1e-2)
+
+    main, aux, optimizer = build()
+    x = torch.randn(2, 4, device=device)
+    for _ in range(3):
+        aux(x).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    save_checkpoint(
+        shared_tmp_dir,
+        models=[main, aux],
+        optimizer=optimizer,
+        optimizer_model=aux,
+        epoch=1,
+    )
+    dist.barrier()
+
+    main2, aux2, optimizer2 = build()
+    _forbid_nonzero_rank_file_access(monkeypatch)
+    load_checkpoint(
+        shared_tmp_dir,
+        models=[main2, aux2],
+        optimizer=optimizer2,
+        optimizer_model=aux2,
+        device=device if load_on_gpu else "cpu",
+    )
+
+    for p, p2 in zip(aux.parameters(), aux2.parameters()):
+        saved, loaded = optimizer.state[p], optimizer2.state[p2]
+        assert loaded.keys() == saved.keys()
+        for key, value in saved.items():
+            torch.testing.assert_close(loaded[key], value, check_device=False)
+            # Nothing lands on another rank's GPU.
+            assert loaded[key].device in (torch.device("cpu"), device)
+        assert loaded["exp_avg"].device == device
+        assert loaded["exp_avg_sq"].device == device
+        # As in a fresh AdamW, the step count stays on the CPU.
+        assert loaded["step"].device.type == "cpu"
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.multigpu_static
+@pytest.mark.parametrize("wrapper", ["fsdp1", "fsdp2"])
+def test_distributed_checkpoint_keeps_step_counts_on_cpu(shared_tmp_dir, wrapper):
+    """A resumed default AdamW keeps its step counts on the CPU on every rank."""
+    dm = DistributedManager()
+    if dm.world_size < 2:
+        pytest.skip("Need at least 2 ranks")
+
+    device = dm.device
+    mesh = init_device_mesh("cuda", (dm.world_size,), mesh_dim_names=("world",))
+
+    def build():
+        torch.manual_seed(0)
+        model = FullyConnected(
+            in_features=8, out_features=8, num_layers=2, layer_size=16
+        ).to(device)
+        if wrapper == "fsdp1":
+            model = FSDP(
+                model,
+                device_mesh=mesh["world"],
+                sharding_strategy=ShardingStrategy.FULL_SHARD,
+                use_orig_params=True,
+            )
+        else:
+            fully_shard(model, mesh=mesh["world"])
+        return model, torch.optim.AdamW(model.parameters(), lr=1e-2)
+
+    model, optimizer = build()
+    x = torch.randn(2, 8, device=device)
+    for _ in range(2):
+        model(x).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    save_checkpoint(
+        shared_tmp_dir,
+        models=model,
+        optimizer=optimizer,
+        optimizer_model=model,
+        epoch=1,
+    )
+    dist.barrier()
+
+    model2, optimizer2 = build()
+    load_checkpoint(
+        shared_tmp_dir,
+        models=model2,
+        optimizer=optimizer2,
+        optimizer_model=model2,
+        device=device,
+    )
+    assert optimizer2.state
+    for state in optimizer2.state.values():
+        assert state["step"].device.type == "cpu"
 
 
 # ---------------------------------------------------------------------------

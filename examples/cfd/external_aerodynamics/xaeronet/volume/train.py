@@ -44,7 +44,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.models.unet import UNet
-from torch.cuda.amp import GradScaler
+from torch.amp import GradScaler
 from torch.utils.tensorboard import SummaryWriter
 from hydra.utils import to_absolute_path
 from omegaconf import DictConfig
@@ -54,7 +54,9 @@ from partition import parallel_partitioning
 
 # Get the absolute path to the parent directory
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.append(parent_dir)
+# Put the parent directory first so its utils.py is found before any other
+# top-level `utils` on sys.path (for example, the one CUTLASS DSL adds).
+sys.path.insert(0, parent_dir)
 
 from utils import (
     find_h5_files,

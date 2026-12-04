@@ -21,6 +21,7 @@ import math
 
 import pytest
 import torch
+from tensordict import TensorClass
 
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.primitives.basic import (
@@ -30,6 +31,78 @@ from physicsnemo.mesh.primitives.basic import (
     single_triangle_3d,
     two_tetrahedra,
 )
+
+
+def test_domain_mesh_inherits_tensorclass():
+    assert TensorClass in DomainMesh.__bases__
+
+
+class FieldlessDomainMesh(DomainMesh):
+    """Downstream-style DomainMesh subclass with no redeclared fields."""
+
+
+class DomainMeshWithExtra(DomainMesh):
+    """DomainMesh subtype with one additional floating field."""
+
+    extra: torch.Tensor = None  # type: ignore[assignment]
+
+
+class MeshWithExtra(Mesh):
+    """Nested Mesh subtype with one additional floating field."""
+
+    extra: torch.Tensor = None  # type: ignore[assignment]
+
+
+def test_fieldless_subclass_keeps_constructor_defaults():
+    domain = FieldlessDomainMesh(single_triangle_2d.load())
+
+    assert type(domain) is FieldlessDomainMesh
+    assert domain.n_boundaries == 0
+    assert not list(domain.global_data.keys())
+
+
+def test_subclass_with_extra_field_needs_no_init(tmp_path):
+    """A subclass that adds a field constructs, clones, moves, indexes, rebuilds
+    and round-trips without an ``__init__`` of its own."""
+    interior = single_triangle_2d.load()
+    domain = DomainMeshWithExtra(
+        interior=interior,
+        boundaries={"wall": interior.clone()},
+        extra=torch.tensor(2.0),
+    )
+    assert type(domain) is DomainMeshWithExtra
+    assert torch.equal(domain.extra, torch.tensor(2.0))
+    assert domain.boundary_names == ["wall"]
+    assert DomainMeshWithExtra(interior=interior).extra is None
+
+    for result in (
+        domain.clone(),
+        domain.to(torch.float64),
+        domain.to("cpu"),
+        domain[...],
+        domain.apply_to_meshes(lambda m: m.clone()),  # rebuilds through __init__
+    ):
+        assert type(result) is DomainMeshWithExtra
+        assert torch.equal(result.extra.float(), domain.extra)
+        assert torch.equal(result.boundaries["wall"].points.float(), interior.points)
+
+    domain.save(tmp_path / "domain")
+    loaded = DomainMeshWithExtra.load(tmp_path / "domain")
+    assert type(loaded) is DomainMeshWithExtra
+    assert torch.equal(loaded.extra, domain.extra)
+    assert torch.equal(loaded.boundaries["wall"].cells, interior.cells)
+
+
+def test_domain_mesh_is_not_subscriptable():
+    """Inheriting TensorClass must not expose its configuration subscript.
+
+    ``Mesh[m, s]`` is a dimension specialization; ``DomainMesh`` has no such
+    parametrization, so a subscript is a mistake and must say so rather than
+    return ``TensorClass``'s unrelated configuration class.
+    """
+    with pytest.raises(TypeError, match="not subscriptable"):
+        DomainMesh["nocast"]
+
 
 ### Fixtures
 
@@ -144,6 +217,16 @@ class TestApplyToMeshes:
         dm2 = tet_domain.apply_to_meshes(lambda m: m)
         assert isinstance(dm2, DomainMesh)
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_results_keep_the_device_fn_chose(self, tet_domain):
+        """Boundaries are not moved back to the device of the source domain."""
+        on_cuda = tet_domain.to("cuda")
+        dm2 = on_cuda.apply_to_meshes(lambda m: m.to("cpu"))
+        assert dm2.interior.points.device.type == "cpu"
+        for name in tet_domain.boundary_names:
+            assert dm2.boundaries[name].points.device.type == "cpu"
+            assert dm2.boundaries[name].cells.device.type == "cpu"
+
     def test_interior_only(self, tet_domain):
         """apply_to_meshes with boundaries=False should leave boundaries unchanged."""
         dm2 = tet_domain.apply_to_meshes(
@@ -195,6 +278,20 @@ class TestTranslate:
         assert torch.equal(dm2.global_data["Re"], tet_domain.global_data["Re"])
 
 
+def _assert_matches_components(op, interior_dtype, boundary_dtype):
+    """Each component of a mixed-dtype domain is transformed as on its own.
+
+    The float64 component must match exactly: a matrix built in float32 and
+    cast up would round it.
+    """
+    interior = two_tetrahedra.load().to(interior_dtype)
+    wall = single_triangle_3d.load().to(boundary_dtype)
+    dm = op(DomainMesh(interior=interior, boundaries={"wall": wall}))
+    for before, after in [(interior, dm.interior), (wall, dm.boundaries["wall"])]:
+        tol = {"rtol": 0, "atol": 0} if before.points.dtype == torch.float64 else {}
+        torch.testing.assert_close(after.points, op(before).points, **tol)
+
+
 class TestRotate:
     """Tests for DomainMesh.rotate passthrough."""
 
@@ -217,6 +314,17 @@ class TestRotate:
             dm3.interior.points, tet_domain.interior.points, atol=1e-6
         )
 
+    @pytest.mark.parametrize(
+        "interior_dtype,boundary_dtype",
+        [(torch.float64, torch.float32), (torch.float32, torch.float64)],
+    )
+    def test_mixed_float_dtypes(self, interior_dtype, boundary_dtype):
+        _assert_matches_components(
+            lambda m: m.rotate(0.3, axis="z", center=[0.5, 0.25, 0.0]),
+            interior_dtype,
+            boundary_dtype,
+        )
+
 
 class TestScale:
     """Tests for DomainMesh.scale passthrough."""
@@ -234,6 +342,33 @@ class TestScale:
         dm2 = tet_domain.scale(factor=3.0)
         assert torch.equal(dm2.global_data["Re"], tet_domain.global_data["Re"])
 
+    @pytest.mark.parametrize(
+        "interior_dtype,boundary_dtype",
+        [(torch.float64, torch.float32), (torch.float32, torch.float64)],
+    )
+    def test_mixed_float_dtypes(self, interior_dtype, boundary_dtype):
+        _assert_matches_components(
+            lambda m: m.scale([1.1, 3.0, 0.7], center=[0.1, 0.25, 0.3]),
+            interior_dtype,
+            boundary_dtype,
+        )
+
+    def test_factor_that_rounds_to_zero_in_one_component(self):
+        """Regression: 1e-8 rounds to zero in a float16 boundary, though not in
+        the float32 interior. The boundary's scale is singular, so its cached
+        area and normal are recomputed instead of turning NaN."""
+        dm = DomainMesh(
+            interior=two_tetrahedra.load(),
+            boundaries={"wall": single_triangle_3d.load().to(torch.float16)},
+        )
+        _ = dm.boundaries["wall"].cell_areas, dm.boundaries["wall"].cell_normals
+
+        wall = dm.scale([1e-8, 3000.0, 3000.0]).boundaries["wall"]
+
+        fresh = Mesh(points=wall.points, cells=wall.cells)
+        torch.testing.assert_close(wall.cell_areas, fresh.cell_areas)
+        torch.testing.assert_close(wall.cell_normals, fresh.cell_normals)
+
 
 class TestTransform:
     """Tests for DomainMesh.transform passthrough."""
@@ -245,6 +380,21 @@ class TestTransform:
     def test_scale_via_matrix(self, tet_domain):
         dm2 = tet_domain.transform(2.0 * torch.eye(3))
         assert torch.allclose(dm2.interior.points, tet_domain.interior.points * 2.0)
+
+    @pytest.mark.parametrize(
+        "interior_dtype,boundary_dtype",
+        [(torch.float64, torch.float32), (torch.float32, torch.float64)],
+    )
+    def test_mixed_float_dtypes(self, interior_dtype, boundary_dtype):
+        """A user matrix is applied to each component in its own dtype."""
+        interior = two_tetrahedra.load().to(interior_dtype)
+        wall = single_triangle_3d.load().to(boundary_dtype)
+        dm = DomainMesh(interior=interior, boundaries={"wall": wall})
+
+        dm2 = dm.transform(2.0 * torch.eye(3))
+
+        for before, after in [(interior, dm2.interior), (wall, dm2.boundaries["wall"])]:
+            torch.testing.assert_close(after.points, 2.0 * before.points)
 
 
 ### Cleanup / Refinement
@@ -282,6 +432,21 @@ class TestStripCaches:
         assert "normals" in dm.interior._cache["cell"].keys()
         dm2 = dm.strip_caches()
         assert "normals" not in dm2.interior._cache["cell"].keys()
+
+    def test_propagates_keep_to_all_meshes(self):
+        dm = DomainMesh(
+            interior=single_triangle_3d.load(),
+            boundaries={"wall": single_triangle_3d.load()},
+        )
+        for _, mesh in dm.all_meshes():
+            _ = mesh.cell_areas
+            _ = mesh.cell_normals
+
+        stripped = dm.strip_caches(keep=("cell", "areas"))
+
+        for _, mesh in stripped.all_meshes():
+            assert mesh._cache.get(("cell", "areas"), None) is not None
+            assert mesh._cache.get(("cell", "normals"), None) is None
 
 
 class TestSubdivide:
@@ -400,9 +565,33 @@ class TestValidate:
         report = dm.validate()
         assert not report["valid"]
 
-    def test_self_intersection_option_propagates(self, tet_domain):
-        with pytest.raises(NotImplementedError, match="[Ss]elf-intersection"):
-            tet_domain.validate(check_self_intersection=True)
+    def test_self_intersection_checks_triangle_boundaries(self):
+        """The tet interior is skipped; crossings in triangle boundaries are found."""
+        crossing = Mesh(
+            points=torch.tensor(
+                [
+                    [0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                    [0.0, 2.0, 0.0],
+                    [0.5, 0.5, -1.0],
+                    [0.5, 0.5, 1.0],
+                    [1.5, 1.5, 1.0],
+                ]
+            ),
+            cells=torch.tensor([[0, 1, 2], [3, 4, 5]]),
+        )
+        dm = DomainMesh(
+            interior=two_tetrahedra.load(),
+            boundaries={"wall": crossing, "inlet": crossing.clone()},
+        )
+        report = dm.validate(check_self_intersection=True)
+        assert report["interior"]["n_self_intersecting_pairs"] == -1
+        assert report["interior"]["valid"]
+        for name in ("wall", "inlet"):
+            boundary = report["boundaries"][name]
+            assert boundary["n_self_intersecting_pairs"] == 1
+            assert boundary["self_intersecting_pairs"].tolist() == [[0, 1]]
+        assert not report["valid"]
 
     def test_positional_tolerance_is_preserved(self, tet_domain):
         """The sixth historical argument remains the geometric tolerance."""
@@ -739,7 +928,8 @@ class TestDomainGlobalDataTransform:
         assert dm2.global_data["velocity"][1].item() == pytest.approx(1.0, abs=1e-6)
 
 
-def test_domain_mesh_to_float_dtype_preserves_integer_cells():
+@pytest.mark.parametrize("known_device", [False, True])
+def test_domain_mesh_to_float_dtype_preserves_integer_cells(known_device):
     """Regression: DomainMesh.to(<float dtype>) must cast floating tensors only;
     the integer cells of the interior and boundary meshes must stay integer (the
     generated tensorclass .to recursed in and cast them to float, failing
@@ -749,13 +939,49 @@ def test_domain_mesh_to_float_dtype_preserves_integer_cells():
     )
     dm = DomainMesh(interior=interior, boundaries={"b": interior.get_boundary_mesh()})
     dm.global_data["scale"] = torch.tensor(2.0)
+    if known_device:
+        dm = dm.to("cpu")
 
     dm64 = dm.to(torch.float64)
+    assert dm.interior.points.dtype == torch.float32
+    assert dm.boundaries["b"].points.dtype == torch.float32
+    assert dm.global_data["scale"].dtype == torch.float32
     assert dm64.interior.points.dtype == torch.float64
     assert dm64.interior.cells.dtype == torch.int64
     assert dm64.boundaries["b"].points.dtype == torch.float64
     assert dm64.boundaries["b"].cells.dtype == torch.int64
     assert dm64.global_data["scale"].dtype == torch.float64
+
+
+def test_domain_mesh_operations_preserve_subclass_fields():
+    """Transforms and dtype conversion preserve the subtype and added fields."""
+    base = single_triangle_2d.load()
+    interior = MeshWithExtra(
+        points=base.points,
+        cells=base.cells,
+        extra=torch.arange(3, dtype=torch.float32),
+    )
+    domain = DomainMeshWithExtra(
+        interior=interior,
+        boundaries={"wall": interior.clone()},
+        extra=torch.tensor(2.0, dtype=torch.float32),
+    )
+
+    translated = domain.translate([1.0, 0.0])
+    converted = domain.to(torch.float64)
+
+    assert type(translated) is DomainMeshWithExtra
+    assert type(translated.interior) is MeshWithExtra
+    assert type(translated.boundaries["wall"]) is MeshWithExtra
+    assert torch.equal(translated.extra, domain.extra)
+    assert type(converted) is DomainMeshWithExtra
+    assert type(converted.interior) is MeshWithExtra
+    assert type(converted.boundaries["wall"]) is MeshWithExtra
+    assert converted.extra.dtype == torch.float64
+    assert converted.interior.extra.dtype == torch.float64
+    assert converted.boundaries["wall"].extra.dtype == torch.float64
+    assert converted.interior.points.dtype == torch.float64
+    assert converted.interior.cells.dtype == torch.int64
 
 
 def test_domain_mesh_to_same_float_dtype_preserves_integer_cells():
@@ -796,3 +1022,23 @@ def test_domain_mesh_to_float_dtype_forwards_transfer_kwargs():
     assert out.interior.points.dtype == torch.float64
     assert out.interior.cells.dtype == torch.int64
     assert out.global_data["scale"].dtype == torch.float64
+
+
+def test_domain_mesh_to_rejects_integer_coordinate_dtype():
+    dm = DomainMesh(
+        interior=Mesh(points=torch.randn(3, 2), cells=torch.tensor([[0, 1]]))
+    )
+
+    with pytest.raises(TypeError, match="coordinates must remain floating point"):
+        dm.to(torch.int32)
+
+
+def test_domain_mesh_to_complex_preserves_integer_cells():
+    dm = DomainMesh(
+        interior=Mesh(points=torch.randn(3, 2), cells=torch.tensor([[0, 1]]))
+    )
+
+    converted = dm.to(torch.complex64)
+
+    assert converted.interior.points.dtype == torch.complex64
+    assert converted.interior.cells.dtype == torch.int64

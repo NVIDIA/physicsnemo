@@ -26,7 +26,8 @@ op composes with torch streams (e.g. datapipe prefetch) without host
 synchronization.
 
 :func:`signed_distance_field` returns the signed distance, the closest surface
-point, and the nearest face index for each query.
+point, and the nearest face index for each query. :func:`sdf_normals` turns the
+closest points into unit directions that stay well defined on the surface.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import torch
 from jaxtyping import Float, Int
 
 from physicsnemo.mesh.mesh import Mesh
+from physicsnemo.mesh.utilities._normalization import safe_normalize
 from physicsnemo.nn.functional.geometry.sdf import (
     signed_distance_field as _warp_signed_distance_field,
 )
@@ -58,7 +60,9 @@ def _repair_degenerate_faces(
     once per call: any face whose height is below
     :data:`_DEGENERATE_TRI_REL_HEIGHT` times its longest edge has its off-edge
     vertex moved to the edge midpoint plus a perpendicular offset ``h``, giving
-    an equivalent thin-but-valid triangle over the same edge.
+    an equivalent thin-but-valid triangle over the same edge. The offset points
+    toward the original off-edge vertex, so the face keeps its plane and its
+    orientation; only exactly collinear faces get an arbitrary perpendicular.
 
     ``h`` is ``max(rel * L, 8 * eps_f32 * max|coord|)`` with ``L`` the longest
     edge: the first term keeps the repaired face far above the float32 regime
@@ -108,9 +112,23 @@ def _repair_degenerate_faces(
     e0 = torch.where(is_ab | is_ac, a, b)
     e1 = torch.where(is_ab, b, c)
 
-    # Unit perpendicular to the edge: cross against whichever of x-hat / y-hat
-    # is less aligned with it (at least one of the two always works).
+    # Unit perpendicular to the edge, toward the off-edge vertex, so the
+    # repaired face keeps the original's plane and orientation (its normal).
+    # Writing it as (edge x d) x edge keeps it orthogonal to the edge even
+    # when the off-edge offset d is mostly rounding. It is a direction choice,
+    # so it carries no gradient: an ill-conditioned 1 / height term otherwise.
     edge = e1 - e0
+    tiny = torch.finfo(face_vertices.dtype).tiny
+    off = torch.where(is_ab, c, torch.where(is_ac, b, a))
+    edge_dir = (edge / edge.norm(dim=-1, keepdim=True).clamp(min=tiny)).detach()
+    side = torch.linalg.cross(
+        torch.linalg.cross(edge_dir, (off - e0).detach(), dim=-1), edge_dir, dim=-1
+    )
+    side_norm = side.norm(dim=-1, keepdim=True)
+
+    # Exactly collinear faces have no side. Fall back to an arbitrary unit
+    # perpendicular: cross against whichever of x-hat / y-hat is less aligned
+    # with the edge (at least one of the two always works).
     x_hat = torch.zeros_like(edge)
     x_hat[:, 0] = 1.0
     y_hat = torch.zeros_like(edge)
@@ -120,8 +138,8 @@ def _repair_degenerate_faces(
     edge_sq = (edge * edge).sum(-1)
     use_alt = (perp * perp).sum(-1) < 0.5 * edge_sq
     perp = torch.where(use_alt.unsqueeze(-1), perp_alt, perp)
-    tiny = torch.finfo(face_vertices.dtype).tiny
     perp = perp / perp.norm(dim=-1, keepdim=True).clamp(min=tiny)
+    perp = torch.where(side_norm > 0, side / side_norm.clamp(min=tiny), perp)
 
     eps = torch.finfo(face_vertices.dtype).eps
     coord_scale = face_vertices.abs().amax(dim=(1, 2))
@@ -251,6 +269,11 @@ def signed_distance_field(
     Distances are computed in float32 (inputs are cast as needed) and results
     are cast back to the ``query_points`` dtype.
 
+    ``sdf`` is differentiable with respect to ``mesh.points`` and
+    ``query_points``, including through the degenerate-face repair below;
+    ``hit_points`` and ``hit_faces`` carry no gradients. See
+    :func:`physicsnemo.nn.functional.signed_distance_field`.
+
     (Near-)degenerate faces -- repeated vertices or collinear points, which
     Warp's mesh query would otherwise skip -- are repaired into equivalent
     thin-but-valid triangles over the same longest edge before the query, so a
@@ -304,3 +327,79 @@ def signed_distance_field(
         max_dist=max_dist_eff,
         use_sign_winding_number=use_sign_winding_number,
     )
+
+
+def sdf_normals(
+    mesh: Mesh,
+    query_points: Float[torch.Tensor, "... 3"],
+    hit_points: Float[torch.Tensor, "... 3"],
+    hit_faces: Int[torch.Tensor, "..."],
+) -> Float[torch.Tensor, "... 3"]:
+    r"""Unit direction from the closest surface point to each query point.
+
+    Away from the surface this is the normalized ``query_points - hit_points``,
+    the gradient direction of the unsigned distance. It points away from the
+    surface on both sides, so inside a closed surface it is minus the gradient
+    of the signed distance. For a query essentially on the surface that
+    difference is float32 roundoff, so the unit normal of its hit face is used
+    instead, which is the limit of the direction at the surface.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        The triangle surface mesh that :func:`signed_distance_field` queried.
+    query_points : torch.Tensor
+        Query points, shape ``(..., 3)``.
+    hit_points : torch.Tensor
+        Closest surface point of each query, shape ``(..., 3)``, as
+        :func:`signed_distance_field` returns it.
+    hit_faces : torch.Tensor
+        Index into ``mesh.cells`` of the nearest face of each query, shape
+        ``query_points.shape[:-1]``, as :func:`signed_distance_field` returns
+        it.
+
+    Returns
+    -------
+    torch.Tensor
+        Unit vectors, shape ``(..., 3)``, in the dtype of ``query_points``. A
+        query that coincides with its hit point on a degenerate face gets a
+        zero vector. A query beyond a finite ``max_dist`` of
+        :func:`signed_distance_field` gets ``NaN``.
+
+    Notes
+    -----
+    A query counts as on the surface when it lies within ``128 * eps * scale``
+    of its hit point. Here ``eps`` is the float32 machine epsilon and ``scale``
+    is the largest absolute coordinate among the query and the vertices of its
+    hit face, which set the roundoff of the closest point. The band therefore
+    does not depend on the unit of length.
+
+    On the surface, the side comes from the offset along the face normal, not
+    from the sign of the distance, which also carries tangential closest-point
+    roundoff. The normal is reversed only when that offset is below
+    ``-8 * eps * scale``. Within a few ulps the side is unresolved and the
+    face normal is kept.
+
+    A query whose hit face is degenerate keeps the raw direction.
+
+    The result is not meant to be differentiated. ``hit_points`` carry no
+    gradient, so autograd holds the closest point fixed, which is wrong for a
+    closest point that moves with the query over a face or an edge.
+
+    The computation has no data-dependent branch and no host readback, so it
+    does not stall a prefetch stream.
+    """
+    dtype = query_points.dtype
+    normals = query_points - hit_points.to(dtype)
+    face_normals = mesh.cell_normals[hit_faces].to(dtype)
+    eps = torch.finfo(torch.float32).eps
+    vertex_scale = mesh.points.abs().amax(dim=-1)[mesh.cells[hit_faces]].amax(dim=-1)
+    coord_scale = torch.maximum(query_points.abs().amax(dim=-1), vertex_scale.to(dtype))
+    near_surface = torch.norm(normals, dim=-1) < 128.0 * eps * coord_scale
+    face_normal_ok = (face_normals * face_normals).sum(-1) > 0.5
+    inside = (normals * face_normals).sum(-1) < -8.0 * eps * coord_scale
+    oriented = torch.where(inside.unsqueeze(-1), -face_normals, face_normals)
+    normals = torch.where(
+        (near_surface & face_normal_ok).unsqueeze(-1), oriented, normals
+    )
+    return safe_normalize(normals, dim=-1)

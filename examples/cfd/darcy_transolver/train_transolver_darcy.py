@@ -70,6 +70,8 @@ def darcy_trainer(cfg: DictConfig) -> None:
         structured_shape=[cfg.data.resolution, cfg.data.resolution],
         use_te=cfg.model.use_te,
         time_input=cfg.model.time_input,
+        activation_checkpointing=cfg.model.get("activation_checkpointing", False),
+        checkpointing_ratio=cfg.model.get("checkpointing_ratio", 1.0),
     ).to(dist.device)
 
     loss_fun = TestLoss(size_average=False)
@@ -133,7 +135,10 @@ def darcy_trainer(cfg: DictConfig) -> None:
         model=model, logger=log, use_amp=False, use_graphs=False
     )
     def forward_eval(invars):
-        return model(invars)
+        # same token layout as forward_train; the validator expects images back
+        h, w = invars.shape[-2:]
+        pred = model(rearrange(invars, "b c h w -> b (h w) c"))
+        return rearrange(pred, "b (h w) c -> b c h w", h=h, w=w)
 
     if loaded_pseudo_epoch == 0:
         log.success("Training started...")

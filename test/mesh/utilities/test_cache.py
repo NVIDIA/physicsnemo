@@ -26,6 +26,17 @@ import torch
 from physicsnemo.mesh import Mesh
 
 
+class TaggedMesh(Mesh):
+    """Custom mesh subtype used to guard functional update behavior."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        object.__setattr__(self, "constructed_spatial_dims", self.n_spatial_dims)
+
+    def tag(self) -> str:
+        return "tagged"
+
+
 class TestFreshMeshEmptyCache:
     """Tests that a freshly constructed Mesh has empty caches."""
 
@@ -215,3 +226,353 @@ class TestCacheDevices:
 
         assert cached is not None
         assert cached.device.type == "cuda"
+
+
+class TestStripCaches:
+    """Tests for selective cache removal."""
+
+    def test_keep_retains_only_selected_nested_keys(self):
+        points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        cells = torch.tensor([[0, 1, 2]])
+        mesh = Mesh(points=points, cells=cells)
+        _ = mesh.cell_areas
+        _ = mesh.cell_centroids
+        mesh._cache["point", "custom"] = torch.ones(mesh.n_points)
+
+        stripped = mesh.strip_caches(keep=[("cell", "areas"), ("point", "custom")])
+
+        torch.testing.assert_close(stripped._cache["cell", "areas"], mesh.cell_areas)
+        torch.testing.assert_close(
+            stripped._cache["point", "custom"], mesh._cache["point", "custom"]
+        )
+        assert stripped._cache.get(("cell", "centroids"), None) is None
+        assert set(stripped._cache.keys()) == {"cell", "point", "topology"}
+
+    def test_keep_ignores_missing_keys(self):
+        mesh = Mesh(points=torch.zeros(1, 2))
+
+        stripped = mesh.strip_caches(keep=[("cell", "missing")])
+
+        assert set(stripped._cache.keys()) == {"cell", "point", "topology"}
+        assert not stripped._cache["cell"].keys()
+
+    def test_keep_retains_complete_top_level_cache(self):
+        mesh = Mesh(points=torch.zeros(1, 2))
+        mesh._cache["topology", "custom"] = torch.tensor(1)
+
+        stripped = mesh.strip_caches(keep="topology")
+
+        torch.testing.assert_close(
+            stripped._cache["topology", "custom"],
+            mesh._cache["topology", "custom"],
+        )
+
+    def test_keep_accepts_one_nested_key_as_a_tuple(self):
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+        )
+        _ = mesh.cell_areas
+        _ = mesh.cell_centroids
+
+        stripped = mesh.strip_caches(keep=("cell", "areas"))
+
+        torch.testing.assert_close(stripped._cache["cell", "areas"], mesh.cell_areas)
+        assert stripped._cache.get(("cell", "centroids"), None) is None
+
+    def test_retained_cache_containers_are_independent(self):
+        mesh = Mesh(points=torch.zeros(1, 2))
+        mesh._cache["topology", "original"] = torch.tensor(1)
+
+        stripped = mesh.strip_caches(keep=["topology"])
+        stripped._cache["topology", "derived"] = torch.tensor(2)
+
+        assert mesh._cache.get(("topology", "derived"), None) is None
+        torch.testing.assert_close(
+            stripped._cache["topology", "original"],
+            mesh._cache["topology", "original"],
+        )
+
+    def test_data_containers_are_independent_and_tensor_leaves_are_shared(self):
+        mesh = Mesh(
+            points=torch.zeros(1, 2),
+            point_data={"value": torch.tensor([1.0])},
+        )
+
+        stripped = mesh.strip_caches()
+        stripped.point_data["derived"] = torch.tensor([2.0])
+
+        assert stripped.point_data is not mesh.point_data
+        assert stripped.point_data["value"] is mesh.point_data["value"]
+        assert "derived" not in mesh.point_data
+
+
+class TestWithPoints:
+    """Tests for cache-aware point-coordinate replacement."""
+
+    @staticmethod
+    def _cached_triangle() -> Mesh:
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            point_data={"value": torch.arange(3)},
+            cell_data={"region": torch.ones(1)},
+            global_data={"case": torch.tensor(4)},
+        )
+        _ = mesh.cell_areas
+        mesh._cache["topology", "sentinel"] = torch.tensor(7)
+        return mesh
+
+    def test_replaces_points_and_retains_topology_by_default(self):
+        mesh = self._cached_triangle()
+        points = mesh.points + 2.0
+
+        updated = mesh.with_points(points)
+
+        torch.testing.assert_close(updated.points, points)
+        torch.testing.assert_close(updated.cells, mesh.cells)
+        torch.testing.assert_close(
+            updated.point_data["value"], mesh.point_data["value"]
+        )
+        torch.testing.assert_close(
+            updated.cell_data["region"], mesh.cell_data["region"]
+        )
+        torch.testing.assert_close(
+            updated.global_data["case"], mesh.global_data["case"]
+        )
+        assert updated._cache.get(("cell", "areas"), None) is None
+        torch.testing.assert_close(
+            updated._cache["topology", "sentinel"],
+            mesh._cache["topology", "sentinel"],
+        )
+
+    def test_keep_can_retain_selected_geometry_cache(self):
+        mesh = self._cached_triangle()
+
+        updated = mesh.with_points(
+            mesh.points.clone(),
+            keep=("cell", "areas"),
+        )
+
+        torch.testing.assert_close(updated._cache["cell", "areas"], mesh.cell_areas)
+        assert updated._cache.get(("topology", "sentinel"), None) is None
+
+    def test_accepts_new_spatial_dimension(self):
+        mesh = self._cached_triangle()
+        points = torch.nn.functional.pad(mesh.points, (0, 1))
+
+        updated = mesh.with_points(points)
+
+        assert updated.points.shape == (mesh.n_points, 3)
+        torch.testing.assert_close(updated.cells, mesh.cells)
+
+    def test_rejects_changed_point_count(self):
+        mesh = self._cached_triangle()
+
+        with pytest.raises(RuntimeError, match="must preserve point indexing"):
+            mesh.with_points(mesh.points[:-1])
+
+    def test_rejects_non_matrix_points(self):
+        mesh = self._cached_triangle()
+
+        with pytest.raises(RuntimeError, match="replacement coordinates with shape"):
+            mesh.with_points(torch.zeros(mesh.n_points))
+
+    def test_result_containers_are_independent(self):
+        mesh = self._cached_triangle()
+
+        updated = mesh.with_points(mesh.points.clone())
+        updated.point_data["derived"] = torch.zeros(mesh.n_points)
+        updated._cache["topology", "derived"] = torch.tensor(2)
+
+        assert "derived" not in mesh.point_data
+        assert mesh._cache.get(("topology", "derived"), None) is None
+
+
+class TestWithCells:
+    """Tests for cache-aware cell-connectivity replacement."""
+
+    @staticmethod
+    def _cached_triangle() -> Mesh:
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            point_data={"value": torch.arange(3)},
+            cell_data={"region": torch.ones(1)},
+            global_data={"case": torch.tensor(4)},
+        )
+        _ = mesh.cell_areas
+        _ = mesh.cell_normals
+        mesh._cache["topology", "sentinel"] = torch.tensor(7)
+        return mesh
+
+    def test_replaces_cells_and_clears_caches_by_default(self):
+        mesh = self._cached_triangle()
+        cells = mesh.cells[:, [0, 2, 1]]
+
+        updated = mesh.with_cells(cells)
+
+        torch.testing.assert_close(updated.points, mesh.points)
+        torch.testing.assert_close(updated.cells, cells)
+        torch.testing.assert_close(
+            updated.point_data["value"], mesh.point_data["value"]
+        )
+        torch.testing.assert_close(
+            updated.cell_data["region"], mesh.cell_data["region"]
+        )
+        torch.testing.assert_close(
+            updated.global_data["case"], mesh.global_data["case"]
+        )
+        assert not updated._cache["cell"].keys()
+        assert not updated._cache["point"].keys()
+        assert not updated._cache["topology"].keys()
+        torch.testing.assert_close(updated.cell_normals, -mesh.cell_normals)
+
+    def test_keep_can_retain_selected_cache(self):
+        mesh = self._cached_triangle()
+
+        updated = mesh.with_cells(
+            mesh.cells[:, [0, 2, 1]],
+            keep=("cell", "areas"),
+        )
+
+        torch.testing.assert_close(updated._cache["cell", "areas"], mesh.cell_areas)
+        assert updated._cache.get(("cell", "normals"), None) is None
+        assert updated._cache.get(("topology", "sentinel"), None) is None
+
+    def test_rejects_changed_cell_count(self):
+        mesh = self._cached_triangle()
+
+        with pytest.raises(RuntimeError, match="must preserve cell indexing"):
+            mesh.with_cells(mesh.cells[:0])
+
+    def test_rejects_changed_simplex_type(self):
+        mesh = self._cached_triangle()
+        tetrahedra = torch.cat([mesh.cells, mesh.cells[:, :1]], dim=1)
+
+        with pytest.raises(RuntimeError, match="simplex type"):
+            mesh.with_cells(tetrahedra)
+
+    def test_rejects_non_matrix_cells(self):
+        mesh = self._cached_triangle()
+
+        with pytest.raises(RuntimeError, match="replacement connectivity with shape"):
+            mesh.with_cells(mesh.cells[0])
+
+    def test_rejects_floating_point_cells(self):
+        mesh = self._cached_triangle()
+
+        with pytest.raises(TypeError, match="integer dtype"):
+            mesh.with_cells(mesh.cells.to(torch.float32))
+
+    def test_reordered_rows_keep_cached_centroids(self):
+        mesh = Mesh(
+            points=torch.rand(4, 3, generator=torch.Generator().manual_seed(0)),
+            cells=torch.tensor([[0, 1, 2], [0, 1, 3]]),
+        )
+        # A sentinel, which no recompute can match
+        mesh._cache["cell", "centroids"] = torch.full((2, 3), 7.0)
+
+        updated = mesh.with_cells(torch.tensor([[1, 2, 0], [0, 2, 3]]))
+
+        cached = updated._cache["cell", "centroids"]
+        assert torch.equal(cached[0], torch.full((3,), 7.0))
+        torch.testing.assert_close(cached[1], mesh.points[[0, 2, 3]].mean(dim=0))
+
+    @pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32, torch.uint64])
+    def test_reordering_unsigned_cells_keeps_measures_and_centroids(self, dtype):
+        from physicsnemo.mesh.calculus.measure import cell_measures, set_cell_measures
+
+        mesh = Mesh(
+            points=torch.rand(3, 3, generator=torch.Generator().manual_seed(0)),
+            cells=torch.tensor([[0, 1, 2]]),
+        )
+        set_cell_measures(mesh, torch.tensor([1.5]))
+        sentinel = torch.full((1, 3), 7.0)
+        mesh._cache["cell", "centroids"] = sentinel
+
+        updated = mesh.with_cells(mesh.cells[:, [0, 2, 1]].to(dtype))
+
+        assert updated.cells.dtype == torch.int64
+        assert torch.equal(cell_measures(updated), torch.tensor([1.5]))
+        assert torch.equal(updated._cache["cell", "centroids"], sentinel)
+
+    def test_reordering_an_empty_mesh(self):
+        from physicsnemo.mesh.calculus.measure import cell_measures, set_cell_measures
+
+        mesh = Mesh(points=torch.rand(3, 3), cells=torch.empty(0, 3, dtype=torch.int64))
+        set_cell_measures(mesh, torch.empty(0))
+        _ = mesh.cell_centroids
+
+        updated = mesh.with_cells(mesh.cells[:, [0, 2, 1]])
+
+        assert cell_measures(updated).shape == (0,)
+        assert updated._cache["cell", "centroids"].shape == (0, 3)
+
+    def test_keep_retains_the_area_cache_through_the_measure_transfer(self):
+        """A retained area cache is used as is, even for a row whose vertices change."""
+        from physicsnemo.mesh.calculus.measure import cell_measures, set_cell_measures
+
+        mesh = Mesh(
+            points=torch.tensor(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0]]
+            ),
+            cells=torch.tensor([[0, 1, 2], [0, 2, 1]]),
+        )
+        set_cell_measures(mesh, torch.tensor([3.0, 5.0]))
+        areas = mesh.cell_areas
+
+        updated = mesh.with_cells(
+            torch.tensor([[0, 2, 1], [0, 3, 1]]), keep=("cell", "areas")
+        )
+
+        assert torch.equal(updated._cache["cell", "areas"], areas)
+        assert torch.equal(cell_measures(updated), torch.tensor([3.0, 5.0]))
+
+    def test_reordering_writes_no_cache_when_points_require_grad(self):
+        from physicsnemo.mesh.calculus.measure import set_cell_measures
+
+        mesh = Mesh(
+            points=torch.rand(3, 3).requires_grad_(),
+            cells=torch.tensor([[0, 1, 2]]),
+        )
+        set_cell_measures(mesh, torch.ones(1))
+        mesh._cache["cell", "centroids"] = torch.zeros(1, 3)
+
+        updated = mesh.with_cells(mesh.cells[:, [0, 2, 1]])
+
+        assert not updated._cache["cell"].keys()
+
+    def test_result_containers_are_independent(self):
+        mesh = self._cached_triangle()
+
+        updated = mesh.with_cells(mesh.cells.clone())
+        updated.cell_data["derived"] = torch.zeros(mesh.n_cells)
+        updated._cache["cell", "derived"] = torch.zeros(mesh.n_cells)
+
+        assert "derived" not in mesh.cell_data
+        assert mesh._cache.get(("cell", "derived"), None) is None
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["with_points", "with_cells", "with_data", "displace"],
+)
+def test_cache_aware_updates_preserve_concrete_mesh_type(operation: str):
+    mesh = TaggedMesh(
+        points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+        cells=torch.tensor([[0, 1, 2]]),
+    )
+
+    if operation == "with_points":
+        updated = mesh.with_points(torch.nn.functional.pad(mesh.points, (0, 1)))
+    elif operation == "with_cells":
+        updated = mesh.with_cells(mesh.cells.clone())
+    elif operation == "with_data":
+        updated = mesh.with_data(point_data={"value": torch.arange(mesh.n_points)})
+    else:
+        updated = mesh.displace(torch.zeros_like(mesh.points))
+
+    assert type(updated) is TaggedMesh
+    assert updated.tag() == "tagged"
+    assert updated.constructed_spatial_dims == updated.n_spatial_dims

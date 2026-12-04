@@ -19,8 +19,8 @@
 `infer.py` is tensorboard-free (it imports nothing from `train.py`), so it
 imports directly with no skip guard. These pin the pure helpers -- field-type
 resolution, re-dimensionalization, point-wise squeezing, sample-id derivation,
-checkpoint-path resolution, aggregation, and the DomainMesh write/round-trip
--- none of which need a model, checkpoint, or on-disk dataset.
+checkpoint-path resolution, weight loading, aggregation, and the DomainMesh
+write/round-trip. Only the case loader test writes a tiny on-disk dataset.
 """
 
 from __future__ import annotations
@@ -29,16 +29,39 @@ import os
 from pathlib import Path
 
 import infer
+import pytest
 import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
 from nondim import NonDimensionalizeByMetadata, freestream_scales
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
+from physicsnemo.datapipes import DataLoader, MeshDataset, MultiDataset
+from physicsnemo.datapipes.readers import DomainMeshReader
 from physicsnemo.mesh import DomainMesh
+from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.utils import save_checkpoint
 
 _RECIPE = Path(__file__).resolve().parent.parent
 _DATASETS = _RECIPE / "datasets"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0", "cuda:1"])
+def test_norm_stats_match_across_devices(device):
+    """Checkpoint statistics compare by value regardless of their saved device."""
+    if device.startswith("cuda") and torch.cuda.device_count() <= int(device[-1]):
+        pytest.skip(f"{device} is unavailable")
+    saved = {"pressure": {"type": "scalar", "mean": [1.0], "std": [2.0]}}
+    live = {
+        "pressure": {
+            "type": "scalar",
+            "mean": torch.tensor([1.0], device=device),
+            "std": torch.tensor([2.0], device=device),
+        }
+    }
+    assert infer._norm_stats_match(live, saved)
+    live["pressure"]["std"].add_(1.0)
+    assert not infer._norm_stats_match(live, saved)
 
 
 ### ---------------------------------------------------------------------------
@@ -62,6 +85,41 @@ def test_build_redim_field_types_volume():
         "velocity": "velocity",
         "pressure": "pressure",
         "nut": "identity",
+    }
+
+
+def test_build_redim_field_types_merges_every_nondim_instance():
+    """Two instances (interior point_data, boundary cell_data) both contribute."""
+    ds_yaml = OmegaConf.create(
+        {
+            "pipeline": {
+                "transforms": [
+                    {
+                        "_target_": "${dp:NonDimensionalizeByMetadata}",
+                        "fields": {"UMeanTrim": "velocity", "pMeanTrim": "pressure"},
+                        "association": "point_data",
+                    },
+                    {
+                        "_target_": "${dp:NonDimensionalizeByMetadata}",
+                        "fields": {"prescribed.velocity": "velocity"},
+                        "association": "cell_data",
+                        "scale_geometry": False,
+                    },
+                    {
+                        "_target_": "${dp:RenameMeshFields}",
+                        "point_data": {
+                            "UMeanTrim": "velocity",
+                            "pMeanTrim": "pressure",
+                        },
+                    },
+                ]
+            }
+        }
+    )
+    assert infer.build_redim_field_types(ds_yaml) == {
+        "velocity": "velocity",
+        "pressure": "pressure",
+        "prescribed.velocity": "velocity",
     }
 
 
@@ -194,6 +252,76 @@ def test_resolve_checkpoint_path_from_run_id():
     )
 
 
+def test_load_weights_reads_the_averages_with_ema_decay(tmp_path):
+    """From a run saved with an EMA of the weights, ``load_weights`` loads the
+    averages with ``ema_decay`` set and the trained weights without it."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1)
+    ema = infer.ExponentialMovingAverage(model, 0.5)
+    ema.update()
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    ema.update()
+    weights = [p.detach().clone() for p in model.parameters()]
+    averages = [a.clone() for a in ema.buffers()]
+    assert not torch.equal(weights[0], averages[0])
+    save_checkpoint(tmp_path, models=[model, ema], epoch=3)
+    for ema_decay, want in ((0.5, averages), (None, weights)):
+        fresh = torch.nn.Linear(2, 1)
+        assert infer.load_weights(fresh, str(tmp_path), ema_decay, "cpu") == 3
+        assert all(torch.equal(p, w) for p, w in zip(fresh.parameters(), want))
+
+
+### ---------------------------------------------------------------------------
+### _inference_cases
+### ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["MeshDataset", "MultiDataset"])
+def test_inference_cases_match_plain_reads(tmp_path, multi):
+    """Cases follow the sampler, match plain reads, and leave no read in flight."""
+    for k in range(3):
+        torch.manual_seed(k)
+        make_surface_domain_mesh({"pressure": "scalar"}).save(
+            str(tmp_path / f"case{k}.pdmsh")
+        )
+
+    def build():
+        parts = [MeshDataset(DomainMeshReader(tmp_path), num_workers=2)]
+        if multi:
+            parts.append(MeshDataset(DomainMeshReader(tmp_path), num_workers=2))
+            return MultiDataset(*parts, output_strict=False), parts
+        return parts[0], parts
+
+    dataset, parts = build()
+    plain, _ = build()
+    ### A repeated index, as a DistributedSampler pads a shard.
+    indices = [2, 0, 1, 0] + ([5, 3] if multi else [])
+    val_loader = DataLoader(
+        dataset,
+        sampler=indices,
+        collate_fn=lambda samples: [metadata for _, metadata in samples],
+    )
+
+    cases = list(infer._inference_cases(val_loader))
+
+    assert [idx for idx, _, _ in cases] == indices
+    for idx, batch, (domain, metadata) in cases:
+        expected_domain, expected_metadata = plain[idx]
+        assert batch == [metadata]
+        assert metadata == expected_metadata
+        torch.testing.assert_close(
+            domain.interior.points, expected_domain.interior.points
+        )
+        torch.testing.assert_close(
+            domain.interior.point_data["pressure"],
+            expected_domain.interior.point_data["pressure"],
+        )
+    assert not any(part._inflight for part in parts)
+    ### An empty shard (world size above the split size) yields nothing.
+    assert list(infer._inference_cases(DataLoader(dataset, sampler=[]))) == []
+
+
 ### ---------------------------------------------------------------------------
 ### _allreduce_sums
 ### ---------------------------------------------------------------------------
@@ -257,3 +385,29 @@ def test_attach_and_save_rescale_geometry_scales_points(tmp_path):
 
     reloaded = DomainMesh.load(str(out_path))
     assert torch.allclose(reloaded.interior.points, orig_points * l_ref, atol=1e-4)
+
+
+@pytest.mark.parametrize("rescale_geometry", [False, True])
+def test_attach_and_save_preserves_physical_point_measures(tmp_path, rescale_geometry):
+    """Saved measures remain integrable and follow geometry through a round trip."""
+    targets = {"pressure": "scalar", "wss": "vector"}
+    domain = make_surface_domain_mesh(targets, n_cells=16)
+    measures = torch.linspace(0.5, 2.0, domain.interior.n_points)
+    set_point_measures(domain.interior, measures, dimension=2)
+    phys = domain.interior.point_data.select("pressure", "wss")
+    out_path = tmp_path / "m.pdmsh"
+    infer.attach_and_save(
+        domain, phys, phys, targets, out_path, rescale_geometry=rescale_geometry
+    )
+
+    reloaded = DomainMesh.load(str(out_path))
+    factor = domain.global_data["L_ref"] ** 2 if rescale_geometry else 1.0
+    torch.testing.assert_close(point_measures(reloaded.interior), measures * factor)
+    torch.testing.assert_close(
+        reloaded.interior.integrate_samples("pred_pressure"),
+        (phys["pressure"] * measures * factor).sum(),
+    )
+    torch.testing.assert_close(
+        point_measures(reloaded.interior.scale(2.0)), measures * factor * 4
+    )
+    torch.testing.assert_close(point_measures(domain.interior), measures)

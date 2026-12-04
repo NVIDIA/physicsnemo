@@ -14,28 +14,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# ``tensorclass`` adds a class-scoped ``float`` method. Qualify scalar
-# annotations that must remain resolvable under Python's deferred lookup.
-import builtins
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import torch
 from jaxtyping import Bool, Float
-from tensordict import TensorDict, tensorclass
+from tensordict import TensorClass, TensorDict
 
-from physicsnemo.mesh.mesh import Mesh, _requested_float_dtype
+from physicsnemo.mesh.mesh import (
+    Mesh,
+    _requested_dtype,
+    _set_subclass_fields,
+)
 from physicsnemo.mesh.transformations.deform.ffd import _FFDBasis
 from physicsnemo.mesh.utilities.mesh_repr import format_mesh_repr
+from physicsnemo.utils._tracing import is_tracing
 
 if TYPE_CHECKING:
     import matplotlib.axes
     import pyvista
 
 
-@tensorclass
-class DomainMesh:
+class _DomainMeshTensorClassMeta(type(TensorClass)):
+    """Keep ``DomainMesh`` unsubscriptable, as it was under ``@tensorclass``.
+
+    ``TensorClass`` subscripts its subclasses to select configuration
+    (``TensorClass["nocast"]``), so without this a mistaken annotation such as
+    ``DomainMesh["wall"]`` would quietly evaluate to an unrelated class instead
+    of raising. ``Mesh`` claims the same syntax for dimension specialization
+    (see ``_MeshTensorClassMeta``); ``DomainMesh`` has no such parametrization.
+    """
+
+    def __getitem__(cls, params: Any) -> type:
+        raise TypeError(f"type '{cls.__name__}' is not subscriptable")
+
+
+class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
     r"""A simulation domain represented as an interior mesh with named boundary meshes.
 
     A ``DomainMesh`` groups an interior :class:`Mesh` (either a volumetric mesh
@@ -73,12 +89,16 @@ class DomainMesh:
         Reynolds number, angle of attack, Mach number). If a ``dict`` is
         provided, it is automatically converted to a :class:`TensorDict`.
         Defaults to an empty collection.
+    **fields
+        Values for the fields that a subclass of ``DomainMesh`` declares, so
+        that such a subclass needs no ``__init__`` of its own.
 
     Raises
     ------
     TypeError
-        If ``interior`` is not a :class:`Mesh`, or if any value in
-        ``boundaries`` is not a :class:`Mesh`.
+        If ``interior`` is not a :class:`Mesh`, if any value in
+        ``boundaries`` is not a :class:`Mesh`, or if a keyword argument names
+        no field of the class.
     ValueError
         If any boundary mesh has a different ``n_spatial_dims`` than
         ``interior``.
@@ -117,21 +137,29 @@ class DomainMesh:
     Move everything to GPU:
 
     >>> dm_gpu = dm.to("cuda")  # doctest: +SKIP
+
+    References
+    ----------
+    - `PhysicsNeMo-Mesh: GPU-Native Meshes and Simulation Cases for Physics AI
+      <https://arxiv.org/abs/2610.39072>`__
     """
 
     interior: Mesh
-    boundaries: TensorDict[str, Mesh]
-    global_data: TensorDict
+    boundaries: TensorDict[str, Mesh] = None  # type: ignore[assignment]
+    global_data: TensorDict = None  # type: ignore[assignment]
 
     def __init__(
         self,
         interior: Mesh,
         boundaries: dict[str, Mesh] | TensorDict | None = None,
         global_data: dict[str, torch.Tensor] | TensorDict | None = None,
+        **fields: Any,
     ) -> None:
         self.interior = interior
         self.boundaries = boundaries  # normalized by __post_init__
         self.global_data = global_data  # normalized by __post_init__
+        if fields:
+            _set_subclass_fields(self, DomainMesh, fields)
         # tensorclass only auto-calls __post_init__ from the *generated* __init__
         # (same semantics as dataclasses). Since we define a custom __init__,
         # we must call it explicitly. During load(), tensorclass calls it
@@ -151,12 +179,13 @@ class DomainMesh:
             self.boundaries = TensorDict(self.boundaries, batch_size=[])
         elif self.boundaries is None:
             self.boundaries = TensorDict({}, batch_size=[])
-        else:
+        elif self.boundaries.batch_size:
             self.boundaries.batch_size = torch.Size([])
 
         ### global_data: coerce dict -> TensorDict, None -> empty TensorDict
         if isinstance(self.global_data, TensorDict):
-            self.global_data.batch_size = torch.Size([])
+            if self.global_data.batch_size:
+                self.global_data.batch_size = torch.Size([])
         else:
             self.global_data = TensorDict(
                 {} if self.global_data is None else dict(self.global_data),
@@ -164,7 +193,7 @@ class DomainMesh:
             )
 
         ### Validate types and dimensional consistency
-        if not torch.compiler.is_compiling():
+        if not is_tracing():
             if not isinstance(self.interior, Mesh):
                 raise TypeError(
                     f"`interior` must be a Mesh, got {type(self.interior).__name__}."
@@ -232,109 +261,178 @@ class DomainMesh:
         ...     lambda m: m.subdivide(levels=1), boundaries=True, interior=False
         ... )
         """
-        return DomainMesh(
+        return replace(
+            self,
             interior=fn(self.interior) if interior else self.interior.clone(),
             boundaries=(
-                self.boundaries.apply(fn, call_on_nested=True)
+                # device=None keeps each result on the device fn put it on,
+                # rather than casting it back to the container's device.
+                self.boundaries.apply(fn, call_on_nested=True, device=None)
                 if boundaries
                 else self.boundaries.clone()
             ),
             global_data=self.global_data.clone(),
         )
 
+    def __repr__(self) -> str:
+        """Format a readable summary of the domain mesh."""
+        lines = ["DomainMesh("]
+
+        ### Interior - indent data fields one level under "interior:"
+        interior_repr = format_mesh_repr(self.interior)
+        first, *rest = interior_repr.split("\n")
+        lines.append(f"    interior: {first}")
+        lines.extend(f"    {line}" for line in rest)
+
+        ### Boundaries - indent data fields one level under each boundary key
+        bc_names = self.boundary_names
+        if not bc_names:
+            lines.append("    boundaries: {}")
+        else:
+            lines.append("    boundaries:")
+            max_bc_len = max(len(n) for n in bc_names)
+            for name in bc_names:
+                bc_mesh = self.boundaries[name]
+                bc_repr = format_mesh_repr(bc_mesh)
+                first, *rest = bc_repr.split("\n")
+                lines.append(f"        {name.ljust(max_bc_len)}: {first}")
+                lines.extend(f"        {line}" for line in rest)
+
+        ### Global data (only if non-empty); nested leaves print as "a.b: shape"
+        gd_items = sorted(
+            (".".join(k) if isinstance(k, tuple) else k, tuple(v.shape))
+            for k, v in self.global_data.items(include_nested=True, leaves_only=True)
+        )
+        if gd_items:
+            items = ", ".join(f"{k}: {shape}" for k, shape in gd_items)
+            lines.append(f"    global_data: {{{items}}}")
+
+        lines.append(")")
+        return "\n".join(lines)
+
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        """Move domain and all attached data to specified device/dtype.
+
+        All tensors in ``interior``, every mesh in ``boundaries``, and
+        ``global_data`` are moved together.
+
+        Parameters
+        ----------
+        *args : Any
+            Positional arguments passed to the tensorclass ``to``
+            method.  Common usage: ``dm.to("cuda")`` or
+            ``dm.to(torch.float32)``.
+        **kwargs : Any
+            Keyword arguments passed to the tensorclass ``to`` method.
+
+        Keyword Arguments
+        -----------------
+        device : torch.device, optional
+            The desired device.
+        dtype : torch.dtype, optional
+            The desired floating-point or complex dtype.
+        non_blocking : bool, optional
+            Whether the transfer should be non-blocking.
+
+        Returns
+        -------
+        DomainMesh
+            A new DomainMesh on the target device and dtype. Tensors that
+            need no change are shared with this domain, not copied.
+
+        Raises
+        ------
+        TypeError
+            If ``dtype`` is neither floating-point nor complex. Coordinates
+            must stay real- or complex-valued, and the cast would also be
+            applied to each component mesh's integer ``cells``.
+
+        Examples
+        --------
+        >>> dm_gpu = dm.to("cuda")  # doctest: +SKIP
+        >>> dm_cpu = dm.to(device="cpu")  # doctest: +SKIP
+        """
+        cast_dtype = _requested_dtype(args, kwargs)
+        if cast_dtype is not None and not (
+            cast_dtype.is_floating_point or cast_dtype.is_complex
+        ):
+            raise TypeError(
+                "Mesh coordinates must remain floating point or complex; "
+                f"cannot convert a DomainMesh to {cast_dtype}."
+            )
+        if cast_dtype is None:
+            return super().to(*args, **kwargs)
+
+        # The tensorclass ``to`` would also cast the integer ``cells`` of every
+        # component mesh. Resolve the target device with a zero-length probe, move
+        # all leaves without a dtype conversion, then cast every floating leaf in one
+        # recursive pass. This preserves concrete DomainMesh / Mesh subtypes and their
+        # additional fields.
+        probe = self.interior.points[:0].to(*args, **kwargs)
+        transfer_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
+        transfer_kwargs["device"] = probe.device
+        moved = super().to(**transfer_kwargs)
+
+        def _cast(t: torch.Tensor) -> torch.Tensor:
+            return t.to(cast_dtype) if (t.is_floating_point() or t.is_complex()) else t
+
+        return moved.apply(_cast)
+
+    def save(
+        self,
+        prefix: str | Path | None = None,
+        copy_existing: bool = True,
+        **kwargs: Any,
+    ) -> Self:
+        """Save the domain mesh to disk as memory-mapped tensors.
+
+        Writes ``interior``, all ``boundaries``, and ``global_data``
+        to a directory tree of ``.memmap`` files.  Wraps the tensorclass
+        ``save()`` method.
+
+        This is the recommended serialization method. Compared to
+        ``torch.save`` (pickle-based), memmap serialization is
+        faster (parallel I/O across files), safer (no arbitrary code
+        execution on load), and supports partial loading.
+
+        Parameters
+        ----------
+        prefix : str, Path, or None
+            Directory path where the memory-mapped files will be
+            written.  If ``None``, the domain mesh is written into its own
+            directory if it is already memory-mapped there, as after
+            :meth:`load`, and otherwise into anonymous shared memory,
+            with no files.
+        copy_existing : bool, default=True
+            Copy tensors that are memory-mapped to another file, such as
+            those of a domain mesh read with :meth:`load`. If ``False``,
+            ``save`` raises a ``RuntimeError`` for such a tensor, as the
+            tensorclass method does.
+        **kwargs : Any
+            Keyword arguments of the tensorclass ``save()`` method, such as
+            ``num_threads`` (threads for parallel I/O, 0 = sequential),
+            ``return_early``, and ``share_non_tensor``.
+
+        Returns
+        -------
+        DomainMesh
+            A new DomainMesh backed by the on-disk memory-mapped
+            storage.
+
+        Examples
+        --------
+        >>> dm.save("/path/to/domain_mesh")  # doctest: +SKIP
+        >>> reloaded = DomainMesh.load("/path/to/domain_mesh")  # doctest: +SKIP
+        """
+        return super().save(prefix, copy_existing, **kwargs)
+
     if TYPE_CHECKING:
-
-        def to(self, *args: Any, **kwargs: Any) -> Self:
-            """Move domain and all attached data to specified device/dtype.
-
-            All tensors in ``interior``, every mesh in ``boundaries``, and
-            ``global_data`` are moved together.
-
-            Parameters
-            ----------
-            *args : Any
-                Positional arguments passed to the underlying tensorclass
-                ``to`` method.  Common usage: ``dm.to("cuda")`` or
-                ``dm.to(torch.float32)``.
-            **kwargs : Any
-                Keyword arguments passed to the underlying tensorclass
-                ``to`` method.
-
-            Keyword Arguments
-            -----------------
-            device : torch.device, optional
-                The desired device.
-            dtype : torch.dtype, optional
-                The desired floating-point or complex dtype.
-            non_blocking : bool, optional
-                Whether the transfer should be non-blocking.
-
-            Returns
-            -------
-            DomainMesh
-                A new DomainMesh on the target device/dtype, or the same
-                instance if no changes were required.
-
-            Examples
-            --------
-            >>> dm_gpu = dm.to("cuda")  # doctest: +SKIP
-            >>> dm_cpu = dm.to(device="cpu")  # doctest: +SKIP
-            """
-            ...
-
+        # Type stubs for methods that TensorClass adds to the class.
         def clone(self) -> Self:
             """Return a deep clone of this DomainMesh.
 
             All tensors are copied (independent storage); the clone can
             be modified without affecting the original.
-            """
-            ...
-
-        def save(
-            self,
-            prefix: str | Path | None = None,
-            copy_existing: bool = False,
-            *,
-            num_threads: int = 0,
-            return_early: bool = False,
-            share_non_tensor: bool = False,
-        ) -> Self:
-            """Save the domain mesh to disk as memory-mapped tensors.
-
-            Writes ``interior``, all ``boundaries``, and ``global_data``
-            to a directory tree of ``.memmap`` files.  Proxy for the
-            tensorclass ``memmap()`` method.
-
-            This is the recommended serialization method. Compared to
-            ``torch.save`` (pickle-based), memmap serialization is
-            faster (parallel I/O across files), safer (no arbitrary code
-            execution on load), and supports partial loading.
-
-            Parameters
-            ----------
-            prefix : str, Path, or None
-                Directory path where the memory-mapped files will be
-                written.  If ``None``, a temporary directory is used.
-            copy_existing : bool
-                If ``True``, copy tensors that are already memory-mapped
-                to the new location.
-            num_threads : int
-                Number of threads for parallel I/O (0 = sequential).
-            return_early : bool
-                If ``True``, return before all data is flushed to disk.
-            share_non_tensor : bool
-                If ``True``, share non-tensor data across processes.
-
-            Returns
-            -------
-            DomainMesh
-                A new DomainMesh backed by the on-disk memory-mapped
-                storage.
-
-            Examples
-            --------
-            >>> dm.save("/path/to/domain_mesh")  # doctest: +SKIP
-            >>> reloaded = DomainMesh.load("/path/to/domain_mesh")  # doctest: +SKIP
             """
             ...
 
@@ -397,6 +495,17 @@ class DomainMesh:
         """
         return self.apply_to_meshes(lambda m: m.translate(offset=offset))
 
+    def _widest_points_dtype(self) -> torch.dtype:
+        """Widest points dtype of the components, to build shared matrices in.
+
+        Each component casts the matrix to its own points dtype, which loses
+        no precision from a matrix built in this dtype.
+        """
+        dtype = self.interior.points.dtype
+        for name in self.boundary_names:
+            dtype = torch.promote_types(dtype, self.boundaries[name].points.dtype)
+        return dtype
+
     def rotate(
         self,
         angle: float,
@@ -408,6 +517,7 @@ class DomainMesh:
         transform_point_data: bool | TensorDict = False,
         transform_cell_data: bool | TensorDict = False,
         transform_global_data: bool | TensorDict = False,
+        assume_valid_axis: bool = False,
     ) -> "DomainMesh":
         r"""Rotate all meshes in the domain about an axis.
 
@@ -433,17 +543,21 @@ class DomainMesh:
         transform_global_data : bool or TensorDict
             Same semantics, for each mesh's ``global_data`` and the
             domain-level :attr:`global_data`.
+        assume_valid_axis : bool, optional
+            Skip the check that ``axis`` has non-zero length.  See
+            :meth:`Mesh.rotate`.
 
         Returns
         -------
         DomainMesh
             New domain with rotated geometry.
         """
+        from physicsnemo.mesh.transformations.geometric import rotation_matrix
+        from physicsnemo.mesh.utilities._device import to_device
+
         if center is not None:
-            c = torch.as_tensor(
-                center,
-                device=self.interior.points.device,
-                dtype=self.interior.points.dtype,
+            c = to_device(
+                center, self.interior.points.device, self._widest_points_dtype()
             )
             return (
                 self.translate(-c)
@@ -454,18 +568,18 @@ class DomainMesh:
                     transform_point_data=transform_point_data,
                     transform_cell_data=transform_cell_data,
                     transform_global_data=transform_global_data,
+                    assume_valid_axis=assume_valid_axis,
                 )
                 .translate(c)
             )
-
-        from physicsnemo.mesh.transformations.geometric import rotation_matrix
 
         R = rotation_matrix(
             angle=angle,
             axis=axis,
             n_spatial_dims=self.interior.n_spatial_dims,
             device=self.interior.points.device,
-            dtype=self.interior.points.dtype,
+            dtype=self._widest_points_dtype(),
+            assume_valid_axis=assume_valid_axis,
         )
         return self.transform(
             matrix=R,
@@ -473,6 +587,7 @@ class DomainMesh:
             transform_cell_data=transform_cell_data,
             transform_global_data=transform_global_data,
             assume_invertible=True,
+            assume_similarity=True,
         )
 
     def scale(
@@ -513,11 +628,15 @@ class DomainMesh:
         DomainMesh
             New domain with scaled geometry.
         """
+        from physicsnemo.mesh.transformations.geometric import (
+            _scale_assumptions,
+            scale_matrix,
+        )
+        from physicsnemo.mesh.utilities._device import to_device
+
         if center is not None:
-            c = torch.as_tensor(
-                center,
-                device=self.interior.points.device,
-                dtype=self.interior.points.dtype,
+            c = to_device(
+                center, self.interior.points.device, self._widest_points_dtype()
             )
             return (
                 self.translate(-c)
@@ -532,20 +651,30 @@ class DomainMesh:
                 .translate(c)
             )
 
-        from physicsnemo.mesh.transformations.geometric import scale_matrix
-
         M = scale_matrix(
             factor=factor,
             n_spatial_dims=self.interior.n_spatial_dims,
             device=self.interior.points.device,
-            dtype=self.interior.points.dtype,
+            dtype=self._widest_points_dtype(),
         )
+        # Each mesh applies M in its own points dtype: assume only what holds in
+        # all of them (for tensor factors, the dtype changes nothing)
+        is_invertible, is_similarity = True, True
+        for mesh in (self.interior, *(self.boundaries[k] for k in self.boundary_names)):
+            invertible, similarity = _scale_assumptions(
+                factor, self.interior.n_spatial_dims, mesh.points.dtype
+            )
+            is_invertible = is_invertible and invertible
+            is_similarity = is_similarity and similarity
         return self.transform(
             matrix=M,
             transform_point_data=transform_point_data,
             transform_cell_data=transform_cell_data,
             transform_global_data=transform_global_data,
-            assume_invertible=assume_invertible,
+            assume_invertible=is_invertible
+            if assume_invertible is None
+            else assume_invertible,
+            assume_similarity=is_similarity,
         )
 
     def transform(
@@ -555,6 +684,7 @@ class DomainMesh:
         transform_cell_data: bool | TensorDict = False,
         transform_global_data: bool | TensorDict = False,
         assume_invertible: bool | None = None,
+        assume_similarity: bool | None = None,
     ) -> "DomainMesh":
         r"""Apply a linear transformation to all meshes in the domain.
 
@@ -565,7 +695,8 @@ class DomainMesh:
         Parameters
         ----------
         matrix : torch.Tensor
-            Transformation matrix, shape :math:`(S', S)`.
+            Transformation matrix, shape :math:`(S', S)`. Each mesh applies
+            it in the dtype of its own points.
         transform_point_data : bool or TensorDict
             Controls transformation of ``point_data`` fields. ``True``
             transforms all compatible fields; a ``TensorDict`` (or
@@ -577,6 +708,8 @@ class DomainMesh:
             domain-level :attr:`global_data`.
         assume_invertible : bool or None, optional
             Controls cache propagation.  See :meth:`Mesh.transform`.
+        assume_similarity : bool or None, optional
+            Whether ``matrix`` is a similarity.  See :meth:`Mesh.transform`.
 
         Returns
         -------
@@ -585,11 +718,14 @@ class DomainMesh:
         """
         result = self.apply_to_meshes(
             lambda m: m.transform(
-                matrix=matrix,
+                # Components may differ in float dtype (float64 interior, float32
+                # boundaries): give each the matrix in its own dtype.
+                matrix=matrix.to(m.points.dtype),
                 transform_point_data=transform_point_data,
                 transform_cell_data=transform_cell_data,
                 transform_global_data=transform_global_data,
                 assume_invertible=assume_invertible,
+                assume_similarity=assume_similarity,
             )
         )
         if transform_global_data is not False:
@@ -612,7 +748,7 @@ class DomainMesh:
         control_points: torch.Tensor,
         control_displacements: torch.Tensor,
         *,
-        radius: builtins.float | torch.Tensor,
+        radius: float | torch.Tensor,
         point_weights: str | tuple[str, ...] | None = None,
         kernel: Literal["wendland_c2"] = "wendland_c2",
         implementation: Literal["torch", "warp"] | None = None,
@@ -726,8 +862,8 @@ class DomainMesh:
         control_displacements: Float[torch.Tensor, "n_controls n_spatial_dims"],
         *,
         kernel: Literal["thin_plate_spline"] = "thin_plate_spline",
-        polynomial: builtins.bool = True,
-        smoothing: builtins.float = 0.0,
+        polynomial: bool = True,
+        smoothing: float = 0.0,
         point_weights: str | tuple[str, ...] | None = None,
         implementation: Literal["torch", "warp"] | None = None,
     ) -> "DomainMesh":
@@ -867,12 +1003,8 @@ class DomainMesh:
             torch.Tensor, "*lattice_resolution n_spatial_dims"
         ],
         *,
-        origin: Float[torch.Tensor, " n_spatial_dims"]
-        | Sequence[builtins.float]
-        | None = None,
-        extent: Float[torch.Tensor, " n_spatial_dims"]
-        | Sequence[builtins.float]
-        | None = None,
+        origin: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
+        extent: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
         basis: _FFDBasis = "bernstein",
         point_weights: str | tuple[str, ...] | None = None,
         implementation: Literal["torch", "warp"] | None = None,
@@ -1051,10 +1183,6 @@ class DomainMesh:
                 torch.cat(resolved_point_weights, dim=0) if has_point_weights else None
             )
 
-        from physicsnemo.mesh.transformations.deform._utils import (
-            _mesh_with_deformed_points,
-        )
-
         combined_output = apply_field(combined_points, combined_point_weights)
         output_points = (
             (combined_output,)
@@ -1062,7 +1190,7 @@ class DomainMesh:
             else combined_output.split(point_counts, dim=0)
         )
         output_meshes = [
-            _mesh_with_deformed_points(component, points)
+            component.with_points(points)
             for component, points in zip(component_meshes, output_points)
         ]
 
@@ -1071,7 +1199,8 @@ class DomainMesh:
             name: output_meshes[index]
             for index, name in enumerate(self.boundaries.keys(), start=1)
         }
-        return DomainMesh(
+        return replace(
+            self,
             interior=interior,
             boundaries=boundaries,
             global_data=self.global_data.clone(),
@@ -1115,17 +1244,26 @@ class DomainMesh:
             )
         )
 
-    def strip_caches(self) -> "DomainMesh":
+    def strip_caches(
+        self,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]] = (),
+    ) -> "DomainMesh":
         r"""Remove cached geometry from all meshes in the domain.
 
         Delegates to :meth:`Mesh.strip_caches` for each mesh.
 
+        Parameters
+        ----------
+        keep : str, tuple[str, ...], or sequence of either, optional
+            Cache keys to retain on every component mesh. See
+            :meth:`Mesh.strip_caches` for key semantics.
+
         Returns
         -------
         DomainMesh
-            New domain with all cached values cleared.
+            New domain retaining only the requested cached values on each mesh.
         """
-        return self.apply_to_meshes(lambda m: m.strip_caches())
+        return self.apply_to_meshes(lambda m: m.strip_caches(keep=keep))
 
     def subdivide(
         self,
@@ -1287,9 +1425,10 @@ class DomainMesh:
         raise_on_error : bool, optional
             Raise ``ValueError`` on first error vs return report.
         check_self_intersection : bool, optional
-            Request self-intersection checks for every component. This option
-            is keyword-only and not yet implemented; passing ``True`` raises
-            ``NotImplementedError``.
+            Check each mesh for pairs of its own triangles that intersect (see
+            :meth:`Mesh.validate`). Meshes that are not triangle meshes in 3D,
+            such as a tetrahedral interior, are skipped. Intersections between
+            two different meshes are not checked. Keyword-only.
 
         Returns
         -------
@@ -1302,12 +1441,6 @@ class DomainMesh:
             - ``"boundaries"``: ``dict[str, Mapping[str, ...]]`` of per-boundary
               reports.
             - ``"valid"``: ``bool``, ``True`` only if all meshes pass validation.
-
-        Raises
-        ------
-        NotImplementedError
-            If ``check_self_intersection=True`` because component-level
-            self-intersection checking is not yet implemented.
         """
         kwargs: dict[str, Any] = dict(
             check_degenerate_cells=check_degenerate_cells,
@@ -1612,75 +1745,3 @@ class DomainMesh:
                 **boundary_defaults,
             )
         return canvas
-
-    ### Repr is defined after the class body (see below) because
-    ### @tensorclass overwrites __repr__ even when defined inline.
-
-
-### Override the tensorclass __repr__ with custom formatting.
-# Must be done after class definition because @tensorclass overrides __repr__
-# even when defined inside the class body (same pattern as Mesh).
-def _domain_mesh_repr(self: DomainMesh) -> str:
-    """Format a readable summary of the domain mesh."""
-    lines = ["DomainMesh("]
-
-    ### Interior - indent data fields one level under "interior:"
-    interior_repr = format_mesh_repr(self.interior)
-    first, *rest = interior_repr.split("\n")
-    lines.append(f"    interior: {first}")
-    lines.extend(f"    {line}" for line in rest)
-
-    ### Boundaries - indent data fields one level under each boundary key
-    bc_names = self.boundary_names
-    if not bc_names:
-        lines.append("    boundaries: {}")
-    else:
-        lines.append("    boundaries:")
-        max_bc_len = max(len(n) for n in bc_names)
-        for name in bc_names:
-            bc_mesh = self.boundaries[name]
-            bc_repr = format_mesh_repr(bc_mesh)
-            first, *rest = bc_repr.split("\n")
-            lines.append(f"        {name.ljust(max_bc_len)}: {first}")
-            lines.extend(f"        {line}" for line in rest)
-
-    ### Global data (only if non-empty)
-    gd_keys = sorted(self.global_data.keys())
-    if gd_keys:
-        items = ", ".join(f"{k}: {tuple(self.global_data[k].shape)}" for k in gd_keys)
-        lines.append(f"    global_data: {{{items}}}")
-
-    lines.append(")")
-    return "\n".join(lines)
-
-
-DomainMesh.__repr__ = _domain_mesh_repr  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
-
-
-### Override the tensorclass ``to`` for the same reason as ``Mesh.to``: a floating/
-# complex dtype cast via the generated tensorclass ``to`` recurses into the interior/
-# boundary meshes and casts their integer ``cells`` to a float dtype, which fails
-# ``Mesh.__post_init__``. Only an explicitly requested floating dtype takes the
-# per-mesh path through the (cells-safe) ``Mesh.to`` via ``apply_to_meshes`` (with
-# ``global_data`` cast too); device-only moves and non-float dtypes are delegated
-# unchanged (cells-safe and metadata-preserving).
-def _domain_mesh_to(self, *args: Any, **kwargs: Any) -> "DomainMesh":
-    cast_dtype = _requested_float_dtype(args, kwargs)
-    if cast_dtype is None:
-        return _tensorclass_domain_to(self, *args, **kwargs)
-
-    # Per-mesh: route through the (fixed, cells-safe) ``Mesh.to``. Resolve the target
-    # device with a zero-length probe, then move ``global_data`` to that device
-    # (forwarding all transfer options except ``dtype``) and cast its floating leaves.
-    probe = self.interior.points[:0].to(*args, **kwargs)
-    moved = self.apply_to_meshes(lambda mesh: mesh.to(*args, **kwargs))
-    transfer_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
-    transfer_kwargs["device"] = probe.device
-    moved.global_data = moved.global_data.to(**transfer_kwargs).apply(
-        lambda t: t.to(cast_dtype) if (t.is_floating_point() or t.is_complex()) else t
-    )
-    return moved
-
-
-_tensorclass_domain_to = DomainMesh.to  # the generated tensorclass ``to``
-DomainMesh.to = _domain_mesh_to  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]

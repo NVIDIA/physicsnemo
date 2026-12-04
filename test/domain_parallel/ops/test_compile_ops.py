@@ -68,12 +68,20 @@ def _run_compile_fwd_bwd(
     AOT-traceable. Resets dynamo first so each test is independent.
     """
     torch._dynamo.reset()
-    compiled = torch.compile(module, backend="aot_eager", fullgraph=fullgraph)
-    output = compiled(*inputs)
-
-    if backward:
-        loss = _scalar_loss(output)
-        loss.backward()
+    compiled = torch.compile(
+        module, backend="aot_eager", fullgraph=fullgraph, dynamic=False
+    )
+    # Run twice: the second call exercises guards / recompiles and any spec
+    # that went stale after the first compiled execution.
+    for _ in range(2):
+        # Fresh grads per run, so value checks compare one backward to eager.
+        for t in [*inputs, *module.parameters()]:
+            if isinstance(t, torch.Tensor) and t.is_leaf:
+                t.grad = None
+        output = compiled(*inputs)
+        if backward:
+            loss = _scalar_loss(output)
+            loss.backward()
     return output
 
 
@@ -117,7 +125,7 @@ class RedistributeWrapper(torch.nn.Module):
 
 
 class IndexSelectWrapper(torch.nn.Module):
-    r"""``torch.index_select(...)`` on a ShardTensor (exercises ``ShardedIndexSelect``)."""
+    r"""``torch.index_select(...)`` on a ShardTensor (exercises ``sharded_index_select``)."""
 
     def __init__(self, dim: int):
         super().__init__()
@@ -190,6 +198,47 @@ class SDPAWrapper(torch.nn.Module):
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> torch.Tensor:
         return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+
+class PlainQueryGatherScatter(torch.nn.Module):
+    r"""FLARE-style gather/scatter: plain latent queries vs. sharded K/V.
+
+    ``q`` is a plain (replicated) tensor -- a learnable ``nn.Parameter`` or a
+    grad-free buffer -- that meets token-sharded keys/values in
+    ``F.scaled_dot_product_attention``. Pass 1 attends the plain queries over
+    the sharded tokens (``ReplicatedQSDPA``); pass 2 attends the sharded
+    tokens over the replicated latents. The plain ``q`` must be promoted to a
+    ``Replicate`` operand before the SDPA handler runs, under tracing as in
+    eager.
+    """
+
+    def __init__(self, q: torch.Tensor, learnable: bool):
+        super().__init__()
+        if learnable:
+            self.q = torch.nn.Parameter(q)
+        else:
+            self.register_buffer("q", q)
+
+    def forward(self, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        q = self.q.expand(k.shape[0], -1, -1, -1)
+        z = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        return torch.nn.functional.scaled_dot_product_attention(k, q, z)
+
+
+class BallQueryWrapper(torch.nn.Module):
+    r"""``radius_search`` on sharded points/queries (exercises ``RingBallQuery``).
+
+    Sums the neighbor points per query so the module returns one tensor; with
+    ``max_points`` above any neighbor count the sum is order independent.
+    """
+
+    def forward(self, points: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+        from physicsnemo.nn.functional import radius_search
+
+        _, neighbor_points = radius_search(
+            points, queries, radius=0.2, max_points=64, return_points=True
+        )
+        return neighbor_points.sum(dim=-2)
 
 
 class GradReducerWrapper(torch.nn.Module):
@@ -310,10 +359,11 @@ def test_compile_shard_redistribute_2d(distributed_mesh_2d):
 @pytest.mark.multigpu_static
 @pytest.mark.timeout(180)
 def test_compile_sharded_index_select_replicated_index_1d(distributed_mesh):
-    r"""Compile + backward through ``ShardedIndexSelect`` with a replicated index.
+    r"""Compile + backward through ``sharded_index_select`` off the sharded dim.
 
-    A replicated ``index`` keeps the output sharding aligned with the input,
-    which is the cheaper / less collective-heavy code path inside the op.
+    The source is ``Shard(2)`` and the selection is along dim 1, so the op is
+    purely local: the (small) index is gathered and the local shard is
+    index-selected; the output keeps the input's placement.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
@@ -342,6 +392,62 @@ def test_compile_sharded_index_select_replicated_index_1d(distributed_mesh):
     )
 
     _run_compile_fwd_bwd(IndexSelectWrapper(dim=dim), [sharded, sharded_index])
+
+
+class GetItemWrapper(torch.nn.Module):
+    r"""``tensor[index]`` with an integer tensor index (exercises the routed gather)."""
+
+    def forward(self, tensor: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        return tensor[index]
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("index_placement", [Shard(0), Replicate()])
+def test_compile_getitem_routed_gather_1d(distributed_mesh, index_placement):
+    r"""Compile + backward through the routed gather (``physicsnemo::routed_gather``).
+
+    ``Shard(0)`` source; the index holds global row ids that reference every
+    rank and is either rank-local (``Shard(0)``) or replicated. Runs the
+    compiled module twice and compares grads to eager so guard / recompile
+    problems and stale specs would surface.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    dm = DistributedManager()
+    n_rows, n_index = 291, 97  # uneven on 2, 4 and 8 ranks
+
+    torch.manual_seed(7)
+    original = torch.rand(n_rows, 4, device=dm.device)
+    index = torch.randint(0, n_rows, (n_index, 3), device=dm.device)
+
+    reference = original.clone().requires_grad_(True)
+    _scalar_loss(reference[index]).backward()
+
+    sharded = scatter_tensor(
+        original,
+        global_src=0,
+        mesh=distributed_mesh,
+        placements=(Shard(0),),
+        requires_grad=True,
+    )
+    sharded_index = scatter_tensor(
+        index,
+        global_src=0,
+        mesh=distributed_mesh,
+        placements=(index_placement,),
+        requires_grad=False,
+    )
+
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        GetItemWrapper(), backend="aot_eager", fullgraph=True, dynamic=False
+    )
+    for _ in range(2):
+        sharded.grad = None
+        _scalar_loss(compiled(sharded, sharded_index)).backward()
+        torch.testing.assert_close(sharded.grad.full_tensor(), reference.grad)
 
 
 @pytest.mark.multigpu_static
@@ -545,39 +651,24 @@ def test_compile_partial_group_norm_1d(distributed_mesh):
     _run_compile_fwd_bwd(module, [sharded])
 
 
-# Note: ``test_compile_ring_sdpa_1d`` (smoke-test that compile around sharded
-# SDPA succeeds) was removed because the overlap variant's ``record_stream``
-# call cannot survive AOTAutograd functionalization, and the
-# ``@torch.compiler.disable`` on ``ring_sdpa`` only suppresses dynamo's
-# tracing of the body, not AOT's later re-execution of the captured FX
-# graph (which re-enters via ``ShardTensor.__torch_function__`` on the
-# captured SDPA node and trips ``record_stream``). Re-enabling compile of
-# sharded SDPA requires a separate refactor (drop ``record_stream``, switch
-# ``perform_ring_iteration`` to functional p2p collectives, etc.). The
-# limitation is documented in ``ring_sdpa``'s docstring in
-# ``shard_utils/attention_patches.py``. The eager path is fully covered by
-# ``test_sdpa.py`` and ``test_ring_sdpa_overlap.py``.
-
-
 @pytest.mark.multigpu_static
-@pytest.mark.timeout(60)
-def test_compile_ring_sdpa_fullgraph_errors(distributed_mesh):
-    r"""Regression guard: ``torch.compile`` around sharded ring SDPA must error.
+@pytest.mark.timeout(120)
+def test_compile_ring_sdpa_graph_break(distributed_mesh):
+    r"""``torch.compile`` around sharded ring SDPA succeeds and matches eager.
 
-    Today compile around sharded SDPA fails at AOT functionalization of
-    ``aten::record_stream`` (an alias-annotated op called inside the
-    overlap variant). The exact exception type varies between PyTorch
-    versions, but it is *some* ``Exception``. We assert that, so if a
-    future refactor accidentally makes compile silently "succeed" without
-    actually wiring up a functional-collective ring (the only way it can
-    be correct under AOT), this test starts failing and forces us to
-    re-evaluate.
+    The ring is a functional-collective implementation with no streams,
+    events, or ``record_stream``, and ``ring_sdpa`` carries
+    ``@torch.compiler.disable`` so it runs as an eager graph-break region
+    inside the compiled module (dynamo does not route ops through the
+    ``ShardTensor`` handler table, so tracing it would bypass the ring).
+    ``fullgraph=False`` is therefore required and correct here.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
 
     dm = DistributedManager()
     batch_size, num_heads, seq_len, head_dim = 1, 4, 128, 32
+    torch.manual_seed(7)
     q = torch.randn(
         batch_size, num_heads, seq_len, head_dim, device=dm.device, requires_grad=True
     )
@@ -592,8 +683,16 @@ def test_compile_ring_sdpa_fullgraph_errors(distributed_mesh):
     k_s = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
     v_s = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
 
-    with pytest.raises(Exception, match=r"record_stream|functionaliz"):
-        _run_compile_fwd_bwd(SDPAWrapper(), [q_s, k_s, v_s], fullgraph=True)
+    eager_out = SDPAWrapper()(q_s, k_s, v_s)
+    compiled_out = _run_compile_fwd_bwd(SDPAWrapper(), [q_s, k_s, v_s], fullgraph=False)
+
+    assert type(compiled_out) is type(eager_out)
+    torch.testing.assert_close(
+        compiled_out.to_local(),
+        eager_out.to_local(),
+        atol=1e-5,
+        rtol=1e-5,
+    )
 
 
 @pytest.mark.multigpu_static
@@ -628,3 +727,213 @@ def test_compile_grad_reducer_1d(distributed_mesh, placement):
     tensor = torch.rand(4, 16, device=dm.device, requires_grad=True)
 
     _run_compile_fwd_bwd(GradReducerWrapper(spec=ref._spec), [tensor])
+
+
+@pytest.mark.multigpu_static
+def test_compile_ring_ball_query(distributed_mesh):
+    r"""Sharded ``radius_search`` traces end to end under ``torch.compile``.
+
+    Dynamo fake-propagates the ``radius_search_warp`` custom op through the
+    ShardTensor handler, so every kernel the ring launches must be an opaque
+    custom op with a fake impl (the per-block merge used to be a raw warp
+    launch). Forward only: ``RingBallQuery`` has no backward.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    dm = DistributedManager()
+    torch.manual_seed(0)
+    points = torch.rand(1, 2048, 3, device=dm.device)
+    queries = torch.rand(1, 1024, 3, device=dm.device)
+
+    points_s = scatter_tensor(
+        points, global_src=0, mesh=distributed_mesh, placements=(Shard(1),)
+    )
+    queries_s = scatter_tensor(
+        queries, global_src=0, mesh=distributed_mesh, placements=(Shard(1),)
+    )
+
+    eager_out = BallQueryWrapper()(points_s, queries_s)
+    compiled_out = _run_compile_fwd_bwd(
+        BallQueryWrapper(), [points_s, queries_s], backward=False
+    )
+
+    assert compiled_out._spec.placements == (Shard(1),)
+    torch.testing.assert_close(compiled_out.to_local(), eager_out.to_local())
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("learnable", [True, False], ids=["param-q", "buffer-q"])
+def test_compile_sdpa_plain_q_sharded_kv(distributed_mesh, learnable, backend):
+    r"""``torch.compile`` of SDPA with a plain ``q`` and ShardTensor ``k``/``v``.
+
+    Under tracing the plain ``q`` reaches the ShardTensor SDPA handler as a
+    ``FakeTensor``; it used to skip auto-promotion and fail with
+    ``'FakeTensor' object has no attribute '_spec'``. Compiled forward and
+    gradients (``q``, ``k``, ``v``) must match eager.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    dm = DistributedManager()
+    batch_size, num_heads, n_latents, seq_len, head_dim = 2, 4, 16, 256, 32
+    torch.manual_seed(11)
+    q = torch.randn(1, num_heads, n_latents, head_dim, device=dm.device)
+    k = torch.randn(batch_size, num_heads, seq_len, head_dim, device=dm.device)
+    v = torch.randn(batch_size, num_heads, seq_len, head_dim, device=dm.device)
+    k_s = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+    v_s = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+
+    module = PlainQueryGatherScatter(q, learnable).to(dm.device)
+
+    def run(fn):
+        for t in (k_s, v_s, *module.parameters()):
+            t.grad = None
+        out = fn(k_s, v_s)
+        _scalar_loss(out).backward()
+        grads = [k_s.grad.to_local(), v_s.grad.to_local()]
+        if learnable:
+            grads.append(module.q.grad)
+        return out, grads
+
+    eager_out, eager_grads = run(module)
+    torch._dynamo.reset()
+    compiled = torch.compile(module, backend=backend, fullgraph=True, dynamic=False)
+    for _ in range(2):  # second call exercises guards / recompiles
+        compiled_out, compiled_grads = run(compiled)
+
+    assert isinstance(compiled_out, type(eager_out))
+    assert compiled_out._spec.placements == (Shard(2),)
+    # The parameter gradient stays a plain (all-reduced) tensor, as in eager.
+    if learnable:
+        assert type(module.q.grad) is torch.Tensor
+    torch.testing.assert_close(
+        compiled_out.to_local(), eager_out.to_local(), atol=1e-5, rtol=1e-5
+    )
+    for got, want in zip(compiled_grads, eager_grads):
+        torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+class PlainQuerySDPA(torch.nn.Module):
+    r"""Learned plain queries attending over sharded K/V (``ReplicatedQSDPA``)."""
+
+    def __init__(self, q: torch.Tensor):
+        super().__init__()
+        self.q = torch.nn.Parameter(q)
+
+    def forward(self, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        q = self.q.expand(k.shape[0], -1, -1, -1)
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+
+def _compile_recording(module: torch.nn.Module, backend: str):
+    r"""Compile ``module`` and return ``(compiled, run_and_record)``.
+
+    ``run_and_record(fn)`` calls ``fn()`` and returns ``(result, code)`` where
+    ``code`` is the text of the forward and backward graphs (``aot_eager``) or
+    the generated code (``inductor``) produced during that call.
+    """
+    torch._dynamo.reset()
+    if backend == "aot_eager":
+        from functorch.compile import make_boxed_func
+        from torch._dynamo.backends.common import aot_autograd
+
+        graphs: list[str] = []
+
+        def record(gm, _example_inputs):
+            graphs.append(gm.code)
+            return make_boxed_func(gm.forward)
+
+        compiled = torch.compile(
+            module,
+            backend=aot_autograd(fw_compiler=record, bw_compiler=record),
+            fullgraph=True,
+            dynamic=False,
+        )
+
+        def run_and_record(fn):
+            graphs.clear()
+            result = fn()
+            return result, "\n".join(graphs)
+
+    else:
+        from torch._inductor.utils import run_and_get_code
+
+        compiled = torch.compile(module, backend=backend, fullgraph=True, dynamic=False)
+
+        def run_and_record(fn):
+            result, codes = run_and_get_code(fn)
+            return result, "\n".join(codes)
+
+    return compiled, run_and_record
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+def test_compile_sdpa_plain_q_sharded_kv_flash(distributed_mesh, dtype, backend):
+    r"""Half-precision ``torch.compile`` of plain ``q`` vs Shard(2) ``k``/``v``.
+
+    The selector must pick the flash kernel (forward and backward) inside the
+    compiled graph, with no graph break (``fullgraph=True``), and the compiled
+    output and ``q``/``k``/``v`` gradients must match eager.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    from physicsnemo.domain_parallel.shard_utils.attention_patches import (
+        _replicated_q_sdpa_backend,
+    )
+
+    dm = DistributedManager()
+    batch_size, num_heads, n_latents, seq_len, head_dim = 2, 4, 16, 1001, 32
+    torch.manual_seed(11)
+    mk = lambda b, s: torch.randn(  # noqa: E731
+        b, num_heads, s, head_dim, device=dm.device, dtype=dtype
+    )
+    q, k, v = mk(1, n_latents), mk(batch_size, seq_len), mk(batch_size, seq_len)
+    k_s = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+    v_s = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
+
+    k_loc = k_s.to_local()
+    q_loc = q.expand(batch_size, -1, -1, -1)
+    if _replicated_q_sdpa_backend(q_loc, k_loc, k_loc) != "flash":
+        pytest.skip(f"flash-ineligible on this device/build for {dtype}")
+
+    module = PlainQuerySDPA(q).to(dm.device)
+
+    def run(fn):
+        for t in (k_s, v_s, *module.parameters()):
+            t.grad = None
+        out = fn(k_s, v_s)
+        out.float().square().sum().backward()
+        return out, [module.q.grad, k_s.grad.to_local(), v_s.grad.to_local()]
+
+    eager_out, eager_grads = run(module)
+    from torch._functorch import config as functorch_config
+    from torch._inductor import config as inductor_config
+
+    compiled, run_and_record = _compile_recording(module, backend)
+    # Compile for real (no cache hits) so the recorded graphs / code are complete.
+    with (
+        inductor_config.patch(fx_graph_cache=False),
+        functorch_config.patch(enable_autograd_cache=False),
+    ):
+        _, code = run_and_record(lambda: run(compiled))
+    assert "_scaled_dot_product_flash_attention" in code
+    assert "_scaled_dot_product_flash_attention_backward" in code
+    assert "_scaled_dot_product_efficient_attention" not in code
+    # Second call exercises guards on the compiled graph.
+    compiled_out, compiled_grads = run(compiled)
+
+    assert isinstance(compiled_out, type(eager_out))
+    assert compiled_out.dtype == dtype
+    torch.testing.assert_close(
+        compiled_out.to_local(), eager_out.to_local(), rtol=2e-2, atol=2e-3
+    )
+    for name, got, want in zip("qkv", compiled_grads, eager_grads):
+        got, want = got.float(), want.float()
+        err = ((got - want).norm() / want.norm().clamp_min(1e-12)).item()
+        assert err <= 2e-2, f"grad_{name} rel err {err:.3e} > 2e-2"

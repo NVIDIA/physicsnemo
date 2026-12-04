@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from physicsnemo.mesh import Mesh
-from physicsnemo.mesh.spatial.sdf import signed_distance_field
+from physicsnemo.mesh.spatial.sdf import sdf_normals, signed_distance_field
 
 
 # Build a simple tetrahedron surface mesh as four triangles (a deterministic
@@ -525,6 +525,100 @@ def test_repair_degenerate_faces(device):
     assert torch.equal(_repair_degenerate_faces(valid), valid)
 
 
+def test_repair_degenerate_faces_keeps_orientation(device):
+    """A thin face with a nonzero height keeps its plane and orientation.
+
+    Moving the off-edge vertex to the far side of its edge, or out of the
+    face's plane, turns the face's normal and so the pseudo-normal sign.
+    """
+    from physicsnemo.mesh.spatial.sdf import _repair_degenerate_faces
+
+    device = torch.device(device)
+    torch.manual_seed(0)
+    n = 10_000
+    f64 = {"device": device, "dtype": torch.float64}
+    a = torch.randn(n, 3, **f64)
+    edge = torch.randn(n, 3, **f64)
+    edge = edge / edge.norm(dim=-1, keepdim=True) * (1 + torch.rand(n, 1, **f64))
+    b = a + edge
+    w = torch.randn(n, 3, **f64)
+    w = w - ((w * edge).sum(-1) / (edge * edge).sum(-1)).unsqueeze(-1) * edge
+    w = w / w.norm(dim=-1, keepdim=True)
+    t = torch.rand(n, 1, **f64)
+    # Relative height 5e-5: below the repair threshold, far above float32 noise.
+    c = a + t * edge + 5e-5 * edge.norm(dim=-1, keepdim=True) * w
+
+    def unit_normal(tri):
+        tri = tri.to(torch.float64)
+        nrm = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1)
+        return nrm / nrm.norm(dim=-1, keepdim=True)
+
+    for tri in (torch.stack([a, b, c], 1), torch.stack([c, a, b], 1)):
+        tri = tri.to(torch.float32)
+        repaired = _repair_degenerate_faces(tri)
+        assert not torch.equal(repaired, tri)
+        cos = (unit_normal(repaired) * unit_normal(tri)).sum(-1)
+        assert torch.all(cos > 0.99)
+
+
+def test_sdf_sliver_face_keeps_sign(device):
+    """A repaired sliver on an outward closed surface keeps exterior points
+    positive.
+
+    The boundary of [0, 100]^3, with the y = 0 wall split at (50, 0, 99.999)
+    into a valid sliver below its top edge. The query projects onto that wall,
+    so its signed distance is +100.
+    """
+    device = torch.device(device)
+    points = torch.tensor(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+            [0.5, 0, 0.99999],
+        ],
+        dtype=torch.float64,
+        device=device,
+    )
+    cells = torch.tensor(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [1, 2, 6],
+            [1, 6, 5],
+            [0, 4, 7],
+            [0, 7, 3],
+            [3, 7, 6],
+            [3, 6, 2],
+            [4, 8, 5],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 8],
+            [0, 8, 4],
+        ],
+        device=device,
+    )
+    mesh = Mesh(points=points * 100, cells=cells)
+    query = torch.tensor(
+        [[25.0, -100.0, 99.99], [25.0, -1.0, 99.99], [50.0, 50.0, 50.0]],
+        dtype=torch.float64,
+        device=device,
+    )
+    sdf_out, _, _ = signed_distance_field(mesh, query)
+    torch.testing.assert_close(
+        sdf_out,
+        torch.tensor([100.0, 1.0, -50.0], dtype=torch.float64, device=device),
+        atol=1e-3,
+        rtol=0.0,
+    )
+
+
 def test_sdf_degenerate_face_mesh(device):
     """An isolated degenerate face reports the distance to its segment.
 
@@ -778,7 +872,7 @@ _CUDA = torch.cuda.is_available()
 
 @pytest.mark.skipif(not _CUDA, reason="CUDA required to check stream-sync-free SDF")
 def test_sdf_no_winding_path_is_sync_free():
-    """The default (pseudo-normal) SDF path issues no host<->device syncs.
+    """The default (pseudo-normal) SDF path and ``sdf_normals`` issue no host<->device syncs.
 
     The SDF transform runs on the dataloader's preprocessing stream; any host
     sync blocks the main thread mid-enqueue and prevents the prep-stream SDF
@@ -798,8 +892,17 @@ def test_sdf_no_winding_path_is_sync_free():
     # loading, ``wp.init()``, caching-allocator growth) legitimately
     # synchronize. The guarded run below reuses the same query shape so no new
     # allocation is triggered.
-    signed_distance_field(mesh, query, use_sign_winding_number=False)
+    def run(mesh):
+        _, hit, faces = signed_distance_field(
+            mesh, query, use_sign_winding_number=False
+        )
+        sdf_normals(mesh, query, hit, faces)
+
+    run(mesh)
     torch.cuda.synchronize()
+    # A fresh mesh, so the guarded run computes the face normals of
+    # ``sdf_normals`` rather than reading the warm-up's cache.
+    mesh = Mesh(points=mesh.points, cells=mesh.cells)
 
     # ``error`` mode raises on *implicit* synchronizing ops (``.item()``,
     # ``.cpu()``, ``torch.unique``, ``nonzero`` ...) at enqueue time, so the
@@ -809,7 +912,293 @@ def test_sdf_no_winding_path_is_sync_free():
     prev = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        signed_distance_field(mesh, query, use_sign_winding_number=False)
+        run(mesh)
     finally:
         torch.cuda.set_sync_debug_mode(prev)
     torch.cuda.synchronize()
+
+
+def test_sdf_backward_to_mesh_points(device):
+    """Gradients reach ``mesh.points`` and ``query_points`` and match finite differences."""
+    device = torch.device(device)
+    points = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float64,
+        device=device,
+    )
+    cells = torch.tensor(
+        [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], dtype=torch.int64, device=device
+    )
+    query = torch.tensor(
+        [[1.0, 1.0, 1.0], [0.1, 0.15, 0.2], [0.3, 0.3, -0.4], [1.2, -0.3, 0.1]],
+        dtype=torch.float64,
+        device=device,
+    )
+
+    def total_sdf(mesh_points: torch.Tensor, query_points: torch.Tensor):
+        sdf_out, _, _ = signed_distance_field(
+            Mesh(points=mesh_points, cells=cells), query_points
+        )
+        return sdf_out.sum()
+
+    mesh_points = points.clone().requires_grad_(True)
+    query_points = query.clone().requires_grad_(True)
+    grad_points, grad_query = torch.autograd.grad(
+        total_sdf(mesh_points, query_points), (mesh_points, query_points)
+    )
+    assert grad_points.dtype == torch.float64
+
+    step = 1e-3
+    for x, other_is_mesh, grad in (
+        (points, False, grad_points),
+        (query, True, grad_query),
+    ):
+        fd = torch.zeros_like(x)
+        for i in range(x.numel()):
+            offset = torch.zeros_like(x)
+            offset.view(-1)[i] = step
+            if other_is_mesh:
+                plus = total_sdf(points, x + offset)
+                minus = total_sdf(points, x - offset)
+            else:
+                plus = total_sdf(x + offset, query)
+                minus = total_sdf(x - offset, query)
+            fd.view(-1)[i] = (plus - minus) / (2.0 * step)
+        torch.testing.assert_close(grad, fd, atol=1e-3, rtol=0.0)
+
+
+def test_sdf_backward_through_degenerate_face_repair(device):
+    """Gradients flow through the degenerate-face repair to the original points."""
+    device = torch.device(device)
+    points = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [101.0, 0.0, 0.0],
+            [100.0, 1.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+        requires_grad=True,
+    )
+    cells = torch.tensor([[0, 1, 1], [2, 3, 4]], dtype=torch.int64, device=device)
+    query = torch.tensor([[4.5, 0.2, 0.0]], dtype=torch.float32, device=device)
+
+    sdf_out, _, _ = signed_distance_field(
+        Mesh(points=points, cells=cells), query, use_sign_winding_number=True
+    )
+    (grad_points,) = torch.autograd.grad(sdf_out.abs().sum(), (points,))
+
+    # The nearest point is the segment end (4, 0, 0), so moving that vertex
+    # toward the query shortens the distance and nothing else moves it.
+    direction = torch.tensor([0.5, 0.2, 0.0], device=device)
+    direction = direction / direction.norm()
+    torch.testing.assert_close(grad_points[1], -direction, atol=1e-3, rtol=0.0)
+    torch.testing.assert_close(
+        grad_points[[0, 2, 3, 4]],
+        torch.zeros(4, 3, device=device),
+        atol=1e-3,
+        rtol=0.0,
+    )
+
+
+@pytest.mark.skipif(not _CUDA, reason="CUDA required to check stream-sync-free SDF")
+def test_sdf_backward_is_sync_free():
+    """The SDF backward pass issues no host<->device syncs."""
+    device = torch.device("cuda")
+    mesh = _uv_sphere_mesh().to(device)
+    mesh_points = mesh.points.clone().requires_grad_(True)
+    mesh = Mesh(points=mesh_points, cells=mesh.cells)
+
+    torch.manual_seed(0)
+    query = (torch.rand(8192, 3, device=device) * 3.0 - 1.5).requires_grad_(True)
+
+    def run():
+        sdf_out, _, _ = signed_distance_field(mesh, query)
+        return torch.autograd.grad(sdf_out.sum(), (mesh_points, query))
+
+    # Warm up outside the guard, as in the forward test above.
+    run()
+    torch.cuda.synchronize()
+
+    prev = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        run()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev)
+    torch.cuda.synchronize()
+
+
+def _flat_triangle_mesh() -> Mesh:
+    """One triangle in the plane z = 0 with normal +z and largest coordinate 10."""
+    points = torch.tensor([[8.0, -1.0, 0.0], [10.0, -1.0, 0.0], [9.0, 1.0, 0.0]])
+    return Mesh(points=points, cells=torch.tensor([[0, 1, 2]]))
+
+
+def _box_mesh(scale: float = 1.0) -> Mesh:
+    """A closed box, x in (0, 10), y in (-0.5, 0.5), z in (0, 1), times ``scale``."""
+    points = torch.tensor(
+        [
+            [0.0, -0.5, 0.0],
+            [10.0, -0.5, 0.0],
+            [10.0, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, -0.5, 1.0],
+            [10.0, -0.5, 1.0],
+            [10.0, 0.5, 1.0],
+            [0.0, 0.5, 1.0],
+        ]
+    )
+    cells = torch.tensor(
+        [
+            [0, 2, 1],
+            [0, 3, 2],  # bottom, -z
+            [4, 5, 6],
+            [4, 6, 7],  # top, +z
+            [0, 1, 5],
+            [0, 5, 4],  # -y side
+            [3, 7, 6],
+            [3, 6, 2],  # +y side
+            [0, 4, 7],
+            [0, 7, 3],  # -x side
+            [1, 2, 6],
+            [1, 6, 5],  # +x side
+        ]
+    )
+    return Mesh(points=points * scale, cells=cells)
+
+
+def test_sdf_normals_far_points_are_the_closest_point_direction(device):
+    """Away from the surface the normal is the unit vector from hit to query."""
+    mesh = _flat_triangle_mesh().to(device)
+    hit = torch.tensor([[9.0, 0.0, 0.0]], device=device).expand(2, 3)
+    query = hit + torch.tensor([[0.0, 0.0, 2.0], [3.0, 4.0, 0.0]], device=device)
+    faces = torch.zeros(2, dtype=torch.int64, device=device)
+    expected = torch.tensor([[0.0, 0.0, 1.0], [0.6, 0.8, 0.0]], device=device)
+    torch.testing.assert_close(sdf_normals(mesh, query, hit, faces), expected)
+
+
+def test_sdf_normals_on_the_surface_are_the_face_normal(device):
+    """On the surface the direction is roundoff, so the face normal is used.
+
+    The side comes from the offset along the face normal: a query a few ulps
+    off keeps the face normal on either side, and a query resolved as inside
+    but still within the on-surface band gets the reversed normal.
+    """
+    eps = torch.finfo(torch.float32).eps
+    mesh = _flat_triangle_mesh().to(device)
+    face = torch.tensor([[0.0, 0.0, 1.0]], device=device).expand(4, 3)
+    hit = torch.tensor([[9.0, 0.0, 0.0]], device=device).expand(4, 3)
+    # The band scales with the largest coordinate of the query and its hit
+    # face, here the face's 10.
+    offsets = torch.tensor([0.0, 2.0, -2.0, -50.0], device=device) * eps * 10.0
+    query = hit.clone()
+    query[:, 2] = offsets
+    # A tangential offset of the same size must not tilt the normal.
+    query[:, 1] = 3.0 * eps * 10.0
+    faces = torch.zeros(4, dtype=torch.int64, device=device)
+    normals = sdf_normals(mesh, query, hit, faces)
+    expected = face.clone()
+    expected[3] = -face[3]
+    torch.testing.assert_close(normals, expected, rtol=0.0, atol=0.0)
+
+
+def test_sdf_normals_degenerate_hit_face_keeps_the_raw_direction(device):
+    """A degenerate hit face has no normal, so it is never substituted.
+
+    A query that coincides with its hit point there gets a zero vector.
+    """
+    eps = torch.finfo(torch.float32).eps
+    points = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 1]])).to(device)
+    hit = torch.tensor([[0.5, 0.0, 0.0]], device=device).expand(2, 3)
+    query = hit + torch.tensor([[0.0, 0.0, 4.0 * eps], [0.0, 0.0, 0.0]], device=device)
+    faces = torch.zeros(2, dtype=torch.int64, device=device)
+    normals = sdf_normals(mesh, query, hit, faces)
+    expected = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], device=device)
+    torch.testing.assert_close(normals, expected, rtol=0.0, atol=0.0)
+
+
+def test_sdf_normals_match_the_mesh_query(device):
+    """With ``signed_distance_field`` outputs, sphere normals are radial.
+
+    The tolerance is the faceting of the 40-ring sphere, seen from 1.5 radii.
+    """
+    mesh = _uv_sphere_mesh().to(device)
+    points = torch.nn.functional.normalize(
+        torch.randn(64, 3, generator=torch.Generator().manual_seed(0)), dim=-1
+    ).to(device=device, dtype=mesh.points.dtype)
+    query = points * 1.5
+    _, hit, faces = signed_distance_field(mesh, query)
+    normals = sdf_normals(mesh, query, hit, faces)
+    torch.testing.assert_close(normals, points, atol=5e-2, rtol=0.0)
+
+
+def test_sdf_normals_keep_the_leading_shape_and_the_query_dtype(device):
+    """Any leading shape gives the flattened result, in the dtype of the queries."""
+    mesh = _uv_sphere_mesh().to(device)
+    query = torch.randn(2, 3, 16, 3, generator=torch.Generator().manual_seed(0)).to(
+        device
+    )
+    _, hit, faces = signed_distance_field(mesh, query)
+    normals = sdf_normals(mesh, query, hit.double(), faces)
+    flat = sdf_normals(mesh, query.reshape(-1, 3), hit.reshape(-1, 3), faces.flatten())
+    assert normals.dtype == query.dtype
+    torch.testing.assert_close(normals, flat.reshape(2, 3, 16, 3), rtol=0.0, atol=0.0)
+
+
+def test_sdf_normals_are_nan_beyond_max_dist(device):
+    """A query the banded search does not reach has no closest point."""
+    mesh = _uv_sphere_mesh().to(device)
+    query = torch.tensor([[0.0, 0.0, 1.05], [0.0, 0.0, 3.0]], device=device)
+    _, hit, faces = signed_distance_field(mesh, query, max_dist=0.5)
+    normals = sdf_normals(mesh, query, hit, faces)
+    assert torch.isfinite(normals[0]).all()
+    assert torch.isnan(normals[1]).all()
+
+
+@pytest.mark.parametrize("use_sign_winding_number", [False, True])
+@pytest.mark.parametrize("offset", [(0.0, 0.0, 0.0), (1e4, 0.0, 0.0), (1e4, 1e4, 1e4)])
+def test_sdf_normals_preserve_resolved_sides_after_translation(
+    device, use_sign_winding_number, offset
+):
+    """Resolved interior normals stay inward inside the on-surface band."""
+    # At coordinate scale 1e4 the on-surface band is ~0.153 and the side band
+    # ~0.0095. Depths 0.1 and 0.01 use the face normal; 0.01 is just past the
+    # side band, so raising its 8 eps factor above ~8.2 fails here. Depth 0.2
+    # takes the closest-point direction.
+    offset = torch.tensor(offset)
+    box = _box_mesh()
+    mesh = Mesh(points=box.points + offset, cells=box.cells).to(device)
+    heights = [0.8, 0.9, 0.99, 1.0, 1.01, 1.1]
+    query = (torch.tensor([[5.0, 0.0, z] for z in heights]) + offset).to(device)
+
+    sdf, hit, faces = signed_distance_field(
+        mesh, query, use_sign_winding_number=use_sign_winding_number
+    )
+    normals = sdf_normals(mesh, query, hit, faces)
+
+    expected = torch.tensor(
+        [[0.0, 0.0, z] for z in [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]], device=device
+    )
+    torch.testing.assert_close(normals, expected)
+    # The SDF matches the translated float32 geometry.
+    torch.testing.assert_close(sdf, query[:, 2] - mesh.points[4, 2])
+
+
+def test_sdf_normals_band_does_not_depend_on_the_unit_of_length(device):
+    """A query resolved off a small body keeps its closest-point direction.
+
+    On a box 0.1 long, a query 1e-5 off the edge between the top and the +y
+    side is hundreds of ulps of its coordinates away, so the normal is the
+    diagonal between the two faces, not the normal of either.
+    """
+    mesh = _box_mesh(scale=0.01).to(device)
+    step = 1e-5 / math.sqrt(2.0)
+    query = torch.tensor([[0.05, 0.005 + step, 0.01 + step]], device=device)
+    _, hit, faces = signed_distance_field(mesh, query)
+    normals = sdf_normals(mesh, query, hit, faces)
+    expected = torch.tensor([[0.0, 1.0, 1.0]], device=device) / math.sqrt(2.0)
+    torch.testing.assert_close(normals, expected, atol=1e-2, rtol=0.0)

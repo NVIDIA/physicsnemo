@@ -54,7 +54,7 @@ from torch.optim.lr_scheduler import LRScheduler
 
 import physicsnemo
 from physicsnemo.core.filesystem import LOCAL_CACHE, _download_cached
-from physicsnemo.core.module import Module
+from physicsnemo.core.module import Module, _atomic_write
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.utils.capture import _StaticCapture
 from physicsnemo.utils.logging import PythonLogger
@@ -85,20 +85,24 @@ def _unwrap_ddp_compile(
     model: torch.nn.Module, loading: bool = False
 ) -> torch.nn.Module:
     """
-    Strip DDP / DataParallel / ``torch.compile`` wrappers, keep FSDP.
+    Strip DDP / DataParallel / ``torch.compile`` wrappers in any nesting, keep FSDP.
     """
-    if isinstance(
-        model,
-        (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
-    ):
-        model = model.module
-    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-        if loading:
-            checkpoint_logging.warning(
-                f"Model {type(model._orig_mod).__name__} is already compiled, "
-                "consider loading first and then compiling."
-            )
-        model = model._orig_mod
+    compiled = False
+    while True:
+        if isinstance(
+            model,
+            (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
+        ):
+            model = model.module
+        elif isinstance(model, torch._dynamo.OptimizedModule):
+            model, compiled = model._orig_mod, True
+        else:
+            break
+    if compiled and loading:
+        checkpoint_logging.warning(
+            f"Model {type(model).__name__} is already compiled, "
+            "consider loading first and then compiling."
+        )
     return model
 
 
@@ -721,6 +725,53 @@ def _unique_model_names(
     return output_dict
 
 
+def _resolve_checkpoint_files(
+    path: str,
+    fs: fsspec.AbstractFileSystem,
+    named_models: dict[str, torch.nn.Module],
+    epoch: int | None,
+    *,
+    distributed: bool = False,
+) -> tuple[str | None, dict[str, str | None]]:
+    """Resolve one training checkpoint and matching model files without loading.
+
+    The filename index also identifies automatically numbered saves, whose
+    training-state payload need not contain an epoch. Without training state,
+    preserve the independent model lookup used for weights-only exports.
+    Distributed callers run this lookup only on rank 0.
+    """
+    checkpoint_filename = _get_checkpoint_filename(
+        path, index=epoch, model_type="pt", distributed=distributed
+    )
+    if fs.exists(checkpoint_filename):
+        epoch = int(PurePath(checkpoint_filename).name.rsplit(".", 2)[1])
+    else:
+        checkpoint_filename = None
+
+    model_files: dict[str, str | None] = {}
+    for name, model in named_models.items():
+        inner = _unwrap_fsdp(model)
+        model_type = "mdlus" if isinstance(inner, physicsnemo.core.Module) else "pt"
+        filename = _get_checkpoint_filename(
+            path, name, index=epoch, model_type=model_type, distributed=distributed
+        )
+        model_files[name] = filename if fs.exists(filename) else None
+    return checkpoint_filename, model_files
+
+
+def _validate_checkpoint_files(
+    checkpoint_filename: str | None, model_files: dict[str, str | None]
+) -> None:
+    """Reject missing required weights before any model is changed, on every rank."""
+    missing = [name for name, filename in model_files.items() if filename is None]
+    if checkpoint_filename is not None and missing:
+        raise FileNotFoundError(
+            f"Training checkpoint {checkpoint_filename} exists, but matching "
+            f"weights files for models {missing} were not found; refusing to "
+            "restore training state with stale or uninitialized weights."
+        )
+
+
 def save_checkpoint(
     path: Path | str,
     models: torch.nn.Module | list[torch.nn.Module] | None = None,
@@ -745,6 +796,10 @@ def save_checkpoint(
       :class:`~physicsnemo.utils.capture._StaticCapture` scalers exist):
       ``checkpoint.{mp_rank}.{epoch}.pt`` containing their combined
       ``state_dict`` entries, plus ``epoch`` and ``metadata``.
+
+    Each file is written under a temporary name and moved into place once
+    complete, so a process killed mid-save leaves the previous checkpoint
+    loadable instead of a truncated file.
 
     When any model is FSDP-wrapped or contains DTensor/ShardTensor
     parameters the function enters *distributed* mode: all ranks **must**
@@ -773,7 +828,8 @@ def save_checkpoint(
         that scaler's state is saved instead.
     epoch : int | None, optional
         Epoch index to embed in the filename and the checkpoint dict.
-        When ``None``, the next available index is used.
+        When ``None``, every file of this save takes the next index after
+        all existing weights and training-state files.
     metadata : dict[str, Any] | None, optional
         Arbitrary key-value pairs persisted alongside the training state
         (e.g. best validation loss, MLflow run ID).
@@ -818,7 +874,7 @@ def save_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models)
@@ -844,16 +900,32 @@ def save_checkpoint(
     if is_distributed:
         torch.distributed.barrier()
 
+    model_types = {
+        name: "mdlus" if isinstance(_unwrap_fsdp(m), physicsnemo.core.Module) else "pt"
+        for name, m in named_models.items()
+    }
+    # With automatic numbering, every file of this save takes one index: the
+    # next after any existing weights or training state, so files left by an
+    # interrupted save cannot pair with a later save's files.
+    index = epoch
+    if index is None:
+        next_files = [
+            _get_checkpoint_filename(
+                path, name, saving=True, model_type=kind, distributed=is_distributed
+            )
+            for name, kind in [("checkpoint", "pt"), *model_types.items()]
+        ]
+        index = max(int(PurePath(f).name.rsplit(".", 2)[1]) for f in next_files)
+
     # == Saving model checkpoint ==
     for name, model in named_models.items():
         inner = _unwrap_fsdp(model)
-        model_type = "mdlus" if isinstance(inner, physicsnemo.core.Module) else "pt"
         file_name = _get_checkpoint_filename(
             path,
             name,
-            index=epoch,
+            index=index,
             saving=True,
-            model_type=model_type,
+            model_type=model_types[name],
             distributed=is_distributed,
         )
 
@@ -873,7 +945,7 @@ def save_checkpoint(
                 if isinstance(inner, physicsnemo.core.Module):
                     inner.save(file_name, _state_dict=state_dict)
                 else:
-                    with fs.open(file_name, "wb") as fp:
+                    with _atomic_write(fs, file_name) as fp:
                         torch.save(state_dict, fp)
                 checkpoint_logging.success(f"Saved model state dictionary: {file_name}")
         else:
@@ -881,7 +953,7 @@ def save_checkpoint(
                 if isinstance(inner, physicsnemo.core.Module):
                     inner.save(file_name)
                 else:
-                    with fs.open(file_name, "wb") as fp:
+                    with _atomic_write(fs, file_name) as fp:
                         torch.save(model.state_dict(), fp)
                 checkpoint_logging.success(f"Saved model state dictionary: {file_name}")
 
@@ -931,7 +1003,7 @@ def save_checkpoint(
 
     output_filename = _get_checkpoint_filename(
         path,
-        index=epoch,
+        index=index,
         saving=True,
         model_type="pt",
         distributed=is_distributed,
@@ -942,9 +1014,35 @@ def save_checkpoint(
         checkpoint_dict["metadata"] = metadata
 
     if bool(checkpoint_dict) and should_write:
-        with fs.open(output_filename, "wb") as fp:
+        with _atomic_write(fs, output_filename) as fp:
             torch.save(checkpoint_dict, fp)
         checkpoint_logging.success(f"Saved training checkpoint: {output_filename}")
+
+
+def _move_step_counts_to_cpu(state_dict: Any) -> None:
+    """Move a non-fused, non-capturable optimizer's step counts to the CPU, in place.
+
+    ``Optimizer.load_state_dict`` moves the other state tensors to their
+    parameters' devices but leaves these where they were loaded. A fresh AdamW
+    keeps them on the CPU; on a GPU, every later step reads them back with host
+    syncs. Handles nested state dicts, such as ``CombinedOptimizer``'s.
+    """
+    if isinstance(state_dict, dict) and "param_groups" in state_dict:
+        state = state_dict.get("state", {})
+        for group in state_dict["param_groups"]:
+            if group.get("fused") or group.get("capturable"):
+                continue
+            for param_id in group["params"]:
+                entry = state.get(param_id)
+                step = entry.get("step") if isinstance(entry, dict) else None
+                if torch.is_tensor(step):
+                    entry["step"] = step.cpu()
+    elif isinstance(state_dict, dict):
+        for value in state_dict.values():
+            _move_step_counts_to_cpu(value)
+    elif isinstance(state_dict, (list, tuple)):
+        for value in state_dict:
+            _move_step_counts_to_cpu(value)
 
 
 def load_checkpoint(
@@ -991,8 +1089,10 @@ def load_checkpoint(
         If a ``dict`` is provided, it is updated **in-place** with any
         metadata that was persisted by :func:`save_checkpoint`.
     device : str | torch.device, optional
-        Device onto which tensors are mapped during loading.  By default
-        ``"cpu"``.
+        Device onto which plain PyTorch model weights and the training state
+        are mapped during loading (``.mdlus`` models load onto their own
+        device).  By default ``"cpu"``.  The step counts of a non-fused,
+        non-capturable optimizer stay on the CPU.
     optimizer_model : torch.nn.Module | None, optional
         The model whose parameters the ``optimizer`` is tracking.
         Required by the DCP ``set_optimizer_state_dict`` helper when
@@ -1007,6 +1107,16 @@ def load_checkpoint(
         * The checkpoint directory does not exist.
         * No training-state file is found inside the directory.
         * The training-state file does not contain an ``"epoch"`` key.
+
+    Raises
+    ------
+    FileNotFoundError
+        A training-state checkpoint exists but a supplied model's weights
+        file at the same checkpoint index cannot be found. All required files
+        are checked before any model or training state is restored. With
+        ``epoch=None``, the latest training checkpoint selects the index for
+        every supplied model. A missing checkpoint directory or a directory
+        without a training-state checkpoint retains the skip behavior.
 
     Examples
     --------
@@ -1047,7 +1157,7 @@ def load_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models, loading=True)
@@ -1094,16 +1204,18 @@ def load_checkpoint(
         )
         return 0
 
+    checkpoint_filename, model_files = _resolve_checkpoint_files(
+        path, fs, named_models, epoch
+    )
+    _validate_checkpoint_files(checkpoint_filename, model_files)
+
     # == Loading model checkpoint ==
     for name, model in named_models.items():
         inner = _unwrap_fsdp(model)
-        model_type = "mdlus" if isinstance(inner, physicsnemo.core.Module) else "pt"
-        file_name = _get_checkpoint_filename(
-            path, name, index=epoch, model_type=model_type
-        )
-        if not fs.exists(file_name):
+        file_name = model_files[name]
+        if file_name is None:
             checkpoint_logging.error(
-                f"Could not find valid model file {file_name}, skipping load"
+                f"Could not find valid model file for {name}, skipping load"
             )
             continue
 
@@ -1128,8 +1240,7 @@ def load_checkpoint(
         )
 
     # == Loading training checkpoint ==
-    checkpoint_filename = _get_checkpoint_filename(path, index=epoch, model_type="pt")
-    if not fs.exists(checkpoint_filename):
+    if checkpoint_filename is None:
         checkpoint_logging.warning(
             "Could not find valid checkpoint file, skipping load"
         )
@@ -1142,6 +1253,7 @@ def load_checkpoint(
     )
 
     if optimizer and "optimizer_state_dict" in checkpoint_dict:
+        _move_step_counts_to_cpu(checkpoint_dict["optimizer_state_dict"])
         optimizer.load_state_dict(checkpoint_dict["optimizer_state_dict"])
         checkpoint_logging.success("Loaded optimizer state dictionary")
 
@@ -1264,35 +1376,33 @@ def _load_checkpoint_distributed(
     )
     full_options = StateDictOptions(full_state_dict=True)
 
-    # --- Rank 0 checks directory existence and loads raw data -----------
+    # --- Rank 0 resolves files; every rank validates before loading ------
     dir_exists = fs.exists(path) and not fs.isfile(path) if is_rank0 else None
-    flags: list[Any] = [dir_exists]
+    checkpoint_filename = None
+    model_file_info: dict[str, str | None] = {}
+    if is_rank0 and dir_exists:
+        checkpoint_filename, model_file_info = _resolve_checkpoint_files(
+            path, fs, named_models, epoch, distributed=True
+        )
+    flags: list[Any] = [dir_exists, checkpoint_filename, model_file_info]
     torch.distributed.broadcast_object_list(flags, src=0)
-    dir_exists = flags[0]
+    dir_exists, checkpoint_filename, model_file_info = flags
 
     if not dir_exists:
         checkpoint_logging.warning(
             f"Provided checkpoint directory {path} does not exist, skipping load"
         )
         return 0
+    _validate_checkpoint_files(checkpoint_filename, model_file_info)
 
     # --- Load model checkpoints -----------------------------------------
-    # Rank 0: determine which model files exist and load their state dicts
-    model_file_info: dict[str, str | None] = {}
+    # Rank 0 reads the resolved files only after all required files are found.
     model_state_dicts: dict[str, dict[str, Any]] = {}
     if is_rank0:
         for name, model in named_models.items():
             inner = _unwrap_fsdp(model)
-            model_type = "mdlus" if isinstance(inner, physicsnemo.core.Module) else "pt"
-            file_name = _get_checkpoint_filename(
-                path,
-                name,
-                index=epoch,
-                model_type=model_type,
-                distributed=True,
-            )
-            if fs.exists(file_name):
-                model_file_info[name] = file_name
+            file_name = model_file_info[name]
+            if file_name is not None:
                 if isinstance(inner, physicsnemo.core.Module):
                     model_state_dicts[name] = _extract_mdlus_state_dict(
                         file_name, device
@@ -1304,13 +1414,6 @@ def _load_checkpoint_distributed(
                         map_location=device,
                         weights_only=False,
                     )
-            else:
-                model_file_info[name] = None
-
-    # Broadcast which model files were found
-    info_list: list[Any] = [model_file_info]
-    torch.distributed.broadcast_object_list(info_list, src=0)
-    model_file_info = info_list[0]
 
     # Distribute model state dicts via DCP
     for name, model in named_models.items():
@@ -1369,23 +1472,11 @@ def _load_checkpoint_distributed(
         )
 
     # --- Load training checkpoint ---------------------------------------
-    checkpoint_filename = _get_checkpoint_filename(
-        path, index=epoch, model_type="pt", distributed=True
-    )
-
-    # Broadcast file existence so all ranks agree on whether to enter the
-    # (collective) optimizer load. Without this, a rundir that has model
-    # weights but no training checkpoint -- e.g. fine-tuning from a
-    # weights-only export -- would have rank 0 enter ``set_optimizer_state_dict``
-    # with an empty dict and trip the "missing 'state'" error inside DCP.
-    ckpt_exists = fs.exists(checkpoint_filename) if is_rank0 else None
-    ckpt_flags: list[Any] = [ckpt_exists]
-    torch.distributed.broadcast_object_list(ckpt_flags, src=0)
-    ckpt_exists = ckpt_flags[0]
-
-    if not ckpt_exists:
+    # The rank-0 file lookup above also keeps weights-only exports out of
+    # the collective optimizer load, which requires a training-state dict.
+    if checkpoint_filename is None:
         checkpoint_logging.warning(
-            f"No training checkpoint at {checkpoint_filename}; "
+            f"No training checkpoint in {path}; "
             "skipping optimizer/scheduler/scaler load"
         )
         return 0
@@ -1407,6 +1498,9 @@ def _load_checkpoint_distributed(
             None,
         )
         optim_sd = checkpoint_dict.get("optimizer_state_dict", {}) if is_rank0 else {}
+        # Rank 0 read the file onto ``device``. FSDP1's FULL_SHARD optimizer load
+        # keeps rank 0's step counts there, so move them back to the CPU here.
+        _move_step_counts_to_cpu(optim_sd)
         if opt_model is not None and _is_distributed_model(opt_model):
             dtensor_plc = _get_dtensor_param_placements(opt_model)
             if isinstance(opt_model, FSDPModule) and _needs_dcp_broadcast_bypass(
@@ -1460,9 +1554,24 @@ def _load_checkpoint_distributed(
                     opt_model, optimizer, optim_sd, options=broadcast_options
                 )
             checkpoint_logging.success("Loaded optimizer state dictionary")
-        elif optim_sd:
-            optimizer.load_state_dict(optim_sd)
-            checkpoint_logging.success("Loaded optimizer state dictionary")
+        else:
+            # Non-distributed optimizer model (e.g. a small auxiliary model
+            # beside an FSDP model): broadcast the state as bytes, since
+            # pickled CUDA tensors unpickle on rank 0's device, and let each
+            # rank load the tensors onto its own device.
+            buffer = io.BytesIO()
+            if is_rank0:
+                torch.save(optim_sd, buffer)
+            osd_list = [buffer.getvalue()]
+            torch.distributed.broadcast_object_list(osd_list, src=0)
+            optim_sd = torch.load(
+                io.BytesIO(osd_list[0]), map_location=device, weights_only=False
+            )
+            if optim_sd:
+                _move_step_counts_to_cpu(optim_sd)
+                optimizer.load_state_dict(optim_sd)
+                if is_rank0:
+                    checkpoint_logging.success("Loaded optimizer state dictionary")
 
     # Broadcast remaining training state (scheduler, scaler, epoch, metadata)
     rest: dict[str, Any] = {}

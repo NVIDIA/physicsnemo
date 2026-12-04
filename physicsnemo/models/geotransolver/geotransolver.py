@@ -24,22 +24,35 @@ structure and global context throughout the forward pass.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
 from jaxtyping import Float
+from torch.distributed.tensor import Replicate
 
 import physicsnemo  # noqa: F401 for docs
 from physicsnemo.core.meta import ModelMetaData
 from physicsnemo.core.module import Module
 from physicsnemo.core.version_check import OptionalImport
 from physicsnemo.models.transolver.transolver import _TransolverMlp
+from physicsnemo.models.utils.activation_checkpointing import (
+    resolve_checkpointing_ratio,
+)
 from physicsnemo.nn import GALEBlock
 
+from .activation_checkpointing import (
+    DEFAULT_CHECKPOINTING_COMPONENTS,
+    checkpoint_block,
+    parse_checkpointing_components,
+    run_checkpointed_component,
+    should_checkpoint_block,
+    should_checkpoint_component,
+)
 from .context_projector import GlobalContextBuilder
+from .flare_plus_plus import _FLAREPlusPlusBlock
 
 te = OptionalImport("transformer_engine.pytorch")
 
@@ -235,7 +248,9 @@ class GeoTransolver(Module):
     time_input : bool, optional
         Whether to include time embeddings. Default is ``False``.
     plus : bool, optional
-        Whether to use Transolver++ features in the GALE layers. Default is ``False``.
+        Whether to use Transolver++ features in the GALE layers. This is a
+        separate architecture from FLARE++ and must be ``False`` when
+        ``attention_type="GALE_FPP"``. Default is ``False``.
     include_local_features : bool, optional
         Whether to include local features in the global context. Default is ``False``.
     radii : list[float], optional
@@ -249,16 +264,28 @@ class GeoTransolver(Module):
         (Conv2d/Conv3d GALE; no ball-query local features). Inputs may be
         flattened :math:`(B, N, C)` with :math:`N = H W` or :math:`H W D`, or
         spatial :math:`(B, H, W, C)` / :math:`(B, H, W, D, C)`. Default is ``None``.
-    attention_type : {"GALE", "GALE_FA"}, optional
+    attention_type : {"GALE", "GALE_FA", "GALE_FPP"}, optional
         Attention implementation used inside each GALE block: ``"GALE"`` for the
-        reference version, ``"GALE_FA"`` for the flash-attention one.  Validated
-        in :class:`~physicsnemo.nn.GALEBlock`, which raises on any other value.
-        Default is ``"GALE"``.
+        reference version, ``"GALE_FA"`` for fixed-query FLARE, and
+        ``"GALE_FPP"`` for input-conditioned FLARE++ routing. Default is
+        ``"GALE"``.
     state_mixing_mode : str, optional
         How to blend self-attention and cross-attention outputs in GALE layers.
         ``"weighted"`` uses a learnable sigmoid-gated weighted sum.
         ``"concat_project"`` concatenates the two along the head dimension and
         projects back with a linear layer. Default is ``"weighted"``.
+    activation_checkpointing : bool, optional, default=False
+        Whether to enable activation checkpointing during training.
+    checkpointing_ratio : float, optional, default=1.0
+        Fraction of GALE blocks to checkpoint when
+        ``activation_checkpointing=True``. Selected blocks are distributed
+        evenly across the block stack.
+    activation_checkpointing_components : tuple[str, ...] | list[str], optional
+        Components covered when activation checkpointing is enabled. Supported
+        values are ``"context"``, ``"preprocess"``, ``"blocks"``, and
+        ``"output"``. The default ``("blocks",)`` matches Transolver's
+        block-only policy. ``checkpointing_ratio`` applies to the block stack;
+        other selected components are either fully checkpointed or disabled.
 
     Forward
     -------
@@ -408,12 +435,28 @@ class GeoTransolver(Module):
         neighbors_in_radius: list[int] | None = None,
         n_hidden_local: int = 32,
         structured_shape: tuple[int, ...] | None = None,
-        attention_type: Literal["GALE", "GALE_FA"] = "GALE",
+        attention_type: Literal["GALE", "GALE_FA", "GALE_FPP"] = "GALE",
         concrete_dropout: bool = False,
         state_mixing_mode: str = "weighted",
+        activation_checkpointing: bool = False,
+        checkpointing_ratio: float = 1.0,
+        activation_checkpointing_components: tuple[str, ...] | list[str] = ("blocks",),
     ) -> None:
         super().__init__(meta=GeoTransolverMetaData())
         self.__name__ = "GeoTransolver"
+
+        if attention_type == "GALE_FPP" and plus:
+            raise ValueError(
+                "attention_type='GALE_FPP' implements FLARE++ and requires "
+                "plus=False. The plus=True option enables the separate "
+                "Transolver++ Gumbel-slice path and must not be combined with "
+                "FLARE++."
+            )
+        if attention_type == "GALE_FPP" and use_te:
+            raise ValueError(
+                "The GALE_FPP backend does not support Transformer Engine; "
+                "set use_te=False."
+            )
 
         # Set defaults for mutable arguments
         if radii is None:
@@ -439,6 +482,18 @@ class GeoTransolver(Module):
         self.include_local_features = include_local_features
         self.use_te = use_te
         self.structured_shape = structured_shape
+        self._activation_checkpointing_enabled = activation_checkpointing
+        self._activation_checkpointing_ratio = resolve_checkpointing_ratio(
+            activation_checkpointing, checkpointing_ratio
+        )
+        self._activation_checkpointing_components = parse_checkpointing_components(
+            activation_checkpointing_components
+        )
+        # Module.__new__ captures raw constructor values before validation.
+        # Normalize Hydra/OmegaConf sequences so .mdlus metadata stays JSON-safe.
+        self._args["__args__"]["activation_checkpointing_components"] = tuple(
+            sorted(self._activation_checkpointing_components)
+        )
 
         # Validate head dimension compatibility
         if n_head <= 0:
@@ -506,28 +561,46 @@ class GeoTransolver(Module):
             else n_hidden
         )
 
-        # GALE transformer blocks
-        self.blocks = nn.ModuleList(
-            [
-                GALEBlock(
-                    num_heads=n_head,
-                    hidden_dim=effective_hidden,
-                    dropout=dropout,
-                    act=act,
-                    mlp_ratio=mlp_ratio,
-                    slice_num=slice_num,
-                    last_layer=(layer_idx == n_layers - 1),
-                    use_te=use_te,
-                    plus=plus,
-                    context_dim=context_dim,
-                    spatial_shape=structured_shape,
-                    attention_type=attention_type,
-                    concrete_dropout=concrete_dropout,
-                    state_mixing_mode=state_mixing_mode,
-                )
-                for layer_idx in range(n_layers)
-            ]
-        )
+        # Keep the model-specific FLARE++ adapter out of the general GALE API.
+        if attention_type == "GALE_FPP":
+            self.blocks = nn.ModuleList(
+                [
+                    _FLAREPlusPlusBlock(
+                        num_heads=n_head,
+                        hidden_dim=effective_hidden,
+                        dropout=dropout,
+                        act=act,
+                        mlp_ratio=mlp_ratio,
+                        slice_num=slice_num,
+                        context_dim=context_dim,
+                        concrete_dropout=concrete_dropout,
+                        state_mixing_mode=state_mixing_mode,
+                    )
+                    for _ in range(n_layers)
+                ]
+            )
+        else:
+            self.blocks = nn.ModuleList(
+                [
+                    GALEBlock(
+                        num_heads=n_head,
+                        hidden_dim=effective_hidden,
+                        dropout=dropout,
+                        act=act,
+                        mlp_ratio=mlp_ratio,
+                        slice_num=slice_num,
+                        last_layer=(layer_idx == n_layers - 1),
+                        use_te=use_te,
+                        plus=plus,
+                        context_dim=context_dim,
+                        spatial_shape=structured_shape,
+                        attention_type=attention_type,
+                        concrete_dropout=concrete_dropout,
+                        state_mixing_mode=state_mixing_mode,
+                    )
+                    for layer_idx in range(n_layers)
+                ]
+            )
 
         # Output projection layers - one per output type
         if use_te:
@@ -556,6 +629,146 @@ class GeoTransolver(Module):
                 nn.SiLU(),
                 nn.Linear(n_hidden, n_hidden),
             )
+
+    def _should_checkpoint_block(self, block_idx: int) -> bool:
+        r"""Return whether a GALE block should use activation checkpointing."""
+        return should_checkpoint_block(
+            block_idx,
+            len(self.blocks),
+            getattr(self, "_activation_checkpointing_ratio", 0.0),
+            getattr(
+                self,
+                "_activation_checkpointing_components",
+                DEFAULT_CHECKPOINTING_COMPONENTS,
+            ),
+            training=self.training,
+        )
+
+    def _should_checkpoint_component(self, component: str) -> bool:
+        r"""Return whether a non-fractional component should be checkpointed."""
+        return should_checkpoint_component(
+            component,
+            # Full-object pickles bypass ``__init__`` when loaded. Checkpoints
+            # from the first checkpointing implementation have only the ratio;
+            # older objects have neither field and therefore remain disabled.
+            getattr(
+                self,
+                "_activation_checkpointing_enabled",
+                getattr(self, "_activation_checkpointing_ratio", 0.0) > 0.0,
+            ),
+            getattr(
+                self,
+                "_activation_checkpointing_components",
+                DEFAULT_CHECKPOINTING_COMPONENTS,
+            ),
+            training=self.training,
+        )
+
+    def _run_checkpointed_component(
+        self,
+        component: str,
+        function: Callable[..., Any],
+        *inputs: Any,
+    ) -> Any:
+        r"""Run a selected component directly or under checkpointing."""
+        return run_checkpointed_component(
+            function,
+            *inputs,
+            enabled=self._should_checkpoint_component(component),
+            use_te=self.use_te,
+            te_module=te,
+        )
+
+    def _checkpoint_block(
+        self,
+        block: nn.Module,
+        x: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        embedding_states: torch.Tensor | None,
+    ) -> list[torch.Tensor]:
+        r"""Checkpoint a multi-stream GALE block with explicit tensor inputs."""
+        return checkpoint_block(
+            block,
+            x,
+            embedding_states,
+            use_te=self.use_te,
+            te_module=te,
+        )
+
+    def _build_context(
+        self,
+        local_embedding: tuple[torch.Tensor, ...],
+        local_positions: tuple[torch.Tensor, ...] | None,
+        geometry: torch.Tensor | None,
+        global_embedding: torch.Tensor | None,
+        *,
+        detach_geometry_context: bool = True,
+    ) -> tuple[
+        torch.Tensor | None,
+        list[torch.Tensor] | None,
+        torch.Tensor | None,
+    ]:
+        r"""Build context directly or under activation checkpointing.
+
+        Extension point: subclasses that condition further stages on the live
+        geometry tokens (:class:`~physicsnemo.experimental.models.deformer.DeFormer`)
+        call this with ``detach_geometry_context=False`` and then
+        :meth:`_process_preprocessed_embeddings`; keep both seams stable.
+        """
+        inputs = (local_embedding, local_positions, geometry, global_embedding)
+        if not detach_geometry_context:
+            # Only the live-token request adds an input; GeoTransolver's own
+            # checkpointed call keeps its arity.
+            inputs += (False,)
+        return self._run_checkpointed_component(
+            "context", self.context_builder.build_context, *inputs
+        )
+
+    def _process_preprocessed_embeddings(
+        self,
+        embeddings: list[torch.Tensor],
+        context: torch.Tensor | None,
+        local_features: list[torch.Tensor] | None,
+        *,
+        return_point_features: bool = False,
+        compute_outputs: bool = True,
+    ) -> list[torch.Tensor] | tuple[list[torch.Tensor] | None, list[torch.Tensor]]:
+        r"""Process native hidden states, allowing hybrid mesh refinement.
+
+        Each input is ``[B, N, n_hidden]``. This seam lets mesh processors
+        refine the projected state without a bottleneck back to raw features.
+        Both regular and hybrid forwards share checkpointing and output heads.
+        With ``compute_outputs=False`` the output projection is skipped and
+        ``None`` stands in for the outputs, for callers that consume the
+        hidden states only (requires ``return_point_features=True``).
+        Extension point relied on by
+        :class:`~physicsnemo.experimental.models.deformer.DeFormer` together with
+        :meth:`_build_context`.
+        """
+        if self.include_local_features and local_features is not None:
+            embeddings = [
+                torch.cat([embeddings[i], local_features[i]], dim=-1)
+                for i in range(len(embeddings))
+            ]
+        for block_idx, block in enumerate(self.blocks):
+            if self._should_checkpoint_block(block_idx):
+                embeddings = self._checkpoint_block(block, embeddings, context)
+            else:
+                embeddings = block(tuple(embeddings), context)
+
+        point_features = list(embeddings)
+        if not compute_outputs:
+            if not return_point_features:
+                raise ValueError(
+                    "compute_outputs=False requires return_point_features=True"
+                )
+            return None, point_features
+        outputs = [
+            self._run_checkpointed_component("output", self.ln_mlp_out[i], value)
+            for i, value in enumerate(embeddings)
+        ]
+        if return_point_features:
+            return outputs, point_features
+        return outputs
 
     def forward(
         self,
@@ -635,6 +848,112 @@ class GeoTransolver(Module):
         ValueError
             If input tensors have incorrect dimensions.
         """
+        output, embedding_states, point_features, _ = self._forward_impl(
+            local_embedding, local_positions, global_embedding, geometry, time
+        )
+        outputs = [output]
+        if return_embedding_states:
+            outputs.append(embedding_states)
+        if return_point_features:
+            outputs.append(point_features)
+        return tuple(outputs) if len(outputs) > 1 else output
+
+    def forward_with_geometry_features(
+        self,
+        local_embedding: (
+            Float[torch.Tensor, "batch tokens features"]
+            | tuple[Float[torch.Tensor, "batch tokens features"], ...]
+        ),
+        local_positions: (
+            Float[torch.Tensor, "batch tokens spatial_dim"]
+            | tuple[Float[torch.Tensor, "batch tokens spatial_dim"], ...]
+            | None
+        ) = None,
+        global_embedding: Float[torch.Tensor, "batch global_tokens global_dim"]
+        | None = None,
+        geometry: Float[torch.Tensor, "batch tokens geometry_dim"] | None = None,
+        time: torch.Tensor | None = None,
+    ) -> tuple[
+        Float[torch.Tensor, "..."] | tuple[Float[torch.Tensor, "..."], ...],
+        Float[torch.Tensor, "batch heads slices dim_head"] | None,
+    ]:
+        r"""Predict and return detached geometry tokens in one forward pass.
+
+        Parameters
+        ----------
+        local_embedding : torch.Tensor | tuple[torch.Tensor, ...]
+            Input tensor of shape :math:`(B, N, C)`, or one tensor per stream.
+            Structured inputs follow the same conventions as :meth:`forward`.
+        local_positions : torch.Tensor | tuple[torch.Tensor, ...] | None, optional, default=None
+            Positions of shape :math:`(B, N, 3)` for each input stream.
+            Required when ``include_local_features=True``.
+        global_embedding : torch.Tensor | None, optional, default=None
+            Global context of shape :math:`(B, N_g, C_g)`.
+        geometry : torch.Tensor | None, optional, default=None
+            Geometry inputs of shape :math:`(B, N_geo, C_geo)`.
+        time : torch.Tensor | None, optional, default=None
+            Time embedding (not yet implemented).
+
+        Returns
+        -------
+        tuple[torch.Tensor | tuple[torch.Tensor, ...], torch.Tensor | None]
+            Always ``(prediction, geometry_features)``. Prediction has the same
+            shape, stream structure, and gradients as :meth:`forward` with its
+            return flags unset. Geometry features have shape
+            :math:`(B, H, S, D_g)` and are detached from the computation graph.
+            They are ``None`` when geometry tokenization or its input is absent.
+            Pending domain reductions are completed before returning features.
+
+        Raises
+        ------
+        NotImplementedError
+            If ``time`` is provided.
+        ValueError
+            If inputs do not satisfy the same requirements as :meth:`forward`.
+
+        Notes
+        -----
+        Features contain only geometry tokens, not combined global context.
+        Pooling and OOD scoring belong to the caller. This method does not run
+        model-level forward hooks. For a wrapper such as DistributedDataParallel,
+        call this method inside an adapter's ``forward`` and wrap that adapter;
+        calling it through ``wrapper.module`` bypasses the wrapper's forward.
+
+        Examples
+        --------
+        >>> model = GeoTransolver(functional_dim=3, out_dim=1, geometry_dim=3,
+        ...                       n_layers=1, n_hidden=16, n_head=4, use_te=False)
+        >>> inputs = torch.randn(1, 10, 3)
+        >>> geometry = torch.randn(1, 20, 3)
+        >>> prediction, tokens = model.forward_with_geometry_features(
+        ...     inputs, geometry=geometry)
+        """
+        prediction, _, _, geometry_features = self._forward_impl(
+            local_embedding, local_positions, global_embedding, geometry, time
+        )
+        # Tokenization may leave a pending reduction over domain shards.
+        # Complete it before callers pool or score these features.
+        placements = getattr(geometry_features, "placements", ())
+        if any(p.is_partial() for p in placements):
+            geometry_features = geometry_features.redistribute(
+                placements=[Replicate() if p.is_partial() else p for p in placements]
+            )
+        return prediction, geometry_features
+
+    def _forward_impl(
+        self,
+        local_embedding: torch.Tensor | tuple[torch.Tensor, ...],
+        local_positions: torch.Tensor | tuple[torch.Tensor, ...] | None,
+        global_embedding: torch.Tensor | None,
+        geometry: torch.Tensor | None,
+        time: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor | tuple[torch.Tensor, ...],
+        torch.Tensor | None,
+        torch.Tensor | tuple[torch.Tensor, ...],
+        torch.Tensor | None,
+    ]:
+        r"""Compute predictions and features shared by both public entry points."""
         # Track whether input was a single tensor for output format
         single_input = isinstance(local_embedding, torch.Tensor)
 
@@ -712,32 +1031,21 @@ class GeoTransolver(Module):
                     f"got {global_embedding.ndim}D tensor with shape {tuple(global_embedding.shape)}"
                 )
 
-        # Build context embeddings and extract local features. The third
-        # return value (detached geometry latent) is consumed by an optional
-        # external OOD guard wrapper via a forward hook, not here.
-        embedding_states, local_embedding_bq, _ = self.context_builder.build_context(
+        # Geometry features are detached tokens from the geometry tokenizer,
+        # distinct from the combined geometry/global context embeddings.
+        embedding_states, local_embedding_bq, geometry_features = self._build_context(
             local_embedding, local_positions, geometry, global_embedding
         )
 
         # Project inputs to hidden dimension: (B, N, C) -> (B, N, n_hidden)
-        x = [self.preprocess[i](le) for i, le in enumerate(local_embedding)]
+        x = [
+            self._run_checkpointed_component("preprocess", self.preprocess[i], le)
+            for i, le in enumerate(local_embedding)
+        ]
 
-        # Concatenate local features if enabled
-        if self.include_local_features and local_embedding_bq is not None:
-            x = [
-                torch.cat([x[i], local_embedding_bq[i]], dim=-1) for i in range(len(x))
-            ]
-
-        # Pass through GALE transformer blocks with context cross-attention
-        for block in self.blocks:
-            x = block(tuple(x), embedding_states)
-
-        # Per-point features just before the output projection. Shape per
-        # stream: (B, N, effective_hidden). Captured for pointwise heads.
-        point_features = list(x)
-
-        # Project to output dimensions: (B, N, n_hidden) -> (B, N, out_dim)
-        x = [self.ln_mlp_out[i](x[i]) for i in range(len(x))]
+        x, point_features = self._process_preprocessed_embeddings(
+            x, embedding_states, local_embedding_bq, return_point_features=True
+        )
 
         if self.structured_shape is not None and unflatten_output:
             B = x[0].shape[0]
@@ -757,10 +1065,4 @@ class GeoTransolver(Module):
             x = tuple(x)
             point_features_out = tuple(point_features)
 
-        if return_embedding_states and return_point_features:
-            return x, embedding_states, point_features_out
-        if return_embedding_states:
-            return x, embedding_states
-        if return_point_features:
-            return x, point_features_out
-        return x
+        return x, embedding_states, point_features_out, geometry_features

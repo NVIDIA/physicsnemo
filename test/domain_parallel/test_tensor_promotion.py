@@ -150,3 +150,81 @@ def test_promotion_disabled_1d(distributed_mesh):
 @pytest.mark.timeout(120)
 def test_promotion_disabled_2d(distributed_mesh_2d):
     run_promotion_disabled(distributed_mesh_2d)
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(120)
+def test_grad_tracking_scalar_gets_plain_grad(distributed_mesh):
+    r"""A grad-tracking 0-dim scalar in ShardTensor math gets a plain grad.
+
+    Regression for learnable scalar gates: 0-dim tensors used to be
+    exempt from promotion (DTensor handles them natively in forward), but
+    the implicit-replication path emits the scalar's cotangent as a DTensor
+    with no from_local bridge, depositing a DTensor ``.grad`` on the plain
+    leaf. Grad-tracking scalars must route through the differentiable
+    promotion bridge instead.
+    """
+    dm = DistributedManager()
+    torch.manual_seed(7)
+    n = 8 * distributed_mesh.size(0) + 3
+    full_a = torch.randn(1, n, 4, device=dm.device)
+    full_b = torch.randn(1, n, 4, device=dm.device)
+
+    def run(a, b):
+        gate = torch.zeros((), device=dm.device, requires_grad=True)
+        w = torch.sigmoid(gate)
+        out = w * a + (1 - w) * b
+        loss = out.full_tensor().mean() if hasattr(out, "full_tensor") else out.mean()
+        loss.backward()
+        return gate.grad
+
+    reference_grad = run(full_a, full_b)
+
+    sharded_grad = run(
+        scatter_tensor(full_a, 0, distributed_mesh, (Shard(1),)),
+        scatter_tensor(full_b, 0, distributed_mesh, (Shard(1),)),
+    )
+
+    assert type(sharded_grad) is torch.Tensor, (
+        f"scalar gate grad leaked as {type(sharded_grad).__name__}"
+    )
+    torch.testing.assert_close(sharded_grad, reference_grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(60)
+def test_dispatch_level_promotion_creates_no_autograd_state(distributed_mesh):
+    r"""Promotion below autograd (``use_autograd=False``) must not record a graph.
+
+    Under AOT's joint trace grad mode is ON while the backward runs; without
+    the ``no_grad`` guard, ``from_local``'s autograd.Function would record a
+    view-of-input output that torch's custom-function epilogue then severs
+    with ``aten.detach_`` -- which DTensor's sharding propagation cannot
+    handle. Above autograd (``use_autograd=True``) the graph is wanted.
+    """
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor.placement_types import Replicate
+
+    from physicsnemo.domain_parallel.shard_tensor import _convert_args_to_dtensor
+
+    ShardTensor.set_promotion_mode(TensorPromotionMode.SILENT)
+    dm = DistributedManager()
+    plain = torch.randn(5, 3, device=dm.device, requires_grad=True)
+
+    with torch.enable_grad():
+        above = _convert_args_to_dtensor(
+            plain, use_autograd=True, ref_mesh=distributed_mesh
+        )
+        below = _convert_args_to_dtensor(
+            plain, use_autograd=False, ref_mesh=distributed_mesh
+        )
+
+    assert isinstance(above, DTensor)
+    assert above.requires_grad
+    assert above.grad_fn is not None
+
+    assert isinstance(below, DTensor)
+    assert not below.requires_grad
+    assert below.grad_fn is None
+    assert all(isinstance(p, Replicate) for p in below.placements)
+    torch.testing.assert_close(below.to_local(), plain.detach())

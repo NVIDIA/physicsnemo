@@ -23,6 +23,21 @@ If you are considering collaborating with NVIDIA PhysicsNeMo team to enhance Phy
 fill this [proposal form](https://forms.gle/fYsbZEtgRWJUQ3oQ9) and
 we will get back to you.
 
+### External Issues and Pull Requests are Encouraged
+
+You are encouraged to open real issues regarding your usage of PhysicsNeMo,
+request features, discuss items with the maintainers, or other topics.
+You do not need to open a corresponding Pull Request to open an issue, though you
+are welcome to do so.  Please follow the issue templates as much as you can,
+within reason.
+
+Usage of automated bots to find and open issues
+(that is, those NOT encountered naturally in the course of development and usage),
+and submit corresponding Pull Requests,
+is discouraged strongly.  Issues or Pull Requests that the maintainers
+deem are submitted entirely by bots,
+without human review, will be closed without review.
+
 ## Contribute to PhysicsNeMo-Core
 
 ### Codebase Structure
@@ -138,6 +153,13 @@ All source code files should start with this paragraph:
 # See the License for the specific language governing permissions and
 # limitations under the License.
 ```
+
+Do not add this header to a file that is copied or adapted from a third-party
+project. Keep the upstream copyright and license notice at the top of the file
+unchanged. If you modify the file, add the NVIDIA header directly below the
+upstream notice, and add the file to
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Start such a file with
+`# ignore_header_test` so the license check skips it.
 
 ### Signing Your Work
 
@@ -287,7 +309,7 @@ The pipeline has following stages:
     test, you will have to review your changes and fix the issues.
     To run pytest locally you can simply run `pytest` inside the `test` folder.
 
-    While writing these tests, we encourage you to make use of the [`@import_of_fail`](https://github.com/NVIDIA/physicsnemo/blob/main/test/pytest_utils.py#L25)
+    While writing these tests, we encourage you to make use of the [`@requires_module`](https://github.com/NVIDIA/physicsnemo/blob/main/physicsnemo-testing/src/physicsnemo/testing/pytest_plugin.py)
     decorator to appropriately skip your tests for developers and users not having your
     test specific dependencies. This mechanism helps us provide a better developer and
     user experience when working with the unit tests.

@@ -31,6 +31,7 @@ import pytest
 import torch
 
 from physicsnemo.mesh.mesh import Mesh
+from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from physicsnemo.mesh.transformations.geometric import (
     rotate,
     rotation_matrix,
@@ -39,10 +40,6 @@ from physicsnemo.mesh.transformations.geometric import (
     transform,
     translate,
 )
-
-pv = pytest.importorskip("pyvista", minversion="0.46.4")
-
-from physicsnemo.mesh.io.io_pyvista import from_pyvista, to_pyvista  # noqa: E402
 
 ###############################################################################
 # Helper Functions
@@ -114,13 +111,7 @@ def validate_caches(
                 f"Cache {cache_name} should exist but is missing"
             )
 
-            mesh_no_cache = Mesh(
-                points=mesh.points,
-                cells=mesh.cells,
-                point_data=mesh.point_data,
-                cell_data=mesh.cell_data,
-                global_data=mesh.global_data,
-            )
+            mesh_no_cache = mesh.strip_caches()
 
             if cache_name == "areas":
                 recomputed = mesh_no_cache.cell_areas
@@ -170,6 +161,29 @@ def test_point_normals_cache_correct_under_shear():
     )
 
 
+def test_cached_normals_remain_unit_after_large_scale_transform(device):
+    """Small inverse-transformed normals retain their direction and unit length."""
+    mesh = Mesh(
+        points=torch.tensor(
+            [[0.0, 0.0], [1.0, 0.25], [1.5, 1.5]],
+            dtype=torch.float64,
+            device=device,
+        ),
+        cells=torch.tensor([[0, 1], [1, 2]], device=device),
+    )
+    _ = mesh.cell_normals
+    _ = mesh.point_normals
+    matrix = torch.diag(torch.tensor([1.0e14, 2.0e14], device=device).double())
+
+    transformed = mesh.transform(matrix, assume_invertible=True)
+    fresh = Mesh(points=transformed.points, cells=transformed.cells)
+
+    for association in ("cell", "point"):
+        cached = transformed._cache[association, "normals"]
+        torch.testing.assert_close(cached, getattr(fresh, f"{association}_normals"))
+        torch.testing.assert_close(cached.norm(dim=-1), torch.ones_like(cached[:, 0]))
+
+
 def assert_on_device(tensor: torch.Tensor, expected_device: str) -> None:
     """Assert tensor is on expected device."""
     actual_device = tensor.device.type
@@ -190,6 +204,9 @@ class TestTranslation:
 
     def test_translate_against_pyvista(self, device):
         """Cross-validate against PyVista translate."""
+        pv = pytest.importorskip("pyvista", minversion="0.46.4")
+        from physicsnemo.mesh.io.io_pyvista import from_pyvista, to_pyvista
+
         pv_mesh = pv.examples.load_airplane()
         tm_mesh = from_pyvista(pv_mesh)
         tm_mesh = Mesh(
@@ -238,6 +255,7 @@ class TestTranslation:
 
         original_areas = mesh._cache.get(("cell", "areas"), None).clone()
         original_centroids = mesh._cache.get(("cell", "centroids"), None).clone()
+        original_topology = mesh.get_point_to_points_adjacency()
 
         offset = torch.ones(n_spatial_dims, device=device)
         translated = translate(mesh, offset)
@@ -267,6 +285,15 @@ class TestTranslation:
                 translated._cache.get(("cell", "normals"), None), original_normals
             ), "Normals should be unchanged by translation"
 
+        cached_topology = translated._cache.get(("topology", "point_to_points"))
+        assert cached_topology is not None
+        assert (
+            cached_topology.offsets.data_ptr() == original_topology.offsets.data_ptr()
+        )
+        assert (
+            cached_topology.indices.data_ptr() == original_topology.indices.data_ptr()
+        )
+
     def test_translate_preserves_data(self):
         """Test that translate preserves vector fields unchanged."""
         points = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
@@ -293,6 +320,9 @@ class TestRotation:
     @pytest.mark.parametrize("axis_idx,angle", [(0, 45.0), (1, 30.0), (2, 60.0)])
     def test_rotate_against_pyvista(self, axis_idx, angle, device):
         """Cross-validate against PyVista rotation."""
+        pv = pytest.importorskip("pyvista", minversion="0.46.4")
+        from physicsnemo.mesh.io.io_pyvista import from_pyvista, to_pyvista
+
         pv_mesh = pv.examples.load_airplane()
         tm_mesh = from_pyvista(pv_mesh)
         tm_mesh = Mesh(
@@ -409,6 +439,29 @@ class TestRotation:
         expected = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
         assert torch.allclose(rotated.point_data["vec"], expected, atol=1e-5)
 
+    @pytest.mark.parametrize("as_tensor", [False, True])
+    def test_rotate_float64_axis_precision(self, as_tensor):
+        """Regression: a float64 mesh rotates about its axis at float64 precision
+        (the axis was rounded to float32), so points on the axis stay put."""
+        axis = [0.2, -0.5, 0.9]
+        u = np.array(axis) / np.linalg.norm(axis)
+        points = torch.from_numpy(np.array([u * 1000.0, u * -3.0, [1.0, 2.0, 3.0]]))
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2]]))
+        angle = 1.1
+
+        rotated = rotate(
+            mesh,
+            angle,
+            torch.tensor(axis, dtype=torch.float64) if as_tensor else axis,
+        )
+
+        # Float64 Rodrigues reference
+        K = np.array([[0, -u[2], u[1]], [u[2], 0, -u[0]], [-u[1], u[0], 0]])
+        R = np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * K @ K
+        expected = torch.from_numpy(points.numpy() @ R.T)
+        torch.testing.assert_close(rotated.points, expected, rtol=0, atol=1e-12)
+        torch.testing.assert_close(rotated.points[:2], points[:2], rtol=0, atol=1e-12)
+
 
 class TestScale:
     """Tests for scale() function."""
@@ -417,6 +470,9 @@ class TestScale:
 
     def test_scale_against_pyvista(self, device):
         """Cross-validate against PyVista scale."""
+        pv = pytest.importorskip("pyvista", minversion="0.46.4")
+        from physicsnemo.mesh.io.io_pyvista import from_pyvista, to_pyvista
+
         pv_mesh = pv.examples.load_airplane()
         tm_mesh = from_pyvista(pv_mesh)
         tm_mesh = Mesh(
@@ -563,6 +619,46 @@ class TestScale:
         expected_area = original_area * 6.0
         assert torch.allclose(scaled.cell_areas, expected_area, atol=1e-5)
 
+    def test_scale_factor_that_rounds_to_zero(self):
+        """Regression: 1e-8 rounds to zero in float16, so the scale is singular,
+        and the cached areas and normals are recomputed instead of turning NaN."""
+        points = torch.tensor([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
+        mesh = Mesh(points=points.half(), cells=torch.tensor([[0, 1, 2]]))
+        _ = mesh.cell_areas, mesh.cell_normals
+
+        scaled = scale(mesh, [1e-8, 3000.0, 3000.0])
+
+        fresh = Mesh(points=scaled.points, cells=scaled.cells)
+        torch.testing.assert_close(scaled.cell_areas, fresh.cell_areas)
+        torch.testing.assert_close(scaled.cell_normals, fresh.cell_normals)
+
+    @pytest.mark.parametrize("n_spatial_dims", [2, 3])
+    def test_float16_large_scale_cached_matches_uncached(self, n_spatial_dims):
+        """Regression (#2248): scaling a float16 mesh gives the same areas and
+        normals whether or not they were cached before the call. transform
+        updates the caches in float32, and a fresh computation also runs in at
+        least float32, so neither overflows on the 9e4 cross product."""
+        points = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        cells = torch.tensor([[0, 1, 2]])
+        cached = Mesh(points=points[:, :n_spatial_dims].half(), cells=cells)
+        _ = cached.cell_areas
+        if n_spatial_dims == 3:
+            _ = cached.cell_normals
+        uncached = Mesh(points=points[:, :n_spatial_dims].half(), cells=cells)
+
+        from_cache = scale(cached, 300.0)
+        from_scratch = scale(uncached, 300.0)
+
+        assert ("cell", "areas") in from_cache._cache
+        assert ("cell", "areas") not in from_scratch._cache
+        expected = torch.tensor([45000.0]).half()  # 44992 in float16
+        torch.testing.assert_close(from_cache.cell_areas, expected, rtol=0, atol=0)
+        torch.testing.assert_close(from_scratch.cell_areas, expected, rtol=0, atol=0)
+        if n_spatial_dims == 3:
+            torch.testing.assert_close(
+                from_scratch.cell_normals, from_cache.cell_normals, rtol=0, atol=0
+            )
+
 
 class TestNonIsotropicAreaScaling:
     """Tests for per-element area scaling under non-isotropic transforms."""
@@ -700,11 +796,20 @@ class TestTransform:
         """Test identity transformation leaves mesh unchanged."""
         n_manifold_dims = n_spatial_dims - 1
         mesh = create_mesh_with_caches(n_spatial_dims, n_manifold_dims, device=device)
+        original_topology = mesh.get_point_to_points_adjacency()
 
         identity_matrix = torch.eye(n_spatial_dims, device=device)
         transformed = transform(mesh, identity_matrix)
 
         assert torch.allclose(transformed.points, mesh.points)
+        cached_topology = transformed._cache.get(("topology", "point_to_points"))
+        assert cached_topology is not None
+        assert (
+            cached_topology.offsets.data_ptr() == original_topology.offsets.data_ptr()
+        )
+        assert (
+            cached_topology.indices.data_ptr() == original_topology.indices.data_ptr()
+        )
 
     def test_transform_shear_2d(self, device):
         """Test shear transformation in 2D."""
@@ -772,6 +877,149 @@ class TestTransform:
         assert embedded.points.shape == (2, 3)
         expected = torch.tensor([[1.0, 2.0, 0.0], [3.0, 4.0, 0.0]])
         assert torch.allclose(embedded.points, expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("n_spatial_dims", [2, 3])
+    @pytest.mark.parametrize("op", ["rotate", "scale", "large_scale", "shear"])
+    def test_square_transforms_reduced_precision(self, dtype, n_spatial_dims, op):
+        """Regression: square maps of float16/bfloat16 meshes (whose determinant
+        and inverse have no reduced-precision kernels) keep the mesh dtype, and
+        their transformed caches match a recomputation, also when the
+        determinant overflows float16."""
+        points = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.5], [0.0, 1.0, 1.0]])[
+            :, :n_spatial_dims
+        ]
+        if op == "large_scale":  # small cells, whose area stays finite at 300x
+            points = points * 0.01
+        mesh = Mesh(points=points.to(dtype), cells=torch.tensor([[0, 1, 2]]))
+        _ = mesh.cell_areas
+        if n_spatial_dims == 3:  # codimension 1: per-cell area scaling
+            _ = mesh.cell_normals
+
+        if op == "rotate":
+            out = rotate(mesh, 0.5, None if n_spatial_dims == 2 else "z")
+        elif op == "scale":
+            out = scale(mesh, [2.0, 3.0, 0.5][:n_spatial_dims])
+        elif op == "large_scale":  # det 9e4 (2D) or 2.7e7 (3D)
+            out = scale(mesh, 300.0)
+        else:
+            shear = torch.eye(n_spatial_dims, dtype=dtype)
+            shear[0, 1] = 0.5
+            out = transform(mesh, shear)
+
+        assert out.points.dtype == dtype
+        recomputed = Mesh(points=out.points.double(), cells=mesh.cells)
+        for key, value in out._cache["cell"].items():
+            assert value.dtype == dtype, key
+        assert ("cell", "areas") in out._cache
+        torch.testing.assert_close(
+            out._cache["cell", "areas"].double(),
+            recomputed.cell_areas,
+            rtol=2e-2,
+            atol=0,
+        )
+        if n_spatial_dims == 3:
+            torch.testing.assert_close(
+                out._cache["cell", "normals"].double(),
+                recomputed.cell_normals,
+                rtol=0,
+                atol=2e-2,
+            )
+
+
+class TestTransformEdgeShapes:
+    """Transforms at the edges of the float16 range and of the spatial dimension."""
+
+    def test_float16_partial_sums_do_not_overflow(self, device):
+        """A float16 transform with a finite result stays finite when a partial
+        sum of its products exceeds the float16 range."""
+        points = torch.tensor(
+            [[40000.0, 40000.0], [1.0, 2.0], [3.0, 4.0]],
+            dtype=torch.float16,
+            device=device,
+        )
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2]], device=device))
+        matrix = torch.tensor(
+            [[2.0, -2.0], [0.0, 1.0]], dtype=torch.float16, device=device
+        )
+
+        out = transform(mesh, matrix)
+
+        assert out.points.dtype == torch.float16
+        expected = torch.tensor([0.0, 40000.0], dtype=torch.float16, device=device)
+        torch.testing.assert_close(out.points[0], expected)
+
+    def test_transform_zero_spatial_dims(self, device):
+        """A mesh with zero spatial dimensions transforms without coordinates."""
+        mesh = Mesh(
+            points=torch.zeros(4, 0, device=device),
+            cells=torch.tensor([[0], [1]], device=device),
+        )
+
+        out = transform(mesh, torch.eye(0, device=device))
+
+        assert out.points.shape == (4, 0)
+
+
+class TestTransformAccuracy:
+    """A float32 mesh moves at float32 accuracy, on CUDA also with TF32 allowed."""
+
+    @pytest.mark.parametrize("op", ["rotate", "scale", "shear"])
+    def test_float32_mesh_keeps_float32_accuracy(self, op, device):
+        """Regression: with TF32 allowed (the default of NGC PyTorch containers),
+        the float32 matrix products of a transform on CUDA rounded points,
+        centroids, normals, and vector and tensor fields to about three digits."""
+        torch.set_float32_matmul_precision("high")
+        sphere = sphere_icosahedral.load(radius=3.0, subdivisions=6, device=device)
+        points = sphere.points + 5.0  # 40,962 points with coordinates of a few units
+        velocity = points.flip(-1)
+        stress = points[:, :, None] * velocity[:, None, :]
+        piezo = stress[:, :, :, None] * (points + 1.0)[:, None, None, :]
+        mesh = Mesh(
+            points=points,
+            cells=sphere.cells,
+            point_data={"velocity": velocity, "stress": stress, "piezo": piezo},
+        )
+        centroids = mesh.cell_centroids.double()
+        cell_normals = mesh.cell_normals.double()
+        point_normals = mesh.point_normals.double()
+
+        if op == "rotate":
+            angle, axis = 0.7, [1.0, 2.0, 3.0]
+            out = rotate(mesh, angle, axis, transform_point_data=True)
+            M = rotation_matrix(angle, axis, 3, points.device, torch.float64)
+        elif op == "scale":
+            factor = [2.5, 0.4, 1.7]
+            out = scale(mesh, factor, transform_point_data=True)
+            M = scale_matrix(factor, 3, points.device, torch.float64)
+        else:
+            M = torch.eye(3, dtype=torch.float64, device=points.device)
+            M[0, 1] = 0.5
+            out = transform(mesh, M.float(), transform_point_data=True)
+
+        def assert_float32_accurate(actual, expected):
+            # TF32 misses this bound by a factor of about 100.
+            atol = 16 * torch.finfo(torch.float32).eps * expected.abs().max().item()
+            torch.testing.assert_close(actual.double(), expected, rtol=0, atol=atol)
+
+        def normals_through(normals):
+            return torch.nn.functional.normalize(normals @ torch.linalg.inv(M), dim=-1)
+
+        assert_float32_accurate(out.points, points.double() @ M.T)
+        assert_float32_accurate(out.point_data["velocity"], velocity.double() @ M.T)
+        assert_float32_accurate(out.point_data["stress"], M @ stress.double() @ M.T)
+        assert_float32_accurate(
+            out.point_data["piezo"],
+            torch.einsum("ia,jb,kc,nabc->nijk", M, M, M, piezo.double()),
+        )
+        assert_float32_accurate(out._cache["cell", "centroids"], centroids @ M.T)
+        assert_float32_accurate(
+            out._cache["cell", "normals"], normals_through(cell_normals)
+        )
+        if op == "rotate":  # the other two are not similarities and drop this cache
+            assert_float32_accurate(
+                out._cache["point", "normals"], normals_through(point_normals)
+            )
 
 
 ###############################################################################
@@ -845,6 +1093,26 @@ class TestTransformErrors:
 
         with pytest.raises(ValueError, match="must equal mesh.n_spatial_dims"):
             transform(mesh, matrix)
+
+    def test_transform_with_other_dtype_raises(self):
+        """Test that a matrix of another dtype than the points raises ValueError."""
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0]]), cells=torch.tensor([[0, 1]])
+        )
+
+        with pytest.raises(ValueError, match="matrix dtype must equal"):
+            transform(mesh, torch.eye(2, dtype=torch.float64))
+
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+    def test_transform_integer_field_raises(self, dtype):
+        """Test that a vector field of an integer or boolean dtype raises ValueError."""
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0]]), cells=torch.tensor([[0, 1]])
+        )
+        mesh.point_data["index"] = torch.ones(mesh.n_points, 2).to(dtype)
+
+        with pytest.raises(ValueError, match="Only floating-point and complex"):
+            transform(mesh, torch.eye(2), transform_point_data=True)
 
     def test_transform_incompatible_field_raises(self):
         """Test that incompatible fields raise ValueError."""
@@ -1594,6 +1862,21 @@ class TestMatrixHelpers:
         )
         assert R.shape == (3, 3)
         assert R.dtype == torch.float64
+
+    @pytest.mark.parametrize(
+        ("dtype", "atol"),
+        [(torch.float64, 1e-15), (torch.float32, 1e-6), (torch.bfloat16, 1e-2)],
+    )
+    @pytest.mark.parametrize("axis", [None, "z"])
+    def test_rotation_matrix_precision_follows_dtype(self, dtype, atol, axis):
+        """A Python-float angle is evaluated at the precision of ``dtype``."""
+        n = 2 if axis is None else 3
+        R = rotation_matrix(0.3, axis, n, torch.device("cpu"), dtype)
+        assert R.dtype == dtype
+        c, s = np.cos(0.3), np.sin(0.3)
+        expected = torch.eye(n, dtype=torch.float64)
+        expected[:2, :2] = torch.tensor([[c, -s], [s, c]], dtype=torch.float64)
+        torch.testing.assert_close(R.double(), expected, rtol=0, atol=atol)
 
     def test_scale_matrix_uniform(self):
         M = scale_matrix(

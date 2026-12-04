@@ -29,7 +29,7 @@ These transformer models can use TransformerEngine from NVIDIA, as well as tenso
 
 ## Using Transformer Models for External Aerodynamics
 
-1. Prepare the Dataset. These models use the same Zarr outputs as other models with DrivaerML. `PhysicsNeMo` has a related project to help with data processing, called [PhysicsNeMo-Curator](https://github.com/NVIDIA/physicsnemo-curator). Using `PhysicsNeMo-Curator`, the data needed to train can be setup easily. Please refer to [these instructions on getting started](https://github.com/NVIDIA/physicsnemo-curator?tab=readme-ov-file#what-is-physicsnemo-curator) with `PhysicsNeMo-Curator`. For specifics of preparing the dataset for this example, see the [download](https://github.com/NVIDIA/physicsnemo-curator/blob/main/examples/external_aerodynamics/README.md#download-drivaerml-dataset) and [preprocessing](https://github.com/NVIDIA/physicsnemo-curator/blob/main/examples/external_aerodynamics/README.md) instructions from `physicsnemo-curator`. Users should apply the preprocessing steps locally to produce `zarr` output files.
+1. Prepare the Dataset. These models use the same Zarr outputs as other models with DrivaerML. `PhysicsNeMo` has a related project to help with data processing, called [PhysicsNeMo-Curator](https://github.com/NVIDIA/physicsnemo-curator). Using `PhysicsNeMo-Curator`, the data needed to train can be setup easily. Please refer to [these instructions on getting started](https://github.com/NVIDIA/physicsnemo-curator?tab=readme-ov-file#what-is-physicsnemo-curator) with `PhysicsNeMo-Curator`. For specifics of preparing the dataset for this example, see the [download](https://github.com/NVIDIA/physicsnemo-curator/blob/main/examples/cae/drivaerml/README.md#download-the-dataset) and [preprocessing](https://github.com/NVIDIA/physicsnemo-curator/blob/main/examples/cae/drivaerml/README.md) instructions from `physicsnemo-curator`. Users should apply the preprocessing steps locally to produce `zarr` output files.
 
 2. Train your model. The model and training configuration is configured with `hydra`, and configurations are available for both surface and volume modes (e.g., `transolver_surface`, `transolver_volume`, `geotransolver_surface`, `geotransolver_volume`). Find configurations in `src/conf`, where you can control both network properties and training properties. See below for an overview and explanation of key parameters that may be of special interest.
 
@@ -202,18 +202,6 @@ To ensure correct calculation of drag and lift, and accurate overall metrics, th
 | Mean    | 0.0191 |        0.0496 |       0.0775 |       0.1047 |       0.1191 |                      456.371 |                 51.6484 |                 453.193 |                  53.624 |        1.8114 |
 ```
 
-  <!-- Alternatively, the model can be used
-directly on `.vtp` or `.stl` files as shown in `inference_on_vtp.py`.  Note that the
-script contains several parameters from the DrivaerML dataset as hardcoded variable
-names: `CpMeanTrim`, `pMeanTrim`, `wallShearStressMeanTrim`, which are used to
-compute the L2 metrics on the inference outputs. -->
-
-<!-- In `inference_on_zarr.py`, the dataset examples are downsampled and preprocessed
-exactly as in the training script.  In `inference_on_vtp.py`, however, the entire
-mesh is processed.  To enable the mesh to fit into GPU memory, the mesh is chunked
-into pieces that are then processed, and recombined to form the prediction on the
-entire mesh.  The outputs are then saved to .vtp files for downstream analysis. -->
-
 ## Transolver++
 
 Transolver++ is supported with the `plus` flag to the model. In our experiments, we did not see gains, but you are welcome to try it and share your results with us on GitHub!
@@ -221,6 +209,14 @@ Transolver++ is supported with the `plus` flag to the model. In our experiments,
 ---
 
 ## Uncertainty Quantification
+
+For the methodology and scientific evaluation of UQ for geometry-conditioned
+neural surrogates, refer to
+[Predictive Uncertainty for Neural CAE Surrogates](https://arxiv.org/abs/2609.25430).
+The paper evaluates GP-based uncertainty, concrete
+MC-dropout, and deep ensembles across external aerodynamics and crash dynamics,
+examining calibration, error ranking, unfamiliar inputs, and derived engineering
+quantities.
 
 GeoTransolver supports three complementary UQ methods:
 
@@ -648,17 +644,17 @@ So attaching it to DoMINO, MeshGraphNet or any other point-wise encoder means
 exposing whatever that model computes before its final projection:
 
 ```python
-from physicsnemo.experimental.uq import FieldVariationalGPHead
+from physicsnemo.experimental.uq.gp import FieldVariationalGPHead
 
 head = FieldVariationalGPHead(
-    input_dim=feat_dim,          # backbone feature width
-    num_tasks=4,                 # output channels
+    input_dim=feat_dim,  # backbone feature width
+    num_tasks=4,  # output channels
     n_train=n_points_per_epoch,  # ELBO normalizer
     mlp_hidden=[128, 16],
     feature_norm="l2_radial",
 )
 
-feats = backbone.encode(batch)              # (B, N, feat_dim)
+feats = backbone.encode(batch)  # (B, N, feat_dim)
 mean, neg_elbo = head.forward_and_loss(feats, targets, beta=beta)
 loss = neg_elbo + lambda_mse * mse(mean, targets)
 ```

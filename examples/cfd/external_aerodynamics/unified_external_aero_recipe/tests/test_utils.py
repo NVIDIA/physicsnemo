@@ -39,6 +39,7 @@ from metrics import DEFAULT_METRICS, MetricCalculator, resolve_metrics
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from utils import (
+    build_muon_optimizer,
     get_autocast_context,
     make_jsonl_logger,
     recursive_to_device,
@@ -188,6 +189,67 @@ def test_vector_aggregate_l2_is_frobenius():
     assert out["wss_l2"].item() == pytest.approx(expected, rel=1e-5)
 
 
+def _weighted_metric_reference(p, t, m, metric):
+    """Hand-written measure-weighted metric over the last (point) axis."""
+    if metric == "mae":
+        return (m * (p - t).abs()).sum() / m.sum()
+    if metric == "l1":
+        return (m * (p - t).abs()).sum() / (m * t.abs()).sum()
+    return ((m * (p - t) ** 2).sum() / (m * t**2).sum()).sqrt()
+
+
+def _measure_case(seed: int = 3):
+    torch.manual_seed(seed)
+    pred = TensorDict(
+        {"pressure": torch.randn(1, 50), "wss": torch.randn(1, 50, 3)},
+        batch_size=[1, 50],
+    )
+    target = TensorDict(
+        {"pressure": torch.randn(1, 50), "wss": torch.randn(1, 50, 3)},
+        batch_size=[1, 50],
+    )
+    return pred, target, torch.rand(1, 50) * 5 + 0.1
+
+
+@pytest.mark.parametrize("metric", ["mae", "l1", "l2"])
+def test_metrics_with_measure_match_hand_computed_weighted_values(metric):
+    """Scalar, per-component and vector-aggregate metrics are measure-weighted."""
+    pred, target, m = _measure_case()
+    calc = MetricCalculator({"pressure": "scalar", "wss": "vector"}, metrics=[metric])
+    out = calc(pred, target, m)
+
+    expected = {"pressure": (pred["pressure"], target["pressure"], m)}
+    for i, comp in enumerate("xyz"):
+        expected[f"wss_{comp}"] = (pred["wss"][..., i], target["wss"][..., i], m)
+    m_rep = m.unsqueeze(-1).expand(1, 50, 3)
+    expected["wss"] = (pred["wss"], target["wss"], m_rep)
+    for name, (p, t, w) in expected.items():
+        ref = _weighted_metric_reference(p, t, w, metric)
+        torch.testing.assert_close(out[f"{name}_{metric}"], ref, rtol=1e-5, atol=0)
+
+
+def test_metrics_switched_off_ignore_the_measure_bitwise():
+    """``measure_weighted=False`` gives the unweighted metrics bit for bit."""
+    pred, target, m = _measure_case()
+    calc = MetricCalculator(
+        {"pressure": "scalar", "wss": "vector"}, measure_weighted=False
+    )
+    assert "measure_weighted=False" in repr(calc)
+    out, ref = calc(pred, target, m), calc(pred, target)
+    for key in ref.keys():
+        assert torch.equal(out[key], ref[key])
+
+
+def test_metrics_with_equal_measures_match_unweighted():
+    """Equal measures on every point reproduce the unweighted metrics."""
+    pred, target, _ = _measure_case()
+    calc = MetricCalculator({"pressure": "scalar", "wss": "vector"})
+    out = calc(pred, target, torch.full((1, 50), 3.0))
+    ref = calc(pred, target)
+    for key in ref.keys():
+        torch.testing.assert_close(out[key], ref[key])
+
+
 ### ---------------------------------------------------------------------------
 ### Autocast precision contract
 ### ---------------------------------------------------------------------------
@@ -217,8 +279,83 @@ def test_get_autocast_context_rejects_unknown_precision():
 
 
 def test_resolve_dict():
-    """A populated key -> a plain dict; an empty or missing key -> None."""
-    cfg = OmegaConf.create({"a": {"b": 1}, "empty": {}})
+    """A populated key -> a plain dict; an empty, null or missing key -> None."""
+    cfg = OmegaConf.create(
+        {
+            "a": {"b": 1},
+            "empty": {},
+            "null": None,
+            "task": None,
+            "sets": "${oc.select:task.sets,null}",  # interpolation resolving to null
+        }
+    )
     assert resolve_dict(cfg, "a") == {"b": 1}
     assert resolve_dict(cfg, "empty") is None  # empty -> None
+    assert resolve_dict(cfg, "null") is None
+    assert resolve_dict(cfg, "sets") is None
     assert resolve_dict(cfg, "missing") is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_build_muon_optimizer_passes_muon_cuda_graph():
+    """``training.optimizer.muon_cuda_graph`` reaches Muon, which then captures
+    its graph inside the compiled ``CombinedOptimizer``."""
+    model = torch.nn.Sequential(
+        torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 4)
+    ).cuda()
+    cfg = OmegaConf.create(
+        {"training": {"optimizer": {"lr": 1e-3, "muon_cuda_graph": True}}}
+    )
+    opt = build_muon_optimizer(model, cfg, compile_optimizer=True)
+    for _ in range(3):
+        opt.zero_grad()
+        model(torch.randn(32, 8, device="cuda")).square().mean().backward()
+        opt.step()
+    assert opt.optimizers[0]._graph is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("with_muon", [True, False])
+def test_build_muon_optimizer_resumes_unfused_fp16_checkpoint(with_muon):
+    """Loading a checkpoint saved by an unfused AdamW keeps fused AdamW working
+    under fp16 GradScaler without a host sync or CPU state_steps error."""
+    from physicsnemo.optim import CombinedOptimizer, Muon
+
+    if with_muon:
+        model = torch.nn.Sequential(
+            torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 4)
+        ).cuda()
+        muon_params = [p for p in model.parameters() if p.ndim == 2]
+        other_params = [p for p in model.parameters() if p.ndim != 2]
+        old_opt = CombinedOptimizer(
+            [
+                Muon(muon_params, lr=1e-3, adjust_lr_fn="match_rms_adamw"),
+                torch.optim.AdamW(other_params, lr=1e-3),
+            ]
+        )
+    else:
+        model = torch.nn.LayerNorm(8).cuda()
+        old_opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    x = torch.randn(16, 8, device="cuda")
+    old_opt.zero_grad()
+    model(x).square().mean().backward()
+    old_opt.step()
+    old_sd = old_opt.state_dict()
+
+    cfg = OmegaConf.create({"training": {"optimizer": {"lr": 1e-3}}})
+    opt = build_muon_optimizer(model, cfg)
+    opt.load_state_dict(old_sd)
+
+    scaler = torch.amp.GradScaler("cuda", init_scale=2.0**10)
+    opt.zero_grad()
+    with torch.autocast("cuda", dtype=torch.float16):
+        loss = model(x).float().square().mean()
+    scaler.scale(loss).backward()
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        scaler.step(opt)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    scaler.update()

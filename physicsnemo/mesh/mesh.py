@@ -14,13 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Python 3.14 evaluates annotations lazily in the decorated class namespace,
-# where ``tensorclass`` installs dtype-conversion methods such as ``int``.
-# Qualify scalar annotations that must continue to resolve to builtin types.
-import builtins
+import dataclasses
+import itertools
 import math
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -34,9 +33,8 @@ from typing import (
 )
 
 import torch
-import torch.nn.functional as F
 from jaxtyping import Float
-from tensordict import NonTensorData, TensorDict, tensorclass
+from tensordict import TensorClass, TensorDict
 
 from physicsnemo.mesh.boundaries import is_manifold, is_watertight
 from physicsnemo.mesh.calculus import (
@@ -45,9 +43,18 @@ from physicsnemo.mesh.calculus import (
     integrate,
     integrate_flux,
     integrate_moment,
+    integrate_samples,
 )
 from physicsnemo.mesh.geometry._cell_areas import compute_cell_areas
-from physicsnemo.mesh.geometry._cell_normals import compute_cell_normals
+from physicsnemo.mesh.geometry._cell_normals import _compute_cell_normals_from_points
+
+### Imported at run time, not only for type checking: `Mesh.load` must find
+### this class to rebuild the adjacencies cached in a saved mesh.
+from physicsnemo.mesh.neighbors._adjacency import (
+    Adjacency,
+    SourceSelection,
+    _selected_ids,
+)
 from physicsnemo.mesh.remeshing import remesh
 from physicsnemo.mesh.transformations.deform import (
     displace,
@@ -63,14 +70,19 @@ from physicsnemo.mesh.transformations.geometric import (
     transform,
     translate,
 )
+from physicsnemo.mesh.utilities._gather import gather_rows
+from physicsnemo.mesh.utilities._normalization import safe_normalize
 from physicsnemo.mesh.utilities._padding import _pad_by_tiling_last, _pad_with_value
 from physicsnemo.mesh.utilities._scatter_ops import scatter_aggregate
 from physicsnemo.mesh.utilities.mesh_repr import format_mesh_repr
 from physicsnemo.mesh.validation import validate
 from physicsnemo.mesh.visualization.draw_mesh import draw
+from physicsnemo.utils._tracing import is_tracing
 
-if TYPE_CHECKING:
-    from physicsnemo.mesh.neighbors._adjacency import Adjacency
+### slice_points remaps cells through a full-mesh lookup table unless the mesh
+### has more than this many points per cell-vertex entry, in which case it
+### binary-searches the kept ids instead (see slice_points for the measurement).
+_SEARCH_REMAP_RATIO = 64
 
 
 # A field on a `Mesh` is "associated with" either points (e.g. a per-vertex
@@ -89,247 +101,381 @@ MeshFieldAssociation: TypeAlias = Literal["point_data", "cell_data", "global_dat
 MESH_FIELD_ASSOCIATIONS: tuple[MeshFieldAssociation, ...] = get_args(
     MeshFieldAssociation
 )
+_INTEGER_DTYPES = frozenset(
+    {
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    }
+)
+# PyTorch advanced indexing accepts only `int32` and `int64` index tensors, and
+# silently reinterprets `uint8` as a boolean mask, so connectivity in any other
+# integer dtype is normalized to `int64` at construction.
+_NON_INDEXING_INTEGER_DTYPES = _INTEGER_DTYPES - {torch.int32, torch.int64}
+_FLOAT64_PROMOTION_DTYPES = frozenset(
+    {torch.int32, torch.uint32, torch.int64, torch.uint64}
+)
+_64_BIT_INTEGER_DTYPES = frozenset({torch.int64, torch.uint64})
 
 
-@tensorclass(tensor_only=True, shadow=True)
-class Mesh:
+def _check_geometry_values(valid: torch.Tensor, message: str) -> None:
+    """Check tensor values eagerly or retain the assertion in a compiled graph."""
+    if is_tracing() or valid.device.type == "meta":
+        torch._assert_async(valid, message)
+        return
+
+    from torch._subclasses.fake_tensor import is_fake
+
+    if is_fake(valid):
+        torch._assert_async(valid, message)
+    elif not bool(valid):
+        raise ValueError(message)
+
+
+def _set_subclass_fields(obj: Any, base: type, fields: dict[str, Any]) -> None:
+    """Set the fields that ``type(obj)`` declares beyond those of ``base``.
+
+    Lets the ``__init__`` of ``base`` construct subclasses that add fields,
+    which inherit that ``__init__`` from tensordict 0.15 onwards.
+    """
+    subclass_fields = {f.name for f in dataclasses.fields(type(obj))} - {
+        f.name for f in dataclasses.fields(base)
+    }
+    for name, value in fields.items():
+        if name not in subclass_fields:
+            raise TypeError(
+                f"{type(obj).__name__}.__init__() got an unexpected keyword "
+                f"argument {name!r}"
+            )
+        setattr(obj, name, value)
+
+
+def _conflicting_keys(src: TensorDict, dst: TensorDict) -> set[str | tuple[str, ...]]:
+    """Return the keys of ``src`` that would overwrite data in ``dst``.
+
+    A key conflicts if a leaf key of ``dst`` equals it or is a prefix of it (a
+    leaf or group, even an empty one, replacing a leaf), or if it is a leaf
+    that is a prefix of a leaf key of ``dst`` (a leaf replacing a group).
+    Groups of the same name with disjoint leaves merge.
+    """
+
+    def as_tuple(key: str | tuple[str, ...]) -> tuple[str, ...]:
+        return key if isinstance(key, tuple) else (key,)
+
+    dst_keys = [as_tuple(k) for k in dst.keys(include_nested=True, leaves_only=True)]
+    src_leaves = {as_tuple(k) for k in src.keys(include_nested=True, leaves_only=True)}
+    conflicts = set()
+    for key in src.keys(include_nested=True):
+        k = as_tuple(key)
+        is_leaf = k in src_leaves
+        if any(k[: len(d)] == d or (is_leaf and d[: len(k)] == k) for d in dst_keys):
+            conflicts.add(key)
+    return conflicts
+
+
+def _requested_dtype(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> torch.dtype | None:
+    """Return the dtype requested through any supported ``Tensor.to`` overload.
+
+    Covers ``to(dtype, ...)``, ``to(device, dtype, ...)``, ``to(other, ...)`` (a
+    tensor whose dtype is copied), and ``to(..., dtype=...)``; a device-only move
+    returns ``None``. Crucially the result does not depend on the caller's current
+    dtype, so re-casting to the dtype a mesh already has (e.g. ``float64 ->
+    float64``) still routes through the cells-safe path rather than the
+    tensorclass ``to`` that would cast the integer ``cells`` and raise.
+    """
+    dtype = kwargs.get("dtype")
+    if dtype is None:
+        for arg in args:
+            if isinstance(arg, torch.dtype):
+                return arg
+            if isinstance(arg, torch.Tensor):
+                return arg.dtype
+    return dtype if isinstance(dtype, torch.dtype) else None
+
+
+class _MeshTensorClassMeta(type(TensorClass)):
+    """Preserve ``Mesh[m, s]`` over TensorClass's configuration subscript."""
+
+    def __getitem__(cls, params: Any) -> type:
+        return cls.__class_getitem__(params)
+
+
+class Mesh(
+    TensorClass,
+    tensor_only=True,
+    metaclass=_MeshTensorClassMeta,
+):
     r"""A PyTorch-based, dimensionally-generic Mesh data structure.
 
-    A ``Mesh`` is a discrete representation of an n-dimensional manifold embedded
-    in m-dimensional Euclidean space (where n ≤ m). Field data can be associated
-    with each point, with each cell, or globally with the mesh itself. This field
-    data can be arbitrarily-dimensional (scalar fields, vector fields, or
-    arbitrary-rank tensor fields) and semantically-rich (supporting string keys
-    and nested data structures).
+        A ``Mesh`` is a discrete representation of an n-dimensional manifold embedded
+        in m-dimensional Euclidean space (where n ≤ m). Field data can be associated
+        with each point, with each cell, or globally with the mesh itself. This field
+        data can be arbitrarily-dimensional (scalar fields, vector fields, or
+        arbitrary-rank tensor fields) and semantically-rich (supporting string keys
+        and nested data structures).
 
-    **Simplices**
+        **Simplices**
 
-    The building block of a ``Mesh`` is a **simplex** (plural: **simplices**): a
-    generalization of the notion of a triangle or tetrahedron to arbitrary
-    dimensions. Consider these familiar examples of an n-dimensional simplex
-    (an **n-simplex**):
+        The building block of a ``Mesh`` is a **simplex** (plural: **simplices**): a
+        generalization of the notion of a triangle or tetrahedron to arbitrary
+        dimensions. Consider these familiar examples of an n-dimensional simplex
+        (an **n-simplex**):
 
-    =========  ====================  =========================================
-               Common Name           Description
-    =========  ====================  =========================================
-    0-simplex  Point                 A single vertex
-    1-simplex  Line Segment / Edge   Connects 2 points; boundary: 2 0-simplices
-    2-simplex  Triangle              Connects 3 points; boundary: 3 1-simplices
-    3-simplex  Tetrahedron           Connects 4 points; boundary: 4 2-simplices
-    =========  ====================  =========================================
+        =========  ====================  =========================================
+                   Common Name           Description
+        =========  ====================  =========================================
+        0-simplex  Point                 A single vertex
+        1-simplex  Line Segment / Edge   Connects 2 points; boundary: 2 0-simplices
+        2-simplex  Triangle              Connects 3 points; boundary: 3 1-simplices
+        3-simplex  Tetrahedron           Connects 4 points; boundary: 4 2-simplices
+        =========  ====================  =========================================
 
-    **Manifold Dimension**
+        **Manifold Dimension**
 
-    A ``Mesh`` is a collection of simplices that share vertices. Every simplex
-    in a ``Mesh`` must have the same dimension; this shared dimension is called
-    the **manifold dimension** (``n_manifold_dims``), representing the intrinsic
-    dimensionality of each cell. A triangle has manifold dimension 2 regardless
-    of whether it lives in 2D or 3D space.
+        A ``Mesh`` is a collection of simplices that share vertices. Every simplex
+        in a ``Mesh`` must have the same dimension; this shared dimension is called
+        the **manifold dimension** (``n_manifold_dims``), representing the intrinsic
+        dimensionality of each cell. A triangle has manifold dimension 2 regardless
+        of whether it lives in 2D or 3D space.
 
-    **Spatial Dimension and Codimension**
+        **Spatial Dimension and Codimension**
 
-    The **spatial dimension** (``n_spatial_dims``) is the dimension of the
-    embedding space where point coordinates live. A triangle mesh representing
-    a 3D surface has ``n_spatial_dims=3`` but ``n_manifold_dims=2``.
+        The **spatial dimension** (``n_spatial_dims``) is the dimension of the
+        embedding space where point coordinates live. A triangle mesh representing
+        a 3D surface has ``n_spatial_dims=3`` but ``n_manifold_dims=2``.
 
-    The difference, **codimension** = ``n_spatial_dims - n_manifold_dims``,
-    determines whether unique normal vectors exist:
+        The difference, **codimension** = ``n_spatial_dims - n_manifold_dims``,
+        determines whether unique normal vectors exist:
 
-    - Codimension 1 (triangles in 3D, edges in 2D): unique unit normal (up to sign)
-    - Codimension 0 (triangles in 2D, tets in 3D): no normal direction exists
-    - Codimension > 1 (edges in 3D): infinitely many normal directions
+        - Codimension 1 (triangles in 3D, edges in 2D): unique unit normal (up to sign)
+        - Codimension 0 (triangles in 2D, tets in 3D): no normal direction exists
+        - Codimension > 1 (edges in 3D): infinitely many normal directions
 
-    **Dimension-Parametrized Types**
+        **Dimension-Parametrized Types**
 
-    ``Mesh`` supports subscript notation ``Mesh[manifold_dims, spatial_dims]``
-    for type annotations and runtime ``isinstance`` checks::
+        ``Mesh`` supports subscript notation ``Mesh[manifold_dims, spatial_dims]``
+        for type annotations and runtime ``isinstance`` checks::
 
-        def compute_normals(mesh: Mesh[2, 3]) -> torch.Tensor:
-            ...  # accepts only triangle meshes in 3D
+            def compute_normals(mesh: Mesh[2, 3]) -> torch.Tensor:
+                ...  # accepts only triangle meshes in 3D
 
-        isinstance(mesh, Mesh[2, 3])   # True for triangles in 3D
-        isinstance(mesh, Mesh[1, ...]) # True for any edge mesh
+            isinstance(mesh, Mesh[2, 3])   # True for triangles in 3D
+            isinstance(mesh, Mesh[1, ...]) # True for any edge mesh
 
-    Use ``...`` (Ellipsis) to leave a dimension unconstrained. The notation
-    also supports ``.boundary`` to derive the boundary type::
+        Use ``...`` (Ellipsis) to leave a dimension unconstrained. The notation
+        also supports ``.boundary`` to derive the boundary type::
 
-        Mesh[2, 3].boundary  # -> Mesh[1, 3]
+            Mesh[2, 3].boundary  # -> Mesh[1, 3]
 
-    See :meth:`__class_getitem__` for the full specification, including
-    symbolic dimension expressions like ``Mesh["n-1", "n"]``.
+        See :meth:`__class_getitem__` for the full specification, including
+        symbolic dimension expressions like ``Mesh["n-1", "n"]``.
 
-    **Core Data Structure**
+        **Core Data Structure**
 
-    A mesh is defined by two tensors:
+        A mesh is defined by two tensors:
 
-    - ``points``: Vertex coordinates with shape :math:`(N_p, D_s)` where
-      :math:`N_p` is the number of points and :math:`D_s` is the spatial
-      dimension. For 1000 vertices in 3D: shape ``(1000, 3)``.
+        - ``points``: Vertex coordinates with shape :math:`(N_p, D_s)` where
+          :math:`N_p` is the number of points and :math:`D_s` is the spatial
+          dimension. For 1000 vertices in 3D: shape ``(1000, 3)``.
 
-    - ``cells``: Cell connectivity with shape :math:`(N_c, D_m + 1)` where
-      :math:`N_c` is the number of cells and :math:`D_m` is the manifold
-      dimension. Each row lists point indices defining one simplex. For 500
-      triangles: shape ``(500, 3)`` since each triangle references 3 vertices.
+        - ``cells``: Cell connectivity with shape :math:`(N_c, D_m + 1)` where
+          :math:`N_c` is the number of cells and :math:`D_m` is the manifold
+          dimension. Each row lists point indices defining one simplex. For 500
+          triangles: shape ``(500, 3)`` since each triangle references 3 vertices.
 
-    **Attaching Field Data**
+        **Attaching Field Data**
 
-    Tensor data of any shape can be attached at three levels:
+        Tensor data of any shape can be attached at three levels:
 
-    - ``point_data``: Per-vertex quantities (temperature, velocity, embeddings)
-    - ``cell_data``: Per-cell quantities (pressure, stress, material ID)
-    - ``global_data``: Mesh-level quantities (simulation time, Reynolds number)
+        - ``point_data``: Per-vertex quantities (temperature, velocity, embeddings)
+        - ``cell_data``: Per-cell quantities (pressure, stress, material ID)
+        - ``global_data``: Mesh-level quantities (simulation time, Reynolds number)
 
-    All data is stored in ``TensorDict`` containers that move together with the
-    mesh geometry under ``.to(device)`` calls.
+        All data is stored in ``TensorDict`` containers that move together with the
+        mesh geometry under ``.to(device)`` calls.
 
-    Parameters
-    ----------
-    points : torch.Tensor
-        Vertex coordinates with shape :math:`(N_p, D_s)`. Must be floating-point.
-    cells : torch.Tensor, optional
-        Cell connectivity with shape :math:`(N_c, D_m + 1)`. Each row contains
-        indices into ``points`` defining one simplex. Must be integer dtype.
-        Defaults to an empty 0-simplex tensor for point-cloud meshes.
-    point_data : TensorDict or dict[str, torch.Tensor], optional
-        Per-vertex data. Dicts are automatically converted to TensorDict.
-    cell_data : TensorDict or dict[str, torch.Tensor], optional
-        Per-cell data. Dicts are automatically converted to TensorDict.
-    global_data : TensorDict or dict[str, torch.Tensor], optional
-        Mesh-level data. Dicts are automatically converted to TensorDict.
+        Parameters
+        ----------
+        points : torch.Tensor
+            Vertex coordinates with shape :math:`(N_p, D_s)`. Floating-point
+            (including ``float16``/``bfloat16``) and complex coordinates are kept
+            as given. Boolean and integer dtypes up to 16 bits are converted to
+            ``float32``; wider integers use ``float64``. Integer coordinates must
+            be exactly representable in the target dtype. To explicitly allow
+            rounding, convert ``points`` to a floating dtype before construction.
+        cells : torch.Tensor, optional
+            Cell connectivity with shape :math:`(N_c, D_m + 1)`. Each row contains
+            indices into ``points`` defining one simplex. Must be an integer dtype;
+            dtypes other than ``int32``/``int64`` are converted to ``int64`` so the
+            connectivity is directly usable as a PyTorch index tensor. Values in
+            ``uint64`` connectivity must fit in ``int64``.
+            Defaults to an empty 0-simplex tensor for point-cloud meshes.
+        point_data : TensorDict or dict[str, torch.Tensor], optional
+            Per-vertex data. Dicts are automatically converted to TensorDict.
+        cell_data : TensorDict or dict[str, torch.Tensor], optional
+            Per-cell data. Dicts are automatically converted to TensorDict.
+        global_data : TensorDict or dict[str, torch.Tensor], optional
+            Mesh-level data. Dicts are automatically converted to TensorDict.
+        **fields
+            Values for the fields that a subclass of ``Mesh`` declares, so that
+            such a subclass needs no ``__init__`` of its own.
 
-    Raises
-    ------
-    ValueError
-        If ``points`` is not 2D, ``cells`` is not 2D, or manifold dimension
-        exceeds spatial dimension.
-    TypeError
-        If ``cells`` has a floating-point dtype (indices must be integers).
+        Raises
+        ------
+        ValueError
+            If ``points`` or ``cells`` is not 2D, cells have no vertex column,
+            manifold dimension exceeds spatial dimension, or ``points`` and
+            ``cells`` are on different devices, or integer coordinates cannot be
+            represented exactly in ``float64``, or ``uint64`` connectivity overflows
+            ``int64``. Compiled value checks raise a backend assertion instead.
+        TypeError
+            If cell indices are not an integer dtype, or if a keyword argument
+            names no field of the class.
 
-    Examples
-    --------
-    Create a 2D triangular mesh (two triangles forming a unit square):
+        Examples
+        --------
+        Create a 2D triangular mesh (two triangles forming a unit square):
 
-    >>> import torch
-    >>> from physicsnemo.mesh import Mesh
-    >>> points = torch.tensor([
-    ...     [0.0, 0.0],  # vertex 0: bottom-left
-    ...     [1.0, 0.0],  # vertex 1: bottom-right
-    ...     [1.0, 1.0],  # vertex 2: top-right
-    ...     [0.0, 1.0],  # vertex 3: top-left
-    ... ])
-    >>> cells = torch.tensor([
-    ...     [0, 1, 2],  # triangle 0: vertices 0-1-2
-    ...     [0, 2, 3],  # triangle 1: vertices 0-2-3
-    ... ])
-    >>> mesh = Mesh(points=points, cells=cells)
-    >>> mesh.n_points, mesh.n_cells, mesh.n_spatial_dims, mesh.n_manifold_dims
-    (4, 2, 2, 2)
+        >>> import torch
+        >>> from physicsnemo.mesh import Mesh
+        >>> points = torch.tensor([
+        ...     [0.0, 0.0],  # vertex 0: bottom-left
+        ...     [1.0, 0.0],  # vertex 1: bottom-right
+        ...     [1.0, 1.0],  # vertex 2: top-right
+        ...     [0.0, 1.0],  # vertex 3: top-left
+        ... ])
+        >>> cells = torch.tensor([
+        ...     [0, 1, 2],  # triangle 0: vertices 0-1-2
+        ...     [0, 2, 3],  # triangle 1: vertices 0-2-3
+        ... ])
+        >>> mesh = Mesh(points=points, cells=cells)
+        >>> mesh.n_points, mesh.n_cells, mesh.n_spatial_dims, mesh.n_manifold_dims
+        (4, 2, 2, 2)
 
-    Attach field data at vertices and cells:
+        Attach field data at vertices and cells:
 
-    >>> mesh = Mesh(
-    ...     points=points,
-    ...     cells=cells,
-    ...     point_data={"temperature": torch.tensor([300., 350., 340., 310.])},
-    ...     cell_data={"pressure": torch.tensor([101.3, 99.8])},
-    ... )
+        >>> mesh = Mesh(
+        ...     points=points,
+        ...     cells=cells,
+        ...     point_data={"temperature": torch.tensor([300., 350., 340., 310.])},
+        ...     cell_data={"pressure": torch.tensor([101.3, 99.8])},
+        ... )
 
-    Move mesh and all data to GPU:
+        Move mesh and all data to GPU:
 
-    >>> mesh_gpu = mesh.to("cuda")  # doctest: +SKIP
+        >>> mesh_gpu = mesh.to("cuda")  # doctest: +SKIP
 
-    Create an undirected graph (1-simplices in 3D):
+        Create an undirected graph (1-simplices in 3D):
 
-    >>> nodes = torch.randn(100, 3)  # 100 vertices in 3D
-    >>> edges = torch.randint(0, 100, (200, 2))  # 200 edges
-    >>> graph = Mesh(points=nodes, cells=edges)
-    >>> graph.n_manifold_dims, graph.n_spatial_dims
-    (1, 3)
+        >>> nodes = torch.randn(100, 3)  # 100 vertices in 3D
+        >>> edges = torch.randint(0, 100, (200, 2))  # 200 edges
+        >>> graph = Mesh(points=nodes, cells=edges)
+        >>> graph.n_manifold_dims, graph.n_spatial_dims
+        (1, 3)
 
-    Create a point cloud (no connectivity):
+        Create a point cloud (no connectivity):
 
-    >>> points = torch.randn(50, 3)
-    >>> cloud = Mesh(points=points)
-    >>> cloud.n_points, cloud.n_cells, cloud.n_manifold_dims
-    (50, 0, 0)
+        >>> points = torch.randn(50, 3)
+        >>> cloud = Mesh(points=points)
+        >>> cloud.n_points, cloud.n_cells, cloud.n_manifold_dims
+        (50, 0, 0)
 
-    Notes
-    -----
-    **Mixed Manifold Dimensions**
+        Notes
+        -----
+        **Mixed Manifold Dimensions**
 
-    To represent structures with multiple manifold dimensions (e.g., a
-    tetrahedral volume mesh together with its triangular boundary surface),
-    use separate ``Mesh`` objects for each dimension.
+        To represent structures with multiple manifold dimensions (e.g., a
+        tetrahedral volume mesh together with its triangular boundary surface),
+        use separate ``Mesh`` objects for each dimension.
 
-    **Non-Simplicial Elements**
+        **Non-Simplicial Elements**
 
-    This class only supports simplicial cells. Non-simplicial elements must be
-    subdivided before use:
+        This class only supports simplicial cells. Non-simplicial elements must be
+        subdivided before use:
 
-    - **Quads** → split into 2 triangles each
-    - **Hexahedra** → split into 5 or 6 tetrahedra each
-    - **Polygons/polyhedra** → triangulate/tetrahedralize
+        - **Quads** → split into 2 triangles each
+        - **Hexahedra** → split into 5 or 6 tetrahedra each
+        - **Polygons/polyhedra** → triangulate/tetrahedralize
 
-    **Immutability**
+        **Immutability**
 
-    ``Mesh`` operations return new instances rather than modifying in place.
-    For example, ``mesh.translate(offset)`` returns a new ``Mesh`` with
-    translated points -- the original ``mesh`` is unchanged. This design
-    enables safe caching of derived geometry (centroids, normals, curvature):
-    cached values remain valid because the underlying ``points`` and ``cells``
-    never change after construction.
+        ``Mesh`` operations return new instances rather than modifying in place.
+        For example, ``mesh.translate(offset)`` returns a new ``Mesh`` with
+        translated points -- the original ``mesh`` is unchanged. This design
+        enables safe caching of derived geometry (centroids, normals, curvature):
+        cached values remain valid because the underlying ``points`` and ``cells``
+        never change after construction.
 
-    .. important::
+        .. important::
 
-       In-place modification of ``points`` or ``cells`` (e.g.,
-       ``mesh.points[0] = ...``) is unsupported and will **silently
-       invalidate** all cached properties. Always construct a new ``Mesh``
-       instead.
+           In-place modification of ``points`` or ``cells`` (e.g.,
+           ``mesh.points[0] = ...``) is unsupported and will **silently
+           invalidate** cached properties. Use :meth:`with_points` for coordinate
+           changes that preserve point indexing and connectivity, or
+           :meth:`with_cells` for connectivity changes that preserve cell indexing
+           and simplex type. Construct a new ``Mesh`` when indexing, element type,
+           or cardinality changes. The generic ``replace`` / ``copy.replace``
+           mechanisms generated by TensorClass and dataclasses are not cache-aware
+           and must not be used to replace ``points`` or ``cells``.
 
-    **Caching**
+        **Caching**
 
-    Expensive geometric computations (centroids, areas, normals, curvature,
-    adjacency) are cached in the ``_cache`` field -- a nested ``TensorDict``
-    with ``"cell"``, ``"point"``, and ``"topology"`` sub-dicts. The cache is
-    separate from ``point_data`` / ``cell_data``, so user data is never mixed
-    with internal cached geometry.
+        Expensive geometric computations (centroids, areas, normals, curvature,
+        adjacency) are cached in the ``_cache`` field -- a nested ``TensorDict``
+        with ``"cell"``, ``"point"``, and ``"topology"`` sub-dicts. The cache is
+        separate from ``point_data`` / ``cell_data``, so user data is never mixed
+        with internal cached geometry.
 
-    Caches are populated lazily on first access (e.g., the first call to
-    ``mesh.cell_normals`` computes and caches the result; subsequent calls
-    return the cached value). Because ``Mesh`` is effectively immutable (see
-    above), cached values never go stale -- they remain valid for the
-    lifetime of the ``Mesh`` instance.
+        Caches are populated lazily on first access (e.g., the first call to
+        ``mesh.cell_normals`` computes and caches the result; subsequent calls
+        return the cached value). Because ``Mesh`` is effectively immutable,
+    cached values never go stale. They remain valid for the
+        lifetime of the ``Mesh`` instance. Under ``torch.compile` or when the
+        points require gradients, ``Mesh`` computes geometric properties from ``points``
+        and ``cells`` on every access without reading or filling ``_cache``.
 
-    Geometric transforms (``translate``, ``rotate``, ``scale``, ``transform``)
-    carry forward applicable cache entries to the new ``Mesh`` rather than
-    discarding them. Topology caches are always preserved (transforms do not
-    change connectivity). Geometric caches (areas, normals, centroids) are
-    re-derived from the transform matrix where possible, avoiding
-    recomputation from raw vertex data.
+        Geometric transforms (``translate``, ``rotate``, ``scale``, ``transform``)
+        carry forward applicable cache entries to the new ``Mesh`` rather than
+        discarding them. Topology caches are always preserved (transforms do not
+        change connectivity). Geometric caches (areas, normals, centroids) are
+        re-derived from the transform matrix where possible, avoiding
+        recomputation from raw vertex data.
 
-    Slicing operations (``slice_cells``, ``slice_points``) produce new
-    ``Mesh`` instances with topology and all point-level caches cleared, and
-    only the purely-local per-cell geometric caches (centroids, areas, normals)
-    carried forward (sliced in lockstep). Non-local caches -- point normals,
-    curvatures, and per-cell quantities derived from neighbours (e.g.
-    ``gaussian_curvature``) -- are dropped so they recompute correctly for the
-    new connectivity.
+        Slicing operations (``slice_cells``, ``slice_points``) produce new
+        ``Mesh`` instances with topology and all point-level caches cleared, and
+        only the purely-local per-cell geometric caches (centroids, areas, normals)
+        carried forward (sliced in lockstep). Non-local caches -- point normals,
+        curvatures, and per-cell quantities derived from neighbours (e.g.
+        ``gaussian_curvature``) -- are dropped so they recompute correctly for the
+        new connectivity.
 
-    Access cached values directly via nested keys::
+        Access cached values directly via nested keys::
 
-        mesh._cache["cell", "centroids"]   # shape (n_cells, n_dims)
-        mesh._cache["point", "normals"]    # shape (n_points, n_dims)
+            mesh._cache["cell", "centroids"]   # shape (n_cells, n_dims)
+            mesh._cache["point", "normals"]    # shape (n_points, n_dims)
 
-    Prefer using properties (``mesh.cell_centroids``, ``mesh.point_normals``)
-    over direct ``_cache`` access.
+        Prefer using properties (``mesh.cell_centroids``, ``mesh.point_normals``)
+        over direct ``_cache`` access.
+
+        References
+        ----------
+        - `PhysicsNeMo-Mesh: GPU-Native Meshes and Simulation Cases for Physics AI
+          <https://arxiv.org/abs/2610.39072>`__
     """
 
     points: torch.Tensor  # shape: (n_points, n_spatial_dimensions)
-    cells: torch.Tensor  # shape: (n_cells, n_manifold_dimensions + 1)
-    point_data: TensorDict
-    cell_data: TensorDict
-    global_data: TensorDict
-    _cache: TensorDict
+    cells: torch.Tensor = None  # type: ignore[assignment]
+    point_data: TensorDict = None  # type: ignore[assignment]
+    cell_data: TensorDict = None  # type: ignore[assignment]
+    global_data: TensorDict = None  # type: ignore[assignment]
+    _cache: TensorDict = None  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -340,12 +486,14 @@ class Mesh:
         global_data: TensorDict | dict[str, torch.Tensor] | None = None,
         *,
         _cache: TensorDict | None = None,
+        **fields: Any,
     ) -> None:
         self.points = points
         self.cells = cells  # type: ignore[assignment]  # normalized by __post_init__
-        # The tensorclass setter silently drops entries from non-dict Mappings
-        # (e.g. PyVista DataSetAttributes). Wrapping with dict() converts any
-        # Mapping to a plain dict that the setter handles correctly.
+        # The tensorclass setter stores a mapping-like object that is not a
+        # dict, such as PyVista's DataSetAttributes, as NonTensorData.
+        # dict() turns it into a plain dict, which the setter converts to a
+        # TensorDict.
         self.point_data = (  # type: ignore[assignment]  # normalized by __post_init__
             dict(point_data)
             if point_data is not None and not isinstance(point_data, TensorDict)
@@ -362,6 +510,8 @@ class Mesh:
             else global_data
         )
         self._cache = _cache  # type: ignore[assignment]  # normalized by __post_init__
+        if fields:
+            _set_subclass_fields(self, Mesh, fields)
         # tensorclass only auto-calls __post_init__ from the *generated* __init__
         # (same semantics as dataclasses). Since we define a custom __init__,
         # we must call it explicitly. During load(), tensorclass calls it
@@ -375,19 +525,15 @@ class Mesh:
         Called automatically during ``load()`` by tensorclass, and explicitly
         from ``__init__`` during normal construction. This is the single source
         of truth for all default values, type coercions, and shape validation.
+        Tensordict also runs it when it rebuilds a mesh without ``__init__``
+        (``clone``, ``to``, ``apply``, ``double``, ``torch.stack``, ...), which
+        catches the rebuilds that would change a dtype or a shape.
         """
         ### cells: default empty-cells sentinel for point clouds
-        # The tensordict memmap format does not persist tensors with 0 elements,
-        # so this also restores cells after deserialization.
         if self.cells is None:
             self.cells = torch.zeros(0, 1, dtype=torch.long, device=self.points.device)
 
         ### Coerce every data field to a TensorDict with the right batch_size.
-        # The auto-init's ``tensor_only=True`` fast path silently wraps any
-        # non-dict ``Mapping`` (e.g. PyVista ``DataSetAttributes``) as
-        # ``NonTensorData(data=<original Mapping>)`` instead of converting it
-        # to a ``TensorDict``.  We unwrap that here so all data fields end up
-        # as proper ``TensorDict`` instances regardless of what the user passed.
         for field_name, batch_size in (
             ("point_data", torch.Size([self.n_points])),
             ("cell_data", torch.Size([self.n_cells])),
@@ -395,10 +541,20 @@ class Mesh:
         ):
             value = getattr(self, field_name)
             if isinstance(value, TensorDict):
-                value.batch_size = batch_size
+                if value.batch_size != batch_size:
+                    value.batch_size = batch_size
                 continue
-            if isinstance(value, NonTensorData):
-                value = value.data  # extract original Mapping from fast-path wrapper
+            if value is None:
+                # An empty container needs no validation; the checked constructor
+                # dominates the construction time of small meshes
+                setattr(
+                    self,
+                    field_name,
+                    TensorDict._new_unsafe(
+                        batch_size=batch_size, device=self.points.device
+                    ),
+                )
+                continue
             setattr(
                 self,
                 field_name,
@@ -412,17 +568,21 @@ class Mesh:
         ### _cache: default empty cache structure
         if self._cache is None:
             device = self.points.device
-            self._cache = TensorDict(
+            empty = TensorDict._new_unsafe  # as for the empty data containers above
+            self._cache = empty(
                 {
-                    "cell": TensorDict({}, batch_size=[self.n_cells], device=device),
-                    "point": TensorDict({}, batch_size=[self.n_points], device=device),
-                    "topology": TensorDict({}, device=device),
+                    "cell": empty(batch_size=torch.Size([self.n_cells]), device=device),
+                    "point": empty(
+                        batch_size=torch.Size([self.n_points]), device=device
+                    ),
+                    "topology": empty(batch_size=torch.Size([]), device=device),
                 },
+                batch_size=torch.Size([]),
                 device=device,
             )
 
         ### Validate shapes and dtypes
-        if not torch.compiler.is_compiling():
+        if not is_tracing():
             if self.points.ndim != 2:
                 raise ValueError(
                     f"`points` must have shape (n_points, n_spatial_dimensions), but got {self.points.shape=}."
@@ -431,19 +591,56 @@ class Mesh:
                 raise ValueError(
                     f"`cells` must have shape (n_cells, n_manifold_dimensions + 1), but got {self.cells.shape=}."
                 )
+            if self.cells.shape[1] == 0:
+                raise ValueError(
+                    "`cells` must contain at least one vertex index per cell, "
+                    f"but got {self.cells.shape=}."
+                )
             if self.n_manifold_dims > self.n_spatial_dims:
                 raise ValueError(
                     f"`n_manifold_dims` must be <= `n_spatial_dims`, but got {self.n_manifold_dims=} > {self.n_spatial_dims=}."
                 )
-            if torch.is_floating_point(self.cells):
+            if self.cells.dtype not in _INTEGER_DTYPES:
                 raise TypeError(
-                    f"`cells` must have an int-like dtype, but got {self.cells.dtype=}."
+                    f"`cells` must have an integer dtype, but got {self.cells.dtype=}."
                 )
             if self.points.device != self.cells.device:
                 raise ValueError(
                     f"`points` and `cells` must be on the same device, "
                     f"but got {self.points.device=} and {self.cells.device=}."
                 )
+
+        ### Promote integer geometry without silently moving vertices.
+        # Float32 covers every <=16-bit integer; wider dtypes need float64.
+        if not (self.points.is_floating_point() or self.points.is_complex()):
+            source_dtype = self.points.dtype
+            target_dtype = (
+                torch.float64
+                if source_dtype in _FLOAT64_PROMOTION_DTYPES
+                else torch.float32
+            )
+            converted_points = self.points.to(target_dtype)
+            if source_dtype in _64_BIT_INTEGER_DTYPES:
+                # CUDA casts can saturate, so round-trip equality alone misses
+                # maximum integers rounded up to the exclusive upper bound.
+                exact = (converted_points.to(source_dtype) == self.points) & (
+                    converted_points < float(torch.iinfo(source_dtype).max + 1)
+                )
+                _check_geometry_values(
+                    exact.all(),
+                    "Integer mesh coordinates cannot be represented exactly in "
+                    "float64. Convert points to a floating dtype explicitly "
+                    "to allow rounding.",
+                )
+            self.points = converted_points
+        if self.cells.dtype in _NON_INDEXING_INTEGER_DTYPES:
+            cells = self.cells.to(torch.int64)
+            if self.cells.dtype == torch.uint64:
+                _check_geometry_values(
+                    (cells >= 0).all(),
+                    "`cells` contains uint64 indices that cannot be represented in int64.",
+                )
+            self.cells = cells
 
     @classmethod
     def from_polygons(
@@ -592,102 +789,144 @@ class Mesh:
             MeshDims(n_manifold_dims=n_manifold_dims, n_spatial_dims=n_spatial_dims)
         )
 
+    def __repr__(self) -> str:
+        """Summarize the mesh: its dimensions, sizes and data fields."""
+        return format_mesh_repr(self)
+
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        """Move mesh and all attached data to specified device, dtype, or format.
+
+        Maps this Mesh to another device and/or dtype. All tensors in ``points``,
+        ``cells``, ``point_data``, ``cell_data``, and ``global_data`` are moved
+        together.
+
+        Parameters
+        ----------
+        *args : Any
+            Positional arguments passed to the tensorclass ``to`` method.
+            Common usage: ``mesh.to("cuda")`` or ``mesh.to(torch.float32)``.
+        **kwargs : Any
+            Keyword arguments passed to the tensorclass ``to`` method.
+
+        Keyword Arguments
+        -----------------
+        device : torch.device, optional
+            The desired device of the mesh.
+        dtype : torch.dtype, optional
+            The desired floating-point or complex dtype of the mesh tensors.
+        non_blocking : bool, optional
+            Whether the operations should be non-blocking.
+        memory_format : torch.memory_format, optional
+            The desired memory format for 4D parameters and buffers.
+
+        Returns
+        -------
+        Mesh
+            A new Mesh on the target device and dtype. Tensors that need no
+            change are shared with this mesh, not copied.
+
+        Raises
+        ------
+        TypeError
+            If ``dtype`` is neither floating-point nor complex. Coordinates
+            must stay real- or complex-valued, and the cast would also be
+            applied to the integer ``cells``.
+
+        Examples
+        --------
+        >>> import torch
+        >>> from physicsnemo.mesh import Mesh
+        >>> mesh = Mesh(points=torch.zeros(3, 2), cells=torch.tensor([[0, 1, 2]]))
+        >>> mesh_gpu = mesh.to("cuda")  # doctest: +SKIP
+        >>> mesh_cpu = mesh.to(device="cpu")
+        >>> mesh_fp16 = mesh.to(torch.float16)
+        >>> mesh_fp16.points.dtype, mesh_fp16.cells.dtype
+        (torch.float16, torch.int64)
+        """
+        cast_dtype = _requested_dtype(args, kwargs)
+        if cast_dtype is not None and not (
+            cast_dtype.is_floating_point or cast_dtype.is_complex
+        ):
+            raise TypeError(
+                "Mesh coordinates must remain floating point or complex; "
+                f"cannot convert a Mesh to {cast_dtype}."
+            )
+        if cast_dtype is None:
+            # For a device-only move, the tensorclass ``to`` preserves
+            # per-leaf dtypes and forwards ``non_blocking``/etc. unchanged.
+            return super().to(*args, **kwargs)
+
+        # The tensorclass ``to`` casts *every* leaf, including the integer
+        # connectivity. Resolve the target device by probing a zero-length
+        # slice of the (always-floating) points -- this reuses torch's own
+        # ``.to`` overload parsing without copying data. Move every leaf to
+        # that device (forwarding all transfer options except ``dtype``), then
+        # cast only the floating leaves so the integer cells (and any integer
+        # data) are never cast to a float dtype.
+        probe = self.points[:0].to(*args, **kwargs)
+        transfer_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
+        transfer_kwargs["device"] = probe.device
+        moved = super().to(**transfer_kwargs)
+
+        def _cast(t: torch.Tensor) -> torch.Tensor:
+            return t.to(cast_dtype) if (t.is_floating_point() or t.is_complex()) else t
+
+        return moved.apply(_cast)
+
+    def save(
+        self,
+        prefix: str | Path | None = None,
+        copy_existing: bool = True,
+        **kwargs: Any,
+    ) -> Self:
+        """Save the mesh to disk as memory-mapped tensors.
+
+        Writes ``points``, ``cells``, ``point_data``, ``cell_data``,
+        ``global_data``, and ``_cache`` to a directory tree of
+        ``.memmap`` files.  Wraps the tensorclass ``save()`` method.
+
+        This is the recommended serialization method. Compared to
+        ``torch.save`` (pickle-based), memmap serialization is
+        faster (parallel I/O across files), safer (no arbitrary code
+        execution on load), and supports partial loading.
+
+        Parameters
+        ----------
+        prefix : str, Path, or None
+            Directory path where the memory-mapped files will be
+            written.  If ``None``, the mesh is written into its own
+            directory if it is already memory-mapped there, as after
+            :meth:`load`, and otherwise into anonymous shared memory,
+            with no files.
+        copy_existing : bool, default=True
+            Copy tensors that are memory-mapped to another file, such as
+            those of a mesh read with :meth:`load`. If ``False``, ``save``
+            raises a ``RuntimeError`` for such a tensor, as the tensorclass
+            method does.
+        **kwargs : Any
+            Keyword arguments of the tensorclass ``save()`` method, such as
+            ``num_threads`` (threads for parallel I/O, 0 = sequential),
+            ``return_early``, and ``share_non_tensor``.
+
+        Returns
+        -------
+        Mesh
+            A new Mesh backed by the on-disk memory-mapped storage.
+
+        Examples
+        --------
+        >>> mesh.save("/path/to/mesh")  # doctest: +SKIP
+        >>> reloaded = Mesh.load("/path/to/mesh")  # doctest: +SKIP
+        """
+        return super().save(prefix, copy_existing, **kwargs)
+
     if TYPE_CHECKING:
-        # Type stub for the `to` method dynamically added by @tensorclass.
-        # This provides proper type hints without shadowing the runtime implementation.
-        def to(self, *args: Any, **kwargs: Any) -> Self:
-            """Move mesh and all attached data to specified device, dtype, or format.
-
-            Maps this Mesh to another device and/or dtype. All tensors in ``points``,
-            ``cells``, ``point_data``, ``cell_data``, and ``global_data`` are moved
-            together.
-
-            Parameters
-            ----------
-            *args : Any
-                Positional arguments passed to the underlying tensorclass ``to`` method.
-                Common usage: ``mesh.to("cuda")`` or ``mesh.to(torch.float32)``.
-            **kwargs : Any
-                Keyword arguments passed to the underlying tensorclass ``to`` method.
-
-            Keyword Arguments
-            -----------------
-            device : torch.device, optional
-                The desired device of the mesh.
-            dtype : torch.dtype, optional
-                The desired floating point or complex dtype of the mesh tensors.
-            non_blocking : bool, optional
-                Whether the operations should be non-blocking.
-            memory_format : torch.memory_format, optional
-                The desired memory format for 4D parameters and buffers.
-
-            Returns
-            -------
-            Mesh
-                A new Mesh instance on the target device/dtype, or the same mesh if
-                no changes were required.
-
-            Examples
-            --------
-            >>> mesh_gpu = mesh.to("cuda")
-            >>> mesh_cpu = mesh.to(device="cpu")
-            >>> mesh_fp16 = mesh.to(torch.float16)
-            """
-            ...
-
+        # Type stubs for methods that TensorClass adds to the class.
         def clone(self) -> Self:
             """Return a deep clone of this Mesh.
 
             All tensors are copied (independent storage); the clone can
             be modified without affecting the original.
-            """
-            ...
-
-        def save(
-            self,
-            prefix: str | Path | None = None,
-            copy_existing: bool = False,
-            *,
-            num_threads: int = 0,
-            return_early: bool = False,
-            share_non_tensor: bool = False,
-        ) -> Self:
-            """Save the mesh to disk as memory-mapped tensors.
-
-            Writes ``points``, ``cells``, ``point_data``, ``cell_data``,
-            ``global_data``, and ``_cache`` to a directory tree of
-            ``.memmap`` files.  Proxy for the tensorclass ``memmap()``
-            method.
-
-            This is the recommended serialization method. Compared to
-            ``torch.save`` (pickle-based), memmap serialization is
-            faster (parallel I/O across files), safer (no arbitrary code
-            execution on load), and supports partial loading.
-
-            Parameters
-            ----------
-            prefix : str, Path, or None
-                Directory path where the memory-mapped files will be
-                written.  If ``None``, a temporary directory is used.
-            copy_existing : bool
-                If ``True``, copy tensors that are already memory-mapped
-                to the new location.
-            num_threads : int
-                Number of threads for parallel I/O (0 = sequential).
-            return_early : bool
-                If ``True``, return before all data is flushed to disk.
-            share_non_tensor : bool
-                If ``True``, share non-tensor data across processes.
-
-            Returns
-            -------
-            Mesh
-                A new Mesh backed by the on-disk memory-mapped storage.
-
-            Examples
-            --------
-            >>> mesh.save("/path/to/mesh")  # doctest: +SKIP
-            >>> reloaded = Mesh.load("/path/to/mesh")  # doctest: +SKIP
             """
             ...
 
@@ -784,11 +1023,10 @@ class Mesh:
         torch.Tensor
             Tensor of shape (n_cells, n_spatial_dims) containing the centroid of each cell.
         """
-        cached = self._cache.get(("cell", "centroids"), None)
-        if cached is None:
-            cached = self.points[self.cells].mean(dim=1)
-            self._cache["cell", "centroids"] = cached
-        return cached
+        return self._cached(
+            ("cell", "centroids"),
+            lambda: gather_rows(self.points, self.cells).mean(dim=1),
+        )
 
     @property
     def cell_areas(self) -> torch.Tensor:
@@ -798,8 +1036,9 @@ class Mesh:
         For example: edges in 2D/3D, triangles in 2D/3D/4D, tetrahedra in 3D/4D, etc.
 
         Uses dimension-specific closed-form expressions for n <= 3 (Lagrange
-        identity, scalar triple product, etc.) and falls back to the Gram
-        determinant for higher dimensions.  See
+        identity, scalar triple product, etc.) and the determinant of the edge
+        vectors for n-simplices in n-space, and falls back to the Gram
+        determinant otherwise.  See
         :func:`~physicsnemo.mesh.geometry._cell_areas.compute_cell_areas` for
         details.
 
@@ -813,15 +1052,14 @@ class Mesh:
         torch.Tensor
             Tensor of shape (n_cells,) containing the volume of each cell.
         """
-        cached = self._cache.get(("cell", "areas"), None)
-        if cached is None:
-            relative_vectors = (
-                self.points[self.cells[:, 1:]] - self.points[self.cells[:, [0]]]
-            )
-            cached = compute_cell_areas(relative_vectors)
-            self._cache["cell", "areas"] = cached
 
-        return cached
+        def compute() -> torch.Tensor:
+            cell_vertices = gather_rows(self.points, self.cells)
+            relative_vectors = cell_vertices[:, 1:] - cell_vertices[:, :1]
+            del cell_vertices
+            return compute_cell_areas(relative_vectors)
+
+        return self._cached(("cell", "areas"), compute)
 
     @property
     def cell_normals(self) -> torch.Tensor:
@@ -846,8 +1084,8 @@ class Mesh:
         ValueError
             If the mesh is not codimension-1 (n_manifold_dims ≠ n_spatial_dims - 1).
         """
-        cached = self._cache.get(("cell", "normals"), None)
-        if cached is None:
+
+        def compute() -> torch.Tensor:
             if self.codimension != 1:
                 raise ValueError(
                     f"cell normals are only defined for codimension-1 manifolds.\n"
@@ -855,13 +1093,9 @@ class Mesh:
                     f"Required: n_manifold_dims = n_spatial_dims - 1 (codimension-1).\n"
                     f"Current codimension: {self.codimension}"
                 )
-            rh_index = self.cells[:, 1:]
-            lh_index = self.cells[:, 0].unsqueeze(-1)
-            relative_vectors = self.points[rh_index] - self.points[lh_index]
-            cached = compute_cell_normals(relative_vectors)
-            self._cache["cell", "normals"] = cached
+            return _compute_cell_normals_from_points(self.points, self.cells)
 
-        return cached
+        return self._cached(("cell", "normals"), compute)
 
     @property
     def point_normals(self) -> torch.Tensor:
@@ -902,12 +1136,15 @@ class Mesh:
         >>> # Normals are unit vectors (or zero for isolated points)
         >>> assert torch.allclose(normals.norm(dim=-1), torch.ones(mesh.n_points), atol=1e-6)  # doctest: +SKIP
         """
-        cached = self._cache.get(("point", "normals"), None)
-        if cached is None:
-            weighting = "area" if self.n_manifold_dims < 2 else "angle_area"
-            cached = self.compute_point_normals(weighting=weighting)
-            self._cache["point", "normals"] = cached
-        return cached
+        return self._cached(
+            ("point", "normals"),
+            lambda: self.compute_point_normals(weighting=self._point_normal_weighting),
+        )
+
+    @property
+    def _point_normal_weighting(self) -> Literal["area", "angle_area"]:
+        """Weighting of :attr:`point_normals`: angle-area, or area on curves."""
+        return "area" if self.n_manifold_dims < 2 else "angle_area"
 
     def compute_point_normals(
         self,
@@ -978,7 +1215,7 @@ class Mesh:
         --------
         >>> # Triangle mesh in 3D
         >>> mesh = create_triangle_mesh_3d()  # doctest: +SKIP
-        >>> normals = mesh.compute_point_normals()  # area-weighted (default)  # doctest: +SKIP
+        >>> normals = mesh.compute_point_normals()  # angle-area-weighted (default)  # doctest: +SKIP
         >>> normals_unweighted = mesh.compute_point_normals(weighting="unweighted")  # doctest: +SKIP
         >>> normals_angle = mesh.compute_point_normals(weighting="angle")  # doctest: +SKIP
         >>> # Normals are unit vectors (or zero for isolated points)
@@ -1006,55 +1243,44 @@ class Mesh:
                 f"(cells must have interior angles).\n"
                 f"Got {self.n_manifold_dims=}. Use 'area' or 'unweighted' instead."
             )
+        return self._compute_point_normals(weighting)
 
+    def _compute_point_normals(
+        self,
+        weighting: Literal["area", "unweighted", "angle", "angle_area"],
+        flip: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """:meth:`compute_point_normals`, without its validation, negating the
+        normal of cell ``c`` at its vertex ``j`` wherever ``flip[c, j]``."""
         ### Get cell normals (triggers computation if not cached)
         cell_normals = self.cell_normals  # (n_cells, n_spatial_dims)
 
-        ### Initialize accumulated normals for each point
-        accumulated_normals = torch.zeros(
-            (self.n_points, self.n_spatial_dims),
-            dtype=self.points.dtype,
-            device=self.points.device,
-        )
-
         n_vertices_per_cell = self.cells.shape[1]
-        point_indices = self.cells.flatten()
 
-        # Repeat cell normals for each vertex in the cell
-        cell_normals_repeated = cell_normals.unsqueeze(1).expand(
-            -1, n_vertices_per_cell, -1
-        )
-        cell_normals_flat = cell_normals_repeated.reshape(-1, self.n_spatial_dims)
-
-        ### Compute weights based on scheme
+        ### Weight each cell normal at each of its vertices: (n_cells, V or 1, d)
+        # Broadcast products: the (n_cells * V, d) source is materialized only
+        # once, for the scatter
         if weighting == "unweighted":
-            weights = torch.ones(
-                self.n_cells * n_vertices_per_cell,
-                dtype=self.points.dtype,
-                device=self.points.device,
-            )
+            normals_to_accumulate = cell_normals.unsqueeze(1)
 
         elif weighting == "area":
-            cell_areas = self.cell_areas
-            weights = cell_areas.unsqueeze(1).expand(-1, n_vertices_per_cell).flatten()
+            normals_to_accumulate = (
+                cell_normals.unsqueeze(1) * self.cell_areas[:, None, None]
+            )
 
         elif weighting in ("angle", "angle_area"):
             # Compute interior angles at each vertex of each cell
             # For a simplex, angle at vertex k is between edges to other vertices
             from physicsnemo.mesh.geometry._angles import compute_vertex_angles
 
-            vertex_angles = compute_vertex_angles(
-                self
-            )  # (n_cells, n_vertices_per_cell)
-            weights = vertex_angles.flatten()
+            weights = compute_vertex_angles(self)  # (n_cells, n_vertices_per_cell)
 
             if weighting == "angle_area":
                 # Multiply by cell area
-                cell_areas = self.cell_areas
-                area_weights = (
-                    cell_areas.unsqueeze(1).expand(-1, n_vertices_per_cell).flatten()
-                )
-                weights = weights * area_weights
+                weights = weights * self.cell_areas.unsqueeze(1)
+
+            normals_to_accumulate = cell_normals.unsqueeze(1) * weights.unsqueeze(-1)
+            del weights
 
         else:
             raise ValueError(
@@ -1062,20 +1288,31 @@ class Mesh:
                 f"'unweighted', 'area', 'angle', 'angle_area'."
             )
 
-        ### Apply weights and accumulate
-        normals_to_accumulate = cell_normals_flat * weights.unsqueeze(-1)
+        if flip is not None:
+            normals_to_accumulate = torch.where(
+                flip.unsqueeze(-1), -normals_to_accumulate, normals_to_accumulate
+            )
 
-        point_indices_expanded = point_indices.unsqueeze(-1).expand(
+        ### Accumulate at each point
+        accumulated_normals = torch.zeros(
+            (self.n_points, self.n_spatial_dims),
+            dtype=self.points.dtype,
+            device=self.points.device,
+        )
+        point_indices_expanded = self.cells.reshape(-1, 1).expand(
             -1, self.n_spatial_dims
         )
         accumulated_normals.scatter_add_(
             dim=0,
             index=point_indices_expanded,
-            src=normals_to_accumulate,
+            src=normals_to_accumulate.expand(-1, n_vertices_per_cell, -1).reshape(
+                -1, self.n_spatial_dims
+            ),
         )
+        del normals_to_accumulate
 
         ### Normalize to get unit normals
-        return F.normalize(accumulated_normals, dim=-1)
+        return safe_normalize(accumulated_normals, dim=-1)
 
     @property
     def gaussian_curvature_vertices(self) -> torch.Tensor:
@@ -1132,14 +1369,11 @@ class Mesh:
         >>> K = sphere.gaussian_curvature_vertices
         >>> # K.mean() approx 0.25 (= 1 / 2.0^2)
         """
-        cached = self._cache.get(("point", "gaussian_curvature"), None)
-        if cached is None:
-            from physicsnemo.mesh.curvature import gaussian_curvature_vertices
+        from physicsnemo.mesh.curvature import gaussian_curvature_vertices
 
-            cached = gaussian_curvature_vertices(self)
-            self._cache["point", "gaussian_curvature"] = cached
-
-        return cached
+        return self._cached(
+            ("point", "gaussian_curvature"), lambda: gaussian_curvature_vertices(self)
+        )
 
     @property
     def gaussian_curvature_cells(self) -> torch.Tensor:
@@ -1162,14 +1396,11 @@ class Mesh:
         >>> mesh = sphere_icosahedral.load(subdivisions=2)
         >>> K_cells = mesh.gaussian_curvature_cells
         """
-        cached = self._cache.get(("cell", "gaussian_curvature"), None)
-        if cached is None:
-            from physicsnemo.mesh.curvature import gaussian_curvature_cells
+        from physicsnemo.mesh.curvature import gaussian_curvature_cells
 
-            cached = gaussian_curvature_cells(self)
-            self._cache["cell", "gaussian_curvature"] = cached
-
-        return cached
+        return self._cached(
+            ("cell", "gaussian_curvature"), lambda: gaussian_curvature_cells(self)
+        )
 
     @property
     def mean_curvature_vertices(self) -> torch.Tensor:
@@ -1210,14 +1441,11 @@ class Mesh:
         >>> H = sphere.mean_curvature_vertices
         >>> # H.mean() ≈ 0.5 (= 1/2.0)
         """
-        cached = self._cache.get(("point", "mean_curvature"), None)
-        if cached is None:
-            from physicsnemo.mesh.curvature import mean_curvature_vertices
+        from physicsnemo.mesh.curvature import mean_curvature_vertices
 
-            cached = mean_curvature_vertices(self)
-            self._cache["point", "mean_curvature"] = cached
-
-        return cached
+        return self._cached(
+            ("point", "mean_curvature"), lambda: mean_curvature_vertices(self)
+        )
 
     @classmethod
     def merge(
@@ -1250,11 +1478,9 @@ class Mesh:
             If tensors from different meshes reside on different devices.
         """
         ### Validate inputs
-        if not torch.compiler.is_compiling():
+        if not is_tracing():
             if len(meshes) == 0:
                 raise ValueError("At least one Mesh must be provided to merge.")
-            elif len(meshes) == 1:  # Return a shallow copy to avoid aliasing
-                return meshes[0].clone()
             if not all(isinstance(m, Mesh) for m in meshes):
                 raise TypeError(
                     f"All objects must be Mesh types. Got:\n"
@@ -1292,24 +1518,46 @@ class Mesh:
         ### Merge the meshes
 
         # Compute the number of points for each mesh, cumulatively, so that we can update
-        # the point indices for the constituent cells arrays accordingly.
-        n_points_for_meshes = torch.tensor(
-            [m.n_points for m in meshes],
-            device=meshes[0].points.device,
+        # the point indices for the constituent cells arrays accordingly. Python ints
+        # keep this on the host (device offsets would cost synchronizations).
+        cell_index_offsets = itertools.accumulate(
+            (m.n_points for m in meshes[:-1]), initial=0
         )
-        cumsum_n_points = torch.cumsum(n_points_for_meshes, dim=0)
-        cell_index_offsets = cumsum_n_points.roll(1)
-        cell_index_offsets[0] = 0
 
+        from physicsnemo.mesh.calculus.measure import (
+            EFFECTIVE_MEASURE_KEY,
+            POINT_MEASURE_DIMENSION_KEY,
+            point_measure_dimension,
+        )
+
+        point_dimension = None
+        if EFFECTIVE_MEASURE_KEY in meshes[0].point_data:
+            point_dimension = point_measure_dimension(meshes[0])
+            if any(
+                not torch.equal(point_measure_dimension(m), point_dimension)
+                for m in meshes[1:]
+            ):
+                raise ValueError(
+                    "Cannot merge point quadrature with different measure dimensions"
+                )
         if global_data_strategy == "stack":
-            global_data = TensorDict.stack([m.global_data for m in meshes])
+            global_data = TensorDict.stack(
+                [m.global_data.exclude(POINT_MEASURE_DIMENSION_KEY) for m in meshes]
+            )
+            if point_dimension is not None:
+                global_data.batch_size = []
+                global_data[POINT_MEASURE_DIMENSION_KEY] = point_dimension
         else:
             raise ValueError(f"Invalid {global_data_strategy=}")
 
         return cls(
             points=torch.cat([m.points for m in meshes], dim=0),
             cells=torch.cat(
-                [m.cells + offset for m, offset in zip(meshes, cell_index_offsets)],
+                [
+                    # The first mesh's offset is 0: cat its cells without a copy
+                    m.cells if i == 0 else m.cells + offset
+                    for i, (m, offset) in enumerate(zip(meshes, cell_index_offsets))
+                ],
                 dim=0,
             ),
             point_data=TensorDict.cat([m.point_data for m in meshes], dim=0),
@@ -1339,9 +1587,10 @@ class Mesh:
             Indices or mask to select points. Supports:
 
             - ``int``: Single point index
-            - ``slice``: Python slice object
+            - ``slice``: Python slice object with a positive step
             - ``Ellipsis`` or ``None``: Keep all points (returns self)
-            - ``torch.Tensor``: Integer indices or boolean mask
+            - ``torch.Tensor``: One-dimensional int32/int64 indices or a
+              boolean mask of length ``n_points`` (uint8 masks are also accepted)
             - ``Sequence[int | bool]``: List/tuple of indices or boolean mask
 
         Returns
@@ -1356,6 +1605,10 @@ class Mesh:
         and ``global_data`` is shared with the source by reference rather than
         copied. Mutating shared data on the result therefore also mutates the
         source; clone first if you need an independent copy.
+
+        On CUDA, boolean point masks and filtering surviving cells require
+        host-device synchronization to determine output sizes. Integer point
+        indices avoid these waits for meshes without cells or empty selections.
 
         Examples
         --------
@@ -1380,38 +1633,100 @@ class Mesh:
         if indices is None or indices is ...:
             return self
 
-        ### Normalize indices to a 1D tensor of point indices to keep
-        all_indices = torch.arange(self.n_points, device=self.points.device)
+        ### Normalize indices to a 1D tensor of point indices to keep. For
+        ### integer indices and slices nothing here is sized by n_points (a
+        ### slice expands to its own range), so slicing a huge, possibly
+        ### memory-mapped mesh costs what is kept, not what exists. A boolean
+        ### mask is necessarily n_points long and is scanned once by nonzero().
+        device = self.points.device
+        n_points = self.n_points
         if isinstance(indices, int):
-            kept_indices = torch.tensor([indices], device=self.points.device)
+            kept_indices = torch.tensor([indices], device=device)
+        elif isinstance(indices, slice):
+            start, stop, step = indices.indices(n_points)
+            if step < 0:
+                raise ValueError("step must be greater than zero")
+            kept_indices = torch.arange(start, max(start, stop), step, device=device)
         else:
-            # Works for slice, Tensor (int or bool), and Sequence
-            kept_indices = all_indices[indices]
+            # Tensor (int or bool) or Sequence of ints / bools
+            idx = (
+                torch.empty(0, dtype=torch.long, device=device)
+                if not isinstance(indices, torch.Tensor) and len(indices) == 0
+                else torch.as_tensor(indices, device=device)
+            )
+            if idx.ndim != 1:
+                raise IndexError("point indices or masks must be one-dimensional")
+            if idx.dtype in (torch.bool, torch.uint8):
+                if idx.numel() != n_points:
+                    raise IndexError(
+                        f"point mask must have length {n_points}, got {idx.numel()}"
+                    )
+                kept_indices = idx.nonzero().squeeze(-1)
+            else:
+                if idx.dtype not in (torch.int32, torch.int64):
+                    raise IndexError("point indices must have dtype int32 or int64")
+                kept_indices = idx.long()
 
-        ### Build old-to-new point index mapping
-        # old_to_new[old_idx] = new_idx if kept, else -1
-        old_to_new = torch.full(
-            (self.n_points,), -1, dtype=torch.long, device=self.points.device
-        )
-        old_to_new[kept_indices] = torch.arange(
-            len(kept_indices), dtype=torch.long, device=self.points.device
-        )
-
-        ### Remap cells and filter out cells with any removed vertices
-        remapped_cells = old_to_new[self.cells]  # (n_cells, n_verts_per_cell)
-        valid_cells_mask = (remapped_cells >= 0).all(
-            dim=-1
-        )  # cells with all verts kept
-
-        ### Extract valid cells with remapped indices
-        new_cells = remapped_cells[valid_cells_mask]
-        # cast: TensorDict[bool_mask] returns TensorCollection | Tensor statically;
-        # the runtime is always TensorDict because cell_data is itself a TensorDict.
-        new_cell_data = cast(TensorDict, self.cell_data[valid_cells_mask])
-
-        ### Slice points and point_data
+        ### Gather using the original indices so native indexing rejects
+        ### out-of-range negative values before normalization. This also avoids
+        ### scalar min/max reductions or extra copies for memory-mapped fields.
         new_points = self.points[kept_indices]
         new_point_data = cast(TensorDict, self.point_data[kept_indices])
+        kept_indices = torch.where(
+            kept_indices < 0, kept_indices + n_points, kept_indices
+        )
+
+        ### Remap cells and filter out cells with any removed vertices. Two
+        ### algorithms with the same result, chosen by mesh shape:
+        ###  * a full-mesh old->new lookup table (two n_points-long tensors,
+        ###    then one gather over the cell connectivity) when the mesh is not
+        ###    much larger than its connectivity -- the usual full-mesh slice --
+        ###    or when most points are kept, since the search's sort of the
+        ###    kept ids would then cost more than filling the table;
+        ###  * a sort of the kept ids plus a binary search per cell vertex when
+        ###    the connectivity and the kept set are both small next to
+        ###    n_points -- e.g. a reader that keeps a block of 10k cells out of
+        ###    a mesh with 10^8 vertices, where the table's allocation and fill
+        ###    dominated everything.
+        ### Measured crossover on synthetic meshes: the search wins from about
+        ### n_points ~ 300 x cells.numel(); the table is faster below ~ 30 x,
+        ### and from n_kept ~ n_points / 30 upwards regardless of connectivity.
+        ### Remapped connectivity is always int64, as before this choice existed.
+        n_kept = kept_indices.numel()
+        cells = self.cells
+        if n_kept == 0 or cells.numel() == 0:
+            # Nothing to remap: no points kept, or a point cloud without cells.
+            # An integer gather avoids retaining source storage or memmap files.
+            kept_cell_indices = torch.empty(0, dtype=torch.long, device=device)
+            new_cells = cells.new_empty((0, cells.shape[1]), dtype=torch.long)
+        elif (
+            n_points <= _SEARCH_REMAP_RATIO * cells.numel()
+            or n_kept * _SEARCH_REMAP_RATIO >= n_points
+        ):
+            old_to_new = torch.full((n_points,), -1, dtype=torch.long, device=device)
+            old_to_new[kept_indices] = torch.arange(
+                n_kept, dtype=torch.long, device=device
+            )
+            remapped_cells = old_to_new[cells]
+            valid_cells_mask = (remapped_cells >= 0).all(dim=-1)
+            # Share one compaction (and CUDA wait) with all cell-data fields.
+            kept_cell_indices = valid_cells_mask.nonzero().squeeze(-1)
+            new_cells = remapped_cells[kept_cell_indices]
+        else:
+            sorted_kept, order = torch.sort(kept_indices, stable=True)
+            # right=True then -1 selects the LAST equal entry, so a point id
+            # listed more than once in `indices` maps to its last position,
+            # matching the lookup-table semantics.
+            pos = (
+                torch.searchsorted(sorted_kept, cells.to(sorted_kept.dtype), right=True)
+                - 1
+            ).clamp_min(0)
+            valid_cells_mask = (sorted_kept[pos] == cells).all(dim=-1)
+            kept_cell_indices = valid_cells_mask.nonzero().squeeze(-1)
+            new_cells = order[pos[kept_cell_indices]]
+        # cast: TensorDict[index] returns TensorCollection | Tensor statically;
+        # the runtime is always TensorDict because cell_data is itself a TensorDict.
+        new_cell_data = cast(TensorDict, self.cell_data[kept_cell_indices])
 
         return Mesh(
             points=new_points,
@@ -1445,11 +1760,16 @@ class Mesh:
         Notes
         -----
         Slicing shares unsliced data with the source by reference rather than
-        copying: the returned mesh shares ``points``, ``point_data``, and
-        ``global_data`` with this mesh, and the no-op selections ``None`` /
-        ``Ellipsis`` return this mesh itself. Mutating any shared field on the
-        result therefore also mutates the source; clone first if you need an
-        independent copy.
+        copying: the returned mesh shares ``points`` and the field tensors of
+        ``point_data`` and ``global_data`` with this mesh (in new containers,
+        so adding or removing a field does not affect the source), and the
+        no-op selections ``None`` / ``Ellipsis`` return this mesh itself.
+        Mutating a shared tensor in place on the result therefore also mutates
+        the source; clone first if you need an independent copy.
+
+        A one-dimensional CUDA boolean mask requires one host-device
+        synchronization to determine the output cell count. Integer index
+        tensors and Python slices avoid this data-dependent synchronization.
         """
         ### Handle no-op cases: None or Ellipsis means keep all cells (returns self),
         # matching slice_points and the documented type hint (which previously raised
@@ -1459,6 +1779,18 @@ class Mesh:
 
         if isinstance(indices, int):
             indices = torch.tensor([indices], device=self.cells.device)
+        elif (
+            isinstance(indices, torch.Tensor)
+            and indices.ndim == 1
+            and indices.dtype in (torch.bool, torch.uint8)
+        ):
+            if indices.numel() != self.n_cells:
+                raise IndexError(
+                    f"cell mask must have length {self.n_cells}, got {indices.numel()}"
+                )
+            # Reuse integer indices for connectivity, data and caches instead
+            # of synchronizing for the same mask once per tensor or TensorDict.
+            indices = indices.nonzero().squeeze(-1)
         new_cell_data = cast(TensorDict, self.cell_data[indices])
         # Only purely-local per-cell geometry caches survive a cell slice: each
         # cell's centroid/area/normal depends solely on that cell's own vertices.
@@ -1483,9 +1815,10 @@ class Mesh:
         return Mesh(
             points=self.points,
             cells=self.cells[indices],
-            point_data=self.point_data,
+            # Shallow copies: shared field tensors, independent containers
+            point_data=self.point_data.copy(),
             cell_data=new_cell_data,
-            global_data=self.global_data,
+            global_data=self.global_data.copy(),
             _cache=new_cache,
         )
 
@@ -1584,7 +1917,12 @@ class Mesh:
             If True, snaps each query point to the centroid of the nearest cell
             before containment testing. Useful for codimension != 0 manifolds.
         tolerance : float, optional
-            Tolerance for considering a point inside a cell.
+            Relative tolerance for considering a point inside a cell. A point is
+            inside if all barycentric coordinates are ``>= -tolerance`` and its
+            distance to the cell's affine hull (nonzero only when
+            ``n_spatial_dims > n_manifold_dims``) is ``<= tolerance * L``, where
+            ``L`` is the largest absolute coordinate of the mesh, so the thresholds
+            scale with the length unit of the mesh.
         bvh : BVH or None, optional
             Pre-built Bounding Volume Hierarchy. If ``None`` (default), one is
             built automatically. For repeated queries, pre-build with
@@ -1616,6 +1954,245 @@ class Mesh:
             tolerance=tolerance,
             bvh=bvh,
         )
+
+    def _cache_with_only(
+        self,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]] = (),
+    ) -> TensorDict:
+        """Return an independent cache container containing only ``keep``.
+
+        Tensor leaves are intentionally shared, but every retained nested
+        ``TensorDict`` container is shallow-copied so populating a cache on a
+        derived mesh cannot mutate the source mesh's cache structure.
+        """
+        if isinstance(keep, str):
+            keys: Sequence[str | tuple[str, ...]] = [keep]
+        elif (
+            isinstance(keep, tuple)
+            and keep
+            and all(isinstance(part, str) for part in keep)
+        ):
+            keys = [keep]
+        else:
+            keys = keep
+
+        cache = self._cache.select(*keys, strict=False).copy()
+        device = self.points.device
+        for category, batch_size in (
+            ("cell", torch.Size([self.n_cells])),
+            ("point", torch.Size([self.n_points])),
+            ("topology", torch.Size([])),
+        ):
+            if category not in cache:
+                cache[category] = TensorDict(
+                    {},
+                    batch_size=batch_size,
+                    device=device,
+                )
+        return cache
+
+    def _new_with_structure(
+        self,
+        *,
+        points: torch.Tensor,
+        cells: torch.Tensor,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]],
+    ) -> "Mesh":
+        """Build a same-index mesh with selected structural fields replaced."""
+        return replace(
+            self,
+            points=points,
+            cells=cells,
+            point_data=self.point_data.copy(),
+            cell_data=self.cell_data.copy(),
+            global_data=self.global_data.copy(),
+            _cache=self._cache_with_only(keep),
+        )
+
+    def with_points(
+        self,
+        points: torch.Tensor,
+        *,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]] = "topology",
+        preserve_measures: bool = False,
+    ) -> "Mesh":
+        r"""Return a mesh with replacement point coordinates.
+
+        This operation is for geometry changes that preserve point indexing and
+        cell connectivity. The number of points must therefore remain unchanged,
+        although the spatial dimensionality may change. User data is preserved and
+        only caches explicitly selected by ``keep`` survive; topology caches are
+        retained by default because they depend on connectivity rather than point
+        coordinates.
+
+        Parameters
+        ----------
+        points : torch.Tensor
+            Replacement coordinates with shape ``(n_points, new_n_spatial_dims)``.
+        keep : str, tuple[str, ...], or sequence of either, optional
+            Cache keys to retain. Uses the same key semantics as
+            :meth:`strip_caches`; defaults to the complete ``"topology"`` cache.
+
+        preserve_measures : bool, default False
+            Explicitly retain reference measures when replacing coordinates.
+            Otherwise cell measures follow geometric measure changes; dimensional
+            point measures require a known transformation or replacement measures.
+
+        Returns
+        -------
+        Mesh
+            New mesh with replacement coordinates, preserved cells and data, and
+            only the selected caches.
+
+        Raises
+        ------
+        RuntimeError
+            If the replacement is not a coordinate matrix or changes the number
+            of points.
+
+        Notes
+        -----
+        Data and cache ``TensorDict`` containers are shallow-copied, while their
+        tensor leaves are shared. Retaining a geometry-dependent cache through
+        ``keep`` is an expert operation: the caller is responsible for ensuring
+        every retained value remains valid for the replacement coordinates.
+
+        Examples
+        --------
+        >>> moved = mesh.with_points(mesh.points + 1.0)  # doctest: +SKIP
+        >>> embedded = mesh.with_points(  # doctest: +SKIP
+        ...     torch.nn.functional.pad(mesh.points, (0, 1))
+        ... )
+        """
+        torch._check(
+            points.ndim == 2,
+            lambda: (
+                "with_points requires replacement coordinates with shape "
+                "(n_points, n_spatial_dims)."
+            ),
+        )
+        torch._check(
+            points.shape[0] == self.n_points,
+            lambda: "with_points must preserve point indexing.",
+        )
+
+        from physicsnemo.mesh.calculus.measure import (
+            _require_preserved_point_measures,
+            _transfer_cell_measures,
+        )
+
+        if not preserve_measures:
+            _require_preserved_point_measures(self)
+        result = self._new_with_structure(
+            points=points,
+            cells=self.cells,
+            keep=keep,
+        )
+        if not preserve_measures:
+            _transfer_cell_measures(self, result)
+        return result
+
+    def with_cells(
+        self,
+        cells: torch.Tensor,
+        *,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]] = (),
+    ) -> "Mesh":
+        r"""Return a mesh with replacement cell connectivity.
+
+        This operation is for connectivity changes that preserve cell indexing
+        and simplex type, such as reversing the winding of selected triangles.
+        The replacement must have exactly the same shape as the current cells.
+        User data is preserved, while caches are cleared by default because
+        changing connectivity can invalidate cell, point, and topology caches.
+        A row that only reorders its own vertices is the same simplex, so it
+        keeps its effective measure bitwise and, as the Notes describe, its
+        cached centroid and area.
+
+        Parameters
+        ----------
+        cells : torch.Tensor
+            Replacement connectivity with the same shape as :attr:`cells`.
+        keep : str, tuple[str, ...], or sequence of either, optional
+            Cache keys to retain. Uses the same key semantics as
+            :meth:`strip_caches`; defaults to retaining nothing.
+
+        Returns
+        -------
+        Mesh
+            New mesh with replacement connectivity, preserved points and data,
+            and the selected caches. It may also cache cell centroids and
+            areas; see Notes.
+
+        Raises
+        ------
+        RuntimeError
+            If the replacement is not a connectivity matrix or changes the cell
+            count or simplex type.
+
+        Notes
+        -----
+        Data and cache ``TensorDict`` containers are shallow-copied, while their
+        tensor leaves are shared. Retaining any cache through ``keep`` is an
+        expert operation: the caller is responsible for ensuring every retained
+        value remains valid for the replacement connectivity.
+
+        The result also caches cell centroids when this mesh has them cached,
+        and cell areas when it has effective measures, unless ``keep`` retains
+        them. Neither is cached while tracing or when ``points`` requires
+        gradients. Both are computed eagerly for all cells, then each row that
+        only reorders its vertices takes this mesh's values bitwise.
+
+        Examples
+        --------
+        >>> flipped = mesh.with_cells(  # doctest: +SKIP
+        ...     mesh.cells[:, [0, 2, 1]]
+        ... )
+        """
+        torch._check(
+            cells.ndim == 2,
+            lambda: (
+                "with_cells requires replacement connectivity with shape "
+                "(n_cells, n_vertices_per_cell)."
+            ),
+        )
+        torch._check(
+            cells.shape[0] == self.cells.shape[0],
+            lambda: "with_cells must preserve cell indexing.",
+        )
+        torch._check(
+            cells.shape[1] == self.cells.shape[1],
+            lambda: "with_cells must preserve simplex type.",
+        )
+
+        result = self._new_with_structure(
+            points=self.points,
+            cells=cells,
+            keep=keep,
+        )
+        from physicsnemo.mesh.calculus.measure import (
+            EFFECTIVE_MEASURE_KEY,
+            _transfer_cell_measures,
+        )
+
+        # Like _cached, leave the cache alone while tracing or under autograd.
+        centroids = (
+            None
+            if is_tracing() or self.points.requires_grad
+            else self._cache.get(("cell", "centroids"), None)
+        )
+        unchanged = None
+        if centroids is not None or EFFECTIVE_MEASURE_KEY in self.cell_data:
+            # Use the normalized cells: PyTorch compares uint16, uint32 and
+            # uint64 only with their own dtype.
+            sorted_cells = result.cells.sort(dim=1).values
+            unchanged = (sorted_cells == self.cells.sort(dim=1).values).all(dim=1)
+        if centroids is not None:
+            result._cache["cell", "centroids"] = torch.where(
+                unchanged[:, None], centroids, result.cell_centroids
+            )
+        _transfer_cell_measures(self, result, unchanged=unchanged)
+        return result
 
     def with_data(
         self,
@@ -1666,16 +2243,18 @@ class Mesh:
         def _replacement(
             value: TensorDict | dict[str, torch.Tensor] | None,
             current: TensorDict,
-        ) -> TensorDict | dict[str, torch.Tensor]:
+        ) -> TensorDict:
             if value is None:
                 return current.copy()
             if isinstance(value, TensorDict):
                 return value.copy()
-            return value
+            # dict() unwraps mappings that TensorDict rejects, such as PyVista's
+            # DataSetAttributes, as the constructor does. A dict may hold the
+            # source's nested TensorDicts, so copy them too.
+            return TensorDict(dict(value)).copy()
 
-        return Mesh(
-            points=self.points,
-            cells=self.cells,
+        return replace(
+            self,
             point_data=_replacement(point_data, self.point_data),
             cell_data=_replacement(cell_data, self.cell_data),
             global_data=_replacement(global_data, self.global_data),
@@ -1721,11 +2300,13 @@ class Mesh:
         >>> mesh_with_point_data = mesh.cell_data_to_point_data()  # doctest: +SKIP
         >>> # Now mesh has both cell_data["pressure"] and point_data["pressure"]
         """
+        from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
+
+        fields = self.cell_data.exclude(EFFECTIVE_MEASURE_KEY)
+        # Effective measures are not interpolated; use lumped_point_measures.
         ### Check for key conflicts
         if not overwrite_keys:
-            src_keys = set(self.cell_data.keys(include_nested=True, leaves_only=True))
-            dst_keys = set(self.point_data.keys(include_nested=True, leaves_only=True))
-            conflicts = src_keys & dst_keys
+            conflicts = _conflicting_keys(fields, self.point_data)
             if conflicts:
                 raise ValueError(
                     f"Keys {conflicts} already exist in point_data. "
@@ -1733,9 +2314,10 @@ class Mesh:
                 )
 
         ### Convert each cell data field to point data via scatter aggregation
-        new_point_data = self.point_data.clone()
+        # A shallow copy: with_data shares the unchanged leaves anyway
+        new_point_data = self.point_data.copy()
 
-        # Get flat list of point indices and corresponding cell indices
+        # Get flat list of point indices
         # self.cells shape: (n_cells, n_vertices_per_cell)
         n_vertices_per_cell = self.cells.shape[1]
 
@@ -1743,36 +2325,40 @@ class Mesh:
         # Shape: (n_cells * n_vertices_per_cell,)
         point_indices = self.cells.flatten()
 
-        # Corresponding cell index for each point
-        # Shape: (n_cells * n_vertices_per_cell,)
-        cell_indices = torch.arange(
-            self.n_cells, device=self.points.device
-        ).repeat_interleave(n_vertices_per_cell)
+        # Number of cells using each point, counted once for every field
+        device = self.points.device
+        vertex_degree = torch.zeros(self.n_points, dtype=torch.int64, device=device)
+        vertex_degree.scatter_add_(
+            0,
+            point_indices,
+            torch.ones((), dtype=torch.int64, device=device).expand_as(point_indices),
+        )
+        # Points in no cell have zero sums, which divided by 1 stay the same zero
+        # that scatter_aggregate's epsilon-clamped count gives
+        vertex_degree = vertex_degree.clamp_(min=1)
 
-        converted = self.cell_data.apply(
-            lambda cell_values: scatter_aggregate(
-                src_data=cell_values[cell_indices],
+        def _mean_over_point_cells(cell_values: torch.Tensor) -> torch.Tensor:
+            """Average a single cell field over the cells around each point."""
+            # Same arithmetic as scatter_aggregate's unweighted mean, which would
+            # recount the vertex degree for every field
+            if not cell_values.is_floating_point() and not cell_values.is_complex():
+                cell_values = cell_values.to(torch.float64)
+            sums = scatter_aggregate(
+                # Each cell's value once per vertex, lined up with point_indices
+                src_data=cell_values.repeat_interleave(n_vertices_per_cell, dim=0),
                 src_to_dst_mapping=point_indices,
                 n_dst=self.n_points,
-                weights=None,
-                aggregation="mean",
-            ),
+                aggregation="sum",
+            )
+            return sums.div_(vertex_degree.view(-1, *([1] * (sums.ndim - 1))))
+
+        converted = fields.apply(
+            _mean_over_point_cells,
             batch_size=torch.Size([self.n_points]),
         )
         new_point_data.update(converted)
 
-        ### Return new mesh with updated point data
-        return Mesh(
-            points=self.points,
-            cells=self.cells,
-            point_data=new_point_data,
-            cell_data=self.cell_data,
-            global_data=self.global_data,
-            # Shallow-copy so the derived mesh has its own cache container
-            # (geometry is unchanged, so the cached tensors stay valid) rather
-            # than aliasing the source mesh's mutable _cache.
-            _cache=self._cache.copy(),
-        )
+        return self.with_data(point_data=new_point_data)
 
     def point_data_to_cell_data(self, overwrite_keys: bool = False) -> "Mesh":
         """Convert point data to cell data by averaging.
@@ -1797,17 +2383,26 @@ class Mesh:
         ValueError
             If a point_data key already exists in cell_data and overwrite_keys=False.
 
+        Notes
+        -----
+        Point fields are averaged in floating point, so an integer or boolean
+        point field is returned as a ``torch.float64`` cell field. This matches
+        :meth:`cell_data_to_point_data` and avoids truncating non-integral means.
+        The conversion may round integer values whose magnitude exceeds
+        ``2**53``. Floating-point and complex point fields keep their dtype.
+
         Examples
         --------
         >>> mesh = Mesh(points, cells, point_data={"temperature": point_temps})  # doctest: +SKIP
         >>> mesh_with_cell_data = mesh.point_data_to_cell_data()  # doctest: +SKIP
         >>> # Now mesh has both point_data["temperature"] and cell_data["temperature"]
         """
+        from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
+
+        fields = self.point_data.exclude(EFFECTIVE_MEASURE_KEY)
         ### Check for key conflicts
         if not overwrite_keys:
-            src_keys = set(self.point_data.keys(include_nested=True, leaves_only=True))
-            dst_keys = set(self.cell_data.keys(include_nested=True, leaves_only=True))
-            conflicts = src_keys & dst_keys
+            conflicts = _conflicting_keys(fields, self.cell_data)
             if conflicts:
                 raise ValueError(
                     f"Keys {conflicts} already exist in cell_data. "
@@ -1815,26 +2410,42 @@ class Mesh:
                 )
 
         ### Convert each point data field to cell data by averaging over cell vertices
-        new_cell_data = self.cell_data.clone()
+        # A shallow copy: with_data shares the unchanged leaves anyway
+        new_cell_data = self.cell_data.copy()
+        n_vertices_per_cell = self.cells.shape[1]
 
-        converted = self.point_data.apply(
-            lambda point_values: point_values[self.cells].mean(dim=1),
+        def _mean_over_cell_vertices(point_values: torch.Tensor) -> torch.Tensor:
+            """Average a single point field over the vertices of each cell."""
+            # Promote integer/bool fields to float first: a mean of integers is
+            # real-valued, and an integer sum could overflow.
+            if not point_values.is_floating_point() and not point_values.is_complex():
+                point_values = point_values.to(torch.float64)
+            # Accumulate one vertex at a time over the static vertex count rather
+            # than gathering an (n_cells, n_vertices_per_cell, *data_shape)
+            # tensor. The sum runs in the order of mean(dim=1), which it matches
+            # bitwise on CPU. Like mean(dim=1), floats narrower than float32
+            # accumulate in float32 and round once at the end.
+            field_dtype = point_values.dtype
+            accumulate_dtype = (
+                torch.float32
+                if point_values.is_floating_point() and point_values.element_size() < 4
+                else field_dtype
+            )
+            # index_select rather than indexing: same values, but its backward is
+            # an index_add_ instead of CUDA's sort-based index_put_
+            cell_values = point_values.index_select(0, self.cells[:, 0])
+            cell_values = cell_values.to(accumulate_dtype)
+            for j in range(1, n_vertices_per_cell):
+                cell_values += point_values.index_select(0, self.cells[:, j])
+            return cell_values.div_(n_vertices_per_cell).to(field_dtype)
+
+        converted = fields.apply(
+            _mean_over_cell_vertices,
             batch_size=torch.Size([self.n_cells]),
         )
         new_cell_data.update(converted)
 
-        ### Return new mesh with updated cell data
-        return Mesh(
-            points=self.points,
-            cells=self.cells,
-            point_data=self.point_data,
-            cell_data=new_cell_data,
-            global_data=self.global_data,
-            # Shallow-copy so the derived mesh has its own cache container
-            # (geometry is unchanged, so the cached tensors stay valid) rather
-            # than aliasing the source mesh's mutable _cache.
-            _cache=self._cache.copy(),
-        )
+        return self.with_data(cell_data=new_cell_data)
 
     def get_facet_mesh(
         self,
@@ -1862,6 +2473,7 @@ class Mesh:
         manifold_codimension : int, optional
             Codimension of extracted mesh relative to parent.
 
+            - 0: The cells themselves, deduplicated (e.g., the edges of a 1D mesh)
             - 1: Extract (n-1)-facets (default, immediate boundaries of all cells)
             - 2: Extract (n-2)-facets (e.g., edges from tets, vertices from triangles)
             - k: Extract (n-k)-facets
@@ -2037,6 +2649,11 @@ class Mesh:
         codimension-1 facet (e.g., cells sharing an edge in 2D or a face in
         3D).  The parent mesh's ``cell_data`` becomes the ``point_data`` of the
         returned Mesh, since each dual-graph node corresponds to a parent cell.
+        As in ``to_point_cloud(point_source="cell_centroids")``, each node also
+        carries its parent cell's measure in ``point_data["_effective_measure"]``,
+        and ``global_data["_point_measure_dimension"]`` records the parent's
+        manifold dimension. ``integrate_samples`` reads these reserved fields,
+        so it integrates node values over the parent mesh.
 
         Returns
         -------
@@ -2064,11 +2681,12 @@ class Mesh:
         mask = sources < targets
         edges = torch.stack([sources[mask], targets[mask]], dim=1)
 
+        centroids = self.to_point_cloud(point_source="cell_centroids")
         return Mesh(
-            points=self.cell_centroids,
+            points=centroids.points,
             cells=edges,
-            point_data=self.cell_data,
-            global_data=self.global_data,
+            point_data=centroids.point_data,
+            global_data=centroids.global_data,
         )
 
     def to_point_cloud(
@@ -2084,7 +2702,8 @@ class Mesh:
             - ``"vertices"`` (default): Uses mesh vertices as points,
               preserving ``point_data``.
             - ``"cell_centroids"``: Uses cell centroids as points,
-              mapping ``cell_data`` to ``point_data``.
+              mapping ``cell_data`` to ``point_data``. Complete cell measures
+              become point measures with the source manifold's dimension.
 
         Returns
         -------
@@ -2109,11 +2728,20 @@ class Mesh:
                 global_data=self.global_data,
             )
         elif point_source == "cell_centroids":
-            return Mesh(
-                points=self.cell_centroids,
-                point_data=self.cell_data,
-                global_data=self.global_data,
+            from physicsnemo.mesh.calculus.measure import (
+                cell_measures,
+                set_point_measures,
             )
+
+            result = Mesh(
+                points=self.cell_centroids,
+                point_data=self.cell_data.copy(),
+                global_data=self.global_data.copy(),
+            )
+            set_point_measures(
+                result, cell_measures(self), dimension=self.n_manifold_dims
+            )
+            return result
         else:
             raise ValueError(
                 f"Invalid {point_source=!r}. Must be 'vertices' or 'cell_centroids'."
@@ -2123,8 +2751,45 @@ class Mesh:
 
     is_watertight = is_watertight
 
-    def _cached_adjacency(self, cache_key: str, compute_fn, **kwargs):
+    def _cached(
+        self, key: tuple[str, str], compute: Callable[[], torch.Tensor]
+    ) -> torch.Tensor:
+        """Return ``_cache[key]``, computing and storing it on a miss.
+
+        While this call is traced (see ``is_tracing``), it always calls
+        ``compute()`` and leaves ``_cache`` alone: Dynamo guards on the cache's
+        contents, so each cache state would need its own graph, and it would
+        replay the write onto the caller's mesh. Other threads keep their
+        caches meanwhile, which carry cell areas through transforms.
+
+        When ``points`` require gradients, it also always calls ``compute()``
+        and leaves ``_cache`` unchanged. Caching a value under ``torch.no_grad()``
+        produces an entry without a gradient. Caching a value with gradients retains
+        its computation graph until the first ``backward()`` frees it.
+        """
+        if is_tracing() or self.points.requires_grad:
+            return compute()
+        cached = self._cache.get(key, None)
+        if cached is None:
+            cached = compute()
+            self._cache[key] = cached
+        return cached
+
+    def _cached_adjacency(
+        self,
+        cache_key: str,
+        compute_fn,
+        indices: SourceSelection | None = None,
+        from_points: bool = True,
+        to_cells: bool = False,
+        **kwargs,
+    ):
         r"""Look up or compute-and-cache a topological adjacency.
+
+        With ``indices``, return only the neighbor lists of those sources. If
+        the adjacency is cached, the cached one is indexed. If not, the lists
+        come from only the cells that share a point with a source, and nothing
+        is cached.
 
         All four ``get_*_adjacency`` methods delegate here. The ``Adjacency``
         object (itself a tensorclass) is stored directly under
@@ -2144,22 +2809,49 @@ class Mesh:
             ``"cell_to_cells_codim_1"``.
         compute_fn : callable
             ``(mesh, **kwargs) -> Adjacency`` invoked on cache miss.
+        indices : SourceSelection, optional
+            Sources to return the neighbor lists of, as in
+            ``adjacency[indices]``.
+        from_points : bool
+            Whether the sources are points, rather than cells.
+        to_cells : bool
+            Whether the neighbors are cells, rather than points.
         **kwargs
             Forwarded to ``compute_fn``.
 
         Returns
         -------
         Adjacency
-            Cached or freshly computed adjacency.
+            Cached or freshly computed adjacency, or its lists of ``indices``.
         """
         cached = self._cache.get(("topology", cache_key), None)
-        if cached is not None:
-            return cached
-        result = compute_fn(self, **kwargs)
-        self._cache["topology", cache_key] = result
-        return result
+        if indices is None or cached is not None:
+            if cached is None:
+                cached = compute_fn(self, **kwargs)
+                self._cache["topology", cache_key] = cached
+            return cached if indices is None else cached[indices]
 
-    def get_point_to_cells_adjacency(self):
+        ### Every neighbor of a source shares a point with it, so the cells that
+        ### touch the points of the sources hold all their neighbor lists. Cell 0
+        ### joins them, so that the local mesh has cells whenever this mesh does
+        ### and its adjacency takes the same code path, with the same dtypes.
+        device = self.points.device
+        n_sources = self.n_points if from_points else self.n_cells
+        ids = _selected_ids(indices, n_sources, device)
+        near = torch.zeros(self.n_points, dtype=torch.bool, device=device)
+        near[ids if from_points else self.cells[ids].flatten()] = True
+        touching = near[self.cells].any(dim=-1)
+        touching[:1] = True
+        kept = touching.nonzero().squeeze(-1)
+        if not from_points:  # the ids of the sources among the kept cells
+            ids = torch.searchsorted(kept, torch.where(ids < 0, ids + n_sources, ids))
+        local = Mesh(points=self.points, cells=self.cells[kept])  # no data to copy
+        adjacency = compute_fn(local, **kwargs)[ids]
+        if to_cells:  # back to this mesh's cell ids, in place: the result is new
+            adjacency.indices = kept[adjacency.indices]
+        return adjacency
+
+    def get_point_to_cells_adjacency(self, *, indices: SourceSelection | None = None):
         """Compute the star of each vertex (all cells containing each point).
 
         For each point in the mesh, finds all cells that contain that point. This
@@ -2169,11 +2861,22 @@ class Mesh:
         Adjacency depends only on topology (cells), not geometry (points), so
         the cache is preserved through geometric transforms.
 
+        Parameters
+        ----------
+        indices : SourceSelection, optional
+            Points to return the cell lists of: integer indices (repeats
+            allowed), a boolean mask, or a slice. The result equals
+            ``get_point_to_cells_adjacency()[indices]``. Unless that is cached,
+            it comes from only the cells around these points, and nothing is
+            cached. For many draws from one mesh, index the cached adjacency.
+
         Returns
         -------
         Adjacency
             Adjacency where ``adjacency.to_list()[i]`` contains all cell indices that
-            contain point ``i``. Isolated points (not in any cells) have empty lists.
+            contain point ``i``. With ``indices``, list ``i`` belongs to the
+            ``i``-th selected point. The cell indices are those of this mesh
+            either way. Isolated points (not in any cells) have empty lists.
 
         Examples
         --------
@@ -2185,9 +2888,11 @@ class Mesh:
         """
         from physicsnemo.mesh.neighbors import get_point_to_cells_adjacency
 
-        return self._cached_adjacency("point_to_cells", get_point_to_cells_adjacency)
+        return self._cached_adjacency(
+            "point_to_cells", get_point_to_cells_adjacency, indices, to_cells=True
+        )
 
-    def get_point_to_points_adjacency(self):
+    def get_point_to_points_adjacency(self, *, indices: SourceSelection | None = None):
         """Compute point-to-point adjacency (graph edges of the mesh).
 
         For each point, finds all other points that share a cell with it. In simplicial
@@ -2197,11 +2902,22 @@ class Mesh:
         Adjacency depends only on topology (cells), not geometry (points), so
         the cache is preserved through geometric transforms.
 
+        Parameters
+        ----------
+        indices : SourceSelection, optional
+            Points to return the neighbor lists of: integer indices (repeats
+            allowed), a boolean mask, or a slice. The result equals
+            ``get_point_to_points_adjacency()[indices]``. Unless that is cached,
+            it comes from only the cells around these points, and nothing is
+            cached. For many draws from one mesh, index the cached adjacency.
+
         Returns
         -------
         Adjacency
             Adjacency where ``adjacency.to_list()[i]`` contains all point indices that
-            share a cell (edge) with point ``i``. Isolated points have empty lists.
+            share a cell (edge) with point ``i``. With ``indices``, list ``i``
+            belongs to the ``i``-th selected point. The point indices are those
+            of this mesh either way. Isolated points have empty lists.
 
         Examples
         --------
@@ -2210,12 +2926,22 @@ class Mesh:
         >>> adj = mesh.get_point_to_points_adjacency()
         >>> # Get neighbors of point 0
         >>> neighbors_of_point_0 = adj.to_list()[0]
+        >>> # The lists of points 1, 0, and 1, built from only the cells around them
+        >>> two_triangles_2d.load().get_point_to_points_adjacency(indices=[1, 0, 1]).to_list()
+        [[0, 2, 3], [1, 2], [0, 2, 3]]
         """
         from physicsnemo.mesh.neighbors import get_point_to_points_adjacency
 
-        return self._cached_adjacency("point_to_points", get_point_to_points_adjacency)
+        return self._cached_adjacency(
+            "point_to_points", get_point_to_points_adjacency, indices
+        )
 
-    def get_cell_to_cells_adjacency(self, adjacency_codimension: int = 1):
+    def get_cell_to_cells_adjacency(
+        self,
+        adjacency_codimension: int = 1,
+        *,
+        indices: SourceSelection | None = None,
+    ):
         """Compute cell-to-cells adjacency based on shared facets.
 
         Two cells are considered adjacent if they share a k-codimension facet.
@@ -2235,12 +2961,21 @@ class Mesh:
             - 2: Cells must share a codimension-2 facet (e.g., tetrahedra sharing
               an edge)
             - k: Cells must share a codimension-k facet
+        indices : SourceSelection, optional
+            Cells to return the neighbor lists of: integer indices (repeats
+            allowed), a boolean mask, or a slice. The result equals
+            ``get_cell_to_cells_adjacency(adjacency_codimension)[indices]``.
+            Unless that is cached, it comes from only the cells that share a
+            point with these cells, and nothing is cached. For many draws from
+            one mesh, index the cached adjacency.
 
         Returns
         -------
         Adjacency
             Adjacency where ``adjacency.to_list()[i]`` contains all cell indices that
-            share a k-codimension facet with cell ``i``.
+            share a k-codimension facet with cell ``i``. With ``indices``, list
+            ``i`` belongs to the ``i``-th selected cell. The cell indices are
+            those of this mesh either way.
 
         Examples
         --------
@@ -2255,10 +2990,13 @@ class Mesh:
         return self._cached_adjacency(
             f"cell_to_cells_codim_{adjacency_codimension}",
             get_cell_to_cells_adjacency,
+            indices,
+            from_points=False,
+            to_cells=True,
             adjacency_codimension=adjacency_codimension,
         )
 
-    def get_cell_to_points_adjacency(self):
+    def get_cell_to_points_adjacency(self, *, indices: SourceSelection | None = None):
         """Get the vertices (points) that comprise each cell.
 
         This is a simple wrapper around the cells array that returns it in the
@@ -2266,12 +3004,22 @@ class Mesh:
 
         The result is cached in ``_cache["topology", ...]`` for efficiency.
 
+        Parameters
+        ----------
+        indices : SourceSelection, optional
+            Cells to return the vertex lists of: integer indices (repeats
+            allowed), a boolean mask, or a slice. The result equals
+            ``get_cell_to_points_adjacency()[indices]``. This adjacency is the
+            cells array itself, so it is always built in full and cached.
+
         Returns
         -------
         Adjacency
             Adjacency where ``adjacency.to_list()[i]`` contains all point indices that
-            are vertices of cell ``i``. For simplicial meshes, all cells have the same
-            number of vertices (``n_manifold_dims + 1``).
+            are vertices of cell ``i``. With ``indices``, list ``i`` belongs to
+            the ``i``-th selected cell. The point indices are those of this mesh
+            either way. For simplicial meshes, all cells have the same number of
+            vertices (``n_manifold_dims + 1``).
 
         Examples
         --------
@@ -2283,7 +3031,10 @@ class Mesh:
         """
         from physicsnemo.mesh.neighbors import get_cell_to_points_adjacency
 
-        return self._cached_adjacency("cell_to_points", get_cell_to_points_adjacency)
+        adjacency = self._cached_adjacency(
+            "cell_to_points", get_cell_to_points_adjacency
+        )
+        return adjacency if indices is None else adjacency[indices]
 
     def pad(
         self,
@@ -2297,8 +3048,12 @@ class Mesh:
         Padding uses null/degenerate elements that don't affect computations:
 
         - Points: Additional points at the last existing point (preserves bounding box)
-        - cells: Degenerate cells with all vertices at the last existing point (zero area)
+        - cells: Degenerate cells with all vertices at the first padding point
+          (zero area). With cells-only padding there is no padding point, so the
+          cells sit at the last existing point; then only measure-weighted
+          computations are unaffected.
         - cell data: NaN-valued padding for all cell data fields (default)
+        - explicit effective measures: zero, so padding adds nothing to integrals
 
         Parameters
         ----------
@@ -2332,7 +3087,7 @@ class Mesh:
         >>> padded.n_cells   # 256  # doctest: +SKIP
         """
         # Validate inputs
-        if not torch.compiler.is_compiling():
+        if not is_tracing():
             if target_n_points is not None and target_n_points < self.n_points:
                 raise ValueError(f"{target_n_points=} must be >= {self.n_points=}")
             if target_n_cells is not None and target_n_cells < self.n_cells:
@@ -2348,11 +3103,7 @@ class Mesh:
         if target_n_cells is None:
             target_n_cells = self.n_cells
 
-        if (
-            not torch.compiler.is_compiling()
-            and target_n_cells > 0
-            and target_n_points == 0
-        ):
+        if not is_tracing() and target_n_cells > 0 and target_n_points == 0:
             raise ValueError("Cannot pad cells without at least one mesh point.")
 
         def _pad_data(tensor: torch.Tensor, size: int) -> torch.Tensor:
@@ -2364,6 +3115,20 @@ class Mesh:
             ):
                 value = 0.0
             return _pad_with_value(tensor, size, value)
+
+        from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
+
+        def _pad_fields(data: TensorDict, size: int) -> TensorDict:
+            padded = data.apply(
+                lambda x: _pad_data(x, size), batch_size=torch.Size([size])
+            )
+            # Padding elements contribute nothing to integrals, whatever the
+            # padding value of ordinary fields.
+            if EFFECTIVE_MEASURE_KEY in data.keys():
+                padded[EFFECTIVE_MEASURE_KEY] = _pad_with_value(
+                    data[EFFECTIVE_MEASURE_KEY], size, 0.0
+                )
+            return padded
 
         padded_cell_cache = self._cache["cell"].apply(
             lambda x: _pad_with_value(x, target_n_cells, 0.0),
@@ -2383,16 +3148,15 @@ class Mesh:
         return self.__class__(
             points=_pad_by_tiling_last(self.points, target_n_points),
             cells=_pad_with_value(
-                self.cells, target_n_cells, max(self.n_points - 1, 0)
+                self.cells,
+                target_n_cells,
+                # The first padding point, if any, keeps padding cells off real points
+                self.n_points
+                if target_n_points > self.n_points
+                else max(self.n_points - 1, 0),
             ),
-            point_data=self.point_data.apply(
-                lambda x: _pad_data(x, target_n_points),
-                batch_size=torch.Size([target_n_points]),
-            ),
-            cell_data=self.cell_data.apply(
-                lambda x: _pad_data(x, target_n_cells),
-                batch_size=torch.Size([target_n_cells]),
-            ),
+            point_data=_pad_fields(self.point_data, target_n_points),
+            cell_data=_pad_fields(self.cell_data, target_n_cells),
             global_data=self.global_data,
             _cache=TensorDict(
                 {
@@ -2408,7 +3172,9 @@ class Mesh:
         )
 
     def pad_to_next_power(
-        self, power: float = 1.5, data_padding_value: float = torch.nan
+        self,
+        power: float = 1.5,
+        data_padding_value: float = torch.nan,
     ) -> "Mesh":
         """Pads points and cells arrays to their next power of `power` (integer-floored).
 
@@ -2433,7 +3199,9 @@ class Mesh:
         -------
         Mesh
             A new Mesh with padded points and cells arrays. The padding uses
-            null elements that don't affect geometric computations.
+            null elements that don't affect geometric computations. If only
+            cells need padding, the padding cells sit at the last existing
+            point; then only measure-weighted computations are unaffected.
 
         Raises
         ------
@@ -2445,10 +3213,10 @@ class Mesh:
         >>> mesh = Mesh(points, cells)  # 100 points, 200 cells  # doctest: +SKIP
         >>> padded = mesh.pad_to_next_power(power=1.5)  # doctest: +SKIP
         >>> # Points padded to floor(1.5^n) >= 100, cells to floor(1.5^m) >= 200
-        >>> # For power=1.5: 100 points -> 129 points, 200 cells -> 216 cells
+        >>> # For power=1.5: 100 points -> 129 points, 200 cells -> 291 cells
         >>> # Padding cells have zero area and don't affect computations
         """
-        if not torch.compiler.is_compiling():
+        if not is_tracing():
             if power <= 1:
                 raise ValueError(f"power must be > 1, got {power=}")
 
@@ -2462,6 +3230,11 @@ class Mesh:
             # Solve for n: floor(base^n) >= current_size
             # n >= log(current_size) / log(base)
             n = math.ceil(math.log(safe_size) / math.log(base))
+            # The logarithm is only an estimate; check the actual floored powers.
+            while n > 0 and int(base ** (n - 1)) >= safe_size:
+                n -= 1
+            while int(base**n) < safe_size:
+                n += 1
             return int(base**n)
 
         target_n_points = next_power_size(self.n_points, power)
@@ -2504,6 +3277,8 @@ class Mesh:
     compute_cell_derivatives = compute_cell_derivatives
 
     compute_point_derivatives = compute_point_derivatives
+
+    integrate_samples = integrate_samples
 
     integrate = integrate
 
@@ -2769,9 +3544,7 @@ class Mesh:
         self,
     ) -> Mapping[
         str,
-        builtins.int
-        | builtins.float
-        | tuple[builtins.float, builtins.float, builtins.float, builtins.float],
+        int | float | tuple[float, float, float, float],
     ]:
         """Compute summary statistics for the mesh.
 
@@ -2915,10 +3688,10 @@ class Mesh:
         1. **Merge duplicate points** (``merge_points``): Finds points
            within ``tolerance`` L2 distance using BVH spatial queries and
            merges them into a single representative.  Point data values
-           are averaged across merged groups.  Cost: :math:`O(N \log N)`
-           where :math:`N` is the number of points.  This is the most expensive
-           step - on meshes with millions of points it can take tens of
-           seconds.
+           are averaged across merged groups, and point measures summed.
+           Cost: :math:`O(N \log N)` where :math:`N` is the number of
+           points.  This is the most expensive step - on meshes with millions
+           of points it can take tens of seconds.
         2. **Remove duplicate cells** (``remove_duplicate_cells``): Sorts
            vertex indices within each cell and removes cells that share
            the same vertex set.  Cost: :math:`O(C \log C)` where :math:`C` is
@@ -2980,22 +3753,40 @@ class Mesh:
         )
         return cleaned
 
-    def strip_caches(self) -> "Mesh":
-        r"""Return a new mesh with all cached values removed.
+    def strip_caches(
+        self,
+        keep: str | tuple[str, ...] | Sequence[str | tuple[str, ...]] = (),
+    ) -> "Mesh":
+        r"""Return a new mesh with cached values removed.
 
-        Cached values (stored under the ``_cache`` key in data TensorDicts) are
-        computed lazily for expensive operations like normals, areas, and curvature.
-        This method creates a new mesh without these cached values, which is useful
-        for:
+        Cached values stored in the separate :attr:`_cache` field are computed
+        lazily for expensive operations like normals, areas, and curvature. This
+        method creates a new mesh without these cached values, except for keys
+        explicitly listed in ``keep``. This is useful for:
 
         - Accurate benchmarking (prevents false performance benefits from caching)
         - Reducing memory usage
         - Forcing recomputation of cached values
 
+        Parameters
+        ----------
+        keep : str, tuple[str, ...], or sequence of either, optional
+            Cache keys to retain. A string selects a complete top-level cache such
+            as ``"topology"``; a tuple selects one nested entry such as
+            ``("cell", "areas")``. Pass a sequence such as a list to retain
+            multiple keys. Missing keys are ignored.
+
         Returns
         -------
         Mesh
-            A new mesh with the same geometry and data, but without cached values.
+            A new mesh with the same geometry and data, retaining only the requested
+            cached values.
+
+        Notes
+        -----
+        Data and cache ``TensorDict`` containers are shallow-copied, while their
+        tensor leaves are shared. Structural changes to the returned containers do
+        not affect the source mesh.
 
         Examples
         --------
@@ -3003,90 +3794,10 @@ class Mesh:
         >>> mesh = sphere_icosahedral.load(subdivisions=2)
         >>> _ = mesh.cell_normals  # Triggers caching
         >>> mesh_clean = mesh.strip_caches()  # Remove cached normals
+        >>> mesh_with_areas = mesh.strip_caches(keep=("cell", "areas"))
         """
-        return Mesh(
+        return self._new_with_structure(
             points=self.points,
             cells=self.cells,
-            point_data=self.point_data,
-            cell_data=self.cell_data,
-            global_data=self.global_data,
+            keep=keep,
         )
-
-
-### Override the tensorclass __repr__ with custom formatting
-# Note: Must be done after class definition because @tensorclass overrides __repr__
-# even when defined inside the class body
-def _mesh_repr(self) -> str:
-    return format_mesh_repr(self)
-
-
-Mesh.__repr__ = _mesh_repr  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
-
-
-### Override the tensorclass ``to`` so a floating/complex dtype is applied only to
-# floating tensors. The generated tensorclass ``to`` casts *every* leaf -- including
-# the integer ``cells`` -- which then fails ``__post_init__``'s int-dtype check, so
-# ``mesh.to(torch.float64)`` was broken for any mesh with cells. Only an explicitly
-# requested floating/complex dtype takes the cells-safe path; device-only moves and
-# non-float dtypes are delegated unchanged to the generated ``to`` so device metadata,
-# ``non_blocking``, etc. behave exactly as before. Reassigned after the class because
-# @tensorclass overrides a body-defined ``to`` (same reason as ``__repr__`` above).
-def _requested_float_dtype(
-    args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> torch.dtype | None:
-    """Return the explicitly requested dtype iff it is floating/complex, else ``None``.
-
-    Detects the dtype across torch's ``Tensor.to`` overloads -- ``to(dtype, ...)``,
-    ``to(device, dtype, ...)``, ``to(other, ...)`` (a tensor whose dtype is copied),
-    and ``to(..., dtype=...)``. A device-only move (no dtype) or an integer dtype
-    returns ``None``. Crucially the result does not depend on the caller's current
-    dtype, so re-casting to the dtype a tensor already has (e.g. ``float64 ->
-    float64``) still routes through the cells-safe path rather than the generated
-    ``to`` that would cast the integer cells and raise.
-    """
-    dtype = kwargs.get("dtype")
-    if dtype is None:
-        for arg in args:
-            if isinstance(arg, torch.dtype):
-                dtype = arg
-                break
-            if isinstance(arg, torch.Tensor):  # ``to(other)`` copies other's dtype
-                dtype = arg.dtype
-                break
-    if isinstance(dtype, torch.dtype) and (dtype.is_floating_point or dtype.is_complex):
-        return dtype
-    return None
-
-
-def _mesh_to(self, *args: Any, **kwargs: Any) -> "Mesh":
-    cast_dtype = _requested_float_dtype(args, kwargs)
-    if cast_dtype is None:
-        # Device move and/or non-float dtype: the generated tensorclass ``to`` is
-        # correct (it never turns the integer cells into a float dtype), preserves
-        # per-leaf dtypes, and forwards device/``non_blocking``/etc. unchanged.
-        return _tensorclass_mesh_to(self, *args, **kwargs)
-
-    # Floating/complex dtype cast. Resolve the target device by probing a zero-length
-    # slice of the (always-floating) points -- this reuses torch's own ``.to`` overload
-    # parsing without copying data. Move every leaf to that device with the generated
-    # ``to`` (cells-safe, forwarding all transfer options except ``dtype``), then cast
-    # only the floating leaves so the integer cells (and any integer data) are never
-    # cast to a float dtype.
-    probe = self.points[:0].to(*args, **kwargs)
-    transfer_kwargs = {k: v for k, v in kwargs.items() if k != "dtype"}
-    transfer_kwargs["device"] = probe.device
-    moved = _tensorclass_mesh_to(self, **transfer_kwargs)
-
-    def _cast(t: torch.Tensor) -> torch.Tensor:
-        return t.to(cast_dtype) if (t.is_floating_point() or t.is_complex()) else t
-
-    moved.points = _cast(moved.points)
-    moved.point_data = moved.point_data.apply(_cast)
-    moved.cell_data = moved.cell_data.apply(_cast)
-    moved.global_data = moved.global_data.apply(_cast)
-    moved._cache = moved._cache.apply(_cast)
-    return moved
-
-
-_tensorclass_mesh_to = Mesh.to  # the generated tensorclass ``to``
-Mesh.to = _mesh_to  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]

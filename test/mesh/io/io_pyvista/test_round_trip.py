@@ -159,6 +159,68 @@ class TestRoundTrip:
             pv_reconstructed.field_data["metadata"], pv_original.field_data["metadata"]
         )
 
+    def test_round_trip_nested_data_keys(self):
+        """Nested TensorDict keys survive Mesh → PyVista → Mesh as "/"-joined names."""
+        points = torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+        )
+        cells = torch.tensor([[0, 1, 2], [0, 2, 3]])
+        mesh = Mesh(
+            points=points,
+            cells=cells,
+            point_data={"solution": {"p": torch.arange(4.0), "v": torch.ones(4, 3)}},
+            cell_data={"flat": torch.zeros(2), "grp": {"sub": {"q": torch.ones(2)}}},
+            global_data={"ref": {"L": torch.tensor([2.0])}},
+        )
+
+        pv_mesh = to_pyvista(mesh)
+        assert "solution/p" in pv_mesh.point_data
+        assert "solution/v" in pv_mesh.point_data
+        assert "grp/sub/q" in pv_mesh.cell_data
+        assert "ref/L" in pv_mesh.field_data
+
+        back = from_pyvista(pv_mesh)
+        assert set(back.point_data.keys(True, True)) == {
+            ("solution", "p"),
+            ("solution", "v"),
+        }
+        assert torch.allclose(back.point_data["solution", "p"], torch.arange(4.0))
+        assert ("grp", "sub", "q") in back.cell_data
+        assert "flat" in back.cell_data
+        assert torch.allclose(back.global_data["ref", "L"], torch.tensor([2.0]))
+        ### The bookkeeping marker is not surfaced as a data field.
+        assert set(back.global_data.keys(True, True)) == {("ref", "L")}
+
+    def test_external_slash_names_stay_literal(self):
+        """Arrays named by other tools (e.g. "U [m/s]") are not split into groups."""
+        pv_mesh = pv.Sphere(theta_resolution=6, phi_resolution=6)
+        pv_mesh.clear_data()
+        pv_mesh.point_data["U [m/s]"] = np.zeros(
+            (pv_mesh.n_points, 3), dtype=np.float32
+        )
+        pv_mesh.cell_data["p"] = np.zeros(pv_mesh.n_cells, dtype=np.float32)
+        pv_mesh.cell_data["p/grad"] = np.zeros((pv_mesh.n_cells, 3), dtype=np.float32)
+
+        mesh = from_pyvista(pv_mesh)
+        assert "U [m/s]" in mesh.point_data
+        assert set(mesh.cell_data.keys(True, True)) == {"p", "p/grad"}
+
+    def test_round_trip_complex_data_with_one_tuple(self):
+        """Complex arrays of one value read back with shape (1,), as real ones do."""
+        z = torch.tensor([1.0 + 2.0j], dtype=torch.complex64)
+        triangle = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            cell_data={"z": z},
+            global_data={"phase": z},
+        )
+        point = Mesh(points=torch.zeros(1, 3), point_data={"z": z})
+
+        back = from_pyvista(to_pyvista(triangle))
+        assert torch.equal(back.cell_data["z"], z)
+        assert torch.equal(back.global_data["phase"], z)
+        assert torch.equal(from_pyvista(to_pyvista(point)).point_data["z"], z)
+
 
 ### Parametrized Tests for Device Handling ###
 

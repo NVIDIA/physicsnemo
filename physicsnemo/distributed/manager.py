@@ -17,7 +17,10 @@
 import atexit
 import os
 import queue
+import re
 import warnings
+from datetime import timedelta
+from numbers import Real
 from typing import Optional, Tuple
 from warnings import warn
 
@@ -61,6 +64,23 @@ class PhysicsNeMoUninitializedDistributedManagerWarning(Warning):
             + "DistributedManager.initialize() before instantiating."
         )
         super().__init__(message)
+
+
+def _first_slurm_host(nodelist: str) -> str:
+    r"""First host of a Slurm host list, e.g. ``gpu03`` for ``gpu[03-05,07],cpu1``.
+
+    Parameters
+    ----------
+    nodelist : str
+        Slurm host list, such as the value of ``SLURM_STEP_NODELIST``.
+
+    Returns
+    -------
+    str
+        Name of the first host in the list.
+    """
+    first = re.split(r",(?![^\[]*\])", nodelist)[0]  # commas outside brackets
+    return re.sub(r"\[([^\],-]+)[^\]]*\]", r"\1", first)  # first of each range
 
 
 class DistributedManager(object):
@@ -306,19 +326,53 @@ class DistributedManager(object):
             return "gloo"
 
     @staticmethod
-    def initialize_env():
+    def _resolve_timeout(timeout: float | timedelta | None) -> timedelta | None:
+        """Resolve an explicit timeout or environment value without changing state.
+
+        Empty environment values retain the backend default, as do unset
+        values. Explicit values take precedence, including when the environment
+        contains an invalid value. Positive numeric seconds must remain positive
+        after conversion to ``timedelta``'s microsecond resolution.
+        """
+        source = "timeout"
+        if timeout is None:
+            value = os.environ.get("PHYSICSNEMO_DIST_TIMEOUT_S")
+            if not value:
+                return None
+            source = "PHYSICSNEMO_DIST_TIMEOUT_S"
+            try:
+                timeout = float(value)
+            except (ValueError, OverflowError) as error:
+                raise ValueError(f"{source} must be a number of seconds") from error
+
+        if isinstance(timeout, timedelta):
+            resolved = timeout
+        else:
+            if isinstance(timeout, bool) or not isinstance(timeout, Real):
+                raise TypeError("timeout must be numeric seconds or a timedelta")
+            try:
+                resolved = timedelta(seconds=float(timeout))
+            except (ValueError, OverflowError) as error:
+                raise ValueError(
+                    f"{source} must be finite, positive, and representable as a timedelta"
+                ) from error
+        if resolved <= timedelta(0):
+            raise ValueError(
+                f"{source} must be positive at timedelta's microsecond resolution"
+            )
+        return resolved
+
+    @staticmethod
+    def initialize_env(*, timeout: float | timedelta | None = None):
         """Setup method using generic initialization"""
         rank = int(os.environ.get("RANK"))
         world_size = int(os.environ.get("WORLD_SIZE"))
-        if "LOCAL_RANK" in os.environ:
-            local_rank = os.environ.get("LOCAL_RANK")
-            if local_rank is not None:
-                local_rank = int(local_rank)
-            else:
-                local_rank = rank % torch.cuda.device_count()
-
-        else:
-            local_rank = rank % torch.cuda.device_count()
+        local_rank = os.environ.get("LOCAL_RANK")
+        if local_rank is not None:
+            local_rank = int(local_rank)
+        # When LOCAL_RANK is not provided, leave it as None so that setup()
+        # derives it (rank modulo the accelerator count, or 0 on CPU-only
+        # hosts).
 
         # Read env variables
         addr = os.environ.get("MASTER_ADDR")
@@ -331,10 +385,11 @@ class DistributedManager(object):
             addr=addr,
             port=port,
             backend=DistributedManager.get_available_backend(),
+            timeout=timeout,
         )
 
     @staticmethod
-    def initialize_open_mpi(addr, port):
+    def initialize_open_mpi(addr, port, *, timeout: float | timedelta | None = None):
         """Setup method using OpenMPI initialization"""
         rank = int(os.environ.get("OMPI_COMM_WORLD_RANK"))
         world_size = int(os.environ.get("OMPI_COMM_WORLD_SIZE"))
@@ -348,15 +403,25 @@ class DistributedManager(object):
             port=port,
             backend=DistributedManager.get_available_backend(),
             method="openmpi",
+            timeout=timeout,
         )
 
     @staticmethod
-    def initialize_slurm(port):
+    def initialize_slurm(port, *, timeout: float | timedelta | None = None):
         """Setup method using SLURM initialization"""
         rank = int(os.environ.get("SLURM_PROCID"))
         world_size = int(os.environ.get("SLURM_NPROCS"))
         local_rank = int(os.environ.get("SLURM_LOCALID"))
-        addr = os.environ.get("SLURM_LAUNCH_NODE_IPADDR")
+        # Rank 0 hosts the rendezvous. Slurm starts task 0 on the first node of
+        # the job step, which need not be the node that ran srun. A batch script
+        # run without srun has neither variable and runs on the job's first node.
+        nodelist = os.environ.get("SLURM_STEP_NODELIST")
+        if nodelist:
+            addr = _first_slurm_host(nodelist)
+        else:
+            addr = os.environ.get("SLURM_LAUNCH_NODE_IPADDR")
+            if addr is None and os.environ.get("SLURM_JOB_NODELIST"):
+                addr = _first_slurm_host(os.environ["SLURM_JOB_NODELIST"])
 
         DistributedManager.setup(
             rank=rank,
@@ -366,10 +431,11 @@ class DistributedManager(object):
             port=port,
             backend=DistributedManager.get_available_backend(),
             method="slurm",
+            timeout=timeout,
         )
 
     @staticmethod
-    def initialize():
+    def initialize(*, timeout: float | timedelta | None = None):
         """
         Initialize distributed manager
 
@@ -378,7 +444,11 @@ class DistributedManager(object):
                 https://pytorch.org/docs/stable/distributed.html#environment-variable-initialization
             `SLURM`: Initialization on SLURM systems.
                 Uses `SLURM_PROCID`, `SLURM_NPROCS`, `SLURM_LOCALID` and
-                `SLURM_LAUNCH_NODE_IPADDR` environment variables.
+                `SLURM_STEP_NODELIST` environment variables, and rendezvouses
+                on the first node of the job step, whose Slurm node name must
+                resolve from every node. Without `SLURM_STEP_NODELIST` it uses
+                `SLURM_LAUNCH_NODE_IPADDR`, and in a batch script run without
+                `srun`, the first node of `SLURM_JOB_NODELIST`.
             `OPENMPI`: Initialization for OpenMPI launchers.
                 Uses `OMPI_COMM_WORLD_RANK`, `OMPI_COMM_WORLD_SIZE` and
                 `OMPI_COMM_WORLD_LOCAL_RANK` environment variables.
@@ -387,10 +457,36 @@ class DistributedManager(object):
         listed above. Initialization method can also be explicitly controlled using the
         `PHYSICSNEMO_DISTRIBUTED_INITIALIZATION_METHOD` environment variable and setting it
         to one of the options above.
+
+        Parameters
+        ----------
+        timeout : float or datetime.timedelta or None, optional
+            Process-group timeout as numeric seconds (including fractional
+            seconds) or a ``timedelta``. For example,
+            ``DistributedManager.initialize(timeout=6000)``. An explicit value
+            overrides ``PHYSICSNEMO_DIST_TIMEOUT_S``. If ``None``, that environment
+            variable is read as seconds; unset or empty leaves PyTorch's backend
+            default unchanged. Values must be finite and positive at
+            ``timedelta``'s microsecond resolution. Set the same timeout on all
+            ranks. This configures the default process group; groups created
+            separately retain their own timeout policies.
+
+        Raises
+        ------
+        TypeError
+            If an explicit timeout is not numeric seconds or a ``timedelta``.
+        ValueError
+            If the selected timeout is invalid, nonpositive, or unrepresentable.
+            Validation precedes initialization state changes, so callers can
+            correct the configuration and retry.
         """
         if DistributedManager.is_initialized():
             warn("Distributed manager is already initialized")
             return
+
+        # Resolve before launcher autodetection: a bad timeout must not be
+        # mistaken for missing launcher variables by the TypeError fallback.
+        timeout = DistributedManager._resolve_timeout(timeout)
 
         addr = os.getenv("MASTER_ADDR", "localhost")
         port = os.getenv("MASTER_PORT", "12355")
@@ -405,23 +501,23 @@ class DistributedManager(object):
         )
         if initialization_method is None:
             try:
-                DistributedManager.initialize_env()
+                DistributedManager.initialize_env(timeout=timeout)
             except TypeError:
                 if "SLURM_PROCID" in os.environ:
-                    DistributedManager.initialize_slurm(port)
+                    DistributedManager.initialize_slurm(port, timeout=timeout)
                 elif "OMPI_COMM_WORLD_RANK" in os.environ:
-                    DistributedManager.initialize_open_mpi(addr, port)
+                    DistributedManager.initialize_open_mpi(addr, port, timeout=timeout)
                 else:
                     warn(
                         "Could not initialize using ENV, SLURM or OPENMPI methods. Assuming this is a single process job"
                     )
                     DistributedManager._shared_state["_is_initialized"] = True
         elif initialization_method == "ENV":
-            DistributedManager.initialize_env()
+            DistributedManager.initialize_env(timeout=timeout)
         elif initialization_method == "SLURM":
-            DistributedManager.initialize_slurm(port)
+            DistributedManager.initialize_slurm(port, timeout=timeout)
         elif initialization_method == "OPENMPI":
-            DistributedManager.initialize_open_mpi(addr, port)
+            DistributedManager.initialize_open_mpi(addr, port, timeout=timeout)
         else:
             raise RuntimeError(
                 "Unknown initialization method "
@@ -562,8 +658,16 @@ class DistributedManager(object):
         port="12355",
         backend="nccl",
         method="env",
+        *,
+        timeout: float | timedelta | None = None,
     ):
-        """Set up PyTorch distributed process group and update manager attributes"""
+        """Set up a process group and update manager attributes.
+
+        ``timeout`` accepts numeric seconds or a ``timedelta`` and takes
+        precedence over ``PHYSICSNEMO_DIST_TIMEOUT_S``, as in :meth:`initialize`.
+        Validate before mutating state, including for callers using setup directly.
+        """
+        timeout = DistributedManager._resolve_timeout(timeout)
         os.environ["MASTER_ADDR"] = addr
         os.environ["MASTER_PORT"] = str(port)
 
@@ -576,7 +680,9 @@ class DistributedManager(object):
             manager._rank = rank
             manager._world_size = world_size
             if local_rank is None:
-                manager._local_rank = rank % torch.cuda.device_count()
+                # On CPU-only hosts there are no devices to assign by rank
+                n_devices = torch.cuda.device_count()
+                manager._local_rank = rank % n_devices if n_devices > 0 else 0
             else:
                 manager._local_rank = local_rank
 
@@ -585,13 +691,22 @@ class DistributedManager(object):
         )
 
         if manager._distributed:
-            # Setup distributed process group
+            DistributedManager._isolate_torch_compile_cache(
+                manager._local_rank, manager._world_size
+            )
+
+        if manager._distributed:
+            # Setup distributed process group. device_id must be an
+            # accelerator device: recent PyTorch versions raise when a CPU
+            # device is passed, so only bind a device on CUDA.
+            device_id = manager.device if manager.device.type == "cuda" else None
             try:
                 dist.init_process_group(
                     backend,
                     rank=manager.rank,
                     world_size=manager.world_size,
-                    device_id=manager.device,
+                    device_id=device_id,
+                    timeout=timeout,
                 )
             except TypeError:
                 # device_id only introduced in PyTorch 2.3
@@ -599,6 +714,7 @@ class DistributedManager(object):
                     backend,
                     rank=manager.rank,
                     world_size=manager.world_size,
+                    timeout=timeout,
                 )
 
         if torch.cuda.is_available():
@@ -608,6 +724,73 @@ class DistributedManager(object):
             torch.cuda.empty_cache()
 
         manager._initialization_method = method
+
+    @staticmethod
+    def _isolate_torch_compile_cache(local_rank: int, world_size: int) -> None:
+        """Give each rank its own ``torch.compile`` (inductor) cache directory.
+
+        Ranks sharing a node also share inductor's default cache
+        (``/tmp/torchinductor_$USER``). Inductor's cache keys are
+        device-index agnostic, so when shard tensor has variable sized
+        local data per GPU on the same node, if they share a compile cache
+        it's a race condition: whoever writes first is fine, and the
+        other ranks will fail.
+
+        Per-local-rank cache directories remove the sharing (and every
+        other cross-rank cache race). Costs one compilation per rank where
+        sharing previously deduplicated them; set
+        ``PHYSICSNEMO_SHARED_TORCH_COMPILE_CACHE=1`` to keep the shared
+        default, or set ``TORCHINDUCTOR_CACHE_DIR`` yourself (always
+        respected).
+
+        Parameters
+        ----------
+        local_rank : int
+            This process's rank within its node.
+        world_size : int
+            Total world size; single-rank runs are left untouched.
+        """
+        if world_size <= 1:
+            return
+        if os.environ.get("PHYSICSNEMO_SHARED_TORCH_COMPILE_CACHE") == "1":
+            return
+        existing = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+        if existing is not None:
+            # torch's cache_dir() writes its DEFAULT back into the env on
+            # first use (for its compile workers), so a pre-setup inductor
+            # touch makes the default look user-set. Only a non-default
+            # value is a genuine user choice.
+            try:
+                from torch._inductor.runtime.cache_dir_utils import (
+                    default_cache_dir,
+                )
+
+                if existing != default_cache_dir():
+                    return
+            except (ImportError, AttributeError):
+                return
+
+        import getpass
+        import tempfile
+
+        try:
+            user = getpass.getuser()
+        except (KeyError, OSError):  # no passwd entry (e.g. some containers)
+            user = "user"
+        cache_dir = os.path.join(
+            tempfile.gettempdir(), f"torchinductor_{user}_rank{local_rank}"
+        )
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
+
+        # Inductor memoizes its cache-dir lookup; drop any value cached
+        # before this point. Best effort: the internal module has moved
+        # between torch releases.
+        try:
+            from torch._inductor.runtime.cache_dir_utils import cache_dir as _cd
+
+            _cd.cache_clear()
+        except (ImportError, AttributeError):
+            pass
 
     @staticmethod
     def create_process_subgroup(
@@ -741,6 +924,22 @@ class DistributedManager(object):
         parent: Optional[str] = None,
         verbose: bool = False,
     ):  # pragma: no cover
+        """Create the process group for ``node`` plus its orthogonal group.
+
+        Parameters
+        ----------
+        node : ProcessGroupNode
+            Fully populated node (``node.size`` must be set).
+        parent : Optional[str], optional
+            Name of the parent process group to subdivide. Default None.
+        verbose : bool, default=False
+            Print group creation details.
+
+        Returns
+        -------
+        str
+            Name of the orthogonal group, usable as the parent for siblings.
+        """
         if node.size is None:
             raise AssertionError(
                 "Cannot create groups from a ProcessGroupNode that is not fully"
@@ -762,6 +961,19 @@ class DistributedManager(object):
     def create_groups_from_config(
         config: ProcessGroupConfig, verbose: bool = False
     ):  # pragma: no cover
+        """Create every process group described by a ProcessGroupConfig tree.
+
+        Traverses the tree breadth-first; each child subdivides its parent's
+        (orthogonal) group so siblings form independent process blocks.
+        Deprecated on torch > 2.4 in favor of ``initialize_mesh``.
+
+        Parameters
+        ----------
+        config : ProcessGroupConfig
+            Tree of process group nodes to instantiate.
+        verbose : bool, default=False
+            Print traversal and group creation details.
+        """
         if torch.__version__ > "2.4":
             warnings.warn(
                 "DistributedManager.create_groups_from_config is no longer the most simple "
@@ -814,6 +1026,7 @@ class DistributedManager(object):
             and DistributedManager._shared_state["_is_initialized"]
             and "_distributed" in DistributedManager._shared_state
             and DistributedManager._shared_state["_distributed"]
+            and dist.is_initialized()
         ):
             if barrier:
                 if torch.cuda.is_available():

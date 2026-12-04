@@ -1,14 +1,29 @@
-import torch
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
+import torch
 from torch.distributed.tensor import (
     Shard,
 )
-
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import (
     ShardTensor,
     scatter_tensor,
+    sync_module_over_mesh,
 )
 
 DistributedManager.initialize()
@@ -81,6 +96,11 @@ sharded_tensor = scatter_tensor(original_tensor, 0, mesh, (Shard(2),), requires_
 # promotes them to replicated distributed tensors, and their gradients are
 # reduced over the mesh in the backward pass.  Vanilla nn.Modules work
 # unmodified on sharded inputs.
+#
+# The one thing that IS needed: each rank constructed its own conv with its
+# own random initialization, so broadcast the weights over the mesh first.
+sync_module_over_mesh(conv, mesh)
+
 sharded_output = conv(sharded_tensor)
 sharded_output.mean().backward()
 
@@ -103,11 +123,11 @@ if dm.rank == 0:
     # Only check on rank 0 because we used it's data and weights for the sharded tensor.
     # Check that the output is the same as the single-device output:
     assert torch.allclose(full_output, single_gpu_output)
-    print(f"Global operation matches local! ")
+    print("Global operation matches local!")
 
     # Check that the gradient is correct:
     assert torch.allclose(original_tensor_grad, full_grad)
-    print(f"Gradient check passed!")
+    print("Gradient check passed!")
 
     
 print(f"Distributed grad sharding and local shape: {sharded_tensor.grad._spec.placements}, {sharded_tensor.grad.to_local().shape}")

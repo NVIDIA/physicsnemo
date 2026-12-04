@@ -57,6 +57,20 @@ These are particularly useful when implementing custom training loops or special
     :show-inheritance:
 
 
+Sampling Utils
+--------------
+
+.. autofunction:: physicsnemo.utils.weighted_multinomial
+
+The core API follows ``torch.multinomial`` while also accepting an integer
+uniform population size. Without replacement, the default ``exact`` strategy
+provides uniform or weighted sampling without the :math:`2^{24}` category
+limit imposed by ``torch.multinomial``. The ``poisson_gap`` strategy is an
+explicit, low-memory approximation for unweighted, ordered coverage of very
+large populations. Sampling with replacement is also supported, likewise
+without the :math:`2^{24}` limit.
+
+
 PhysicsNeMo Logging
 ===================
 
@@ -137,6 +151,28 @@ A simple but powerful console-based logger that provides formatted output to the
 during development and debugging, offering clear visibility into training progress and metrics.
 
 .. automodule:: physicsnemo.utils.logging.console
+    :members:
+    :show-inheritance:
+
+Non-Blocking Logger
+-------------------
+
+A logger for per-step losses and metrics computed on the GPU, which keeps the training loop running instead of
+waiting for each value. It does not write logs itself: it passes the values to a function you give it, such as one
+that writes to TensorBoard or to another logger on this page, once they have reached the host.
+
+.. automodule:: physicsnemo.utils.logging.nonblocking
+    :members:
+    :show-inheritance:
+
+TensorBoard Scalars
+-------------------
+
+A function that writes a step's scalars to a TensorBoard ``SummaryWriter`` as one event, rather than one event per
+tag, so a training loop that logs many values per step waits less for the file system. It fits inside the
+Non-Blocking Logger's ``log_fn``.
+
+.. automodule:: physicsnemo.utils.logging.tensorboard
     :members:
     :show-inheritance:
 

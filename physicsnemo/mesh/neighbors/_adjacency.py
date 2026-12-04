@@ -20,13 +20,30 @@ This module provides the Adjacency tensorclass for representing ragged arrays
 using offset-indices encoding, commonly used in graph and mesh processing.
 """
 
+from collections.abc import Sequence
+
 import torch
-from jaxtyping import Int
-from tensordict import tensorclass
+from jaxtyping import Bool, Int
+from tensordict import TensorClass
+
+from physicsnemo.utils._tracing import is_tracing
+
+SourceSelection = (
+    slice
+    | Sequence[int]
+    | Sequence[bool]
+    | Int[torch.Tensor, " n_selected"]
+    | Bool[torch.Tensor, " n_sources"]
+)
+"""Sources of an ``Adjacency`` to select: a slice, or integer indices (repeats
+allowed) or a boolean mask as a tensor, list, or tuple."""
+
+# Packed (source, target) keys ``source * n_targets + target`` are used while
+# ``n_sources * n_targets`` stays below this bound, safely inside int64.
+_PACKED_PAIR_KEY_LIMIT = 1 << 62
 
 
-@tensorclass
-class Adjacency:
+class Adjacency(TensorClass, skip_post_init_on_rebuild=True):
     """Ragged adjacency list stored with offset-indices encoding.
 
     This structure efficiently represents variable-length neighbor lists using two
@@ -41,7 +58,11 @@ class Adjacency:
         ``indices[offsets[i]:offsets[i+1]]``.
     indices : torch.Tensor
         Flattened array of all neighbor indices.
-        Shape ``(total_neighbors,)``, dtype int64.
+        Shape ``(total_neighbors,)``, integer dtype. The adjacencies that
+        ``Mesh`` builds store cell indices as int64 and point indices in the
+        dtype of ``mesh.cells``, so the point-to-points and cell-to-points
+        adjacencies of an int32 mesh have int32 indices. A mesh without
+        cells gives int64 indices.
 
     Examples
     --------
@@ -60,6 +81,15 @@ class Adjacency:
         ... )
         >>> adj.to_list()
         [[10, 11], [], [12, 13]]
+
+    Indexing with integer indices, a boolean mask, or a slice selects sources
+    and returns their neighbor lists as a new ``Adjacency``:
+
+    >>> adj[torch.tensor([2, 0])].to_list()
+    [[12, 13], [10, 11]]
+
+    On an adjacency with batch dimensions, such as a stack of adjacencies,
+    indexing selects along the batch instead, as for other tensorclasses.
     """
 
     # n_sources_plus_one == n_sources + 1; the trailing offset is len(indices).
@@ -67,7 +97,11 @@ class Adjacency:
     indices: Int[torch.Tensor, " n_total_neighbors"]
 
     def __post_init__(self) -> None:
-        if not torch.compiler.is_compiling():
+        # Runs on construction and load, but not when tensordict rebuilds an
+        # existing adjacency (clone, to, batch indexing): the offsets read below
+        # synchronize a CUDA device. The checks are for a single adjacency, so a
+        # stack, whose adjacencies were checked when built, skips them on load.
+        if not is_tracing() and not self.batch_dims:
             ### Validate offsets is non-empty
             # Offsets must have length (n_sources + 1), so minimum length is 1 (for n_sources=0)
             if len(self.offsets) < 1:
@@ -76,15 +110,20 @@ class Adjacency:
                     f"Even for 0 sources, offsets should be [0]."
                 )
 
+            ### Read the first and last offsets in one device-to-host transfer
+            # (each transfer of a CUDA tensor synchronizes the device).
+            first_offset, last_offset = torch.stack(
+                (self.offsets[0], self.offsets[-1])
+            ).tolist()
+
             ### Validate offsets starts at 0
-            if self.offsets[0].item() != 0:
+            if first_offset != 0:
                 raise ValueError(
-                    f"First offset must be 0, but got {self.offsets[0].item()=}. "
+                    f"First offset must be 0, but got {first_offset=}. "
                     f"The offset-indices encoding requires offsets[0] == 0."
                 )
 
             ### Validate last offset equals length of indices
-            last_offset = self.offsets[-1].item()
             indices_length = len(self.indices)
             if last_offset != indices_length:
                 raise ValueError(
@@ -162,6 +201,58 @@ class Adjacency:
         [3, 0, 2]
         """
         return self.offsets[1:] - self.offsets[:-1]
+
+    def __getitem__(self, sources: SourceSelection) -> "Adjacency":
+        """Select sources and return their neighbor lists.
+
+        Batch indexing works as on other tensorclasses: on an adjacency with
+        batch dimensions, such as a stack of adjacencies, indexing selects
+        along the batch, and an index that holds ``None`` or ``...`` acts on
+        the batch shape. So indexing a TensorDict that holds adjacencies, as in
+        ``td[0]`` or ``td[None]``, indexes them with its other entries.
+
+        Parameters
+        ----------
+        sources : SourceSelection
+            The sources to keep, in order: a one-dimensional selection, as of
+            a tensor of shape ``(n_sources,)``. That is a slice, or integer
+            indices (repeats allowed) or a boolean mask as a tensor, list, or
+            tuple.
+
+        Returns
+        -------
+        Adjacency
+            Adjacency whose ``i``-th neighbor list is that of the ``i``-th
+            selected source. The neighbor indices keep their values.
+
+        Examples
+        --------
+        >>> adj = Adjacency(
+        ...     offsets=torch.tensor([0, 3, 5, 6, 9]),
+        ...     indices=torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        ... )
+        >>> adj[torch.tensor([3, 0, 3])].to_list()
+        [[6, 7, 8], [0, 1, 2], [6, 7, 8]]
+        >>> adj[1:3].to_list()
+        [[3, 4], [5]]
+        >>> torch.stack([adj, adj])[1].to_list()
+        [[0, 1, 2], [3, 4], [5], [6, 7, 8]]
+        """
+        parts = sources if isinstance(sources, tuple) else (sources,)
+        if self.batch_dims or any(p is None or p is Ellipsis for p in parts):
+            return super().__getitem__(sources)
+
+        from physicsnemo.mesh.spatial._ragged import _ragged_arange
+
+        ids = _selected_ids(sources, self.n_sources, self.offsets.device)
+        starts = self.offsets[:-1][ids]
+        counts = self.offsets[1:][ids] - starts
+        positions, _ = _ragged_arange(starts, counts)
+        return Adjacency(
+            offsets=torch.cat([counts.new_zeros(1), counts.cumsum(0)]),
+            indices=self.indices[positions],
+            device=self.device,
+        )
 
     def expand_to_pairs(
         self,
@@ -274,6 +365,38 @@ class Adjacency:
         )
 
 
+def _selected_ids(
+    sources: SourceSelection, n_sources: int, device: torch.device
+) -> Int[torch.Tensor, " n_selected"]:
+    """Return the ids, on ``device``, of the sources that ``sources`` selects, in order.
+
+    A list or tuple is one selection, as a tensor is, where torch would read a
+    tuple as one index per dimension. An empty one selects no sources. Negative
+    ids stay as given, and ids out of range raise where they are used.
+    """
+    if isinstance(sources, slice):
+        selected = range(*sources.indices(n_sources))  # empty if start >= stop
+        if selected.step < 0:  # as for a tensor
+            raise ValueError("step must be greater than zero")
+        return (
+            torch.arange(len(selected), device=device) * selected.step + selected.start
+        )
+    if not isinstance(sources, torch.Tensor):
+        sources = torch.as_tensor(sources)
+        if sources.numel() == 0:  # torch reads an empty list or tuple as floats
+            sources = sources.long()
+    sources = sources.to(device)
+    if sources.ndim != 1:
+        raise IndexError("source indices or masks must be one-dimensional")
+    if sources.dtype not in (torch.bool, torch.uint8):
+        return sources
+    if sources.numel() != n_sources:
+        raise IndexError(
+            f"source mask must have length {n_sources}, got {sources.numel()}"
+        )
+    return sources.nonzero().squeeze(-1)
+
+
 def build_adjacency_from_pairs(
     source_indices: Int[torch.Tensor, " n_pairs"],
     target_indices: Int[torch.Tensor, " n_pairs"],
@@ -287,9 +410,9 @@ def build_adjacency_from_pairs(
 
     Algorithm:
         1. Sort pairs by source index (then by target for consistency)
-        2. Use bincount to count neighbors per source
-        3. Use cumsum to compute offsets
-        4. Return Adjacency with sorted neighbor lists
+        2. Binary-search the sorted sources for each source's first pair,
+           which gives the offsets without a device synchronization
+        3. Return Adjacency with sorted neighbor lists
 
     Parameters
     ----------
@@ -321,41 +444,88 @@ def build_adjacency_from_pairs(
     device = source_indices.device
 
     ### Handle empty pairs
+    # Each Adjacency here and below is built with its device, so storing it in a
+    # Mesh cache on that device keeps the object instead of re-creating it (and
+    # re-running the validating __post_init__) through ``.to(device)``.
     if len(source_indices) == 0:
         return Adjacency(
             offsets=torch.zeros(n_sources + 1, dtype=torch.int64, device=device),
             indices=torch.zeros(0, dtype=torch.int64, device=device),
+            device=device,
         )
 
     if n_targets is None:
         n_targets = int(target_indices.max().item()) + 1
 
     ### Lexicographic sort by (source, target). The common mesh case has small
-    # bounded indices, so a single composite-key argsort avoids two stable sorts.
-    if n_sources * n_targets < (1 << 62):
+    # bounded indices, so a single composite-key sort avoids two stable sorts.
+    if n_sources * n_targets < _PACKED_PAIR_KEY_LIMIT:
         composite_keys = source_indices.long() * n_targets + target_indices.long()
-        sort_indices = torch.argsort(composite_keys)
-    else:
-        # Fall back to two stable argsorts when the composite key could overflow.
-        sort_by_target = torch.argsort(target_indices, stable=True)
-        sort_indices = sort_by_target[
-            torch.argsort(source_indices[sort_by_target], stable=True)
-        ]
+        sorted_keys = torch.sort(composite_keys).values
+        del composite_keys
+        return adjacency_from_sorted_keys(
+            sorted_keys, n_sources, n_targets, dtype=target_indices.dtype
+        )
+
+    # Fall back to two stable argsorts when the composite key could overflow.
+    sort_by_target = torch.argsort(target_indices, stable=True)
+    sort_indices = sort_by_target[
+        torch.argsort(source_indices[sort_by_target], stable=True)
+    ]
 
     sorted_sources = source_indices[sort_indices]
     sorted_targets = target_indices[sort_indices]
 
     ### Compute offsets for each source
-    # offsets[i] marks the start of source i's neighbor list
-    offsets = torch.zeros(n_sources + 1, dtype=torch.int64, device=device)
-
-    # Count occurrences of each source index
-    source_counts = torch.bincount(sorted_sources, minlength=n_sources)
-
-    # Cumulative sum to get offsets
-    offsets[1:] = torch.cumsum(source_counts, dim=0)
+    # offsets[i] marks the start of source i's neighbor list: the number of pairs
+    # whose source is below i. (CUDA bincount would synchronize twice to bound
+    # its input.)
+    offsets = torch.searchsorted(
+        sorted_sources,
+        torch.arange(n_sources + 1, dtype=sorted_sources.dtype, device=device),
+    )
 
     return Adjacency(
         offsets=offsets,
         indices=sorted_targets,
+        device=device,
     )
+
+
+def adjacency_from_sorted_keys(
+    sorted_keys: Int[torch.Tensor, " n_pairs"],
+    n_sources: int,
+    n_targets: int,
+    dtype: torch.dtype = torch.int64,
+) -> Adjacency:
+    """Build offset-index adjacency from ascending packed (source, target) keys.
+
+    Parameters
+    ----------
+    sorted_keys : torch.Tensor
+        Ascending int64 keys ``source * n_targets + target``, shape (n_pairs,).
+        The caller must ensure ``n_sources * n_targets < 2**62``.
+    n_sources : int
+        Total number of source entities.
+    n_targets : int
+        Strict upper bound for target indices; the radix of the keys.
+    dtype : torch.dtype, optional
+        Integer dtype of the returned ``indices``.
+
+    Returns
+    -------
+    Adjacency
+        Adjacency whose neighbor lists hold the targets of each source in
+        ascending order.
+    """
+    device = sorted_keys.device
+    ### offsets[i] is the number of keys below i * n_targets, i.e. the number of
+    # pairs whose source is below i. (CUDA bincount would synchronize twice to
+    # bound its input.)
+    source_starts = (
+        torch.arange(n_sources + 1, dtype=torch.int64, device=device) * n_targets
+    )
+    offsets = torch.searchsorted(sorted_keys, source_starts)
+    del source_starts
+    indices = (sorted_keys % n_targets).to(dtype)
+    return Adjacency(offsets=offsets, indices=indices, device=device)
