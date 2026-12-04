@@ -19,9 +19,3 @@ dependency, installed with ``pip install nvidia-physicsnemo[s2transformer-extras
     :show-inheritance:
     :members:
     :exclude-members: forward
-
-.. autoclass:: physicsnemo.experimental.models.s2transformer.S2ProcessorConfig
-
-.. autoclass:: physicsnemo.experimental.models.s2transformer.S2ResamplingConfig
-
-.. autoclass:: physicsnemo.experimental.models.s2transformer.S2PosEmbedConfig

@@ -14,16 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .s2transformer import (
-    S2PosEmbedConfig,
-    S2ProcessorConfig,
-    S2ResamplingConfig,
-    S2Transformer,
-)
+from .s2transformer import S2Transformer
 
-__all__ = [
-    "S2Transformer",
-    "S2ProcessorConfig",
-    "S2ResamplingConfig",
-    "S2PosEmbedConfig",
-]
+__all__ = ["S2Transformer"]

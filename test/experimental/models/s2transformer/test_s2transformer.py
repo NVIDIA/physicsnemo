@@ -35,17 +35,9 @@ import torch
 pytest.importorskip("torch_harmonics")
 
 from physicsnemo import Module  # noqa: E402
-from physicsnemo.experimental.models.s2transformer import (  # noqa: E402
-    S2PosEmbedConfig,
-    S2ProcessorConfig,
-    S2ResamplingConfig,
-    S2Transformer,
-)
+from physicsnemo.experimental.models.s2transformer import S2Transformer  # noqa: E402
 from physicsnemo.experimental.models.s2transformer.layers import (  # noqa: E402
     _ChannelMLP,
-)
-from physicsnemo.experimental.models.s2transformer.s2transformer import (  # noqa: E402
-    _as_cfg,
     _SpectralPositionEmbedding,
 )
 
@@ -63,16 +55,15 @@ REFERENCE_CASES = {
         out_channels=8,
         scale_factor=1,
         big_skip=True,
-        processor=dict(
-            embed_dim=8,
-            num_layers=2,
-            num_heads=4,
-            attention_mode="global",
-            attn_optimized_kernel=False,
-            qk_norm=True,
-            normalization="layer_norm",
-        ),
-        pos_embed=dict(kind="spectral", application="qk"),
+        embed_dim=8,
+        num_layers=2,
+        num_heads=4,
+        attention_mode="global",
+        attn_optimized_kernel=False,
+        qk_norm=True,
+        normalization="layer_norm",
+        pos_embed_kind="spectral",
+        pos_embed_application="qk",
     ),
     "encoder_decoder": dict(
         model_grid_type="equiangular",
@@ -84,15 +75,14 @@ REFERENCE_CASES = {
         latent_shape=(8, 16),
         in_channels=4,
         out_channels=2,
-        processor=dict(
-            embed_dim=8,
-            num_layers=2,
-            num_heads=2,
-            attention_mode="global",
-            attn_optimized_kernel=False,
-            normalization="layer_norm",
-        ),
-        pos_embed=dict(kind="spectral", application="input"),
+        embed_dim=8,
+        num_layers=2,
+        num_heads=2,
+        attention_mode="global",
+        attn_optimized_kernel=False,
+        normalization="layer_norm",
+        pos_embed_kind="spectral",
+        pos_embed_application="input",
     ),
 }
 
@@ -131,15 +121,13 @@ def _tiny_model(**overrides) -> S2Transformer:
         in_channels=8,
         out_channels=8,
         scale_factor=1,
-        processor=S2ProcessorConfig(
-            embed_dim=8,
-            num_layers=2,
-            num_heads=4,
-            attention_mode="global",
-            attn_optimized_kernel=False,
-            normalization="layer_norm",
-        ),
-        pos_embed=S2PosEmbedConfig(kind="spectral"),
+        embed_dim=8,
+        num_layers=2,
+        num_heads=4,
+        attention_mode="global",
+        attn_optimized_kernel=False,
+        normalization="layer_norm",
+        pos_embed_kind="spectral",
     )
     kwargs.update(overrides)
     return S2Transformer(**kwargs)
@@ -174,7 +162,6 @@ def test_constructor_attributes(config):
             use_encoder=True,
             use_decoder=True,
         )
-        assert model.resampling.decoder_theta_cutoff_factor is None
     else:
         model = S2Transformer(
             model_grid_type="legendre-gauss",
@@ -187,15 +174,14 @@ def test_constructor_attributes(config):
             big_skip=True,
             bias=False,
             checkpointing_level=1,
-            processor=S2ProcessorConfig(
-                embed_dim=8,
-                num_layers=3,
-                num_heads=2,
-                attention_mode="global",
-                attn_optimized_kernel=False,
-            ),
-            resampling=S2ResamplingConfig(decoder_theta_cutoff_factor=3.0),
-            pos_embed=S2PosEmbedConfig(kind="spectral", application="qk"),
+            embed_dim=8,
+            num_layers=3,
+            num_heads=2,
+            attention_mode="global",
+            attn_optimized_kernel=False,
+            decoder_theta_cutoff_factor=3.0,
+            pos_embed_kind="spectral",
+            pos_embed_application="qk",
             out_grid_type="equiangular",
         )
         expected = dict(
@@ -217,7 +203,7 @@ def test_constructor_attributes(config):
             use_encoder=True,
             use_decoder=True,
         )
-        assert model.resampling.decoder_theta_cutoff_factor == 3.0
+        assert model._args["__args__"]["decoder_theta_cutoff_factor"] == 3.0
     for name, value in expected.items():
         assert getattr(model, name) == value, name
     assert len(model.blocks) == expected["num_layers"]
@@ -265,9 +251,7 @@ class _RecordQKV(torch.nn.Module):
 
 
 def test_qk_positional_embedding_is_applied_in_every_attention_only():
-    model = _tiny_model(
-        pos_embed=S2PosEmbedConfig(kind="spectral", application="qk")
-    ).eval()
+    model = _tiny_model(pos_embed_application="qk").eval()
     recorders = []
     for block in model.blocks:
         recorder = _RecordQKV()
@@ -318,15 +302,10 @@ def test_legendre_gauss_input_to_equiangular_output():
         latent_shape=(4, 8),
         in_channels=4,
         out_channels=2,
-        processor=S2ProcessorConfig(
-            embed_dim=4,
-            num_layers=1,
-            num_heads=1,
-            attention_mode="global",
-            attn_optimized_kernel=False,
-            normalization="layer_norm",
-        ),
-        pos_embed=S2PosEmbedConfig(kind="none"),
+        embed_dim=4,
+        num_layers=1,
+        num_heads=1,
+        pos_embed_kind="none",
     ).eval()
 
     x = torch.randn(1, 4, 8, 16)
@@ -485,15 +464,10 @@ def _resized_output_model(**overrides) -> S2Transformer:
         latent_shape=(8, 16),
         in_channels=4,
         out_channels=2,
-        processor=S2ProcessorConfig(
-            embed_dim=4,
-            num_layers=1,
-            num_heads=1,
-            attention_mode="global",
-            attn_optimized_kernel=False,
-            normalization="layer_norm",
-        ),
-        pos_embed=S2PosEmbedConfig(kind="none"),
+        embed_dim=4,
+        num_layers=1,
+        num_heads=1,
+        pos_embed_kind="none",
         **overrides,
     )
 
@@ -538,19 +512,7 @@ def test_mlp_rejects_wrong_input_shape():
 def test_public_exports():
     import physicsnemo.experimental.models.s2transformer as pkg
 
-    assert set(pkg.__all__) == {
-        "S2Transformer",
-        "S2ProcessorConfig",
-        "S2ResamplingConfig",
-        "S2PosEmbedConfig",
-    }
-
-
-def test_as_cfg_rejects_wrong_dataclass():
-    assert _as_cfg({"embed_dim": 16}, S2ProcessorConfig).embed_dim == 16
-    assert isinstance(_as_cfg(None, S2PosEmbedConfig), S2PosEmbedConfig)
-    with pytest.raises(TypeError, match="Expected S2ProcessorConfig"):
-        _as_cfg(S2PosEmbedConfig(), S2ProcessorConfig)
+    assert pkg.__all__ == ["S2Transformer"]
 
 
 def test_rejects_empty_processor():
@@ -561,7 +523,9 @@ def test_rejects_empty_processor():
             in_channels=4,
             out_channels=1,
             scale_factor=1,
-            processor=S2ProcessorConfig(embed_dim=16, num_layers=0, num_heads=4),
+            embed_dim=16,
+            num_layers=0,
+            num_heads=4,
         )
 
 
@@ -574,8 +538,8 @@ def test_spectral_position_embedding_rejects_wrong_input_shape():
 
 
 def test_qk_positional_embedding_checkpoint_roundtrip(tmp_path):
-    model = _tiny_model(pos_embed=S2PosEmbedConfig(kind="spectral", application="qk"))
-    assert model._args["__args__"]["pos_embed"]["application"] == "qk"
+    model = _tiny_model(pos_embed_application="qk")
+    assert model._args["__args__"]["pos_embed_application"] == "qk"
 
     ckpt = tmp_path / "s2transformer_qk_pos_embed.mdlus"
     model.save(str(ckpt))
@@ -601,8 +565,51 @@ def test_forward_rejects_wrong_input_shape(shape):
         model(torch.randn(*shape))
 
 
-def _write_legacy_checkpoint(model: S2Transformer, path: Path, noise: dict) -> None:
-    """Save ``model`` as a 0.1.0 checkpoint that still carries a ``noise`` argument."""
+# Constructor arguments that 0.1.0 / 0.2.0 checkpoints nest in config groups.
+_LEGACY_GROUPS = {
+    "processor": (
+        "embed_dim",
+        "num_layers",
+        "num_heads",
+        "attention_mode",
+        "attn_theta_cutoff_factor",
+        "attn_drop_rate",
+        "attn_optimized_kernel",
+        "qk_norm",
+        "mlp_ratio",
+        "activation",
+        "normalization",
+        "use_mlp",
+        "path_drop_rate",
+        "mlp_drop_rate",
+    ),
+    "resampling": (
+        "encoder_theta_cutoff_factor",
+        "decoder_theta_cutoff_factor",
+        "upsample_sht",
+    ),
+}
+
+
+def _nest_args(args: dict) -> dict:
+    """Group flat constructor arguments the way 0.1.0 / 0.2.0 checkpoints do."""
+    args = dict(args)
+    for group, keys in _LEGACY_GROUPS.items():
+        args[group] = {key: args.pop(key) for key in keys}
+    args["pos_embed"] = {
+        key: args.pop(f"pos_embed_{key}")
+        for key in ("kind", "application", "max_degree", "drop_rate")
+    }
+    return args
+
+
+def _write_legacy_checkpoint(
+    model: S2Transformer, path: Path, version: str, noise: dict | None = None
+) -> None:
+    """Save ``model`` with the nested arguments of an older checkpoint version.
+
+    ``noise`` is added as the 0.1.0 conditioning argument when given.
+    """
     current = path.with_name("current.mdlus")
     model.save(str(current))
     with zipfile.ZipFile(current) as src, zipfile.ZipFile(path, "w") as dst:
@@ -610,19 +617,42 @@ def _write_legacy_checkpoint(model: S2Transformer, path: Path, noise: dict) -> N
             data = src.read(item)
             if item == "args.json":
                 args = json.loads(data)
-                args["__args__"]["noise"] = noise
+                args["__args__"] = _nest_args(args["__args__"])
+                if noise is not None:
+                    args["__args__"]["noise"] = noise
                 data = json.dumps(args).encode()
             elif item == "metadata.json":
                 metadata = json.loads(data)
-                metadata["mdlus_file_version"] = "0.1.0"
+                metadata["mdlus_file_version"] = version
                 data = json.dumps(metadata).encode()
             dst.writestr(item, data)
+
+
+def test_nested_config_checkpoint_loads(tmp_path):
+    """0.2.0 checkpoints with nested config groups load into the flat signature."""
+    model = _tiny_model(
+        pos_embed_application="qk", qk_norm=True, decoder_theta_cutoff_factor=2.5
+    ).eval()
+    path = tmp_path / "nested.mdlus"
+    _write_legacy_checkpoint(model, path, "0.2.0")
+    with pytest.warns(UserWarning, match="0.2.0"):
+        restored = Module.from_checkpoint(str(path)).eval()
+    restored_args = restored._args["__args__"]
+    assert "processor" not in restored_args and "pos_embed" not in restored_args
+    assert restored_args["pos_embed_application"] == "qk"
+    assert restored_args["qk_norm"] is True
+    assert restored_args["decoder_theta_cutoff_factor"] == 2.5
+    x = torch.randn(2, 8, 16, 32)
+    with torch.no_grad():
+        torch.testing.assert_close(restored(x), model(x), rtol=0, atol=0)
 
 
 def test_legacy_checkpoint_without_noise_conditioning_loads(tmp_path):
     model = _tiny_model().eval()
     path = tmp_path / "legacy.mdlus"
-    _write_legacy_checkpoint(model, path, {"mode": None, "latent_dim": 64, "hidden": 0})
+    _write_legacy_checkpoint(
+        model, path, "0.1.0", noise={"mode": None, "latent_dim": 64, "hidden": 0}
+    )
     with pytest.warns(UserWarning, match="0.1.0"):
         restored = Module.from_checkpoint(str(path)).eval()
     x = torch.randn(2, 8, 16, 32)
@@ -632,7 +662,9 @@ def test_legacy_checkpoint_without_noise_conditioning_loads(tmp_path):
 
 def test_legacy_checkpoint_with_noise_conditioning_is_rejected(tmp_path):
     path = tmp_path / "legacy_film.mdlus"
-    _write_legacy_checkpoint(_tiny_model(), path, {"mode": "film", "latent_dim": 8})
+    _write_legacy_checkpoint(
+        _tiny_model(), path, "0.1.0", noise={"mode": "film", "latent_dim": 8}
+    )
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="noise.mode"):
         Module.from_checkpoint(str(path))
 
@@ -649,7 +681,10 @@ def test_reference_outputs(case, source, device):
     data = torch.load(DATA_DIR / f"{case}.pth", map_location=device, weights_only=True)
     checkpoint = DATA_DIR / f"{case}.mdlus"
     if source == "checkpoint":
-        model = Module.from_checkpoint(str(checkpoint))
+        # The stored checkpoints use the nested 0.2.0 argument layout, so this
+        # also covers loading them through the backward-compatibility mapper.
+        with pytest.warns(UserWarning, match="0.2.0"):
+            model = Module.from_checkpoint(str(checkpoint))
     else:
         model = S2Transformer(**REFERENCE_CASES[case])
         model.load(str(checkpoint))
@@ -660,8 +695,8 @@ def test_reference_outputs(case, source, device):
     assert model.out_shape == config["out_shape"]
     assert model.in_channels == config["in_channels"]
     assert model.out_channels == config["out_channels"]
-    assert model.embed_dim == config["processor"]["embed_dim"]
-    assert model.pos_embed_application == config["pos_embed"]["application"]
+    assert model.embed_dim == config["embed_dim"]
+    assert model.pos_embed_application == config["pos_embed_application"]
 
     with torch.no_grad():
         out = model(data["x"])
