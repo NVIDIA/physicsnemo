@@ -292,7 +292,8 @@ def destroy_leaked_process_group(request):
     Outside ``--multigpu-static`` each test should end with no process group.
     A leftover group breaks later tests that create their own, and an NCCL
     group's watchdog can invalidate CUDA graph capture in later tests. The
-    warning names the test that leaked it.
+    warning names the test that leaked it; it is raised after the cleanup so
+    that ``-W error`` fails the leaking test without skipping the cleanup.
     """
     yield
     if request.config.getoption("--multigpu-static"):
@@ -301,16 +302,18 @@ def destroy_leaked_process_group(request):
 
     if not (dist.is_available() and dist.is_initialized()):
         return
+    try:
+        try:
+            from physicsnemo.distributed import DistributedManager
+        except ImportError:  # physicsnemo core not installed
+            pass
+        else:
+            DistributedManager.cleanup()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
     warnings.warn(
         f"{request.node.nodeid} left a torch.distributed process group "
-        "initialized; destroying it so later tests start clean.",
+        "initialized; destroyed it so later tests start clean.",
         stacklevel=1,
     )
-    try:
-        from physicsnemo.distributed import DistributedManager
-    except ImportError:  # physicsnemo core not installed
-        pass
-    else:
-        DistributedManager.cleanup()
-    if dist.is_initialized():
-        dist.destroy_process_group()

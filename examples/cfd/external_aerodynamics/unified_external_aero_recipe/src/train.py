@@ -33,6 +33,7 @@ Usage::
     python src/train.py benchmark_io=true +training.benchmark_max_steps=20
 """
 
+import gc
 import math
 import os
 import time
@@ -1134,6 +1135,15 @@ def main(cfg: DictConfig) -> None:
                 log_jsonl=log_jsonl,
                 ema=ema,
             )
+
+            ### A training process can hold over a million long-lived Python
+            ### objects, and every full collection scans them all, stalling
+            ### every DDP rank. After the first epoch, collect once and freeze
+            ### the survivors, so later collections skip them. A reference
+            ### cycle through a frozen object is never collected.
+            if epoch == loaded_epoch:
+                gc.collect()
+                gc.freeze()
 
             if is_rank0:
                 all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))
