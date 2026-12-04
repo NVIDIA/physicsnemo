@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Domain-parallel `MeshReader` now defaults to a `"local"` layout: each rank
+  reads its contiguous cells and their vertices, transforms run locally with
+  no routed gathers, and `CenterMesh` needs one small all-reduce.
+  `domain_parallel: {mesh_layout: global}` keeps the old layout, which
+  `DomainMeshReader` still uses.
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
