@@ -260,13 +260,16 @@ def test_drag_lift_side_axes_orthonormal_and_right_handed():
     assert lift[2] > 0
 
 
-def test_drag_lift_side_axes_up_parallel_to_flow():
-    """Up parallel to a skewed flow still yields an orthonormal frame, so the
+### An axis-aligned flow pins the surrogate to the world axis least aligned
+### with it. A flow tied on every axis would pick the same one either way.
+@pytest.mark.parametrize("flow", [[1.0, 1.0, 1.0], [0.0, 0.0, 1.0]])
+def test_drag_lift_side_axes_up_parallel_to_flow(flow):
+    """Up parallel to the flow still yields an orthonormal frame, so the
     fallback lift axis is orthogonalized against the flow."""
-    flow = torch.tensor([1.0, 1.0, 1.0])
+    flow = torch.tensor(flow)
     frame = _drag_lift_side_axes(flow, flow)
     torch.testing.assert_close(frame @ frame.T, torch.eye(3), atol=1e-6, rtol=0)
-    torch.testing.assert_close(frame[0], flow / 3**0.5)
+    torch.testing.assert_close(frame[0], flow / flow.norm())
 
 
 def test_drag_lift_side_axes_of_small_vectors():
