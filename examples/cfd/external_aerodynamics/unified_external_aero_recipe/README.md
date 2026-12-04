@@ -934,8 +934,9 @@ python tools/convert_airfrans.py <download>/Dataset <out_dir>
 Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh` in the
 plane `z = 0`: the solution points with `velocity`, `pressure`, `nut`, `sdf`
 and `sdf_normals`, the `airfoil` and `freestream` curves, and the case's
-freestream values in `global_data`. The converter copies `manifest.json`
-beside the cases. Set `airfrans: <out_dir>` in `datasets/dataset_paths.yaml`
+freestream values in `global_data`. The converter writes `manifest.json`
+beside the cases, listing only the cases it converted. Set
+`airfrans: <out_dir>` in `datasets/dataset_paths.yaml`
 and train with a model's AirfRANS config:
 
 ```bash
