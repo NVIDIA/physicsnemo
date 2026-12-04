@@ -56,6 +56,7 @@ pipeline:
   transforms:
     - _target_: ${dp:CenterMesh}
       use_area_weighting: true
+      store_center_as: center
     - _target_: ${dp:NonDimensionalizeByMetadata}
       fields:
         pressure_average: pressure
