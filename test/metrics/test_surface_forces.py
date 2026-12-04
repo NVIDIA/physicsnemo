@@ -225,6 +225,21 @@ def test_rejects_non_surfaces_and_misspelled_conventions():
         _coefficients(curve, torch.zeros(2), torch.zeros(2, 3))
 
 
+def test_rejects_point_data_and_a_flat_shear():
+    """Inputs need one row per cell, so a flat Cf of 3 * n_cells values fails too."""
+    square = Mesh(
+        points=torch.tensor([[0.0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]]),
+        cells=torch.tensor([[0, 1, 2], [0, 2, 3]]),
+    )  # 2 cells, 4 points
+    for cp, cf in (
+        (torch.zeros(2), torch.ones(4, 3)),  # Cf at the points
+        (torch.zeros(4), torch.ones(2, 3)),  # Cp at the points
+        (torch.zeros(2), torch.ones(6)),  # flat Cf
+    ):
+        with pytest.raises(ValueError, match="n_cells=2"):
+            _coefficients(square, cp, cf)
+
+
 def test_conventions_are_required():
     """Each caller states its normal orientation and shear side."""
     surface = _closed_tetrahedron()

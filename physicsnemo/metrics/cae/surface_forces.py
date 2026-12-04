@@ -160,6 +160,16 @@ def surface_force_moment_coefficients(
     ):
         if value not in allowed:
             raise ValueError(f"{name} must be one of {allowed}, got {value!r}.")
+    for name, value in (
+        ("pressure_coeff", pressure_coeff),
+        ("shear_coeff", shear_coeff),
+    ):
+        if value.shape[:1] != (surface.n_cells,):
+            raise ValueError(
+                f"{name} must have one row per cell, n_cells={surface.n_cells}, got "
+                f"shape {tuple(value.shape)}. For point data, use "
+                "Mesh.point_data_to_cell_data."
+            )
     dtype, device = surface.points.dtype, surface.points.device
     normal_sign = 1 if surface_normals_point == "outward" else -1
     shear_sign = 1 if wall_shear_acts_on == "body" else -1
