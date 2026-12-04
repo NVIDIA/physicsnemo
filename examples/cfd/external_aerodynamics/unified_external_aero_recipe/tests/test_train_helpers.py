@@ -47,6 +47,8 @@ from __future__ import annotations
 
 import os
 import socket
+import time
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -387,8 +389,10 @@ def _run_test_epoch(
     writer=None,
     mask=False,
     real_forward=False,
+    ema_decay=None,
 ):
-    """Run one :func:`train._run_epoch` with a one-weight model and SGD.
+    """Run one :func:`train._run_epoch` with a one-weight model and SGD (and an EMA
+    of its weight at ``ema_decay``).
 
     ``train.forward_pass`` is patched to return step-dependent loss and
     metric values; returns ``(jsonl records, expected per-step records)``,
@@ -456,6 +460,9 @@ def _run_test_epoch(
         scheduler=scheduler,
         writer=writer,
         log_jsonl=records.append,
+        ema=None
+        if ema_decay is None
+        else train.ExponentialMovingAverage(model, ema_decay),
     )
     return records, expected
 
@@ -503,6 +510,129 @@ def test_epoch_end_drains_records_still_in_flight(monkeypatch, device, mode):
     _check_steps(records, expected, mode, 7)
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("mode", ["train", "val"])
+def test_iter_time_is_the_whole_iteration(monkeypatch, device, mode):
+    """Every per-step record carries ``iter_time_s``, the whole iteration: on
+    CUDA it includes device work the host does not wait for (a 50M-cycle GPU
+    sleep queued by the loader, which ``step_time_s`` misses), off CUDA the
+    loader's host time. The iteration times add up to the loop's time."""
+
+    class Loader:
+        """Five batches, each after a GPU sleep (CUDA) or a host sleep."""
+
+        def __len__(self):
+            return 5
+
+        def __iter__(self):
+            for k in range(5):
+                if device == "cuda":
+                    torch.cuda._sleep(50_000_000)
+                else:
+                    time.sleep(0.02)
+                yield {"k": float(k)}
+
+    records, _ = _run_test_epoch(
+        monkeypatch, Loader(), device, mode=mode, reference=False
+    )
+    steps = [r for r in records if r["phase"] == f"{mode}_step"]
+    (summary,) = [r for r in records if r["phase"] == f"{mode}_summary"]
+    assert len(steps) == 5
+    assert all(r["iter_time_s"] > 0.005 for r in steps), steps
+    if device == "cuda":
+        assert all(r["step_time_s"] < r["iter_time_s"] for r in steps[1:]), steps
+    total = sum(r["iter_time_s"] for r in steps)
+    assert 0.5 * summary["epoch_seconds"] < total <= summary["epoch_seconds"]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_iter_time_survives_the_epoch_end_drain(monkeypatch, device):
+    """Records logged by the epoch-end drain carry ``iter_time_s`` too."""
+    _hold_records(monkeypatch)
+    loader = [{"k": float(k)} for k in range(4)]
+    records, _ = _run_test_epoch(monkeypatch, loader, device, mode="train")
+    steps = [r for r in records if r["phase"] == "train_step"]
+    assert len(steps) == 4 and all(r["iter_time_s"] > 0 for r in steps)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_summary_records_epoch_cost(monkeypatch, device):
+    """The epoch summary carries ``epoch_seconds``, and ``peak_memory_gib``
+    on CUDA only, measured from the start of the epoch."""
+    if device == "cuda":
+        ### A 256 MiB tensor, freed at once, before the epoch must not count.
+        torch.empty(2**28, dtype=torch.uint8, device=device)
+    loader = [{"k": float(k)} for k in range(2)]
+    records, _ = _run_test_epoch(monkeypatch, loader, device, mode="train")
+    (summary,) = [r for r in records if r["phase"] == "train_summary"]
+    assert summary["epoch_seconds"] > 0
+    assert ("peak_memory_gib" in summary) == (device == "cuda")
+    if device == "cuda":
+        assert 0 < summary["peak_memory_gib"] < 0.25
+
+
+@pytest.mark.parametrize("start", [0, 3])
+def test_gc_survivors_are_frozen_once_after_the_first_epoch(
+    monkeypatch, tmp_path, start
+):
+    """Over two epochs, :func:`train.main` runs one full collection and freezes
+    the survivors, after the first epoch's validation, whether it starts at
+    epoch 0 or resumes later."""
+    from hydra import compose, initialize_config_dir
+
+    events = []
+
+    class Dist:
+        """One CPU process."""
+
+        rank, world_size, device = 0, 1, torch.device("cpu")
+        initialize = staticmethod(lambda: None)
+
+    class Loader:
+        """A loader of one batch."""
+
+        sampler, dataset = [0], [0]
+        set_epoch = staticmethod(lambda epoch: None)
+
+        def __len__(self) -> int:
+            return 1
+
+    loader = Loader()
+    data = (loader, loader, None, {"targets": {"pressure": "scalar"}})
+    for name, value in {
+        "DistributedManager": Dist,
+        "build_dataloaders": lambda cfg, **kwargs: data,
+        "load_checkpoint": lambda **kwargs: start,
+        "save_checkpoint": lambda **kwargs: None,
+        "Profiler": nullcontext,  # its first use rebinds the epoch functions
+        "train_epoch": lambda *args, **kwargs: events.append("train") or (0.0, {}),
+        "val_epoch": lambda *args, **kwargs: events.append("val") or (0.0, {}),
+        "gc": SimpleNamespace(
+            collect=lambda: events.append("collect"),
+            freeze=lambda: events.append("freeze"),
+        ),
+    }.items():
+        monkeypatch.setattr(train, name, value)
+
+    conf = os.path.join(os.path.dirname(train.__file__), "..", "conf")
+    with initialize_config_dir(config_dir=os.path.abspath(conf), version_base=None):
+        cfg = compose(
+            config_name="train",
+            overrides=[
+                "model=transolver_surface",
+                "dataset=drivaer_ml_surface",
+                "+out_dim=1",
+                "compile=false",
+                "run_id=gc",
+                f"training.num_epochs={start + 2}",
+                f"output_dir={tmp_path}",
+            ],
+        )
+    cfg.model = {"_target_": "torch.nn.Linear", "in_features": 1, "out_features": 1}
+    train.main(cfg)
+    assert events == ["train", "val", "collect", "freeze", "train", "val"]
+
+
 def test_profile_stop_drains_its_records(monkeypatch):
     """Under ``cfg.profile`` the loop stops after step ``_PROFILE_MAX_STEPS``
     and the epoch's end still logs every step it ran."""
@@ -513,14 +643,45 @@ def test_profile_stop_drains_its_records(monkeypatch):
     assert steps == list(range(train._PROFILE_MAX_STEPS + 1))
 
 
+def _scalar_recorder(monkeypatch) -> tuple[SimpleNamespace, list]:
+    """A stand-in TensorBoard writer and the list of ``(tag, value, global_step)``
+    it is given: a step's record (``train._log_step_to_tensorboard``) and the
+    epoch's scalars (``add_scalar``)."""
+    scalars = []
+    monkeypatch.setattr(
+        train,
+        "_log_step_to_tensorboard",
+        lambda writer, values, global_step: scalars.extend(
+            (tag, value, global_step) for tag, value in values.items()
+        ),
+    )
+    writer = SimpleNamespace(
+        add_scalar=lambda tag, value, global_step: scalars.append(
+            (tag, value, global_step)
+        )
+    )
+    return writer, scalars
+
+
+def test_step_record_is_written_by_write_tensorboard_scalars(monkeypatch):
+    """A step's scalars go to TensorBoard in one
+    :func:`~physicsnemo.utils.logging.write_tensorboard_scalars` call, and nowhere without
+    a writer."""
+    calls = []
+    monkeypatch.setattr(
+        train, "write_tensorboard_scalars", lambda *args: calls.append(args)
+    )
+    writer, values = object(), {"iteration/loss/total": 0.5, "iteration/lr": 1e-3}
+    train._log_step_to_tensorboard(writer, values, 7)
+    train._log_step_to_tensorboard(None, values, 8)
+    assert calls == [(writer, values, 7)]
+
+
 def test_error_does_not_wait_for_records_in_flight(monkeypatch):
     """When a step raises, the error propagates, and the epoch does not wait
     for the records still in flight (here, all of them) to log them."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append((tag, global_step))
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
 
     class Loader:
         """Five batches, then an error."""
@@ -539,27 +700,31 @@ def test_error_does_not_wait_for_records_in_flight(monkeypatch):
 
 def test_lr_is_read_at_its_own_step(monkeypatch):
     """A record logged late carries the lr right after its own step's
-    scheduler step, not the lr when it is logged."""
+    scheduler step, not the lr when it is logged, in TensorBoard and in the
+    JSONL step records; the epoch summary carries the last step's."""
     _hold_records(monkeypatch)
-    scalars = []
-    writer = SimpleNamespace(
-        add_scalar=lambda tag, value, global_step: scalars.append(
-            (tag, value, global_step)
-        )
-    )
+    writer, scalars = _scalar_recorder(monkeypatch)
     loader = [{"k": float(k)} for k in range(7)]
-    _run_test_epoch(monkeypatch, loader, "cpu", mode="train", writer=writer)
+    records, _ = _run_test_epoch(
+        monkeypatch, loader, "cpu", mode="train", writer=writer
+    )
     lrs = [(step, value) for tag, value, step in scalars if tag == "iteration/lr"]
     assert lrs == [(i, 0.1 * 0.5 ** (i + 1)) for i in range(7)]
+    steps = [(r["global_step"], r["lr"]) for r in records if r["phase"] == "train_step"]
+    assert steps == lrs
+    (summary,) = [r for r in records if r["phase"] == "train_summary"]
+    assert summary["lr"] == lrs[-1][1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_train_steps_do_not_sync_with_the_device(monkeypatch):
+@pytest.mark.parametrize("ema_decay", [None, 0.9])
+def test_train_steps_do_not_sync_with_the_device(monkeypatch, ema_decay):
     """From the first batch to the loader's end, no step syncs the host with
-    the device: torch's sync debug mode raises on any flagged sync, and
-    explicit event, stream and device waits (which it does not flag) are
-    counted. Only the epoch-end drain may wait. The steps run the real
-    ``forward_pass``, loss and metrics, weighted by area, with masked targets."""
+    the device, with or without an EMA of the weights: torch's sync debug
+    mode raises on any flagged sync, and explicit event, stream and device
+    waits (which it does not flag) are counted. Only the epoch-end drain may
+    wait. The steps run the real ``forward_pass``, loss and metrics, weighted
+    by area, with masked targets."""
     waits = []
     in_steps = False
     for owner, name in (
@@ -612,6 +777,7 @@ def test_train_steps_do_not_sync_with_the_device(monkeypatch):
         reference=False,
         mask=True,
         real_forward=True,
+        ema_decay=ema_decay,
     )
     assert waits == []
     steps = [r["global_step"] for r in records if r["phase"] == "train_step"]
@@ -671,3 +837,140 @@ def test_step_log_is_the_all_rank_mean():
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     mp.spawn(_step_log_rank, args=(port,), nprocs=2)
+
+
+### ---------------------------------------------------------------------------
+### The EMA of the weights (training.ema_decay)
+### ---------------------------------------------------------------------------
+
+
+def _ema_setup(seed: int = 0):
+    """A two-weight linear model, SGD with momentum and a per-step StepLR; each
+    optimizer step's weights are recorded in the returned list."""
+    torch.manual_seed(seed)
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.9)
+    after = []
+    optimizer.register_step_post_hook(
+        lambda *_: after.append([p.detach().clone() for p in model.parameters()])
+    )
+    return model, optimizer, scheduler, after
+
+
+def _ema_epoch(monkeypatch, model, mode, ks, ema, optimizer=None, scheduler=None):
+    """One :func:`train._run_epoch` (through ``val_epoch`` in val mode) over the
+    batches ``{"k": k}`` with a squared-error loss of the model at ``[k, 1]``;
+    returns the model's weight at each forward."""
+    seen = []
+
+    def forward(batch, *args, **kwargs):
+        seen.append(model.weight.detach().clone())
+        loss = (model(torch.tensor([[batch["k"], 1.0]])).sum() - 1.0) ** 2
+        return loss, TensorDict({"loss/test": loss.detach()}), TensorDict({})
+
+    monkeypatch.setattr(train, "forward_pass", forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": "float32",
+            "profile": False,
+            "training": {"scheduler_update_mode": "step"},
+        }
+    )
+    args = (
+        [{"k": float(k)} for k in ks],
+        model,
+        None,
+        SimpleNamespace(mask_nonfinite_targets=False),
+        SimpleNamespace(info=lambda *args, **kwargs: None),
+        0,
+        cfg,
+        SimpleNamespace(rank=0, world_size=1, device=torch.device("cpu")),
+    )
+    kw = dict(output_type="tensors", target_config={"pressure": "scalar"}, ema=ema)
+    if mode == "val":
+        train.val_epoch(*args, **kw)
+    else:
+        train.train_epoch(*args[:2], optimizer, scheduler, *args[2:], **kw)
+    return seen
+
+
+def test_an_ema_of_the_weights_leaves_the_training_bitwise(monkeypatch):
+    """Training with an EMA of the weights trains the weights it trains without one
+    (``ema=None``, the path of ``ema_decay: null``), bitwise at every step, and its
+    averages are the bias-corrected EMA of the weights after each optimizer step:
+    after ``t`` steps, the weights after step ``s`` weigh
+    ``(1 - decay) * decay**(t - s)``, normalized to sum to one."""
+    weights = []
+    for decay in (None, 0.9):
+        model, optimizer, scheduler, after = _ema_setup()
+        ema = None if decay is None else train.ExponentialMovingAverage(model, decay)
+        _ema_epoch(monkeypatch, model, "train", range(5), ema, optimizer, scheduler)
+        weights.append(after)
+    assert all(
+        torch.equal(a, b)
+        for x, y in zip(*weights, strict=True)
+        for a, b in zip(x, y, strict=True)
+    )
+    w = [0.1 * 0.9 ** (len(after) - s) for s in range(1, len(after) + 1)]
+    hand = [
+        sum(ws * step[i].double() for ws, step in zip(w, after)) / sum(w)
+        for i in range(len(after[0]))
+    ]
+    for got, want in zip(ema.buffers(), hand, strict=True):
+        torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-7)
+
+
+def test_validation_reads_the_averages_and_leaves_the_weights(monkeypatch):
+    """``val_epoch`` with an EMA runs every forward on the averages, and the model
+    holds its own weights again after it, bitwise."""
+    model, optimizer, scheduler, _ = _ema_setup()
+    ema = train.ExponentialMovingAverage(model, 0.5)
+    _ema_epoch(monkeypatch, model, "train", range(3), ema, optimizer, scheduler)
+    weight, average = model.weight.detach().clone(), ema.average_0.clone()
+    assert not torch.equal(weight, average)
+    seen = _ema_epoch(monkeypatch, model, "val", range(2), ema)
+    assert all(torch.equal(w, average) for w in seen) and len(seen) == 2
+    assert torch.equal(model.weight, weight)
+    assert torch.equal(ema.average_0, average)
+
+
+def test_a_resume_continues_the_ema_exactly(monkeypatch, tmp_path):
+    """Three steps, a checkpoint, a resume into a fresh model and three more steps
+    are six steps straight, bitwise: the weights, the averages and the optimizer.
+    The model's file holds the trained weights, the EMA's file the averages. A
+    resume without ``ema_decay`` continues the trained weights, and one with
+    ``ema_decay`` from a run saved without an EMA raises."""
+    model, optimizer, scheduler, _ = _ema_setup()
+    ema = train.ExponentialMovingAverage(model, 0.9)
+    _ema_epoch(monkeypatch, model, "train", range(6), ema, optimizer, scheduler)
+
+    first, opt1, sch1, _ = _ema_setup()
+    ema1 = train.ExponentialMovingAverage(first, 0.9)
+    _ema_epoch(monkeypatch, first, "train", range(3), ema1, opt1, sch1)
+    path = tmp_path / "checkpoints"
+    args = dict(path=path, optimizer=opt1, scheduler=sch1, scaler=None)
+    train.save_checkpoint(**args, models=[first, ema1], epoch=1)
+    saved = torch.load(path / "Linear.0.1.pt")
+    assert all(torch.equal(saved[n], p) for n, p in first.named_parameters())
+
+    resumed, opt2, sch2, _ = _ema_setup(seed=1)
+    ema2 = train.ExponentialMovingAverage(resumed, 0.9)
+    args = dict(path=path, optimizer=opt2, scheduler=sch2, scaler=None)
+    assert train.load_checkpoint(**args, models=[resumed, ema2]) == 1
+    _ema_epoch(monkeypatch, resumed, "train", range(3, 6), ema2, opt2, sch2)
+    for a, b in zip(model.parameters(), resumed.parameters(), strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(ema.buffers(), ema2.buffers(), strict=True):
+        assert torch.equal(a, b)
+    s, r = optimizer.state_dict()["state"], opt2.state_dict()["state"]
+    assert all(torch.equal(s[i]["momentum_buffer"], r[i]["momentum_buffer"]) for i in s)
+
+    plain = _ema_setup(seed=1)[0]
+    train.load_checkpoint(path=path, models=plain)
+    assert all(
+        torch.equal(a, b) for a, b in zip(plain.parameters(), first.parameters())
+    )
+    train.save_checkpoint(path=path, models=plain, optimizer=opt2, epoch=2)
+    with pytest.raises(FileNotFoundError, match="ExponentialMovingAverage"):
+        train.load_checkpoint(path=path, models=[plain, ema2])

@@ -14,15 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 from pathlib import Path
-from typing import Tuple
+from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-import physicsnemo.core
-
 from .utils import compare_output
+
+if TYPE_CHECKING:
+    # Annotation only: this package must import without any PhysicsNeMo library.
+    import physicsnemo.core
 
 Tensor = torch.Tensor
 logger = logging.getLogger("__name__")
@@ -95,9 +99,9 @@ def validate_checkpoint(
     loaded_checkpoint = compare_output(output_1, output_2, rtol, atol)
 
     # Restore checkpoint with from_checkpoint, checks initialization of model directly from checkpoint
-    model_2 = physicsnemo.core.Module.from_checkpoint("checkpoint.mdlus").to(
-        model_1.device
-    )
+    from physicsnemo.core import Module
+
+    model_2 = Module.from_checkpoint("checkpoint.mdlus").to(model_1.device)
     with torch.autocast("cuda", enabled=enable_autocast):
         output_2 = model_2.forward(*in_args)
     restored_checkpoint = compare_output(output_1, output_2, rtol, atol)
