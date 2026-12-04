@@ -48,6 +48,7 @@ from __future__ import annotations
 import os
 import socket
 import time
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -563,6 +564,68 @@ def test_summary_records_epoch_cost(monkeypatch, device):
     assert ("peak_memory_gib" in summary) == (device == "cuda")
     if device == "cuda":
         assert 0 < summary["peak_memory_gib"] < 0.25
+
+
+@pytest.mark.parametrize("start", [0, 3])
+def test_gc_survivors_are_frozen_once_after_the_first_epoch(
+    monkeypatch, tmp_path, start
+):
+    """Over two epochs, :func:`train.main` runs one full collection and freezes
+    the survivors, after the first epoch's validation, whether it starts at
+    epoch 0 or resumes later."""
+    from hydra import compose, initialize_config_dir
+
+    events = []
+
+    class Dist:
+        """One CPU process."""
+
+        rank, world_size, device = 0, 1, torch.device("cpu")
+        initialize = staticmethod(lambda: None)
+
+    class Loader:
+        """A loader of one batch."""
+
+        sampler, dataset = [0], [0]
+        set_epoch = staticmethod(lambda epoch: None)
+
+        def __len__(self) -> int:
+            return 1
+
+    loader = Loader()
+    data = (loader, loader, None, {"targets": {"pressure": "scalar"}})
+    for name, value in {
+        "DistributedManager": Dist,
+        "build_dataloaders": lambda cfg, **kwargs: data,
+        "load_checkpoint": lambda **kwargs: start,
+        "save_checkpoint": lambda **kwargs: None,
+        "Profiler": nullcontext,  # its first use rebinds the epoch functions
+        "train_epoch": lambda *args, **kwargs: events.append("train") or (0.0, {}),
+        "val_epoch": lambda *args, **kwargs: events.append("val") or (0.0, {}),
+        "gc": SimpleNamespace(
+            collect=lambda: events.append("collect"),
+            freeze=lambda: events.append("freeze"),
+        ),
+    }.items():
+        monkeypatch.setattr(train, name, value)
+
+    conf = os.path.join(os.path.dirname(train.__file__), "..", "conf")
+    with initialize_config_dir(config_dir=os.path.abspath(conf), version_base=None):
+        cfg = compose(
+            config_name="train",
+            overrides=[
+                "model=transolver_surface",
+                "dataset=drivaer_ml_surface",
+                "+out_dim=1",
+                "compile=false",
+                "run_id=gc",
+                f"training.num_epochs={start + 2}",
+                f"output_dir={tmp_path}",
+            ],
+        )
+    cfg.model = {"_target_": "torch.nn.Linear", "in_features": 1, "out_features": 1}
+    train.main(cfg)
+    assert events == ["train", "val", "collect", "freeze", "train", "val"]
 
 
 def test_profile_stop_drains_its_records(monkeypatch):

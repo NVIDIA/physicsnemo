@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
+- Unified external aero recipe: training freezes the garbage collector's
+  survivors once, after the first epoch, so later full collections skip the
+  long-lived objects and no longer stall every DDP rank.
 
 ### Deprecated
 
