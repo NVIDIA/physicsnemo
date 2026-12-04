@@ -19,6 +19,8 @@ import pytest
 
 pytest.importorskip("zarr")
 pytest.importorskip("obstore")
+pytest.importorskip("pandas")
+pytest.importorskip("xarray")
 
 import zarr  # noqa: E402
 
