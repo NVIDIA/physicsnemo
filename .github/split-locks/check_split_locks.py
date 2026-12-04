@@ -104,10 +104,8 @@ def main() -> int:
     if not hits:
         print(f"No changes under locked paths ({', '.join(sorted(locks))}).")
         return 0
-    print("This PR changes files that have moved to their own repository:\n")
-    for p, lib in hits:
-        print(f"  {p}  ->  NVIDIA/physicsnemo-{lib}")
-    print("\nOpen the change in that repository instead.")
+    for lib in sorted({lib for _, lib in hits}):
+        print(f"{lib} is frozen.")
     return 1
 
 
