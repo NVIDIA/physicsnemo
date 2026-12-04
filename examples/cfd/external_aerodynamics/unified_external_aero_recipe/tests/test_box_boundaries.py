@@ -200,9 +200,17 @@ def test_isla_shift_suv_config_moves_the_box_with_the_vehicle(tmp_path, variant)
     ):
         assert torch.equal(a.points, b.points) and torch.equal(a.cells, b.cells)
         for data in ("point_data", "cell_data", "global_data"):
-            assert set(getattr(a, data).keys()) == set(getattr(b, data).keys())
-            for k, v in getattr(b, data).items():
+            ref = getattr(b, data)
+            if data == "global_data":
+                ### CenterMesh stores the center on what it centers: the vehicle
+                ### Mesh, which keeps a copy, or here the DomainMesh the box made.
+                ref = ref.exclude("center")
+            assert set(getattr(a, data).keys()) == set(ref.keys())
+            for k, v in ref.items():
                 assert torch.equal(getattr(a, data)[k], v), (data, k)
+    assert set(ours.global_data.keys()) == set(theirs.global_data.keys())
+    for k, v in theirs.global_data.items():
+        assert torch.equal(ours.global_data[k], v), k
 
     domain = _sample(adapted)
     assert set(domain.boundary_names) == {"vehicle", *SUV_FACES}
