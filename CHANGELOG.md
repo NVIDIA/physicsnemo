@@ -157,6 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently skipped.
 - The unified external aero recipe reads a config key set to `null`, such as
   `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
 
 ### Security
 
