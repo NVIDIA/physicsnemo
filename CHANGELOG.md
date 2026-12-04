@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: training freezes the garbage collector's
   survivors once, after the first epoch, so later full collections skip the
   long-lived objects and no longer stall every DDP rank.
+- Unified external aero recipe: `infer.py` now reads its cases through the
+  datapipes `DataLoader`, which prepares the next case on the GPU while the
+  current one is predicted. Samples, their order and the metrics are unchanged.
 
 ### Deprecated
 
