@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
+  pickled, deep-copied, or saved with `torch.save`, as its docstring says.
+  Before, the copy failed at its first step.
 - `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
   measures of zero-area cells by a similarity's constant factor, in eager and
   compiled code alike. Such cells raised before, and lost their measure under
