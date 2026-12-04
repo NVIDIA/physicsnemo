@@ -130,7 +130,18 @@ def test_inward_normals_declared_give_the_outward_result():
         assert undeclared[name] == pytest.approx(friction[name] - pressure, abs=1e-4)
 
 
-def test_uniform_traction_moment_about_offset_center():
+@pytest.mark.parametrize(
+    ("flow", "drag_lift_side"),
+    [
+        ([1.0, 0.0, 0.0], [[1.0, 0, 0], [0, 0, 1], [0, 1, 0]]),
+        ### A frame that is not its own transpose, so it pins the projection.
+        (
+            [2.0, 0.0, 1.0],
+            [[2 / 5**0.5, 0, 1 / 5**0.5], [-1 / 5**0.5, 0, 2 / 5**0.5], [0, 1, 0]],
+        ),
+    ],
+)
+def test_uniform_traction_moment_about_offset_center(flow, drag_lift_side):
     """Uniform traction t and an offset center x_ref give M = A t x x_ref.
 
     The tetrahedron's area-weighted centroid is the origin, so the moment of a
@@ -143,11 +154,20 @@ def test_uniform_traction_moment_about_offset_center():
     area = float(surface.cell_areas.sum())
     t = torch.tensor([2.0, -1.0, 0.5])
     center = torch.tensor([0.3, 1.0, -0.7])
-    res = _coefficients(surface, torch.zeros(n), t.repeat(n, 1), moment_center=center)
+    res = _coefficients(
+        surface,
+        torch.zeros(n),
+        t.repeat(n, 1),
+        flow_direction=torch.tensor(flow),
+        moment_center=center,
+    )
     force = area * t
     moment = torch.linalg.cross(force, center)
-    ### Flow along x and up along z: drag x, lift z, side y.
-    expected = dict(zip(COEFFICIENT_NAMES, [*force[[0, 2, 1]], *moment[[0, 1, 2]]]))
+    ### Up is z. Roll, pitch and yaw are about the drag, side and lift axes.
+    drag, lift, side = torch.tensor(drag_lift_side)
+    projected = [force @ drag, force @ lift, force @ side]
+    projected += [moment @ drag, moment @ side, moment @ lift]
+    expected = dict(zip(COEFFICIENT_NAMES, projected))
     for name in COEFFICIENT_NAMES:
         assert res[name] == pytest.approx(float(expected[name]), abs=1e-4), name
 
