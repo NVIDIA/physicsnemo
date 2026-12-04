@@ -16,6 +16,10 @@
 
 r"""Aerodynamic force and moment coefficients of a 3-D surface mesh.
 
+The inputs are the pressure coefficient
+:math:`C_p = (p - p_\infty) / q_\infty` and the skin-friction coefficient
+:math:`\mathbf{C}_f = \boldsymbol{\tau}_w / q_\infty`, with :math:`\boldsymbol{\tau}_w`
+the wall shear stress and :math:`q_\infty` the freestream dynamic pressure.
 With the outward unit normal :math:`\mathbf{n}` and the traction coefficient
 :math:`\mathbf{t} = -C_p\,\mathbf{n} + \mathbf{C}_f` on the body,
 :meth:`physicsnemo.mesh.mesh.Mesh.integrate` gives
@@ -88,10 +92,10 @@ def surface_force_moment_coefficients(
     3-D triangulated surfaces only. The integral uses the cells' effective
     measures, so a reweighted cell subsample estimates the full surface. A NaN
     in any cell makes every coefficient NaN. The result stays on the device,
-    with no host sync. ``surface``,
-    ``moment_center``, ``reference_area`` and ``reference_length`` share one
-    length unit: to integrate a non-dimensional surface in physical units,
-    scale it first with :meth:`physicsnemo.mesh.mesh.Mesh.scale`.
+    with no host sync when every tensor input is on the surface's device.
+    ``surface``, ``moment_center``, ``reference_area`` and ``reference_length``
+    share one length unit: to integrate a non-dimensional surface in physical
+    units, scale it first with :meth:`physicsnemo.mesh.mesh.Mesh.scale`.
 
     Parameters
     ----------
@@ -101,12 +105,17 @@ def surface_force_moment_coefficients(
         Per-cell :math:`C_p`, of shape :math:`(N_{cells},)` or :math:`(N_{cells}, 1)`.
     shear_coeff : torch.Tensor
         Per-cell :math:`\mathbf{C}_f`, of shape :math:`(N_{cells}, 3)`.
-    flow_direction, up_direction : torch.Tensor
-        Freestream velocity and "up" reference, each of shape :math:`(3,)`.
+    flow_direction : torch.Tensor
+        Freestream velocity of shape :math:`(3,)`, which sets the drag axis.
+    up_direction : torch.Tensor
+        "Up" reference of shape :math:`(3,)`, which sets the lift axis after
+        its part along the flow is removed.
     moment_center : torch.Tensor
         Moment reference point of shape :math:`(3,)`.
-    reference_area, reference_length : float
-        :math:`A_\text{ref}` and :math:`L_\text{ref}`.
+    reference_area : float
+        :math:`A_\text{ref}`, which divides the forces and moments.
+    reference_length : float
+        :math:`L_\text{ref}`, which also divides the moments.
     surface_normals_point : {"outward", "inward"}
         Where the cell normals point: out of the body or into it. Required,
         since stored surfaces differ and the wrong one reverses the pressure

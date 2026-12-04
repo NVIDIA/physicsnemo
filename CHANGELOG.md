@@ -52,8 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
-  The unified external aero recipe now computes its force coefficients with it,
-  so a NaN in any cell gives NaN coefficients where it used to skip that cell.
+  The unified external aero recipe now computes its force coefficients with it.
 
 ### Changed
 
@@ -78,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: training freezes the garbage collector's
   survivors once, after the first epoch, so later full collections skip the
   long-lived objects and no longer stall every DDP rank.
+- Unified external aero recipe: a NaN in any surface cell now gives that
+  sample NaN force coefficients, where it used to skip the cell. The force
+  summary leaves such samples out, as the field metrics do, and counts them.
 
 ### Deprecated
 

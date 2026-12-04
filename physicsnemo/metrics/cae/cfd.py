@@ -100,6 +100,9 @@ if PV_AVAILABLE:
         with ``surface_normals_point="inward"`` and ``wall_shear_acts_on="fluid"`` for
         the conventions of this function.
         It takes ``p`` and ``wss`` divided by the dynamic pressure, on a ``Mesh``.
+        It returns the total force only: for this function's pressure and friction
+        parts, call it once with a zero ``shear_coeff`` and once with a zero
+        ``pressure_coeff``.
 
         Computes force coefficients for a given mesh. Output includes the pressure and skin
         friction components. Can be used to compute lift and drag.
