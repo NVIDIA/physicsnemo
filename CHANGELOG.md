@@ -56,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- `FNO` supports automatic mixed precision. Under autocast,
+  `SpectralConv1d`-`4d` upcast float16 and bfloat16 inputs to float32 and run
+  their FFTs and mode multiplication with autocast disabled, so float16
+  autocast no longer fails with a cuFFT or `ComplexHalf` error, and bfloat16
+  autocast works on PyTorch versions whose FFT does not accept bfloat16.
+  Layers outside the spectral convolutions still run under autocast. `FNO` is
+  now marked as AMP-capable, so `StaticCaptureTraining` and
+  `StaticCaptureEvaluateNoGrad` enable autocast for it by default; pass
+  `use_amp=False` to keep full precision.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
@@ -132,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
   `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
   does, or runs attention with replicated queries. Results are unchanged.
+- `SpectralConv1d`-`4d` build the output spectrum in the input spectrum's
+  complex dtype, so `SpectralConv1d` no longer returns float32 for float64
+  inputs, and `reset_parameters` keeps the weights' device and dtype instead
+  of moving them to CPU float32.
 - Unified external aero recipe: `forward_kwargs` paths now resolve a
   TensorDict key before its attributes, so a boundary or field named like a
   TensorDict method, such as `floor`, gives its value instead of the method.
