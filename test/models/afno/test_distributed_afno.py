@@ -39,6 +39,10 @@ def test_distributed_afno_single_process_forward(monkeypatch):
     DistributedManager.initialize()
     try:
         DistributedManager.create_process_subgroup("model_parallel", size=1)
+        # initialize() selects NCCL when CUDA is available. The head broadcast
+        # in the forward pass uses that backend, so the module and the input
+        # have to live on the manager device (CPU with Gloo, CUDA with NCCL).
+        device = DistributedManager().device
         for depth in (1, 2):
             model = DistributedAFNO(
                 inp_shape=[8, 8],
@@ -50,9 +54,10 @@ def test_distributed_afno_single_process_forward(monkeypatch):
                 num_blocks=2,
                 channel_parallel_inputs=False,
                 channel_parallel_outputs=False,
-            )
-            out = model(torch.randn(1, 4, 8, 8))
+            ).to(device)
+            out = model(torch.randn(1, 4, 8, 8, device=device))
             assert out.shape == (1, 4, 8, 8)
+            assert out.device == device
             assert torch.isfinite(out).all()
     finally:
         DistributedManager.cleanup()
