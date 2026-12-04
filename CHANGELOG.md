@@ -98,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DistributedAFNO` no longer raises `UnboundLocalError` on `scatter_shapes`
+  when its last block gathers an activation that is already sharded. Every
+  block is constructed that way, so a single-process forward (`WORLD_SIZE=1`)
+  failed for any depth.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
