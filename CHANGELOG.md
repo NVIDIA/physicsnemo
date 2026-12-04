@@ -134,6 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the model's class name, so a resume finds it. They also save and load an
   empty container module, such as an empty `nn.ModuleList`, which they
   silently skipped.
+- The unified external aero recipe reads a config key set to `null`, such as
+  `+training.field_weights=null`, as unset. It raised a `ValueError` before.
 
 ### Security
 
