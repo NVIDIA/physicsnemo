@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: step records add `iter_time_s`, each step's
   time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
   `peak_memory_gib`, so models' cost can be compared from the logs.
+- Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
+  weights that checkpoints as a file of its own next to the model's. The
+  unified external aero recipe uses it for `training.ema_decay`, off by default.
 
 ### Changed
 
