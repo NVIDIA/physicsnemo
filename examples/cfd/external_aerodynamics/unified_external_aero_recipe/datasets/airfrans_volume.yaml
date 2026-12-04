@@ -38,7 +38,7 @@ pipeline:
     drop_in_file_boundaries: false
   transforms:
     - _target_: ${dp:SubsampleMesh}
-      n_points: ${sampling_resolution}  # also caps the curves, which stay whole
+      n_points: ${sampling_resolution}  # any curve a model keeps is smaller, so stays whole
     - _target_: ${dp:NonDimensionalizeByMetadata}
       fields:
         velocity: velocity  # U / |U_inf|

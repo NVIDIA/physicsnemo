@@ -154,6 +154,16 @@ def test_the_interior_draw_is_uniform_and_the_curves_stay_whole(case_root):
     torch.testing.assert_close(
         ref.global_data["U_inf_mag"].reshape(()), (u.norm() - 62.116) / 17.914
     )
+    ### Each field takes its own scale: velocity |U_inf|, pressure
+    ### 0.5 |U_inf|^2 (rho_inf = 1, p_inf = 0), and nut the file's statistics.
+    stored = DomainMesh.load(case_root / CASE / f"{CASE}.pdmsh").interior.point_data
+    rows = _rows(ref)
+    scaled = ref.interior.point_data
+    torch.testing.assert_close(scaled["velocity"], stored["velocity"][rows] / u.norm())
+    torch.testing.assert_close(
+        scaled["pressure"], stored["pressure"][rows] / (0.5 * u.norm() ** 2)
+    )
+    torch.testing.assert_close(scaled["nut"], (stored["nut"][rows] - 8.0e-4) / 2.9e-3)
 
 
 @pytest.mark.parametrize(
