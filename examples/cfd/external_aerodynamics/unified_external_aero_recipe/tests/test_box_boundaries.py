@@ -118,6 +118,10 @@ def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
     ### Each device and dtype gets its copy once, not one per sample.
     again = t(vehicle.to(torch.float64)).boundaries["roof"]
     assert again.points.data_ptr() == wide.points.data_ptr()
+    ### ...but each sample's face meshes are its own: a field written into one
+    ### sample's face does not reach the next sample.
+    again.cell_data["tag"] = torch.ones(again.n_cells)
+    assert "tag" not in t(vehicle.to(torch.float64)).boundaries["roof"].cell_data.keys()
     with pytest.raises(ValueError, match="exist already"):
         t.apply_to_domain(both)
     with pytest.raises(ValueError, match="exactly once"):

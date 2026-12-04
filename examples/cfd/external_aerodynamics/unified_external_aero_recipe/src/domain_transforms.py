@@ -150,7 +150,9 @@ class AddBoxBoundaries(MeshTransform):
                 name: m.to(device=like.device, dtype=like.dtype)
                 for name, m in self._meshes.items()
             }
-        return dict(self._placed[key])
+        ### Each sample gets its own face meshes over the cached tensors, so a
+        ### later step that writes into one cannot reach the next sample.
+        return {name: m.with_data() for name, m in self._placed[key].items()}
 
     def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
         """The mesh as the interior of a ``DomainMesh`` whose boundaries are the faces."""
