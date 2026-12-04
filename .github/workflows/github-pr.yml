@@ -100,14 +100,20 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
+    # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+    - name: Bridge to internal physicsnemo-testing
+      uses: ./.github/actions/tmp-testing-bridge
+      with:
+        token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
+
     - name: Bootstrap cuDNN CI container
-      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/bootstrap-cudnn-ci
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
-      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/setup-uv-env
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -134,7 +140,7 @@ jobs:
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
 
     - name: Download CI test data
-      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/download-ci-data
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
@@ -165,14 +171,20 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
+    # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+    - name: Bridge to internal physicsnemo-testing
+      uses: ./.github/actions/tmp-testing-bridge
+      with:
+        token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
+
     - name: Bootstrap cuDNN CI container
-      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/bootstrap-cudnn-ci
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
-      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/setup-uv-env
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -217,7 +229,7 @@ jobs:
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
 
     - name: Download CI test data
-      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
+      uses: ./.physicsnemo-testing/.github/actions/download-ci-data
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 

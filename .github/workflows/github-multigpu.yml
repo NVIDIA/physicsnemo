@@ -143,8 +143,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+      # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+      - name: Bridge to internal physicsnemo-testing
+        uses: ./.github/actions/tmp-testing-bridge
+        with:
+          token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
       - name: Run dynamic multi-GPU stream
-        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
+        uses: ./.physicsnemo-testing/.github/actions/run-multigpu-tests
         with:
           stream: dynamic
           nproc: ${{ env.MULTIGPU_DYNAMIC_NPROC }}
@@ -181,8 +186,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+      # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+      - name: Bridge to internal physicsnemo-testing
+        uses: ./.github/actions/tmp-testing-bridge
+        with:
+          token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
       - name: Run static multi-GPU stream
-        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
+        uses: ./.physicsnemo-testing/.github/actions/run-multigpu-tests
         with:
           stream: static
           nproc: ${{ env.MULTIGPU_STATIC_NPROC }}
@@ -281,13 +291,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+      # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+      - name: Bridge to internal physicsnemo-testing
+        uses: ./.github/actions/tmp-testing-bridge
+        with:
+          token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
       - name: Download dynamic coverage shards
         uses: actions/download-artifact@v4
         with:
           name: coverage-multigpu-dynamic
           path: .
       - name: Replace dynamic coverage cache
-        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
+        uses: ./.physicsnemo-testing/.github/actions/replace-cache
         with:
           path: .coverage.pytest.multigpu-dynamic*
           key: coverage-multigpu-dynamic-latest
@@ -310,13 +325,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+      # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+      - name: Bridge to internal physicsnemo-testing
+        uses: ./.github/actions/tmp-testing-bridge
+        with:
+          token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
       - name: Download static coverage shards
         uses: actions/download-artifact@v4
         with:
           name: coverage-multigpu-static
           path: .
       - name: Replace static coverage cache
-        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
+        uses: ./.physicsnemo-testing/.github/actions/replace-cache
         with:
           path: .coverage.pytest.multigpu-static*
           key: coverage-multigpu-static-latest
