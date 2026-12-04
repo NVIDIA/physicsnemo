@@ -49,6 +49,20 @@ def _ellipse(n: int, center: float, a: float, b: float) -> np.ndarray:
     return np.stack([center + a * np.cos(t), b * np.sin(t), np.full(n, 0.5)], 1)
 
 
+def _naca0012_thickness(x: np.ndarray) -> np.ndarray:
+    """Half-thickness of a NACA 0012 whose trailing edge closes in a cusp."""
+    c = (0.2969, -0.1260, -0.3516, 0.2843, -0.1036)
+    return 0.6 * (c[0] * np.sqrt(x) + x * (c[1] + x * (c[2] + x * (c[3] + x * c[4]))))
+
+
+def _naca0012(n: int) -> np.ndarray:
+    """``n`` points counterclockwise on a NACA 0012 from its trailing edge (1, 0)."""
+    t = np.arange(n) * 2 * np.pi / n
+    x = 0.5 * (1 + np.cos(t))
+    y = np.sign(np.sin(t)) * _naca0012_thickness(x)
+    return np.stack([x, y, np.full(n, 0.5)], 1)
+
+
 def _write_curve(path: Path, points: np.ndarray, counterclockwise: bool) -> None:
     """A closed curve as 2-point line cells, with a field the converter drops."""
     n = len(points)
@@ -123,20 +137,77 @@ def test_a_stopped_save_leaves_no_finished_case(converted, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(DomainMesh, "save", stopped_save)
         with pytest.raises(OSError, match="disk full"):
-            convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+            convert_airfrans.main([str(raw), str(converted)])
     assert not dst.exists()
-    convert_airfrans.main([str(raw), str(converted), "--limit", "1"])
+    convert_airfrans.main([str(raw), str(converted)])
     assert dst.is_dir()
     assert not dst.with_name(dst.name + ".partial").exists()
 
 
-def test_manifest_is_copied(converted):
-    """The split manifest lands beside the converted cases."""
+def test_an_output_folder_inside_the_download_is_not_a_case(tmp_path):
+    """Only folders holding a case's source files are cases, so a second run
+    into an output folder inside the download converts the same cases."""
+    raw = tmp_path / "Dataset"
+    raw.mkdir()
+    case, release_winding = next(iter(CASES.items()))
+    _write_case(raw, case, release_winding, 0)
+    (raw / "manifest.json").write_text(json.dumps({"full_train": [case]}))
+    out = raw / "converted"
+    for _ in range(2):
+        convert_airfrans.main([str(raw), str(out)])
+    assert sorted(p.name for p in out.iterdir()) == sorted([case, "manifest.json"])
+
+
+def test_distance_at_a_cusped_trailing_edge(tmp_path):
+    """Behind a cusp the band's pseudo-normals can give the wrong sign, and
+    the closest points leave the plane by roundoff. The distance is still the
+    airfoil's, and its direction stays in the plane."""
+    path = tmp_path / "foil.vtp"
+    _write_curve(path, _naca0012(N_FOIL), counterclockwise=False)
+    foil = convert_airfrans.read_curve(path, normals_outward=True)
+    rng = np.random.default_rng(0)
+    xy = rng.uniform([-0.5, -0.5], [2.5, 0.5], size=(2000, 2))
+    in_chord = (xy[:, 0] > 0) & (xy[:, 0] < 1)
+    thickness = _naca0012_thickness(np.clip(xy[:, 0], 0, 1))
+    xy = xy[~in_chord | (np.abs(xy[:, 1]) > 1.1 * thickness + 1e-3)]
+    wake = np.c_[np.linspace(1.001, 2.5, 50), np.zeros(50)]
+    q = torch.tensor(np.c_[np.r_[xy, wake], np.zeros(len(xy) + 50)]).float()
+
+    sdf, normals = convert_airfrans.distance_to(foil, q)
+    dist, direction = _closest_on_curve(q.double().numpy(), foil)
+    np.testing.assert_allclose(sdf.numpy(), dist, atol=1e-6)
+    np.testing.assert_allclose(normals.numpy(), direction, atol=1e-3)
+    assert torch.equal(normals[:, 2], torch.zeros(len(q)))
+
+
+def test_manifest_is_written(converted):
+    """The split manifest is written beside the converted cases."""
     manifest = json.loads((converted / "manifest.json").read_text())
     assert manifest == {
         "full_train": [next(iter(CASES))],
         "full_test": [list(CASES)[1]],
     }
+
+
+def test_a_limited_manifest_lists_only_the_converted_cases(converted, tmp_path):
+    """With ``--limit``, each split keeps only the cases converted, and a split
+    left without any stays as an empty list."""
+    raw = converted.parent / "Dataset"
+    convert_airfrans.main([str(raw), str(tmp_path), "--limit", "1"])
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest == {"full_train": [next(iter(CASES))], "full_test": []}
+
+
+def test_a_missing_manifest_fails_before_any_case(tmp_path):
+    """A download without ``manifest.json`` fails before it converts a case."""
+    raw = tmp_path / "Dataset"
+    raw.mkdir()
+    case, release_winding = next(iter(CASES.items()))
+    _write_case(raw, case, release_winding, 0)
+    out = tmp_path / "converted"
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        convert_airfrans.main([str(raw), str(out)])
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("case", CASES)

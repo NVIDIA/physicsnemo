@@ -39,9 +39,11 @@ and the split file ``manifest.json``. For each case this writes
   and speed ``U_inf_mag``, ``rho_inf = 1`` and ``p_inf = 0`` (the pressure is
   kinematic), ``nu`` and the chord ``L_ref``, and ``Re = U_inf_mag * L_ref / nu``.
 
-``manifest.json`` is copied beside the cases, so the recipe's
+``manifest.json`` is written beside the cases, so the recipe's
 ``train_split`` / ``val_split`` select its splits (``full_train``,
-``full_test``, ``scarce_train``, ``reynolds_*`` and ``aoa_*``).
+``full_test``, ``scarce_train``, ``reynolds_*`` and ``aoa_*``). Each split
+keeps only the cases this run converts, so after ``--limit`` the manifest
+names just those.
 
 Usage::
 
@@ -51,6 +53,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import shutil
 from pathlib import Path
@@ -169,11 +172,26 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("dataset", type=Path, help="the download's Dataset folder")
     parser.add_argument("out", type=Path, help="output folder for the case files")
-    parser.add_argument("--limit", type=int, default=None, help="convert N cases")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="convert the first N cases; the manifest lists only these",
+    )
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
+    manifest_path = args.dataset / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"{manifest_path} not found: pass the download's Dataset folder"
+        )
+    manifest = json.loads(manifest_path.read_text())
 
-    cases = sorted(p for p in args.dataset.iterdir() if p.is_dir())[: args.limit]
+    ### A case is a folder with its source files, so an output folder inside the
+    ### download is not taken for one on a rerun.
+    cases = sorted(
+        p for p in args.dataset.iterdir() if (p / f"{p.name}_internal.vtu").is_file()
+    )[: args.limit]
     args.out.mkdir(parents=True, exist_ok=True)
     for i, case_dir in enumerate(cases, 1):
         dst = args.out / case_dir.name / f"{case_dir.name}.pdmsh"
@@ -188,7 +206,9 @@ def main(argv: list[str] | None = None) -> None:
         shutil.rmtree(dst, ignore_errors=True)
         partial.rename(dst)
         print(f"[{i}/{len(cases)}] {dst}", flush=True)
-    shutil.copyfile(args.dataset / "manifest.json", args.out / "manifest.json")
+    names = {case_dir.name for case_dir in cases}
+    manifest = {k: [c for c in v if c in names] for k, v in manifest.items()}
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":
