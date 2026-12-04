@@ -153,7 +153,6 @@ of Apache-2.0. Each carries the MIT text in its header.
 - `examples/cfd/darcy_transolver/config.yaml`
 - `examples/cfd/darcy_transolver/config_fix.yaml`
 - `examples/cfd/darcy_transolver/convert_mat_to_npz.py`
-- `examples/cfd/external_aerodynamics/transformer_models/deprecated/datapipe.py`
 - `examples/cfd/external_aerodynamics/transformer_models/src/compute_normalizations.py`
 
 ## Dependencies

@@ -116,6 +116,7 @@ from physicsnemo.datapipes import DataLoader
 from physicsnemo.datapipes.keys import as_nested_key, with_leaf_name
 from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.mesh import DomainMesh
+from physicsnemo.optim import ExponentialMovingAverage
 from physicsnemo.utils import load_checkpoint
 from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
 
@@ -137,6 +138,25 @@ def resolve_checkpoint_path(cfg: DictConfig) -> str:
     if explicit:
         return str(explicit)
     return os.path.join(str(cfg.checkpoint_dir), str(cfg.run_id), "checkpoints")
+
+
+def load_weights(
+    model: torch.nn.Module,
+    ckpt_path: str,
+    ema_decay: float | None,
+    device: torch.device | str,
+) -> int:
+    """``load_checkpoint`` into ``model``, and return the loaded epoch.
+
+    With ``ema_decay`` set, as in training, the checkpoint's EMA of the weights
+    is loaded too and copied into the model, which then holds the averages.
+    """
+    if ema_decay is None:
+        return load_checkpoint(path=ckpt_path, models=model, device=device)
+    ema = ExponentialMovingAverage(model, ema_decay)
+    epoch = load_checkpoint(path=ckpt_path, models=[model, ema], device=device)
+    ema.copy_to()
+    return epoch
 
 
 ### ---------------------------------------------------------------------------
@@ -515,7 +535,10 @@ def main(cfg: DictConfig) -> None:
     num_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model: {model.__class__.__name__} ({num_params:,} params)")
 
-    loaded_epoch = load_checkpoint(path=ckpt_path, models=model, device=device)
+    ### A run trained with `training.ema_decay` is scored on the EMA of its
+    ### weights with `training.ema_decay` set here.
+    ema_decay = cfg.training.get("ema_decay", None)
+    loaded_epoch = load_weights(model, ckpt_path, ema_decay, device)
     ### The trainer always saves with epoch >= 1, so 0 here means nothing
     ### was restored (`load_checkpoint` only logs in that case) -- e.g.
     ### `checkpoint_path` pointing at the run directory instead of its
