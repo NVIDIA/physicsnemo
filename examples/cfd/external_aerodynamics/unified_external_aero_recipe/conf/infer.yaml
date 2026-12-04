@@ -80,9 +80,10 @@ output_dir: inference
 # for datasets that declare neither transform (fields already physical).
 redimensionalize: true
 
-# Best-effort physical-scale geometry: multiply coordinates by L_ref.  The
-# per-sample CenterMesh offset is not stored, so geometry remains centered
-# at the origin; field values are unaffected either way.  Off by default.
+# Restore physical scale and position: multiply coordinates by L_ref, then
+# add back the CenterMesh center stored in global_data.center. A dataset that
+# does not store the center stays centered at the origin. Field values are
+# unaffected. Off by default.
 rescale_geometry: false
 
 # -- Runtime ----------------------------------------------------------------
@@ -125,8 +126,9 @@ force_coefficients:
   # global_data.L_ref (the same length used to non-dimensionalize geometry).
   reference_length: null
   # Moment reference point, in the centered + physical-scale body frame
-  # (origin = the CenterMesh area/point centroid; the absolute offset is
-  # not recoverable). Predicted and reference moments use the same frame.
+  # (origin = the CenterMesh area/point centroid). This integration setting
+  # is not shifted when attach_and_save restores output geometry translation.
+  # Predicted and reference moments use the same frame.
   moment_center: [0.0, 0.0, 0.0]
   # Global "up" axis; the drag axis is taken from each sample's U_inf and
   # the lift axis is `up` orthogonalized against drag.
