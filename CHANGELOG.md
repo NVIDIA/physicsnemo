@@ -98,6 +98,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `InteractionNet` now passes both edge endpoints into `EdgeBlock`. The
+  aggregation name was passed positionally, so it bound `node_dim` and
+  turned receiver features off. Checkpoints trained that way still load:
+  the missing receiver columns are inserted as zeros, and the loaded
+  network matches the checkpoint until those columns are trained.
+- `VFGNLearnedSimulator.forward` adds last-step input noise to targets of
+  shape `(N, predict_length, D)`, and to `(N, D)` when predicting one
+  step. Adding `(N, D)` to noise of shape `(N, 1, D)` had broadcast the
+  target to `(N, N, D)`.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
