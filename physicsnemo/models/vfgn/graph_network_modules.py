@@ -229,10 +229,12 @@ class EdgeBlock(Module):
     Notes
     -----
     Legacy checkpoints stored an edge MLP whose first layer saw edge features
-    and sender features only. When receiver features are enabled,
-    ``load_state_dict`` inserts a zero block for the receiver columns so those
-    checkpoints reproduce their original outputs until the new columns are
-    trained.
+    and sender features only. When both endpoints are enabled and the live
+    first layer has width ``3 * F``, ``load_state_dict`` inserts a zero
+    receiver block only if the saved width is exactly ``2 * F``. ``F`` is the
+    node and edge feature size and can differ from the MLP output size. Any
+    other saved width, including one whose feature size is not yet known, is
+    loaded unchanged.
     """
 
     def __init__(
@@ -267,11 +269,11 @@ class EdgeBlock(Module):
     ):
         r"""Insert zero receiver columns into a legacy edge-MLP state dict.
 
-        The first linear layer is created on the first forward, so a
-        checkpoint saved before receiver features were included has input
-        width ``2 * F`` (edge features, then sender features). The fixed
-        block concatenates receiver features between those two blocks and
-        expects width ``3 * F``.
+        The fixed block concatenates edge, receiver, and sender features, so
+        the current input width is ``3 * F``. A checkpoint that omitted
+        receivers has width ``2 * F``. ``F`` is taken from the live ``lin_s``
+        layer. It is not the MLP output size, and the two widths are not
+        inferred when that layer does not exist yet.
 
         Parameters
         ----------
@@ -307,11 +309,16 @@ class EdgeBlock(Module):
         if weight.ndim != 2 or weight.shape[0] != hidden:
             return
 
-        feature_size = _legacy_receiver_feature_size(module, weight)
-        if feature_size is not None:
+        layouts = _receiver_input_layouts(module)
+        if layouts is not None:
+            legacy_in, current_in = layouts
+        else:
+            legacy_in, current_in = None, None
+        if legacy_in is not None and weight.shape[1] == legacy_in:
+            feature_size = current_in // 3
             # Columns are [edge | sender]. Insert zeros for the receiver
             # features so the layout matches [edge | receiver | sender].
-            expanded = weight.new_zeros(hidden, 3 * feature_size)
+            expanded = weight.new_zeros(hidden, current_in)
             expanded[:, :feature_size] = weight[:, :feature_size]
             expanded[:, 2 * feature_size :] = weight[:, feature_size:]
             state_dict[weight_key] = expanded
@@ -325,14 +332,10 @@ class EdgeBlock(Module):
             )
             return
 
-        # The layer does not exist until the first forward. A checkpoint that
-        # already has the fixed width should still load before that forward.
-        latent = module._edge_model.lin_e.out_features
-        if (
-            not hasattr(module._edge_model, "lin_s")
-            and latent > 0
-            and weight.shape[1] == 3 * latent
-        ):
+        # Not the legacy layout. Keep the saved width, including when ``lin_s``
+        # does not exist yet. ``2 * latent_size`` is a valid current width for
+        # a different feature size and must not be widened.
+        if not hasattr(module._edge_model, "lin_s"):
             _ensure_edge_input_layer(module, weight)
 
     def forward(self, node_attr, edge_attr, receivers, senders):
@@ -365,38 +368,39 @@ class EdgeBlock(Module):
         return node_attr, updated_edges, receivers, senders
 
 
-def _legacy_receiver_feature_size(module, weight):
-    r"""Return ``F`` when ``weight`` is a legacy ``[edge | sender]`` matrix.
+def _receiver_input_layouts(module):
+    r"""Return the exact legacy and current edge-MLP input widths.
+
+    Both endpoints contribute one block of width ``F``, and the edge features
+    contribute another. The current layout is therefore ``3 * F`` and the
+    legacy layout, which omitted receivers, is ``2 * F``. ``F`` is the input
+    feature size of the live ``lin_s`` layer. It is not ``lin_e``'s output
+    size, so the layouts are unknown until that layer exists.
 
     Parameters
     ----------
     module : EdgeBlock
-        Block being loaded. Its current ``lin_s`` width, when present, is
-        ``3 * F``.
-    weight : torch.Tensor
-        First-layer weight from the checkpoint, shape ``(hidden, in_features)``.
+        Block being loaded. Both endpoints must be enabled.
 
     Returns
     -------
-    int or None
-        Feature size ``F`` when the checkpoint width is ``2 * F``, otherwise
-        ``None``.
+    tuple of int or None
+        ``(legacy_in, current_in)`` when ``lin_s`` width is exactly ``3 * F``,
+        otherwise ``None``.
     """
-    in_features = weight.shape[1]
-    lin = getattr(module._edge_model, "lin_s", None)
-    if (
-        lin is not None
-        and lin.out_features == weight.shape[0]
-        and lin.in_features % 3 == 0
-    ):
-        feature = lin.in_features // 3
-        if feature > 0 and in_features == 2 * feature:
-            return feature
+    if not (module.use_receiver_nodes and module.use_sender_nodes):
         return None
-    latent = module._edge_model.lin_e.out_features
-    if latent > 0 and in_features == 2 * latent:
-        return latent
-    return None
+    lin = getattr(module._edge_model, "lin_s", None)
+    if lin is None or lin.in_features <= 0 or lin.in_features % 3 != 0:
+        return None
+    feature_size = lin.in_features // 3
+    if feature_size <= 0:
+        return None
+    # Edge features are always present. The legacy InteractionNet call kept
+    # senders and dropped receivers, so the old width is two blocks.
+    legacy_blocks = 1 + int(bool(module.use_sender_nodes))
+    current_blocks = legacy_blocks + int(bool(module.use_receiver_nodes))
+    return legacy_blocks * feature_size, current_blocks * feature_size
 
 
 def _ensure_edge_input_layer(module, weight):

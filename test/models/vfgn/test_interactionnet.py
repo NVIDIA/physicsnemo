@@ -156,19 +156,36 @@ def test_legacy_edge_checkpoint_loads_and_matches_receiver_free_output():
     torch.testing.assert_close(loaded_receiver, loaded_edges)
 
 
-def test_legacy_edge_checkpoint_loads_before_first_forward():
-    """``lin_s`` is created on the first forward; a legacy file must still load."""
-    latent, hidden, layers = 4, 8, 2
-    node_attr, edge_attr, receivers, senders = _graph(latent)
-    legacy_edge = EdgeBlock(
+def _feature_graph(n_features, n_nodes=4):
+    """Graph tensors whose node and edge width is independent of ``latent_size``."""
+    node_attr = torch.randn(n_nodes, n_features)
+    edge_attr = torch.randn(2, n_features)
+    receivers = torch.tensor([0, 2])
+    senders = torch.tensor([1, 2])
+    return node_attr, edge_attr, receivers, senders
+
+
+def test_valid_checkpoint_is_not_widened_when_feature_size_differs_from_latent():
+    """A current width of ``3 * F`` must not be treated as legacy ``2 * latent``.
+
+    ``latent_size=6`` and four features per node and edge already use both
+    endpoints, so the saved matrix has width 12. That equals ``2 * latent_size``.
+    Loading it into a fresh block must keep width 12. Widening it to 18 makes
+    the next forward, which still supplies 12 columns, fail.
+    """
+    latent, hidden, layers, features = 6, 8, 2, 4
+    node_attr, edge_attr, receivers, senders = _feature_graph(features)
+    source = EdgeBlock(
         hidden,
         layers,
         latent,
         node_dim=0,
-        use_receiver_nodes=False,
+        use_receiver_nodes=True,
         use_sender_nodes=True,
     )
-    legacy_edge(node_attr, edge_attr, receivers, senders)
+    source(node_attr, edge_attr, receivers, senders)
+    assert source._edge_model.lin_e.out_features == latent
+    assert source._edge_model.lin_s.in_features == 3 * features
 
     fresh = EdgeBlock(
         hidden,
@@ -179,11 +196,59 @@ def test_legacy_edge_checkpoint_loads_before_first_forward():
         use_sender_nodes=True,
     )
     assert not hasattr(fresh._edge_model, "lin_s")
-    with pytest.warns(UserWarning, match="receiver"):
-        fresh.load_state_dict(legacy_edge.state_dict())
-    assert fresh._edge_model.lin_s.in_features == 3 * latent
-    _, legacy_edges, _, _ = legacy_edge(node_attr, edge_attr, receivers, senders)
+    saved = source._edge_model.lin_s.weight.detach().clone()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        fresh.load_state_dict(source.state_dict())
+    assert fresh._edge_model.lin_s.in_features == 3 * features
+    assert torch.equal(fresh._edge_model.lin_s.weight, saved)
+    _, source_edges, _, _ = source(node_attr, edge_attr, receivers, senders)
     _, loaded_edges, _, _ = fresh(node_attr, edge_attr, receivers, senders)
+    torch.testing.assert_close(loaded_edges, source_edges)
+
+
+def test_legacy_checkpoint_migrates_when_feature_size_is_known():
+    """A checkpoint that really omitted receivers is expanded from ``2 * F``.
+
+    The feature size is the live layer's width divided by three, not the MLP
+    output size. Here ``F`` is 4 and ``latent_size`` is 6, so the legacy width
+    is 8 and the current width is 12.
+    """
+    latent, hidden, layers, features = 6, 8, 2, 4
+    node_attr, edge_attr, receivers, senders = _feature_graph(features)
+    legacy_edge = EdgeBlock(
+        hidden,
+        layers,
+        latent,
+        node_dim=0,
+        use_receiver_nodes=False,
+        use_sender_nodes=True,
+    )
+    legacy_edge(node_attr, edge_attr, receivers, senders)
+    assert legacy_edge._edge_model.lin_s.in_features == 2 * features
+
+    fixed = EdgeBlock(
+        hidden,
+        layers,
+        latent,
+        node_dim=0,
+        use_receiver_nodes=True,
+        use_sender_nodes=True,
+    )
+    fixed(node_attr, edge_attr, receivers, senders)
+    assert fixed._edge_model.lin_s.in_features == 3 * features
+
+    with pytest.warns(UserWarning, match="receiver"):
+        fixed.load_state_dict(legacy_edge.state_dict())
+
+    weight = fixed._edge_model.lin_s.weight
+    legacy_weight = legacy_edge._edge_model.lin_s.weight
+    assert weight.shape[1] == 3 * features
+    assert torch.equal(weight[:, :features], legacy_weight[:, :features])
+    assert torch.count_nonzero(weight[:, features : 2 * features]) == 0
+    assert torch.equal(weight[:, 2 * features :], legacy_weight[:, features:])
+    _, legacy_edges, _, _ = legacy_edge(node_attr, edge_attr, receivers, senders)
+    _, loaded_edges, _, _ = fixed(node_attr, edge_attr, receivers, senders)
     torch.testing.assert_close(loaded_edges, legacy_edges)
 
 
