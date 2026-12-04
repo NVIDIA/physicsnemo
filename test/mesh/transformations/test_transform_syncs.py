@@ -26,7 +26,11 @@ import pytest
 import torch
 
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.mesh.calculus.measure import (
+    point_measures,
+    set_cell_measures,
+    set_point_measures,
+)
 from physicsnemo.mesh.primitives.planar import structured_grid
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from physicsnemo.mesh.transformations.geometric import (
@@ -397,3 +401,18 @@ def test_random_augmentations_are_sync_free():
         for t in transforms:
             t(mesh)
     torch.cuda.synchronize()
+
+
+@requires_cuda
+def test_default_similarity_test_runs_once():
+    """Regression: under the default flag, point normals and cell measures each
+    ran the similarity test, and each read a device scalar to the host."""
+    mesh = _surface("cuda")
+    set_cell_measures(mesh, mesh.cell_areas.clone())
+    matrix = rotation_matrix(0.3, "z", 3, mesh.points.device, mesh.points.dtype)
+    transform(mesh, matrix, assume_invertible=True)  # warm up
+    torch.cuda.synchronize()
+
+    with _cuda_sync_budget(1):
+        moved = transform(mesh, matrix, assume_invertible=True)
+    assert ("point", "normals") in _cache_keys(moved)
