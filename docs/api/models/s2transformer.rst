@@ -11,9 +11,7 @@ Legendre-Gauss input decoded to an equiangular output.
 
 S2Transformer is in ``physicsnemo.experimental.models.s2transformer`` and can
 change between releases. It needs the optional ``torch_harmonics>=0.9.3``
-dependency, installed with ``pip install nvidia-physicsnemo[s2transformer-extras]``
-(this extra requires ``torch>=2.14`` and cannot be combined with the ``cu12``,
-``natten-*`` or ``transformer-engine-cu12`` extras).
+dependency, which is not installed with PhysicsNeMo.
 
 .. autoclass:: physicsnemo.experimental.models.s2transformer.S2Transformer
     :show-inheritance:

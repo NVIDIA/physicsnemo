@@ -23,9 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
-  a spherical transformer built on torch-harmonics attention. It needs the new
-  `s2transformer-extras`, which requires `torch>=2.14` and so conflicts with the
-  `cu12`, `natten-*` and `transformer-engine-cu12` extras.
+  a spherical transformer built on torch-harmonics attention. It needs the
+  optional `torch_harmonics>=0.9.3` package, installed separately.
 
 ### Changed
 

@@ -44,8 +44,14 @@ from physicsnemo.nn import DropPath
 register_package_hint(
     "torch_harmonics",
     "torch_harmonics is required for the spherical transformer (S2Transformer) "
-    "models.\nInstall with:\n  pip install torch_harmonics>=0.9.3\n"
-    "  pip install nvidia-physicsnemo[s2transformer-extras]",
+    "models. Prebuilt wheels are pinned to one PyTorch minor version, and the\n"
+    "PyPI wheel is CPU-only. If a CUDA build on https://pypi.nvidia.com matches\n"
+    "your PyTorch, install it, e.g. for PyTorch 2.14:\n"
+    "  pip install torch-harmonics-cuda-latest --extra-index-url https://pypi.nvidia.com\n"
+    "Otherwise build from source against your installed PyTorch:\n"
+    "  TORCH_HARMONICS_BUILD_CUDA_EXTENSION=1 pip install --no-build-isolation --no-deps \\\n"
+    "    \"torch_harmonics @ git+https://github.com/NVIDIA/torch-harmonics.git@v0.9.4\"\n"
+    "See https://github.com/NVIDIA/torch-harmonics#installation",
 )
 th = OptionalImport("torch_harmonics")
 
