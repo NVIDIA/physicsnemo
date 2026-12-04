@@ -41,6 +41,12 @@ jobs:
     steps:
     - uses: actions/checkout@v6
 
+    # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+    - name: Bridge to internal physicsnemo-testing
+      uses: ./.github/actions/tmp-testing-bridge
+      with:
+        token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
+
     - uses: actions/setup-python@v6
       with:
         python-version: ${{ matrix.python-version }}
@@ -93,6 +99,12 @@ jobs:
 
     steps:
     - uses: actions/checkout@v6
+
+    # TEMPORARY: remove once NVIDIA/physicsnemo-testing is public.
+    - name: Bridge to internal physicsnemo-testing
+      uses: ./.github/actions/tmp-testing-bridge
+      with:
+        token: ${{ secrets.PHYSICSNEMO_TESTING_READ_TOKEN }}
 
     - uses: actions/setup-python@v6
       id: setup_python
