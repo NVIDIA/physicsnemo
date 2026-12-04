@@ -438,6 +438,13 @@ supports checkpointing (auto-resume), TensorBoard + JSONL logging,
 mixed precision (float16/bfloat16), `torch.compile`, and NVIDIA
 profiling.
 
+`training.ema_decay` (default `null`, off) keeps an exponential moving
+average of the weights with `physicsnemo.optim.ExponentialMovingAverage`,
+for example `training.ema_decay=0.9999`. Validation runs on the averages.
+Each checkpoint saves them in a file of their own, next to the model's
+file, which keeps the trained weights. A resume continues both, and
+`infer.py` scores the averages with `training.ema_decay` set.
+
 ### Infer
 
 ```bash

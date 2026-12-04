@@ -32,6 +32,7 @@ import importlib
 import importlib.util
 import pathlib
 import random
+import warnings
 from collections import defaultdict
 from importlib import metadata
 
@@ -40,6 +41,8 @@ import pytest
 import torch
 from packaging.requirements import Requirement
 from packaging.version import Version
+
+from physicsnemo.testing.common import utils as common_utils
 
 NFS_DATA_PATH = "/data/nfs/physicsnemo-data"
 
@@ -106,6 +109,8 @@ def nfs_data_dir(request):
 
 
 def pytest_configure(config):
+    # Reference outputs (validate_*accuracy file_name=...) are relative to <rootdir>/test.
+    common_utils.REFERENCE_ROOT = config.rootpath / "test"
     config.addinivalue_line("markers", "multigpu_dynamic: mark test as multigpu to run")
     config.addinivalue_line(
         "markers", "multigpu_static: mark test to run only with --multigpu-static flag"
@@ -127,13 +132,15 @@ def pytest_configure(config):
         DistributedManager.initialize()
         # Only load the plugin when running distributed tests
         config.pluginmanager.register(
-            __import__("test.plugins.distributed_print", fromlist=[""]),
+            __import__("physicsnemo.testing.plugins.distributed_print", fromlist=[""]),
             name="distributed_print",
         )
 
         # And this one sets up distributed fixtures for static parallel tests.
         config.pluginmanager.register(
-            __import__("test.plugins.distributed_fixtures", fromlist=[""]),
+            __import__(
+                "physicsnemo.testing.plugins.distributed_fixtures", fromlist=[""]
+            ),
             name="distributed_fixtures",
         )
 
@@ -276,3 +283,37 @@ def reset_dynamo_state():
     # Reset after test completes
     torch._dynamo.reset()
     torch._dynamo.config.error_on_recompile = False
+
+
+@pytest.fixture(autouse=True, scope="function")
+def destroy_leaked_process_group(request):
+    """Destroy a torch.distributed process group that a test left behind.
+
+    Outside ``--multigpu-static`` each test should end with no process group.
+    A leftover group breaks later tests that create their own, and an NCCL
+    group's watchdog can invalidate CUDA graph capture in later tests. The
+    warning names the test that leaked it; it is raised after the cleanup so
+    that ``-W error`` fails the leaking test without skipping the cleanup.
+    """
+    yield
+    if request.config.getoption("--multigpu-static"):
+        return
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    try:
+        try:
+            from physicsnemo.distributed import DistributedManager
+        except ImportError:  # physicsnemo core not installed
+            pass
+        else:
+            DistributedManager.cleanup()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    warnings.warn(
+        f"{request.node.nodeid} left a torch.distributed process group "
+        "initialized; destroyed it so later tests start clean.",
+        stacklevel=1,
+    )
