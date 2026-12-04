@@ -298,6 +298,28 @@ def test_force_accumulator_means_and_mae():
     assert cd["mae"] == pytest.approx(1.0)  # (|1-0| + |3-4|) / 2
 
 
+def test_force_accumulator_skips_and_counts_non_finite_samples():
+    """A NaN target cell makes that sample's coefficients NaN, not the run's means.
+
+    ``training.mask_nonfinite_targets`` lets NaN targets reach the integral. The
+    sample is left out, as the field metrics leave out NaN, and counted.
+    """
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    torch.manual_seed(0)
+    cp, cf = torch.rand(n), torch.rand(n, 3)
+    cp_true = cp.clone()
+    cp_true[0] = float("nan")
+    acc = forces.ForceAccumulator()
+    pred = forces.force_moment_coefficients(surface, cp, cf, **_COMMON)
+    for true in (cp, cp_true):
+        acc.update(pred, forces.force_moment_coefficients(surface, true, cf, **_COMMON))
+
+    cd = acc.summary()[1]["CD"]
+    assert cd == {"pred_mean": pred["CD"], "true_mean": pred["CD"], "mae": 0.0}
+    assert (acc.count, acc.skipped) == (1, 1)
+
+
 def test_force_accumulator_keys_are_rank_invariant():
     """A never-updated accumulator carries the same `totals` keys as an updated one.
 

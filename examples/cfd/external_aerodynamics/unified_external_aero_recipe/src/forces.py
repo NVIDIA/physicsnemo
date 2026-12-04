@@ -86,6 +86,7 @@ Conventions and assumptions:
   cap.
 """
 
+import math
 import warnings
 from dataclasses import dataclass
 from typing import Any, get_args
@@ -385,8 +386,10 @@ class ForceAccumulator:
     """Running sums of per-sample force/moment coefficients for reporting.
 
     Accumulates predicted / reference means and per-coefficient MAE across
-    samples. ``totals`` and ``count`` are public so an external all-reduce
-    can fold them across ranks before :meth:`summary`.
+    samples. A sample with a non-finite coefficient, such as one with a NaN
+    cell, is left out and counted in ``skipped``, as the field metrics leave
+    out NaN. ``totals``, ``count`` and ``skipped`` are public so an external
+    all-reduce can fold them across ranks before :meth:`summary`.
     """
 
     def __init__(self) -> None:
@@ -404,9 +407,17 @@ class ForceAccumulator:
             for stat in ("pred", "true", "mae")
         }
         self.count: int = 0
+        self.skipped: int = 0
 
     def update(self, pred: dict[str, float], true: dict[str, float]) -> None:
         """Fold one sample's predicted / reference coefficients into the sums."""
+        if not all(
+            math.isfinite(sample[name])
+            for sample in (pred, true)
+            for name in COEFFICIENT_NAMES
+        ):
+            self.skipped += 1
+            return
         for name in COEFFICIENT_NAMES:
             self.totals[f"{name}_pred"] += pred[name]
             self.totals[f"{name}_true"] += true[name]

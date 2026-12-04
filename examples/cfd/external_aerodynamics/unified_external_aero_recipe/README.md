@@ -489,6 +489,10 @@ ${output_dir}/${run_id}/
   optionally `reference_length` / `moment_center`) for physically
   meaningful magnitudes; the predicted-vs-reference comparison is
   independent of the reference area. Volume runs (no Cp/Cf) auto-skip.
+  A sample with a non-finite coefficient, such as from a NaN cell, keeps
+  NaN in its `infer_step` row and is left out of the table, as the field
+  metrics leave out NaN. `num_skipped` in `infer_forces_summary` counts
+  such samples.
   See `src/forces.py` for the sign conventions, and
   `physicsnemo.metrics.cae.surface_forces` for the integration.
 - Inference runs at full mesh resolution by default (a large

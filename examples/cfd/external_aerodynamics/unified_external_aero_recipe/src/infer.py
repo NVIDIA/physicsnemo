@@ -782,6 +782,9 @@ def main(cfg: DictConfig) -> None:
     force_acc.totals, force_acc.count = _allreduce_sums(
         force_acc.totals, force_acc.count, device
     )
+    force_acc.skipped = int(
+        fused_all_reduce(torch.tensor(force_acc.skipped), device=device).item()
+    )
 
     averages = {
         k: math.nan if count and not valid[k] else totals[k] / max(valid[k], 1)
@@ -815,15 +818,22 @@ def main(cfg: DictConfig) -> None:
                 tablefmt="pretty",
             )
             logger.info(
-                f"\nForce / moment coefficients over {force_acc.count} samples:\n"
+                f"\nForce / moment coefficients over {force_acc.count} samples, "
+                f"skipping {force_acc.skipped} with non-finite coefficients:\n"
                 f"{ftable}\n"
             )
             log_jsonl(
                 {
                     "phase": "infer_forces_summary",
                     "num_samples": force_acc.count,
+                    "num_skipped": force_acc.skipped,
                     "coefficients": coeff_summary,
                 }
+            )
+        elif force_acc.skipped:
+            logger.warning(
+                f"All {force_acc.skipped} surface samples have non-finite force "
+                "coefficients, so they have no force summary."
             )
 
     logger.info(f"Inference complete! Predictions written to {pred_dir}")
