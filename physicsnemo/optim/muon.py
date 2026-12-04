@@ -49,6 +49,7 @@ from typing import Callable
 import torch
 from torch import Tensor
 from torch.optim import Muon as _TorchMuon
+from torch.optim import Optimizer
 
 __all__ = ["Muon"]
 
@@ -76,14 +77,15 @@ def _adjust_lr(lr: float, adjust_lr_fn: str | None, shape: torch.Size) -> float:
         One of ``"original"``, ``"match_rms_adamw"``, ``"spectral_unclamped"``
         or None.
     shape : torch.Size
-        Shape ``(A, B, ...)`` of the parameter.
+        Shape ``(..., A, B)`` of the parameter: a matrix, or a stack of
+        matrices whose leading dimensions do not enter the rule.
 
     Returns
     -------
     float
         The adjusted learning rate.
     """
-    a, b = shape[:2]
+    a, b = shape[-2:]
     if adjust_lr_fn is None or adjust_lr_fn == "original":
         ratio = math.sqrt(max(1, a / b))
     elif adjust_lr_fn == "match_rms_adamw":
@@ -197,7 +199,7 @@ def _batched_newton_schulz(
 
 
 class Muon(_TorchMuon):
-    r"""Fused Muon optimizer for 2-D parameters.
+    r"""Fused Muon optimizer for 2-D parameters and stacks of them.
 
     Subclass of :class:`torch.optim.Muon` that batches the Newton-Schulz
     orthogonalization across parameters of the same shape using ``torch.bmm`` /
@@ -209,14 +211,19 @@ class Muon(_TorchMuon):
     so it is numerically equivalent (batched matmuls compute each matrix
     independently) and checkpoint-compatible.
 
-    Muon only optimizes 2-D parameters (linear / attention weight matrices). Use
-    a standard optimizer such as AdamW for biases, norms, and embeddings -- for
-    example via :class:`physicsnemo.optim.CombinedOptimizer`.
+    Muon optimizes 2-D parameters (linear / attention weight matrices). Unlike
+    :class:`torch.optim.Muon`, it also takes a parameter with more dimensions,
+    such as per-head matrices of shape ``(H, M, D)``, as a stack of independent
+    matrices: each trailing ``(M, D)`` matrix is orthogonalized on its own, and
+    ``adjust_lr_fn`` uses the trailing two dimensions. Use a standard optimizer
+    such as AdamW for biases, norms, and embeddings -- for example via
+    :class:`physicsnemo.optim.CombinedOptimizer`.
 
     Parameters
     ----------
     params : iterable
-        Iterable of 2-D parameters or parameter-group dicts.
+        Iterable of parameters with at least 2 dimensions, or parameter-group
+        dicts.
     lr : float, optional
         Learning rate. Default 1e-3.
     weight_decay : float, optional
@@ -316,7 +323,19 @@ class Muon(_TorchMuon):
         return groups
 
     def __init__(self, params, *args, cuda_graph: bool = False, **kwargs) -> None:
-        super().__init__(params, *args, **kwargs)
+        # torch.optim.Muon validates the hyperparameters and builds the defaults,
+        # but rejects any parameter that is not 2-D. Let it do the former on a
+        # placeholder matrix, then register the parameters, which may also be
+        # stacks of matrices.
+        defaults = _TorchMuon([torch.empty(1, 1)], *args, **kwargs).defaults
+        Optimizer.__init__(self, params, defaults)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim < 2:
+                    raise ValueError(
+                        "Muon only supports 2D parameters or stacks of them "
+                        f"whereas we found a parameter with size: {p.size()}"
+                    )
         if cuda_graph:
             _check_one_cuda_device(p for g in self.param_groups for p in g["params"])
         self.cuda_graph = cuda_graph
@@ -541,8 +560,10 @@ class Muon(_TorchMuon):
                 continue
 
             for g in grads:
-                if g.ndim != 2:
-                    raise ValueError("Param gradient must be a 2D matrix")
+                if g.ndim < 2:
+                    raise ValueError(
+                        "Param gradient must be a 2D matrix or a stack of them"
+                    )
 
             # Momentum (fused across all shapes): buf = momentum*buf + (1-momentum)*grad
             momentum = group["momentum"]
@@ -561,7 +582,9 @@ class Muon(_TorchMuon):
         ns_args = group["ns_coefficients"], group["ns_steps"], group["eps"]
         for (shape, _, _), idxs in self._group_params_by_shape(params).items():
             stacked = torch.stack([updates[i] for i in idxs], dim=0)
-            ortho = _batched_newton_schulz(stacked, *ns_args)
+            # A stack of matrices joins the batch as that many matrices.
+            ortho = _batched_newton_schulz(stacked.flatten(0, -3), *ns_args)
+            ortho = ortho.unflatten(0, (len(idxs), *shape[:-2]))
             group_params = [params[i] for i in idxs]
             # Cast back to the parameter dtype (NS runs in bf16), once per
             # group: the group key includes the dtype. For float32 parameters
