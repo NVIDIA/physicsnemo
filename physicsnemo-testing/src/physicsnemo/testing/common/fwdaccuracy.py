@@ -14,16 +14,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 from pathlib import Path
-from typing import Tuple, Union
+from typing import TYPE_CHECKING, Tuple, Union
 
 import pytest
 import torch
 
-import physicsnemo
-
+from . import utils
 from .utils import compare_output
+
+if TYPE_CHECKING:
+    # Annotation only: this package must import without any PhysicsNeMo library.
+    import physicsnemo.core
 
 Tensor = torch.Tensor
 logger = logging.getLogger("__name__")
@@ -134,7 +139,7 @@ def validate_forward_accuracy(
     # It should be relative to test/
     if file_name is None:
         file_name = model.meta.name + "_output.pth"
-    file_name = Path(__file__).parents[1].resolve() / Path(file_name.lower())
+    file_name = utils.REFERENCE_ROOT / Path(file_name.lower())
     # If file does not exist, we will create it then error
     # Model should then reproduce it on next pytest run
     if not file_name.exists():
@@ -192,7 +197,7 @@ def validate_tensor_accuracy(
     else:
         device = output[0].device
 
-    file_name = Path(__file__).parents[1].resolve() / Path(file_name.lower())
+    file_name = utils.REFERENCE_ROOT / Path(file_name.lower())
     # If file does not exist, we will create it then error
     # Model should then reproduce it on next pytest run
     if not file_name.exists():
