@@ -180,8 +180,8 @@ def test_distance_at_a_cusped_trailing_edge(tmp_path):
     assert torch.equal(normals[:, 2], torch.zeros(len(q)))
 
 
-def test_manifest_is_copied(converted):
-    """The split manifest lands beside the converted cases."""
+def test_manifest_is_written(converted):
+    """The split manifest is written beside the converted cases."""
     manifest = json.loads((converted / "manifest.json").read_text())
     assert manifest == {
         "full_train": [next(iter(CASES))],
