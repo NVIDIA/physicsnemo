@@ -15,12 +15,15 @@
 # limitations under the License.
 
 from .s2transformer import (
-    MetaData,
-    S2AttDecoder,
-    S2AttEncoder,
     S2PosEmbedConfig,
     S2ProcessorConfig,
     S2ResamplingConfig,
     S2Transformer,
-    SphericalTransformerBlock,
 )
+
+__all__ = [
+    "S2Transformer",
+    "S2ProcessorConfig",
+    "S2ResamplingConfig",
+    "S2PosEmbedConfig",
+]

@@ -42,10 +42,10 @@ from physicsnemo.experimental.models.s2transformer import (  # noqa: E402
     S2Transformer,
 )
 from physicsnemo.experimental.models.s2transformer.layers import (  # noqa: E402
-    MLP,
-    DropPath,
+    _ChannelMLP,
 )
 from physicsnemo.experimental.models.s2transformer.s2transformer import (  # noqa: E402
+    _as_cfg,
     _SpectralPositionEmbedding,
 )
 
@@ -522,24 +522,47 @@ def test_big_skip_with_equal_shapes_adds_no_resampling():
 
 
 def test_mlp_rejects_wrong_input_shape():
-    nchw = MLP(in_features=4, hidden_features=8, out_features=2)
+    nchw = _ChannelMLP(in_features=4, hidden_features=8, out_features=2)
     assert nchw(torch.randn(2, 4, 3, 5)).shape == (2, 2, 3, 5)
     for bad in (torch.randn(2, 3, 3, 5), torch.randn(4, 3, 5)):
         with pytest.raises(ValueError, match="Expected tensor of shape"):
             nchw(bad)
 
-    traditional = MLP(in_features=4, out_features=2, input_format="traditional")
+    traditional = _ChannelMLP(in_features=4, out_features=2, input_format="traditional")
     assert traditional(torch.randn(2, 7, 4)).shape == (2, 7, 2)
     for bad in (torch.randn(2, 7, 3), torch.randn(4)):
         with pytest.raises(ValueError, match="Expected tensor of shape"):
             traditional(bad)
 
 
-def test_drop_path_rejects_scalar_input():
-    # The check runs before the (torch.compile-d) drop_path kernel is reached.
-    layer = DropPath(0.1).eval()
-    with pytest.raises(ValueError, match="Expected tensor of shape"):
-        layer(torch.tensor(1.0))
+def test_public_exports():
+    import physicsnemo.experimental.models.s2transformer as pkg
+
+    assert set(pkg.__all__) == {
+        "S2Transformer",
+        "S2ProcessorConfig",
+        "S2ResamplingConfig",
+        "S2PosEmbedConfig",
+    }
+
+
+def test_as_cfg_rejects_wrong_dataclass():
+    assert _as_cfg({"embed_dim": 16}, S2ProcessorConfig).embed_dim == 16
+    assert isinstance(_as_cfg(None, S2PosEmbedConfig), S2PosEmbedConfig)
+    with pytest.raises(TypeError, match="Expected S2ProcessorConfig"):
+        _as_cfg(S2PosEmbedConfig(), S2ProcessorConfig)
+
+
+def test_rejects_empty_processor():
+    with pytest.raises(ValueError, match="num_layers must be at least 1"):
+        S2Transformer(
+            inp_shape=(16, 32),
+            out_shape=(16, 32),
+            in_channels=4,
+            out_channels=1,
+            scale_factor=1,
+            processor=S2ProcessorConfig(embed_dim=16, num_layers=0, num_heads=4),
+        )
 
 
 def test_spectral_position_embedding_rejects_wrong_input_shape():

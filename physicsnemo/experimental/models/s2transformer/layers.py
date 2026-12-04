@@ -15,14 +15,14 @@
 # limitations under the License.
 r"""Self-contained building blocks for the spherical transformer (S2Transformer).
 
-Only the layers required by :class:`~physicsnemo.experimental.models.s2transformer.s2transformer.S2Transformer`
-are provided here (stochastic-depth ``DropPath`` and a channel-first ``MLP``),
+Only the layer required by :class:`~physicsnemo.experimental.models.s2transformer.s2transformer.S2Transformer`
+is provided here (a channel-first MLP),
 so the model has no dependency on any external ``common``/``makani`` layer
 package at import or run time.
 """
 
 import math
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -30,76 +30,7 @@ from jaxtyping import Float
 from torch.utils.checkpoint import checkpoint
 
 
-@torch.compile(fullgraph=False)
-def drop_path(
-    x: Float[torch.Tensor, "batch ..."], drop_prob: float = 0.0, training: bool = False
-) -> Float[torch.Tensor, "batch ..."]:
-    r"""Drop paths (stochastic depth) per sample, used in residual blocks.
-
-    Parameters
-    ----------
-    x : torch.Tensor
-        Input tensor of shape :math:`(B, ...)`.
-    drop_prob : float, optional, default=0.0
-        Probability of dropping the residual path for a given sample.
-    training : bool, optional, default=False
-        Whether the module is in training mode. When ``False`` the input is
-        returned unchanged.
-
-    Returns
-    -------
-    torch.Tensor
-        Tensor of the same shape as ``x``.
-    """
-    if drop_prob == 0.0 or not training:
-        return x
-    keep_prob = 1.0 - drop_prob
-    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
-    random_tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
-    random_tensor.floor_()
-    return x.div(keep_prob) * random_tensor
-
-
-class DropPath(nn.Module):
-    r"""Stochastic-depth (timm-style) ``DropPath`` module.
-
-    Parameters
-    ----------
-    drop_prob : float, optional, default=None
-        Probability of dropping the residual path for a given sample.
-
-    Forward
-    -------
-    x : torch.Tensor
-        Input tensor of shape :math:`(B, ...)` with a leading batch dimension and
-        any number of trailing dimensions.
-
-    Outputs
-    -------
-    torch.Tensor
-        Tensor of the same shape :math:`(B, ...)` as ``x``. In training mode each
-        sample is zeroed with probability ``drop_prob`` and the others are
-        rescaled by :math:`1 / (1 - \text{drop\_prob})`; in evaluation mode the
-        input is returned unchanged.
-    """
-
-    def __init__(self, drop_prob: Optional[float] = None):
-        super().__init__()
-        self.drop_prob = drop_prob
-
-    def forward(
-        self, x: Float[torch.Tensor, "batch ..."]
-    ) -> Float[torch.Tensor, "batch ..."]:
-        if not torch.compiler.is_compiling():
-            if x.ndim < 1:
-                raise ValueError(
-                    "Expected tensor of shape (B, ...) but got tensor of shape "
-                    f"{tuple(x.shape)}"
-                )
-        return drop_path(x, self.drop_prob, self.training)
-
-
-class MLP(nn.Module):
+class _ChannelMLP(nn.Module):
     r"""Two-layer channel-first (NCHW) or ``traditional`` linear MLP.
 
     The ``act_layer`` argument is a constructor that is called with no arguments
@@ -158,7 +89,7 @@ class MLP(nn.Module):
         in_features: int,
         hidden_features: Optional[int] = None,
         out_features: Optional[int] = None,
-        act_layer=nn.GELU,
+        act_layer: Callable[[], nn.Module] = nn.GELU,
         output_bias: bool = True,
         input_format: str = "nchw",
         drop_rate: float = 0.0,
@@ -209,6 +140,8 @@ class MLP(nn.Module):
         else:
             drop = nn.Identity()
 
+        # NOTE: the attribute name ``fwd`` (and the Sequential layout) is part of
+        # the state-dict keys of released checkpoints (``mlp.fwd.N.*``); do not rename.
         self.fwd = nn.Sequential(fc1, act, drop, fc2, drop)
 
     @torch.compiler.disable(recursive=False)

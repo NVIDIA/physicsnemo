@@ -24,26 +24,26 @@ https://arxiv.org/abs/2505.11157):
 
 .. code-block:: text
 
-    S2AttEncoder (in_channels -> embed_dim,  H_in,W_in -> h,w)
+    _S2AttEncoder (in_channels -> embed_dim,  H_in,W_in -> h,w)
         + optional positional embedding on the (h, w) internal grid
-        -> [SphericalTransformerBlock] x num_layers
-    S2AttDecoder (embed_dim -> out_channels, h,w -> H_out,W_out)
+        -> [_SphericalTransformerBlock] x num_layers
+    _S2AttDecoder (embed_dim -> out_channels, h,w -> H_out,W_out)
         + optional big-skip residual from the input
 
-Each :class:`SphericalTransformerBlock` is the canonical pre-norm transformer:
+Each :class:`_SphericalTransformerBlock` is the canonical pre-norm transformer:
 ``x = x + drop_path(self_attn(norm0(x)))`` followed by
 ``x = x + drop_path(mlp(norm1(x)))``. The attention is quadrature-aware on the
 sphere (softmax weights include the geodesic Jacobian), so the layer remains
 SO(3)-equivariant in expectation and is well-behaved at the poles.
 
 ``torch_harmonics`` is an optional dependency; it is only imported when a model
-from this module is instantiated (see :func:`physicsnemo.core.version_check`).
+from this module is instantiated (see :mod:`physicsnemo.core.version_check`).
 """
 
 import math
 import warnings
-from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
 import torch.amp as amp
@@ -58,8 +58,9 @@ from physicsnemo.core.version_check import (
     check_version_spec,
     register_package_hint,
 )
+from physicsnemo.nn import DropPath
 
-from .layers import MLP, DropPath
+from .layers import _ChannelMLP
 
 # torch_harmonics provides the spherical attention / resampling / SHT kernels.
 # It is optional: the imports below are lazy (``th.<Attr>`` triggers the import
@@ -71,9 +72,6 @@ register_package_hint(
     "torch_harmonics is required for the spherical transformer (S2Transformer) "
     "models.\nInstall with:\n  pip install torch_harmonics>=0.9.3\n"
     "  pip install nvidia-physicsnemo[s2transformer-extras]",
-)
-TORCH_HARMONICS_AVAILABLE = check_version_spec(
-    "torch_harmonics", "0.9.3", hard_fail=False
 )
 th = OptionalImport("torch_harmonics")
 
@@ -138,7 +136,7 @@ def _check_bchw(
 # -----------------------------------------------------------------------------
 
 
-class S2AttEncoder(nn.Module):
+class _S2AttEncoder(nn.Module):
     r"""Spherical-attention encoder: ``(in_chans, H_in, W_in) -> (out_chans, h, w)``.
 
     Pipeline:
@@ -247,7 +245,7 @@ class S2AttEncoder(nn.Module):
         )
         if self._needs_resample and self.attn_dim % num_heads != 0:
             raise ValueError(
-                f"S2AttEncoder: attn_dim ({self.attn_dim}) must be divisible "
+                f"_S2AttEncoder: attn_dim ({self.attn_dim}) must be divisible "
                 f"by num_heads ({num_heads})."
             )
 
@@ -340,10 +338,10 @@ class S2AttEncoder(nn.Module):
         return x
 
 
-class S2AttDecoder(nn.Module):
+class _S2AttDecoder(nn.Module):
     r"""Spherical-attention decoder: ``(in_chans, h, w) -> (out_chans, H_out, W_out)``.
 
-    Mirror of :class:`S2AttEncoder`. When the latent and output grids differ,
+    Mirror of :class:`_S2AttEncoder`. When the latent and output grids differ,
     the decoder upsamples with a spherically-correct bilinear
     :class:`~torch_harmonics.ResampleS2` (or an SHT round-trip when
     ``upsample_sht=True``) and adds a learned cross-resolution "attnup"
@@ -451,7 +449,7 @@ class S2AttDecoder(nn.Module):
         self.attn_dim = int(attn_dim) if attn_dim else self.in_chans
         if self._needs_resample and self.attn_dim % num_heads != 0:
             raise ValueError(
-                f"S2AttDecoder: attn_dim ({self.attn_dim}) must be divisible by "
+                f"_S2AttDecoder: attn_dim ({self.attn_dim}) must be divisible by "
                 f"num_heads ({num_heads})."
             )
 
@@ -735,7 +733,7 @@ def _make_norm(kind: str, num_chans: int) -> nn.Module:
     )
 
 
-class SphericalTransformerBlock(nn.Module):
+class _SphericalTransformerBlock(nn.Module):
     r"""Pre-norm spherical transformer block.
 
     The spatial mixer (attention) keeps the channel count constant at
@@ -768,7 +766,7 @@ class SphericalTransformerBlock(nn.Module):
         Number of output channels.
     num_heads : int
         Number of attention heads.
-    attention_mode : str, optional, default="neighborhood"
+    attention_mode : {"neighborhood", "global"}, optional, default="neighborhood"
         Either ``"neighborhood"`` (local geodesic-cap attention) or ``"global"``
         (full quadrature-weighted attention).
     attn_theta_cutoff : float, optional, default=None
@@ -781,9 +779,11 @@ class SphericalTransformerBlock(nn.Module):
         Dropout rate inside the global-attention softmax (no-op for neighborhood).
     path_drop_rate : float, optional, default=0.0
         Stochastic-depth (drop-path) rate.
-    act_layer : nn.Module, optional, default=nn.GELU
-        Activation layer constructor.
-    normalization_layer : str, optional, default="layer_norm"
+    act_layer : Callable[[], nn.Module], optional, default=nn.GELU
+        Activation layer constructor taking no arguments and returning the
+        activation module; see :class:`~physicsnemo.experimental.models.s2transformer.layers._ChannelMLP`
+        for the callback signature.
+    normalization_layer : {"none", "layer_norm", "instance_norm"}, optional, default="layer_norm"
         One of ``"none"``, ``"layer_norm"``, ``"instance_norm"``.
     bias : bool, optional, default=True
         Whether the linear projections use a bias.
@@ -818,14 +818,16 @@ class SphericalTransformerBlock(nn.Module):
         in_chans: int,
         out_chans: int,
         num_heads: int,
-        attention_mode: str = "neighborhood",
+        attention_mode: Literal["neighborhood", "global"] = "neighborhood",
         attn_theta_cutoff: Optional[float] = None,
         mlp_ratio: float = 2.0,
         mlp_drop_rate: float = 0.0,
         attn_drop_rate: float = 0.0,
         path_drop_rate: float = 0.0,
-        act_layer: nn.Module = nn.GELU,
-        normalization_layer: str = "layer_norm",
+        act_layer: Callable[[], nn.Module] = nn.GELU,
+        normalization_layer: Literal[
+            "none", "layer_norm", "instance_norm"
+        ] = "layer_norm",
         bias: bool = True,
         use_mlp: bool = True,
         qk_norm: bool = False,
@@ -836,7 +838,7 @@ class SphericalTransformerBlock(nn.Module):
 
         if in_chans % num_heads != 0:
             raise ValueError(
-                f"SphericalTransformerBlock: in_chans ({in_chans}) must be "
+                f"_SphericalTransformerBlock: in_chans ({in_chans}) must be "
                 f"divisible by num_heads ({num_heads})."
             )
 
@@ -884,7 +886,7 @@ class SphericalTransformerBlock(nn.Module):
 
         self.norm1 = _make_norm(normalization_layer, in_chans)
         if use_mlp:
-            self.mlp = MLP(
+            self.mlp = _ChannelMLP(
                 in_features=in_chans,
                 out_features=out_chans,
                 hidden_features=int(in_chans * mlp_ratio),
@@ -897,7 +899,7 @@ class SphericalTransformerBlock(nn.Module):
             self.mlp = None
             if in_chans != out_chans:
                 raise ValueError(
-                    f"SphericalTransformerBlock: use_mlp=False requires "
+                    f"_SphericalTransformerBlock: use_mlp=False requires "
                     f"in_chans ({in_chans}) == out_chans ({out_chans}); "
                     f"with no MLP there is no channel-changing path."
                 )
@@ -983,19 +985,54 @@ class MetaData(ModelMetaData):
 
 @dataclass
 class S2ProcessorConfig:
-    r"""Processor (latent) transformer stack: block layout + self-attention."""
+    r"""Processor (latent) transformer stack: block layout and self-attention.
+
+    Parameters
+    ----------
+    embed_dim : int, optional, default=128
+        Channel width of the processor. Must be divisible by ``num_heads``.
+    num_layers : int, optional, default=4
+        Number of processor blocks (at least 1).
+    num_heads : int, optional, default=4
+        Number of attention heads.
+    attention_mode : {"neighborhood", "global"} or list of these, optional, default="neighborhood"
+        Attention type for every block, or one entry per block (the list length
+        must equal ``num_layers``).
+    attn_theta_cutoff_factor : float, optional, default=2.0
+        Neighborhood radius, in latitude rings of the processor grid
+        (``"neighborhood"`` attention only).
+    attn_drop_rate : float, optional, default=0.0
+        Dropout rate inside the global-attention softmax (no-op for
+        ``"neighborhood"``).
+    attn_optimized_kernel : bool, optional, default=True
+        Whether to use the optimized CUDA neighborhood-attention kernel.
+    qk_norm : bool, optional, default=False
+        Whether to apply RMSNorm to the query/key projections.
+    mlp_ratio : float, optional, default=2.0
+        Ratio of the MLP hidden width to the block width.
+    activation : {"relu", "gelu", "silu"}, optional, default="gelu"
+        MLP activation.
+    normalization : {"none", "layer_norm", "instance_norm"}, optional, default="layer_norm"
+        Pre-norm layer type.
+    use_mlp : bool, optional, default=True
+        Whether each block has an MLP sublayer.
+    path_drop_rate : float, optional, default=0.0
+        Maximum stochastic-depth rate, increased linearly over the blocks.
+    mlp_drop_rate : float, optional, default=0.0
+        Dropout rate inside the MLP.
+    """
 
     embed_dim: int = 128
     num_layers: int = 4
     num_heads: int = 4
-    attention_mode: Union[str, List[str]] = "neighborhood"  # or a per-layer list
-    attn_theta_cutoff_factor: float = 2.0  # neighborhood radius (lat rings)
-    attn_drop_rate: float = 0.0  # global-attention softmax dropout
+    attention_mode: Union[Literal["neighborhood", "global"], List[str]] = "neighborhood"
+    attn_theta_cutoff_factor: float = 2.0
+    attn_drop_rate: float = 0.0
     attn_optimized_kernel: bool = True
     qk_norm: bool = False
     mlp_ratio: float = 2.0
-    activation: str = "gelu"
-    normalization: str = "layer_norm"
+    activation: Literal["relu", "gelu", "silu"] = "gelu"
+    normalization: Literal["none", "layer_norm", "instance_norm"] = "layer_norm"
     use_mlp: bool = True
     path_drop_rate: float = 0.0
     mlp_drop_rate: float = 0.0
@@ -1009,9 +1046,19 @@ class S2ResamplingConfig:
     channel count changes between the input/output grids and the processor (latent)
     grid; these settings only tune them when active.
 
-    ``decoder_theta_cutoff_factor=None`` uses the decoder's upsampling ratio
-    :math:`(H_{out} - 1) / (h - 1)` (at least 1), the smallest neighborhood that
-    reaches a latent point from every output point.
+    Parameters
+    ----------
+    encoder_theta_cutoff_factor : float, optional, default=1.0
+        Neighborhood radius of the encoder's cross-resolution attention, in
+        latitude rings of the input grid.
+    decoder_theta_cutoff_factor : float, optional, default=None
+        Neighborhood radius of the decoder's cross-resolution attention, in
+        latitude rings of the output grid. ``None`` uses the decoder's upsampling
+        ratio :math:`(H_{out} - 1) / (h - 1)` (at least 1), the smallest
+        neighborhood that reaches a latent point from every output point.
+    upsample_sht : bool, optional, default=False
+        Whether the decoder upsamples with a spherical-harmonic round-trip
+        instead of a bilinear resample.
     """
 
     encoder_theta_cutoff_factor: float = 1.0
@@ -1021,10 +1068,26 @@ class S2ResamplingConfig:
 
 @dataclass
 class S2PosEmbedConfig:
-    r"""Processor-grid positional embedding settings."""
+    r"""Processor-grid positional embedding settings.
 
-    kind: str = "spectral"  # "none" or "spectral"
-    application: str = "input"  # "input" (legacy) or per-block "qk"
+    Parameters
+    ----------
+    kind : {"none", "spectral"}, optional, default="spectral"
+        Type of positional embedding.
+    application : {"input", "qk"}, optional, default="input"
+        ``"input"`` adds the embedding to the tokens once before the processor
+        stack (legacy behavior); ``"qk"`` adds it to the attention queries and
+        keys of every block.
+    max_degree : int, optional, default=None
+        Maximum spherical-harmonic degree the embedding channels are spread
+        over. ``None`` uses the lowest-degree harmonics only.
+    drop_rate : float, optional, default=0.0
+        Dropout rate applied to the tokens before the embedding is added
+        (``"input"`` application only).
+    """
+
+    kind: Literal["none", "spectral"] = "spectral"
+    application: Literal["input", "qk"] = "input"
     max_degree: Optional[int] = None
     drop_rate: float = 0.0
 
@@ -1034,8 +1097,6 @@ def _as_cfg(value: Union[Any, dict, None], cls: type):
     if value is None:
         return cls()
     if isinstance(value, cls):
-        return value
-    if is_dataclass(value):
         return value
     if isinstance(value, dict):
         return cls(**value)
@@ -1071,13 +1132,13 @@ class S2Transformer(Module):
     Parameters
     ----------
     model_grid_type : str, optional, default="equiangular"
-        Backward-compatible quadrature grid type of the input/output grids.
-        Used for either side when ``inp_grid_type`` or ``out_grid_type`` is
-        omitted.
+        Default quadrature grid type, used for the input, output and processor
+        grids when the corresponding argument below is ``None``. Valid values
+        are the ``torch_harmonics`` grid names, e.g. ``"equiangular"`` and
+        ``"legendre-gauss"``.
     sht_grid_type : str, optional, default=None
         Quadrature grid type of the internal (processor) grid. ``None`` uses
-        ``model_grid_type``, so by default the processor grid type matches the
-        input and output grid types.
+        ``model_grid_type``.
     inp_shape : tuple of int, optional, default=(721, 1440)
         Input grid shape :math:`(H_{in}, W_{in})`.
     out_shape : tuple of int, optional, default=(721, 1440)
@@ -1093,7 +1154,8 @@ class S2Transformer(Module):
         Explicit processor grid shape :math:`(h, w)` (takes precedence over
         ``scale_factor``).
     channel_names : list of str, optional, default=None
-        Optional channel names (metadata only).
+        Channel names. Stored with the checkpoint arguments for downstream use
+        only; the model itself does not read them.
     big_skip : bool, optional, default=False
         Whether to add a learned 1x1 residual from the input to the output. When
         the output grid shape differs from the input grid shape (or, with
@@ -1104,23 +1166,17 @@ class S2Transformer(Module):
     checkpointing_level : int, optional, default=0
         Activation-checkpointing aggressiveness.
     processor : S2ProcessorConfig or dict, optional, default=None
-        Processor stack + self-attention settings (``embed_dim``, ``num_layers``,
-        ``num_heads``, ``attention_mode``, ``attn_theta_cutoff_factor``,
-        ``attn_drop_rate``, ``attn_optimized_kernel``, ``qk_norm``, ``mlp_ratio``,
-        ``activation``, ``normalization``, ``use_mlp``, ``path_drop_rate``,
-        ``mlp_drop_rate``). ``embed_dim`` must be divisible by ``num_heads``, and
-        ``attention_mode`` may be ``"neighborhood"``, ``"global"``, or a per-layer
-        list.
+        Processor stack and self-attention settings; see
+        :class:`S2ProcessorConfig`.
     resampling : S2ResamplingConfig or dict, optional, default=None
-        Encoder/decoder tuning (``encoder_theta_cutoff_factor``,
-        ``decoder_theta_cutoff_factor``, ``upsample_sht``). The encoder/decoder
-        are activated automatically when the grid shape or channel count differs
-        between the input/output grids and the processor grid.
+        Encoder/decoder tuning; see :class:`S2ResamplingConfig`. The
+        encoder/decoder are activated automatically when the grid shape or
+        channel count differs between the input/output grids and the processor
+        grid.
     pos_embed : S2PosEmbedConfig or dict, optional, default=None
-        Positional-embedding settings (``kind`` in ``{"none", "spectral"}``,
-        ``application`` in ``{"input", "qk"}``, ``max_degree``, ``drop_rate``).
-        ``"qk"`` adds the embedding to the attention queries and keys of every
-        processor block instead of to the tokens.
+        Positional-embedding settings; see :class:`S2PosEmbedConfig`. The
+        resulting configuration is stored as ``pos_embed_cfg`` on the model
+        (the ``pos_embed`` attribute is the embedding module).
     inp_grid_type : str, optional, default=None
         Quadrature grid type of the input grid. ``None`` preserves legacy
         behavior by using ``model_grid_type``.
@@ -1240,19 +1296,18 @@ class S2Transformer(Module):
     ):
         super().__init__(meta=MetaData())
 
-        if not TORCH_HARMONICS_AVAILABLE:
-            raise ImportError(
-                "S2Transformer requires the optional dependency "
-                "'torch_harmonics' (>=0.9.3), which is not installed or too old.\n"
-                "Install with:\n  pip install torch_harmonics>=0.9.3\n"
-                "  pip install nvidia-physicsnemo[s2transformer-extras]"
-            )
+        # Raises ImportError with the registered install hint when missing.
+        check_version_spec("torch_harmonics", "0.9.3", hard_fail=True)
 
         # Grouped hyper-parameters (accept dataclass / dict / None).
         self.processor = _as_cfg(processor, S2ProcessorConfig)
         self.resampling = _as_cfg(resampling, S2ResamplingConfig)
         self.pos_embed_cfg = _as_cfg(pos_embed, S2PosEmbedConfig)
 
+        if int(self.processor.num_layers) < 1:
+            raise ValueError(
+                f"processor.num_layers must be at least 1; got {self.processor.num_layers}."
+            )
         self.pos_embed_application = self.pos_embed_cfg.application.lower()
         if self.pos_embed_application not in {"input", "qk"}:
             raise ValueError(
@@ -1355,7 +1410,7 @@ class S2Transformer(Module):
         # use_encoder=False / use_decoder=False require the processor grid to
         # equal the input grid.
         if self.use_encoder:
-            self.encoder = S2AttEncoder(
+            self.encoder = _S2AttEncoder(
                 inp_shape=self.inp_shape,
                 out_shape=(self.h, self.w),
                 in_chans=self.in_channels,
@@ -1378,7 +1433,7 @@ class S2Transformer(Module):
                 decoder_theta_cutoff_factor = max(
                     1.0, (self.out_shape[0] - 1) / max(self.h - 1, 1)
                 )
-            self.decoder = S2AttDecoder(
+            self.decoder = _S2AttDecoder(
                 inp_shape=(self.h, self.w),
                 out_shape=self.out_shape,
                 in_chans=self.embed_dim,
@@ -1415,7 +1470,7 @@ class S2Transformer(Module):
         #   first block:  in_ch = in_channels   if use_encoder=False else embed_dim
         #   last block:   out_ch = out_channels if use_decoder=False else embed_dim
         #   middle blocks always operate at embed_dim. The channel change happens
-        #   inside SphericalTransformerBlock's MLP.
+        #   inside _SphericalTransformerBlock's MLP.
         def _block_in_ch(i: int) -> int:
             if i == 0 and not self.use_encoder:
                 return self.in_channels
@@ -1449,7 +1504,7 @@ class S2Transformer(Module):
         ]
         self.blocks = nn.ModuleList(
             [
-                SphericalTransformerBlock(
+                _SphericalTransformerBlock(
                     in_shape=(self.h, self.w),
                     grid=self.sht_grid_type,
                     in_chans=_block_in_ch(i),
@@ -1498,6 +1553,8 @@ class S2Transformer(Module):
         # Store JSON-serialisable (dict) forms of the config groups so that
         # Module.save() (which json-dumps __args__) round-trips; from_checkpoint
         # passes them back as dicts, which __init__ normalises to dataclasses.
+        # Module captures the constructor arguments verbatim (possibly dataclass
+        # instances) before __init__ runs, hence the overwrite of ``_args``.
         for _name, _cfg in (
             ("processor", self.processor),
             ("resampling", self.resampling),
@@ -1509,7 +1566,7 @@ class S2Transformer(Module):
     # Forward
     # ------------------------------------------------------------------
 
-    def encode(
+    def _encode(
         self, x: Float[torch.Tensor, "batch in_channels in_lat in_lon"]
     ) -> Float[torch.Tensor, "batch embed_dim lat lon"]:
         r"""Encode the input onto the processor grid.
@@ -1529,7 +1586,7 @@ class S2Transformer(Module):
             _check_bchw(x, self.in_channels, self.inp_shape)
         return self.encoder(x.contiguous())
 
-    def decode(
+    def _decode(
         self, x: Float[torch.Tensor, "batch embed_dim lat lon"]
     ) -> Float[torch.Tensor, "batch out_channels out_lat out_lon"]:
         r"""Decode the processor output onto the output grid.
@@ -1544,11 +1601,11 @@ class S2Transformer(Module):
         torch.Tensor
             Output tensor of shape :math:`(B, C_{out}, H_{out}, W_{out})`.
         """
-        if not torch.compiler.is_compiling() and len(self.blocks) > 0:
+        if not torch.compiler.is_compiling():
             _check_bchw(x, self.blocks[-1].out_chans, (self.h, self.w))
         return self.decoder(x)
 
-    def processor_blocks(
+    def _processor_blocks(
         self, x: Float[torch.Tensor, "batch embed_dim lat lon"]
     ) -> Float[torch.Tensor, "batch embed_dim lat lon"]:
         r"""Apply the positional embedding and the stack of processor blocks.
@@ -1563,7 +1620,7 @@ class S2Transformer(Module):
         torch.Tensor
             Processed latent tensor of shape :math:`(B, D', h, w)`.
         """
-        if not torch.compiler.is_compiling() and len(self.blocks) > 0:
+        if not torch.compiler.is_compiling():
             _check_bchw(x, self.blocks[0].in_chans, (self.h, self.w))
         if self.pos_embed_application == "input":
             x = self.pos_embed(self.pos_drop(x))
@@ -1588,16 +1645,16 @@ class S2Transformer(Module):
         residual = x.contiguous() if self.big_skip else None
 
         if self.checkpointing_level >= 1:
-            x = checkpoint(self.encode, x, use_reentrant=False)
+            x = checkpoint(self._encode, x, use_reentrant=False)
         else:
-            x = self.encode(x)
+            x = self._encode(x)
 
-        x = self.processor_blocks(x)
+        x = self._processor_blocks(x)
 
         if self.checkpointing_level >= 1:
-            x = checkpoint(self.decode, x, use_reentrant=False)
+            x = checkpoint(self._decode, x, use_reentrant=False)
         else:
-            x = self.decode(x)
+            x = self._decode(x)
 
         if self.big_skip:
             # Project channels first (cheaper), then move the skip onto the output
