@@ -53,7 +53,8 @@ from utils.nn import (
     build_network_condition_and_target,
     unpack_batch,
 )
-from utils.optimizers import build_optimizer
+from utils.checkpoint_compat import patch_physicsnemo_checkpoint
+from utils.optimizers import build_optimizer, param_group_base_lr
 from utils.parallel import ParallelHelper
 from utils.plots import save_validation_plots
 from utils.schedulers import init_scheduler, step_scheduler
@@ -750,7 +751,7 @@ class Trainer:
         r"""
         Create optimizer and scheduler.
 
-        Builds optimizer using configuration (Adam or AdamW).
+        Builds optimizer using configuration (Adam, AdamW, or Muon + AdamW).
         Optionally initializes a learning rate scheduler for decay after warmup.
 
         Parameters
@@ -767,7 +768,7 @@ class Trainer:
         """
         self.logger.info("Setting up optimizer...")
 
-        optimizer = build_optimizer(net.parameters(), self.cfg.training.optimizer)
+        optimizer = build_optimizer(net, self.cfg.training.optimizer)
 
         scheduler, scheduler_name = init_scheduler(
             optimizer,
@@ -799,6 +800,7 @@ class Trainer:
         """
         self.logger.info(f'Trying to resume from "{self.ckpt_path}"...')
 
+        patch_physicsnemo_checkpoint()
         metadata_dict: dict = {}
         total_steps = load_checkpoint(
             path=self.ckpt_path,
@@ -924,7 +926,7 @@ class Trainer:
             # Use (total_steps + 1) so that at step warmup_steps-1, lr_scale = 1.0
             lr_scale = (self.total_steps + 1) / self.warmup_steps
             for g in self.optimizer.param_groups:
-                g["lr"] = self.cfg.training.optimizer.lr * lr_scale
+                g["lr"] = param_group_base_lr(g, self.cfg.training.optimizer) * lr_scale
 
         # Clean NaN gradients
         for param in self.net.parameters():
