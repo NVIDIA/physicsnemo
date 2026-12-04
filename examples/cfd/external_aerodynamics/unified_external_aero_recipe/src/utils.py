@@ -422,15 +422,16 @@ def validate_field_coverage(
 
 
 def resolve_dict(cfg: DictConfig, path: str) -> dict[str, Any] | None:
-    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing/empty.
+    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing, null or empty.
 
-    Wraps the OmegaConf incantation
-    ``OmegaConf.to_container(OmegaConf.select(cfg, path, default=...), resolve=True) or None``
-    that would otherwise repeat at every read site.
+    Wraps ``OmegaConf.select`` and ``OmegaConf.to_container(..., resolve=True)``,
+    which would otherwise repeat at every read site.
     """
-    selected = OmegaConf.select(cfg, path, default=OmegaConf.create({}))
-    container = OmegaConf.to_container(selected, resolve=True)
-    return container or None
+    selected = OmegaConf.select(cfg, path)
+    ### Missing, or null (such as an interpolation that resolves to null).
+    if selected is None:
+        return None
+    return OmegaConf.to_container(selected, resolve=True) or None
 
 
 def resolve_field_weights(cfg: DictConfig) -> dict[str, float] | None:
