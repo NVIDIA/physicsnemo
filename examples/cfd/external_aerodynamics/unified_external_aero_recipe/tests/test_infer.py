@@ -19,8 +19,8 @@
 `infer.py` is tensorboard-free (it imports nothing from `train.py`), so it
 imports directly with no skip guard. These pin the pure helpers -- field-type
 resolution, re-dimensionalization, point-wise squeezing, sample-id derivation,
-checkpoint-path resolution, aggregation, and the DomainMesh write/round-trip
--- none of which need a model, checkpoint, or on-disk dataset.
+checkpoint-path resolution, weight loading, aggregation, and the DomainMesh
+write/round-trip. Only the case loader test writes a tiny on-disk dataset.
 """
 
 from __future__ import annotations
@@ -36,8 +36,11 @@ from nondim import NonDimensionalizeByMetadata, freestream_scales
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
+from physicsnemo.datapipes import DataLoader, MeshDataset, MultiDataset
+from physicsnemo.datapipes.readers import DomainMeshReader
 from physicsnemo.mesh import DomainMesh
 from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.utils import save_checkpoint
 
 _RECIPE = Path(__file__).resolve().parent.parent
 _DATASETS = _RECIPE / "datasets"
@@ -247,6 +250,76 @@ def test_resolve_checkpoint_path_from_run_id():
     assert infer.resolve_checkpoint_path(cfg) == os.path.join(
         "runs", "myrun", "checkpoints"
     )
+
+
+def test_load_weights_reads_the_averages_with_ema_decay(tmp_path):
+    """From a run saved with an EMA of the weights, ``load_weights`` loads the
+    averages with ``ema_decay`` set and the trained weights without it."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1)
+    ema = infer.ExponentialMovingAverage(model, 0.5)
+    ema.update()
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    ema.update()
+    weights = [p.detach().clone() for p in model.parameters()]
+    averages = [a.clone() for a in ema.buffers()]
+    assert not torch.equal(weights[0], averages[0])
+    save_checkpoint(tmp_path, models=[model, ema], epoch=3)
+    for ema_decay, want in ((0.5, averages), (None, weights)):
+        fresh = torch.nn.Linear(2, 1)
+        assert infer.load_weights(fresh, str(tmp_path), ema_decay, "cpu") == 3
+        assert all(torch.equal(p, w) for p, w in zip(fresh.parameters(), want))
+
+
+### ---------------------------------------------------------------------------
+### _inference_cases
+### ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["MeshDataset", "MultiDataset"])
+def test_inference_cases_match_plain_reads(tmp_path, multi):
+    """Cases follow the sampler, match plain reads, and leave no read in flight."""
+    for k in range(3):
+        torch.manual_seed(k)
+        make_surface_domain_mesh({"pressure": "scalar"}).save(
+            str(tmp_path / f"case{k}.pdmsh")
+        )
+
+    def build():
+        parts = [MeshDataset(DomainMeshReader(tmp_path), num_workers=2)]
+        if multi:
+            parts.append(MeshDataset(DomainMeshReader(tmp_path), num_workers=2))
+            return MultiDataset(*parts, output_strict=False), parts
+        return parts[0], parts
+
+    dataset, parts = build()
+    plain, _ = build()
+    ### A repeated index, as a DistributedSampler pads a shard.
+    indices = [2, 0, 1, 0] + ([5, 3] if multi else [])
+    val_loader = DataLoader(
+        dataset,
+        sampler=indices,
+        collate_fn=lambda samples: [metadata for _, metadata in samples],
+    )
+
+    cases = list(infer._inference_cases(val_loader))
+
+    assert [idx for idx, _, _ in cases] == indices
+    for idx, batch, (domain, metadata) in cases:
+        expected_domain, expected_metadata = plain[idx]
+        assert batch == [metadata]
+        assert metadata == expected_metadata
+        torch.testing.assert_close(
+            domain.interior.points, expected_domain.interior.points
+        )
+        torch.testing.assert_close(
+            domain.interior.point_data["pressure"],
+            expected_domain.interior.point_data["pressure"],
+        )
+    assert not any(part._inflight for part in parts)
+    ### An empty shard (world size above the split size) yields nothing.
+    assert list(infer._inference_cases(DataLoader(dataset, sampler=[]))) == []
 
 
 ### ---------------------------------------------------------------------------

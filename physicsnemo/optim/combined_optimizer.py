@@ -458,6 +458,24 @@ class CombinedOptimizer(Optimizer):
             )
         return sub_state_dicts
 
+    def __reduce__(
+        self,
+    ) -> tuple[type, tuple[Sequence[Optimizer], dict[str, Any] | None]]:
+        r"""Pickle the optimizer as the arguments that construct it.
+
+        :class:`torch.optim.Optimizer` pickles only its ``defaults``,
+        ``state``, and ``param_groups``, which would drop the wrapped
+        optimizers. Unpickling, and :func:`copy.deepcopy`, instead construct
+        a new ``CombinedOptimizer`` from the copied optimizers, which also
+        compiles its step functions again.
+
+        Returns
+        -------
+        tuple
+            The class, and the arguments to construct it with.
+        """
+        return type(self), (self.optimizers, self._torch_compile_kwargs)
+
     def __repr__(self) -> str:
         r"""Return a string representation of the CombinedOptimizer.
 

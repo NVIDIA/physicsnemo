@@ -15,6 +15,8 @@
 # limitations under the License.
 
 import copy
+import io
+import pickle
 
 import pytest
 import torch
@@ -55,6 +57,14 @@ def optimizers(model):
 def combined_optimizer(optimizers):
     """Create a CombinedOptimizer wrapping the SGD + Adam pair."""
     return CombinedOptimizer(optimizers)
+
+
+def _torch_save_load(obj):
+    """Round-trip ``obj`` through ``torch.save`` and ``torch.load``."""
+    buf = io.BytesIO()
+    torch.save(obj, buf)
+    buf.seek(0)
+    return torch.load(buf, weights_only=False)
 
 
 class TestInitialization:
@@ -401,6 +411,48 @@ class TestStateDict:
         bad_state = {"wrong_key": []}
         with pytest.raises(KeyError, match="Expected state_dict to contain 'state'"):
             combined_optimizer.load_state_dict(bad_state)
+
+    @pytest.mark.parametrize("torch_compile_kwargs", [None, {"backend": "eager"}])
+    @pytest.mark.parametrize(
+        "roundtrip",
+        [
+            copy.deepcopy,
+            lambda obj: pickle.loads(pickle.dumps(obj)),  # noqa: S301
+            _torch_save_load,
+        ],
+        ids=["deepcopy", "pickle", "torch.save"],
+    )
+    def test_copy_steps_like_original(self, model, roundtrip, torch_compile_kwargs):
+        """A deep-copied, pickled, or saved and loaded optimizer keeps its state
+        and steps its own parameters exactly as the original does."""
+        combined = CombinedOptimizer(
+            [
+                SGD(model.layer1.parameters(), lr=0.1, momentum=0.9),
+                Adam(model.layer2.parameters(), lr=0.01),
+            ],
+            torch_compile_kwargs=torch_compile_kwargs,
+        )
+        # A scheduler leaves an unpicklable wrapper of ``step`` on the optimizer.
+        torch.optim.lr_scheduler.StepLR(combined, step_size=1)
+        x = torch.randn(4, 10)
+
+        def train_step(m, opt):
+            opt.zero_grad()
+            m(x).sum().backward()
+            opt.step()
+
+        train_step(model, combined)  # momentum and Adam moments to carry over
+        model_copy, combined_copy = roundtrip((model, combined))
+        # The copy's state view routes the copied parameters to their owner.
+        w = model_copy.layer2.weight
+        assert (
+            w in combined_copy.state and model.layer2.weight not in combined_copy.state
+        )
+        assert combined_copy.state[w] is combined_copy.optimizers[1].state[w]
+        train_step(model, combined)
+        train_step(model_copy, combined_copy)
+        for p, q in zip(model.parameters(), model_copy.parameters()):
+            torch.testing.assert_close(q, p, rtol=0, atol=0)
 
     def test_state_dict_numeric_correctness(self, model):
         """Verify save/restore preserves optimizer state numerically.
