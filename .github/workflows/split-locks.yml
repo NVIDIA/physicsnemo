@@ -39,6 +39,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        # Run the checker as it is on the base commit, so a PR cannot edit it
+        # to pass. Falls back to the PR's copy when the base has none yet.
         run: |
-          python3 .github/split-locks/check_split_locks.py --self-test
-          python3 .github/split-locks/check_split_locks.py "$BASE" "$HEAD"
+          script=.github/split-locks/check_split_locks.py
+          git show "$BASE:$script" > /tmp/check_split_locks.py 2>/dev/null || cp "$script" /tmp/check_split_locks.py
+          python3 /tmp/check_split_locks.py --self-test
+          python3 /tmp/check_split_locks.py "$BASE" "$HEAD"

@@ -98,8 +98,9 @@ def main() -> int:
         print("No split locks at the base commit.")
         return 0
     # --no-renames reports both sides of a move, so moving a file out of a
-    # locked path is caught too.
-    changed = git("diff", "--no-renames", "--name-only", f"{base}...{head}").split()
+    # locked path is caught too. -z keeps unusual filenames unquoted.
+    changed = git("diff", "--no-renames", "--name-only", "-z", f"{base}...{head}")
+    changed = [p for p in changed.split("\0") if p]
     hits = [(p, lib) for p in changed if (lib := owner(p, locks))]
     if not hits:
         print(f"No changes under locked paths ({', '.join(sorted(locks))}).")
