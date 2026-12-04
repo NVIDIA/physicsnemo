@@ -27,7 +27,7 @@ more host read sizes the levels and the trees' prefix sums.
 
 The node means come from the reference's own expressions: the prefix sums of the
 measure and of the weighted points, normals and rank-1 inputs from the same
-``cumsum`` calls on the same per-tree inputs, and the node means from the same
+scans on the same per-tree inputs, and the node means from the same
 elementwise operations on the joined table.
 
 The forest's ``trees`` are the library's trees over slices of the forest's tables, so
@@ -158,27 +158,25 @@ def forest_tables(
     parts = [points[cells], normals[cells]]
     if vecs is not None:
         parts.append(vecs[cells].flatten(1))
-    weighted = (torch.cat(parts, dim=1) * sorted_w.unsqueeze(-1)).double()
+    weighted = torch.cat([torch.cat(parts, dim=1) * sorted_w.unsqueeze(-1), sorted_w.unsqueeze(-1)], dim=1).double()
     trees_h = [k for k in range(n_face) if cells_per_h[k]]
     c_bounds, a = [0], 0
     for k in trees_h:
         a += cells_per_h[k]
         c_bounds.append(a)
-    ### Each tree's scans written in place after its leading zero.
-    sorted_w64 = sorted_w.double()
-    area_prefix = sorted_w64.new_zeros(n + len(trees_h))
+    ### Each tree's scan of the table after its leading zero, written in place.
     prefix = weighted.new_zeros(weighted.shape[1], n + len(trees_h))
     for t in range(len(trees_h)):
         a, b = c_bounds[t], c_bounds[t + 1]
-        torch.cumsum(sorted_w64[a:b], dim=0, out=area_prefix[a + t + 1 : b + t + 1])
         torch.cumsum(weighted[a:b].t(), dim=1, out=prefix[:, a + t + 1 : b + t + 1])
     ordinal = torch.cumsum(cells_per > 0, 0) - 1
     starts = range_start + ordinal[tree]
     ends = starts + range_count
-    total_64 = area_prefix[ends] - area_prefix[starts]
+    sums = prefix[:, ends] - prefix[:, starts]
+    total_64 = sums[-1]
     nonzero_total = total_64 != 0
     safe_64 = total_64.where(nonzero_total, 1)
-    means = ((prefix[:, ends] - prefix[:, starts]) / safe_64).where(nonzero_total, 0).t()
+    means = (sums[:-1] / safe_64).where(nonzero_total, 0).t()
     data_dtype = normals.dtype
     center = means[:, :d].to(points.dtype).contiguous()
     mean_n = means[:, d : 2 * d].to(data_dtype).contiguous()

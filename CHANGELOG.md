@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
+  step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
+  all allow this, such as Muon with fused AdamW. The unified external
+  aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
+  path.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
@@ -22,24 +27,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- Domain-parallel SDPA with replicated queries and sharded keys/values now uses
+  flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
+  sharded FLARE training.
+- `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
+  Newton-Schulz kernels as one CUDA graph, which saves host time and matches
+  the eager step bit for bit, with or without a learning-rate schedule. The
+  unified external aerodynamics recipe exposes it as
+  `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
+- `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
+  as one event instead of one per tag, so a training loop that logs many values
+  per step waits less for the file system. TensorBoard reads back the same tags
+  and values as from `add_scalar`.
+- `NonBlockingLogger(device_time=True)` also passes `log_fn` the time on the
+  CUDA stream since the previous `log` call, as `device_seconds`. It reads the
+  time once that call's copy has landed, so it times each training step on the
+  GPU without a host sync.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
+- Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
+  weights that checkpoints as a file of its own next to the model's. The
+  unified external aero recipe uses it for `training.ema_decay`, off by default.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
 
 ### Changed
 
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
 - Unified external aero recipe: training steps no longer wait for the GPU to
-  log their values (with `precision: float16`, `GradScaler` still waits once
-  per step), so the datapipe's prefetch overlaps compute. The logged
+  log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- `physicsnemo.mesh` now finds connected components with a union-find in Warp
+  that never waits for the GPU, on CPU too. Point merging, repair and
+  validation give the same results, faster on GPU, while dense graphs can run
+  slower on many-core CPUs.
+- Unified external aero recipe: rank 0 writes each training step's TensorBoard
+  scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
+  file system. Tags and values are unchanged, and a step's tags now share one
+  wall time.
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
+- Unified external aero recipe: training freezes the garbage collector's
+  survivors once, after the first epoch, so later full collections skip the
+  long-lived objects and no longer stall every DDP rank.
+- Unified external aero recipe: `infer.py` now reads its cases through the
+  datapipes `DataLoader`, which prepares the next case on the GPU while the
+  current one is predicted. Samples, their order and the metrics are unchanged.
 
 ### Deprecated
 
 ### Removed
 
+- The `transformer_models` external aerodynamics example drops its unused
+  `deprecated/` folder and `src/preprocess.py`, which nothing imported.
+  `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
+
 ### Fixed
 
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
+- `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
+  pickled, deep-copied, or saved with `torch.save`, as its docstring says.
+  Before, the copy failed at its first step.
+- `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
+  measures of zero-area cells by a similarity's constant factor, in eager and
+  compiled code alike. Such cells raised before, and lost their measure under
+  `torch.compile`, where other maps now give them NaN.
+- On CUDA, `ClusterTree.find_point_interaction_pairs` and
+  `find_dual_interaction_pairs` now give the same plan however many pairs a
+  walk has. Large point walks now stay on Warp instead of falling back to a
+  torch walk that fails to sort them.
+- `ClusterTree` builds, `compute_source_aggregates` and ISLA's forest build now
+  give the same node areas and centroids in every bit, run to run, on CUDA.
+  Their area prefix sums used ATen's CUDA scan, which is not repeatable for 1-D
+  float tensors.
 - `split_nonmanifold_edges` measures each copy of a triangle at the same angle
   around its edges, so it drops a reversed copy of a face on every platform.
   On macOS it could split the face's edges instead.
@@ -57,6 +137,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly. `transform` now raises a `ValueError` for a matrix whose
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
+  patched function, for example FLARE's learned global queries in
+  `scaled_dot_product_attention` against token-sharded keys and values.
+  Under tracing the plain tensor is a `FakeTensor` and was not promoted to
+  `Replicate`, so compiling FLARE on domain-parallel inputs failed with
+  `'FakeTensor' object has no attribute '_spec'`.
+- On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
+  while other kernels ran, from a race in CCCL's merge sort. The mesh library,
+  the remesher, ISLA and the point tokenizer now find unique rows with radix
+  sorts, with the same results.
+- `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
+  `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
+  does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `forward_kwargs` paths now resolve a
+  TensorDict key before its attributes, so a boundary or field named like a
+  TensorDict method, such as `floor`, gives its value instead of the method.
+- `save_checkpoint` and `load_checkpoint` accept a single compiled model,
+  where they raised a `TypeError`, and save a model compiled around DDP under
+  the model's class name, so a resume finds it. They also save and load an
+  empty container module, such as an empty `nn.ModuleList`, which they
+  silently skipped.
+- The unified external aero recipe reads a config key set to `null`, such as
+  `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
 
 ### Security
 
