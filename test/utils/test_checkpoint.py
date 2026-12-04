@@ -28,9 +28,9 @@ import torch.nn as nn
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.models.mlp import FullyConnected
 from physicsnemo.optim import CombinedOptimizer
+from physicsnemo.testing.pytest_plugin import requires_module
 from physicsnemo.utils import load_checkpoint, save_checkpoint
 from physicsnemo.utils.checkpoint import _extract_mdlus_state_dict
-from test.conftest import requires_module
 
 
 @pytest.fixture(params=["./checkpoints", "msc://checkpoint-test/checkpoints"])

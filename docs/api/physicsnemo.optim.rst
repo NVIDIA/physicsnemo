@@ -31,3 +31,17 @@ that is batched across parameters of the same shape, and has an optional CUDA-gr
 .. autoclass:: physicsnemo.optim.Muon
     :members:
     :show-inheritance:
+
+ExponentialMovingAverage
+------------------------
+
+The :class:`ExponentialMovingAverage` keeps an exponential moving average of a model's
+parameters that is updated after each optimizer step by one foreach lerp without a host sync.
+Validation can run on the averages inside :meth:`~ExponentialMovingAverage.swapped`.
+When it is passed with the model to :func:`~physicsnemo.utils.checkpoint.save_checkpoint`,
+as in ``models=[model, ema]``, the averages are saved as a file of their own and the model's
+file keeps the trained weights.
+
+.. autoclass:: physicsnemo.optim.ExponentialMovingAverage
+    :members:
+    :show-inheritance:

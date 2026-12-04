@@ -33,6 +33,7 @@ Usage::
     python src/train.py benchmark_io=true +training.benchmark_max_steps=20
 """
 
+import gc
 import math
 import os
 import time
@@ -77,6 +78,7 @@ from physicsnemo.datapipes import DataLoader
 from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.domain_parallel import sync_module_over_mesh
 from physicsnemo.mesh import MESH_FIELD_ASSOCIATIONS, DomainMesh, Mesh
+from physicsnemo.optim import ExponentialMovingAverage
 from physicsnemo.utils import load_checkpoint, save_checkpoint
 from physicsnemo.utils.logging import (
     NonBlockingLogger,
@@ -369,6 +371,7 @@ def _run_epoch(
     scaler: GradScaler | None = None,
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -407,6 +410,8 @@ def _run_epoch(
         log_jsonl: Optional ``record -> None`` callback for JSONL logs.
             See ``forward_pass`` and ``main`` docstrings for the rest of
             the parameters.
+        ema: The EMA of the weights (``training.ema_decay``), updated after
+            each optimizer step (train mode only).
     """
     is_train = mode == "train"
     if is_train and (optimizer is None or scheduler is None):
@@ -545,6 +550,8 @@ def _run_epoch(
                 else:
                     loss.backward()
                     optimizer.step()
+                if ema is not None:
+                    ema.update()
                 if cfg.training.get("scheduler_update_mode", "epoch") == "step":
                     scheduler.step()
 
@@ -665,6 +672,7 @@ def train_epoch(
     target_config: dict[str, FieldType],
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -684,6 +692,7 @@ def train_epoch(
         scaler=scaler,
         writer=train_writer,
         log_jsonl=log_jsonl,
+        ema=ema,
     )
 
 
@@ -702,23 +711,26 @@ def val_epoch(
     target_config: dict[str, FieldType],
     val_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
-    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode)."""
-    return _run_epoch(
-        dataloader,
-        model,
-        loss_calculator,
-        metric_calculator,
-        logger,
-        epoch,
-        cfg,
-        dist_manager,
-        mode="val",
-        output_type=output_type,
-        target_config=target_config,
-        writer=val_writer,
-        log_jsonl=log_jsonl,
-    )
+    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode),
+    with the model holding the EMA of its weights when ``ema`` is given."""
+    with nullcontext() if ema is None else ema.swapped():
+        return _run_epoch(
+            dataloader,
+            model,
+            loss_calculator,
+            metric_calculator,
+            logger,
+            epoch,
+            cfg,
+            dist_manager,
+            mode="val",
+            output_type=output_type,
+            target_config=target_config,
+            writer=val_writer,
+            log_jsonl=log_jsonl,
+        )
 
 
 ### ---------------------------------------------------------------------------
@@ -1052,12 +1064,16 @@ def main(cfg: DictConfig) -> None:
         f"Model contract: input_type={cfg.input_type}, output_type={output_type}"
     )
 
+    ### The EMA of the weights (`training.ema_decay`) is checkpointed as a file
+    ### of its own; the model's file keeps the trained weights.
+    ema_decay = cfg.training.get("ema_decay", None)
+    ema = None if ema_decay is None else ExponentialMovingAverage(model, ema_decay)
     ckpt_args = {
         "path": os.path.join(checkpoint_dir, cfg.run_id, "checkpoints"),
         "optimizer": optimizer,
         "scheduler": scheduler,
         "scaler": scaler,
-        "models": model,
+        "models": model if ema is None else [model, ema],
     }
     loaded_epoch = load_checkpoint(device=device, **ckpt_args)
 
@@ -1095,6 +1111,7 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 train_writer=train_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
 
             val_loss, val_metrics = val_epoch(
@@ -1110,7 +1127,17 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 val_writer=val_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
+
+            ### A training process can hold over a million long-lived Python
+            ### objects, and every full collection scans them all, stalling
+            ### every DDP rank. After the first epoch, collect once and freeze
+            ### the survivors, so later collections skip them. A reference
+            ### cycle through a frozen object is never collected.
+            if epoch == loaded_epoch:
+                gc.collect()
+                gc.freeze()
 
             if is_rank0:
                 all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))

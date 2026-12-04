@@ -17,8 +17,6 @@
 
 import pytest
 
-from physicsnemo.distributed import DistributedManager
-
 """
 PhysicsNeMo Distributed Testing Utilities
 
@@ -55,7 +53,8 @@ These test run like `torchrun  --nproc-per-node 8 -m pytest --multigpu-static [.
 def distributed_mesh(request):
     """Initialize the domain-parallel mesh once per test session when distributed_static marker is used"""
 
-    # Setup
+    from physicsnemo.distributed import DistributedManager
+
     mesh = DistributedManager().initialize_mesh([-1], ["domain"])
     yield mesh
 
@@ -66,6 +65,8 @@ def distributed_mesh_2d(request):
 
     # Divide the number of visible GPUs in 2 for the mesh calculation.
     # raise an exception if the number of GPUs isn't divisible
+    from physicsnemo.distributed import DistributedManager
+
     dm = DistributedManager()
     num_gpus = dm.world_size
 
@@ -84,6 +85,8 @@ def distributed_mesh_2d(request):
 
 def pytest_sessionfinish(session, exitstatus):
     """Called after whole test run finished, right before returning exit status"""
+
+    from physicsnemo.distributed import DistributedManager
 
     if DistributedManager.is_initialized():
         DistributedManager.cleanup()

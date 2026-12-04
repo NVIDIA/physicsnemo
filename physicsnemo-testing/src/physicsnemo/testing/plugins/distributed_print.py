@@ -20,8 +20,6 @@ import sys
 from functools import cache
 from io import StringIO
 
-from physicsnemo.distributed import DistributedManager
-
 # Track original stdout and print function
 original_stdout = None
 original_print = None
@@ -30,6 +28,8 @@ debug_mode = False  # Default to normal mode
 
 @cache
 def rank():
+    from physicsnemo.distributed import DistributedManager
+
     return DistributedManager().rank
 
 

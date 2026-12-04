@@ -36,7 +36,7 @@ from physicsnemo.nn.functional._chunked_sdpa import (
     _probe_encode_backend,
     _select_encode_backend,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 
 def _load_or_create_output_reference(

@@ -14,22 +14,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import importlib.util
 import io
 import logging
 from pathlib import Path
-from typing import Tuple, Union
+from typing import TYPE_CHECKING, Tuple, Union
 
 import pytest
 import torch
 
-import physicsnemo
-from physicsnemo.core.version_check import OptionalImport
-
 from .utils import compare_output
 
-# Lazy: test suites that never run ONNX checks need neither package installed.
-onnx = OptionalImport("onnx")
-ort = OptionalImport("onnxruntime")
+if TYPE_CHECKING:
+    # Annotation only: this package must import without any PhysicsNeMo library.
+    import physicsnemo.core
+
+
+def _ort_available() -> bool:
+    """Report whether onnxruntime is installed, without importing it."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
 
 Tensor = torch.Tensor
 logger = logging.getLogger("__name__")
@@ -65,6 +71,8 @@ def run_onnx_inference(
     device: torch.device = "cuda",
 ) -> Tuple[Tensor, ...]:
     """Run an ONNX model with onnxruntime and return its outputs as CPU tensors."""
+    import onnxruntime as ort
+
     providers = ["CPUExecutionProvider"]
     if "cuda" in str(device):
         providers = ["CUDAExecutionProvider"] + providers
@@ -79,12 +87,15 @@ def run_onnx_inference(
 
 
 def check_ort_version():
-    if not ort.available:
+    if not _ort_available():
         return pytest.mark.skipif(
             True,
             reason="Proper ONNX runtime is not installed. 'pip install onnxruntime onnxruntime_gpu'",
         )
-    elif ort.__version__ != "1.15.1":
+
+    import onnxruntime as ort
+
+    if ort.__version__ != "1.15.1":
         return pytest.mark.skipif(
             True,
             reason="Must install custom ORT 1.15.1. Other versions do not work \
@@ -125,6 +136,8 @@ def validate_onnx_export(
     elif not model.meta.onnx_gpu:
         logger.warning("Model not marked as supporting ONNX GPU, skipping")
         return True
+
+    import onnx
 
     onnx_name = "model.onnx"
     device = model.device
@@ -189,7 +202,7 @@ def validate_onnx_runtime(
     ----
     ONNX runtime must be turned on in the model's meta data for this test to run.
     """
-    if not ort.available:
+    if not _ort_available():
         logger.warning("ONNX runtime not installed, skipping")
         return True
     if not model.meta.onnx_runtime:
