@@ -1377,6 +1377,7 @@ def test_tree_read_bf16_autocast_is_finite():
     )
 
 
+@pytest.mark.slow  # 15 s on H100, 2 s with warm caches: compiled blocks
 @pytest.mark.cuda
 @requires_cuda_triton
 def test_tree_read_cuda_fused_and_compiled_training_path():
@@ -2619,6 +2620,7 @@ def test_query_chunks_need_an_interior_model():
         )
 
 
+@pytest.mark.slow  # 23 s on CPU, 3 s with warm caches: compiled blocks
 def test_compile_blocks_compiles_the_reads_projections_as_eager_computes_them():
     """Under ``compile_blocks`` the boundary read's LayerNorms and projections run
     compiled, in the forward and in :meth:`ISLA.query_chunks`: outputs and every
