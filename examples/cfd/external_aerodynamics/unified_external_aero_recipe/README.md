@@ -444,7 +444,8 @@ file, which keeps the trained weights. A resume continues both, and
 `infer.py` scores the averages with `training.ema_decay` set.
 `training.ema_relative_std` (for example `0.05`) keeps a power-function
 average instead, whose width is a fixed fraction of the steps so far, so it
-needs no tuning to the run's length. `infer.py` then needs the same key.
+needs no tuning to the run's length. `infer.py` scores the averages with
+either key set.
 
 ### Infer
 
