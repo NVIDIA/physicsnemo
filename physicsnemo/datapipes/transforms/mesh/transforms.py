@@ -332,8 +332,8 @@ def _shard_like(
 
     Every rank draws the same ``indices`` and keeps its ``torch.chunk`` share,
     so a gather through them stays split instead of being replicated on every
-    rank. Fewer indices than ranks stay replicated, as the datapipes replicate
-    any axis shorter than the world size.
+    rank. Fewer indices than ranks stay a replicated gather, as before, since a
+    split needs at least one index per rank.
     """
     if not _is_sharded(like) or indices.shape[0] < like.device_mesh.size():
         return indices

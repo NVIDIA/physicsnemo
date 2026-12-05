@@ -39,6 +39,7 @@ from physicsnemo.datapipes.transforms.mesh.transforms import (
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import ShardTensor
 from physicsnemo.mesh import Mesh
+from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
 from physicsnemo.mesh.io import to_zarr
 
 pytestmark = [pytest.mark.multigpu_static, pytest.mark.timeout(300)]
@@ -310,16 +311,35 @@ def test_subsample_mesh_keeps_cells_sharded(pmsh_root, distributed_mesh, compact
     reference = _seeded_subsample(dm.device, n_cells=n_cells, compact=False)(
         _build_full_mesh(0).to(dm.device)
     )
-    for leaf in (out.cells, out.cell_data["pressure"]):
-        assert isinstance(leaf, ShardTensor)
-        assert leaf._spec.placements == (Shard(0),)
-        assert leaf._local_tensor.shape[0] <= -(-n_cells // distributed_mesh.size(0))
+    # Gather first: every rank takes part in each full_tensor call.
     torch.testing.assert_close(out.cells.full_tensor(), reference.cells)
     torch.testing.assert_close(out.points.full_tensor(), reference.points)
-    for key in ("pressure", "wss"):
+    for key in ("pressure", "wss", EFFECTIVE_MEASURE_KEY):
         torch.testing.assert_close(
             out.cell_data[key].full_tensor(), reference.cell_data[key]
         )
+    start, stop = chunk_bounds(n_cells, distributed_mesh)
+    for leaf in (out.cells, out.cell_data["pressure"]):
+        assert isinstance(leaf, ShardTensor)
+        assert leaf._spec.placements == (Shard(0),)
+        assert leaf._local_tensor.shape[0] == stop - start
+
+
+def test_subsample_mesh_fewer_cells_than_ranks(pmsh_root, distributed_mesh):
+    r"""Fewer drawn cells than ranks stay a replicated gather, and ``compact``
+    still keeps the sharded points instead of calling ``unique`` on them."""
+    dm = DistributedManager()
+    dataset = _make_dataset(pmsh_root, distributed_mesh)
+    try:
+        mesh, _ = dataset[0]
+    finally:
+        dataset.close()
+    out = _seeded_subsample(dm.device, n_cells=1)(mesh)
+    reference = _seeded_subsample(dm.device, n_cells=1, compact=False)(
+        _build_full_mesh(0).to(dm.device)
+    )
+    torch.testing.assert_close(out.cells.full_tensor(), reference.cells)
+    torch.testing.assert_close(out.points.full_tensor(), reference.points)
 
 
 def _shard_rows(x, distributed_mesh):
@@ -350,14 +370,15 @@ def test_subsample_mesh_keeps_a_point_cloud_sharded(distributed_mesh):
     )
     out = _seeded_subsample(dm.device, n_points=n_points)(sharded)
     reference = _seeded_subsample(dm.device, n_points=n_points)(full)
-    for leaf in (out.points, out.point_data["velocity"]):
-        assert isinstance(leaf, ShardTensor)
-        assert leaf._spec.placements == (Shard(0),)
-        assert leaf._local_tensor.shape[0] <= -(-n_points // distributed_mesh.size(0))
     torch.testing.assert_close(out.points.full_tensor(), reference.points)
     torch.testing.assert_close(
         out.point_data["velocity"].full_tensor(), reference.point_data["velocity"]
     )
+    start, stop = chunk_bounds(n_points, distributed_mesh)
+    for leaf in (out.points, out.point_data["velocity"]):
+        assert isinstance(leaf, ShardTensor)
+        assert leaf._spec.placements == (Shard(0),)
+        assert leaf._local_tensor.shape[0] == stop - start
 
 
 def test_subsample_mesh_rejects_what_the_ranks_cannot_share(
