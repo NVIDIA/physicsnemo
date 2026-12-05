@@ -24,9 +24,18 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.nn import FLARE, FLAREPlusPlus
+from physicsnemo.nn.functional._chunked_sdpa import (
+    _any_sharded,
+    _chunked_decode_sdpa,
+    _chunked_encode_sdpa,
+    _num_chunks,
+    _probe_encode_backend,
+    _select_encode_backend,
+)
 from physicsnemo.testing.pytest_plugin import requires_module
 
 
@@ -360,3 +369,809 @@ def test_experimental_nn_import_does_not_warn():
         capture_output=True,
         text=True,
     )
+
+
+def _rel_l2_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """Compute relative L2 error in fp32."""
+    diff = (actual.float() - expected.float()).norm()
+    denom = expected.float().norm().clamp_min(1e-12)
+    return (diff / denom).item()
+
+
+def _assert_sdpa_close(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    dtype: torch.dtype,
+    label: str,
+) -> None:
+    """Assert SDPA output/gradient parity with dtype-appropriate tolerances."""
+    if dtype == torch.float32:
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    elif dtype == torch.float16:
+        err = _rel_l2_error(actual, expected)
+        assert err <= 5e-3, f"{label} rel L2 error {err:.3e} > 5e-3"
+    elif dtype == torch.bfloat16:
+        err = _rel_l2_error(actual, expected)
+        assert err <= 2e-2, f"{label} rel L2 error {err:.3e} > 2e-2"
+    else:
+        raise AssertionError(f"Unexpected dtype: {dtype}")
+
+
+def _can_use_flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Return whether PyTorch's flash SDPA backend is enabled and eligible."""
+    if not q.is_cuda or not torch.backends.cuda.flash_sdp_enabled():
+        return False
+    params = torch.backends.cuda.SDPAParams(
+        *(t.detach().requires_grad_(True) for t in (q, k, v)),
+        None,
+        0.0,
+        False,
+        False,
+    )
+    return torch.backends.cuda.can_use_flash_attention(params)
+
+
+def _can_use_cudnn_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Return whether PyTorch's cuDNN SDPA backend is enabled and eligible."""
+    if (
+        not q.is_cuda
+        or not hasattr(torch.backends.cuda, "can_use_cudnn_attention")
+        or not torch.backends.cuda.cudnn_sdp_enabled()
+    ):
+        return False
+    params = torch.backends.cuda.SDPAParams(
+        *(t.detach().requires_grad_(True) for t in (q, k, v)),
+        None,
+        0.0,
+        False,
+        False,
+    )
+    return torch.backends.cuda.can_use_cudnn_attention(params)
+
+
+# aten forward op each encode backend emits in a traced graph.
+_BACKEND_KERNELS = {
+    "cudnn": "_scaled_dot_product_cudnn_attention",
+    "flash": "_scaled_dot_product_flash_attention",
+    "efficient": "_scaled_dot_product_efficient_attention",
+}
+
+
+# A prime length: no chunk count in [2, N) divides it, so the chunked paths must
+# run their exact tail call. (16387, used earlier, is 7 * 2341 and never did.)
+PRIME_N = 16411
+
+
+def _assert_chunked_with_tail(
+    batch_size: int, heads: int, seq_len: int, n_latents: int
+) -> int:
+    """Assert the long side is split into chunks that leave a tail; return ``K``."""
+    n_chunks = _num_chunks(batch_size, heads, seq_len, n_latents, torch.device("cuda"))
+    assert n_chunks > 1, "chunking did not trigger"
+    assert seq_len % n_chunks != 0, (
+        f"{seq_len} divides evenly into {n_chunks} chunks; the tail path is not run"
+    )
+    return n_chunks
+
+
+def _torch_backend_choice(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> str:
+    """Backend PyTorch's own SDPA dispatcher would run (``none`` for math)."""
+    names = {
+        SDPBackend.CUDNN_ATTENTION.value: "cudnn",
+        SDPBackend.FLASH_ATTENTION.value: "flash",
+        SDPBackend.EFFICIENT_ATTENTION.value: "efficient",
+    }
+    choice = int(torch._fused_sdp_choice(q, k, v, None, 0.0, False))
+    return names.get(choice, "none")
+
+
+@pytest.fixture
+def fresh_probe_cache():
+    """Clear the cached backend probe around a test."""
+    _probe_encode_backend.cache_clear()
+    yield
+    _probe_encode_backend.cache_clear()
+
+
+def _encode_backend(dtype: torch.dtype, head_dim: int) -> str:
+    """Backend ``_chunked_encode_sdpa`` picks for CUDA ``dtype`` inputs (or ``none``)."""
+    return _select_encode_backend(
+        "cuda",
+        torch.cuda.current_device(),
+        (dtype, dtype, dtype),
+        (head_dim, head_dim, head_dim),
+        None,
+        allow_fallback_none=True,
+    )
+
+
+def _assert_graph_uses_only(graph: str, backend: str) -> None:
+    """Assert ``graph`` emits ``backend``'s forward kernel and no other fused one."""
+    assert _BACKEND_KERNELS[backend] in graph, f"{backend} kernel missing from graph"
+    for other, kernel in _BACKEND_KERNELS.items():
+        if other != backend:
+            assert kernel not in graph, f"unexpected {other} kernel in graph"
+
+
+def _record_aot_forward_graphs(fn, *args) -> list[str]:
+    """Trace ``fn(*args)`` with ``aot_autograd`` and return forward graph code."""
+    from functorch.compile import make_boxed_func
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch import config as functorch_config
+
+    graphs: list[str] = []
+
+    def fw_compiler(gm, _example_inputs):
+        graphs.append(gm.code)
+        return make_boxed_func(gm.forward)
+
+    torch._dynamo.reset()
+    with functorch_config.patch(enable_autograd_cache=False):
+        compiled = torch.compile(
+            fn,
+            backend=aot_autograd(fw_compiler=fw_compiler),
+            fullgraph=True,
+            dynamic=False,
+        )
+        compiled(*args)
+    return graphs
+
+
+def _sdpa_forward_backward(sdpa_fn, q, k, v, grad_out, **kwargs):
+    """Run ``sdpa_fn`` forward and backward on fresh leaf clones."""
+    q_in = q.detach().clone().requires_grad_(True)
+    k_in = k.detach().clone().requires_grad_(True)
+    v_in = v.detach().clone().requires_grad_(True)
+    out = sdpa_fn(q_in, k_in, v_in, **kwargs)
+    out.backward(grad_out)
+    return out.detach(), q_in.grad.detach(), k_in.grad.detach(), v_in.grad.detach()
+
+
+def test_num_chunks_heuristic():
+    """Chunking heuristic returns 1 on CPU/small N/large M and snaps on CUDA."""
+    cpu = torch.device("cpu")
+    assert _num_chunks(1, 8, 200_000, 64, cpu) == 1
+    assert _num_chunks(1, 8, 128, 64, cpu) == 1
+    assert _num_chunks(1, 8, 32_768, 512, cpu) == 1
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+
+    cuda = torch.device("cuda")
+    assert _num_chunks(1, 8, 128, 64, cuda) == 1
+    assert _num_chunks(1, 8, 32_768, 512, cuda) == 1
+
+    k_div = _num_chunks(1, 8, 200_000, 64, cuda)
+    assert k_div > 1
+    assert 200_000 % k_div == 0
+
+    # A prime N is split into chunks of at least 2048 tokens and leaves a tail.
+    k_prime = _assert_chunked_with_tail(1, 8, PRIME_N, 64)
+    assert PRIME_N // k_prime >= 2048
+
+    # Enough heads to fill the GPU on their own: nothing to chunk.
+    sm_count = torch.cuda.get_device_properties(cuda).multi_processor_count
+    assert _num_chunks(1, sm_count, 200_000, 64, cuda) == 1
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_chunked_encode_sdpa_float64_fallback():
+    """``_chunked_encode_sdpa`` and ``FLARE`` fall back to public SDPA for float64."""
+    batch_size, heads, n_queries, seq_len, head_dim = 1, 8, 64, 16384, 16
+    assert _num_chunks(batch_size, heads, seq_len, n_queries, torch.device("cuda")) > 1
+
+    q = torch.randn(
+        batch_size, heads, n_queries, head_dim, device="cuda", dtype=torch.float64
+    )
+    k = torch.randn(
+        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.float64
+    )
+    v = torch.randn(
+        batch_size, heads, seq_len, head_dim, device="cuda", dtype=torch.float64
+    )
+    grad_out = torch.randn_like(q)
+
+    got = _sdpa_forward_backward(_chunked_encode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    for g, r in zip(got, ref):
+        torch.testing.assert_close(g, r, atol=1e-12, rtol=1e-12)
+
+    dim = heads * head_dim
+    model = FLARE(
+        dim=dim, heads=heads, dim_head=head_dim, n_global_queries=n_queries, dropout=0.0
+    ).to(device="cuda", dtype=torch.float64)
+    x = torch.randn(
+        batch_size, seq_len, dim, device="cuda", dtype=torch.float64, requires_grad=True
+    )
+    out = model(x)
+    assert out.dtype == torch.float64 and out.shape == x.shape
+    out.sum().backward()
+    assert x.grad is not None and x.grad.dtype == torch.float64
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
+)
+@pytest.mark.parametrize("seq_len", [128, 16384, 16411])
+def test_chunked_encode_sdpa_parity(dtype, seq_len):
+    """Chunked ``_chunked_encode_sdpa`` matches unchunked SDPA on every backend.
+
+    ``seq_len`` covers a small ``N`` (no chunking), a divisible ``N`` and a
+    prime ``N`` (exact tail chunk). For bf16 and the prime ``N`` the cuDNN, flash,
+    efficient and math backends are each forced with ``sdpa_kernel``.
+    """
+    batch_size, heads, n_queries, head_dim = 2, 4, 64, 32
+    if seq_len == PRIME_N:
+        # The chunked forward must run and leave a tail.
+        _assert_chunked_with_tail(batch_size, heads, seq_len, n_queries)
+    elif seq_len >= 16384:
+        assert (
+            _num_chunks(batch_size, heads, seq_len, n_queries, torch.device("cuda")) > 1
+        )
+    inv_scale = head_dim**-0.25
+    q = (
+        torch.randn(batch_size, heads, n_queries, head_dim, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    k = (
+        torch.randn(batch_size, heads, seq_len, head_dim, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    v = torch.randn(batch_size, heads, seq_len, head_dim, device="cuda", dtype=dtype)
+    grad_out = torch.randn_like(q)
+
+    # Probe backend availability in the default context, before forcing any.
+    overrides = [SDPBackend.EFFICIENT_ATTENTION]
+    if dtype == torch.bfloat16 and seq_len == PRIME_N:
+        if _can_use_cudnn_attention(q, k, v):
+            overrides.append(SDPBackend.CUDNN_ATTENTION)
+        if _can_use_flash_attention(q, k, v):
+            overrides.append(SDPBackend.FLASH_ATTENTION)
+        # With every fused backend off, encode falls back to plain SDPA.
+        overrides.append(SDPBackend.MATH)
+
+    got = _sdpa_forward_backward(_chunked_encode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
+        _assert_sdpa_close(g, r, dtype, label)
+
+    for override in overrides:
+        with sdpa_kernel(override):
+            got_o = _sdpa_forward_backward(
+                _chunked_encode_sdpa, q, k, v, grad_out, scale=1.0
+            )
+            ref_o = _sdpa_forward_backward(
+                F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+            )
+        for label, g, r in zip(("out", "dq", "dk", "dv"), got_o, ref_o):
+            _assert_sdpa_close(g, r, dtype, f"{override.name}/{label}")
+
+    if dtype == torch.bfloat16 and seq_len == 16384:
+
+        def encode(q_, k_, v_):
+            return _chunked_encode_sdpa(q_, k_, v_, scale=1.0)
+
+        q_g, k_g, v_g = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+
+        # seq_len=16384 satisfies the chunking gate, so a fused kernel is traced.
+        # Default context: the kernel of the selected backend, and no other.
+        chosen = _encode_backend(dtype, head_dim)
+        if chosen != "none":
+            graph = "\n".join(_record_aot_forward_graphs(encode, q_g, k_g, v_g))
+            _assert_graph_uses_only(graph, chosen)
+
+        # An enclosing sdpa_kernel excluding cuDNN and flash must be honored.
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            assert not torch.backends.cuda.flash_sdp_enabled()
+            assert _encode_backend(dtype, head_dim) == "efficient"
+            graph = "\n".join(_record_aot_forward_graphs(encode, q_g, k_g, v_g))
+            _assert_graph_uses_only(graph, "efficient")
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
+)
+@pytest.mark.parametrize("seq_len", [128, 16384, 16411])
+def test_chunked_decode_sdpa_parity(dtype, seq_len):
+    """``_chunked_decode_sdpa`` matches SDPA for small, divisible, and prime N."""
+    batch_size, heads, n_queries, head_dim = 1, 8, 64, 32
+    if seq_len == PRIME_N:
+        _assert_chunked_with_tail(batch_size, heads, seq_len, n_queries)
+    elif seq_len >= 16384:
+        assert (
+            _num_chunks(batch_size, heads, seq_len, n_queries, torch.device("cuda")) > 1
+        )
+
+    inv_scale = head_dim**-0.25
+    q = (
+        torch.randn(batch_size, heads, seq_len, head_dim, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    k = (
+        torch.randn(batch_size, heads, n_queries, head_dim, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    v = torch.randn(batch_size, heads, n_queries, head_dim, device="cuda", dtype=dtype)
+    grad_out = torch.randn_like(q) / (seq_len**0.5)
+
+    got = _sdpa_forward_backward(_chunked_decode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
+        _assert_sdpa_close(g, r, dtype, label)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
+)
+@pytest.mark.parametrize("seq_len", [16384, 16411])
+def test_chunked_decode_sdpa_unequal_head_dims(dtype, seq_len):
+    """``_chunked_decode_sdpa`` handles ``D_k != D_v`` across chunked and tail paths."""
+    batch_size, heads, n_queries, dim_qk, dim_v = 1, 8, 64, 16, 32
+    if seq_len == PRIME_N:
+        _assert_chunked_with_tail(batch_size, heads, seq_len, n_queries)
+    else:
+        assert (
+            _num_chunks(batch_size, heads, seq_len, n_queries, torch.device("cuda")) > 1
+        )
+
+    inv_scale = dim_qk**-0.25
+    q = (
+        torch.randn(batch_size, heads, seq_len, dim_qk, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    k = (
+        torch.randn(batch_size, heads, n_queries, dim_qk, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    v = torch.randn(batch_size, heads, n_queries, dim_v, device="cuda", dtype=dtype)
+    grad_out = torch.randn(
+        batch_size, heads, seq_len, dim_v, device="cuda", dtype=dtype
+    ) / (seq_len**0.5)
+
+    got = _sdpa_forward_backward(_chunked_decode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    assert got[0].shape == (batch_size, heads, seq_len, dim_v)
+    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
+        _assert_sdpa_close(g, r, dtype, label)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_chunked_decode_sdpa_batch_broadcast_fallback():
+    """``_chunked_decode_sdpa`` falls back cleanly when batch sizes broadcast."""
+    q = torch.randn(1, 8, 16384, 16, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, 8, 64, 16, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(2, 8, 64, 16, device="cuda", dtype=torch.bfloat16)
+    out = _chunked_decode_sdpa(q, k, v, scale=1.0)
+    ref = F.scaled_dot_product_attention(q, k, v, scale=1.0)
+    assert out.shape == ref.shape == (2, 8, 16384, 16)
+    _assert_sdpa_close(out, ref, torch.bfloat16, "broadcast_batch")
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_chunked_encode_sdpa_autocast():
+    """``_chunked_encode_sdpa`` matches SDPA under ``torch.autocast('cuda', bf16)``."""
+    batch_size, heads, n_queries, seq_len, head_dim = 2, 4, 64, 16384, 32
+    q = torch.randn(batch_size, heads, n_queries, head_dim, device="cuda")
+    k = torch.randn(batch_size, heads, seq_len, head_dim, device="cuda")
+    v = torch.randn(batch_size, heads, seq_len, head_dim, device="cuda")
+    grad_out = torch.randn_like(q)
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        got = _sdpa_forward_backward(_chunked_encode_sdpa, q, k, v, grad_out, scale=1.0)
+        ref = _sdpa_forward_backward(
+            F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+        )
+    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
+        _assert_sdpa_close(g, r, torch.bfloat16, f"autocast/{label}")
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_flare_compile_fullgraph(batch_size, dtype):
+    """FLARE compiles with ``fullgraph=True`` for B=1,2 and emits the encode backend."""
+    seq_len, heads, dim_head, n_queries = PRIME_N, 8, 32, 64
+    dim = heads * dim_head
+    # Both the encode and the decode of this model split a prime N with a tail.
+    _assert_chunked_with_tail(batch_size, heads, seq_len, n_queries)
+
+    torch.manual_seed(42)
+    model = FLARE(
+        dim=dim,
+        heads=heads,
+        dim_head=dim_head,
+        n_global_queries=n_queries,
+        dropout=0.0,
+    ).to(device="cuda", dtype=dtype)
+
+    x_base = torch.randn(batch_size, seq_len, dim, device="cuda", dtype=dtype) * 0.1
+    grad_out = torch.randn_like(x_base) / (seq_len**0.5)
+
+    def run_step(fn):
+        for p in model.parameters():
+            p.grad = None
+        x_in = x_base.detach().clone().requires_grad_(True)
+        out = fn(x_in)
+        out.backward(grad_out)
+        param_grads = {
+            name: p.grad.detach().clone() for name, p in model.named_parameters()
+        }
+        return out.detach().clone(), x_in.grad.detach().clone(), param_grads
+
+    eager_out, eager_x_grad, eager_param_grads = run_step(model)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(model, fullgraph=True, dynamic=False)
+    compiled_out, compiled_x_grad, compiled_param_grads = run_step(compiled)
+
+    def assert_match(got: torch.Tensor, want: torch.Tensor, label: str) -> None:
+        if dtype == torch.float32:
+            torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+        else:
+            err = _rel_l2_error(got, want)
+            assert err <= 2e-2, f"{label} rel L2 error {err:.3e} > 2e-2"
+
+    assert_match(compiled_out, eager_out, "out")
+    assert_match(compiled_x_grad, eager_x_grad, "x.grad")
+    for name, eager_grad in eager_param_grads.items():
+        assert_match(compiled_param_grads[name], eager_grad, f"param/{name}")
+
+    if dtype == torch.bfloat16:
+        chosen = _encode_backend(dtype, dim_head)
+        if chosen == "none":
+            pytest.skip("no fused SDPA backend is eligible for bf16 encode")
+
+        # The whole model emits the encode backend's kernel. (Decode runs on
+        # PyTorch's default backend, which differs by GPU, so only the encode
+        # backend's presence is asserted here.)
+        graph = "\n".join(_record_aot_forward_graphs(model, x_base))
+        assert _BACKEND_KERNELS[chosen] in graph
+
+        # The encode alone, traced in isolation, emits exactly the chosen backend.
+        q_probe, k_probe, v_probe = (
+            torch.randn(
+                batch_size, heads, length, dim_head, device="cuda", dtype=dtype
+            ).requires_grad_(True)
+            for length in (n_queries, seq_len, seq_len)
+        )
+        graph_enc = "\n".join(
+            _record_aot_forward_graphs(
+                lambda q_, k_, v_: _chunked_encode_sdpa(q_, k_, v_, scale=1.0),
+                q_probe,
+                k_probe,
+                v_probe,
+            )
+        )
+        _assert_graph_uses_only(graph_enc, chosen)
+
+
+class _TensorSubclass(torch.Tensor):
+    """A tensor subclass, standing in for ``ShardTensor`` and ``DTensor``."""
+
+
+def test_any_sharded():
+    """Only tensor subclasses count; plain tensors and parameters do not.
+
+    The check must be a type test, not ``has_torch_function``: that returns
+    False for a ``ShardTensor`` under ``torch.compile`` and for a ``DTensor``
+    even in eager.
+    """
+    plain = torch.randn(4)
+    param = torch.nn.Parameter(torch.randn(4))
+    subclass = torch.randn(4).as_subclass(_TensorSubclass)
+
+    assert not _any_sharded()
+    assert not _any_sharded(plain, param)
+    assert _any_sharded(subclass)
+    assert _any_sharded(plain, subclass, param)
+
+
+def test_chunked_sdpa_cpu_fallback():
+    """On CPU both passes are plain SDPA, however long the sequences are."""
+    torch.manual_seed(0)
+    q = torch.randn(1, 2, 8, 16)
+    k = torch.randn(1, 2, 5000, 16)
+    v = torch.randn(1, 2, 5000, 16)
+    cpu = torch.device("cpu")
+    assert _num_chunks(1, 2, 5000, 8, cpu) == 1
+
+    encode = _chunked_encode_sdpa(q, k, v, scale=1.0)
+    torch.testing.assert_close(
+        encode, F.scaled_dot_product_attention(q, k, v, scale=1.0), atol=0, rtol=0
+    )
+    # Decode: the 5000 tokens are the queries, the 8 latents the keys/values.
+    latents = torch.randn(1, 2, 8, 16)
+    decode = _chunked_decode_sdpa(k, q, latents, scale=1.0)
+    torch.testing.assert_close(
+        decode, F.scaled_dot_product_attention(k, q, latents, scale=1.0), atol=0, rtol=0
+    )
+
+
+def test_select_encode_backend_cpu():
+    """CPU inputs never get a fused backend."""
+    dtypes, head_dims = (torch.float16,) * 3, (16,) * 3
+    assert (
+        _select_encode_backend(
+            "cpu", None, dtypes, head_dims, None, allow_fallback_none=True
+        )
+        == "none"
+    )
+    assert _select_encode_backend("cpu", None, dtypes, head_dims, None) == "efficient"
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_select_encode_backend_unsupported_dtype(fresh_probe_cache):
+    """No fused backend runs float64, so encode keeps plain SDPA."""
+    index = torch.cuda.current_device()
+    dtypes, head_dims = (torch.float64,) * 3, (16,) * 3
+    assert (
+        _select_encode_backend(
+            "cuda", index, dtypes, head_dims, None, allow_fallback_none=True
+        )
+        == "none"
+    )
+    # Mixed dtypes are not fused either.
+    mixed = (torch.bfloat16, torch.float32, torch.bfloat16)
+    assert (
+        _select_encode_backend(
+            "cuda", index, mixed, head_dims, None, allow_fallback_none=True
+        )
+        == "none"
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_chunked_encode_backend_matches_pytorch_dispatcher(fresh_probe_cache):
+    """Encode picks the backend plain SDPA would, in every dispatcher setting.
+
+    The choice must follow PyTorch's own (``torch._fused_sdp_choice``), not a
+    fixed cuDNN, flash, efficient order: PyTorch only prefers cuDNN on some
+    GPUs and cuDNN versions, honors ``sdpa_kernel(..., set_priority=True)``, and
+    rules cuDNN out under deterministic mode.
+    """
+    dtype, head_dim = torch.bfloat16, 16
+
+    def make(length: int) -> torch.Tensor:
+        return torch.randn(
+            1, 8, length, head_dim, device="cuda", dtype=dtype, requires_grad=True
+        )
+
+    q, k, v = make(64), make(PRIME_N), make(PRIME_N)
+
+    def selected() -> str:
+        return _select_encode_backend(
+            "cuda",
+            torch.cuda.current_device(),
+            (dtype,) * 3,
+            (head_dim,) * 3,
+            None,
+            allow_fallback_none=True,
+        )
+
+    default = _torch_backend_choice(q, k, v)
+    assert selected() == default
+
+    # A user-set priority order: efficient first, then cuDNN, then flash.
+    order = [
+        SDPBackend.EFFICIENT_ATTENTION,
+        SDPBackend.CUDNN_ATTENTION,
+        SDPBackend.FLASH_ATTENTION,
+    ]
+    with sdpa_kernel(order, set_priority=True):
+        assert _torch_backend_choice(q, k, v) == "efficient"
+        assert selected() == "efficient"
+    assert selected() == default, "choice leaked out of the sdpa_kernel context"
+
+    # Deterministic mode, turned on after a warm call: a cached cuDNN choice must
+    # not survive it, because cuDNN SDPA is not deterministic.
+    previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        assert selected() == _torch_backend_choice(q, k, v)
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)
+    assert selected() == default, "choice leaked out of deterministic mode"
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_chunked_encode_sdpa_unequal_head_dims(dtype):
+    """``D_k != D_v`` works through the chunked encode, including the tail."""
+    batch_size, heads, n_queries, dim_qk, dim_v = 1, 8, 64, 16, 32
+    _assert_chunked_with_tail(batch_size, heads, PRIME_N, n_queries)
+
+    inv_scale = dim_qk**-0.25
+    q = (
+        torch.randn(batch_size, heads, n_queries, dim_qk, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    k = (
+        torch.randn(batch_size, heads, PRIME_N, dim_qk, device="cuda", dtype=dtype)
+        * inv_scale
+    )
+    v = torch.randn(batch_size, heads, PRIME_N, dim_v, device="cuda", dtype=dtype)
+    grad_out = torch.randn(
+        batch_size, heads, n_queries, dim_v, device="cuda", dtype=dtype
+    )
+
+    got = _sdpa_forward_backward(_chunked_encode_sdpa, q, k, v, grad_out, scale=1.0)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
+    )
+    assert got[0].shape == (batch_size, heads, n_queries, dim_v)
+    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
+        _assert_sdpa_close(g, r, dtype, label)
+
+
+def _flare_for_compile() -> FLARE:
+    """A small bf16 FLARE with 8 heads and 64 latents on CUDA."""
+    torch.manual_seed(0)
+    return FLARE(dim=128, heads=8, dim_head=16, n_global_queries=64, dropout=0.0).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+
+
+def _flare_step(model: FLARE, fn, n_points: int, dtype: torch.dtype = torch.bfloat16):
+    """Forward and backward of ``fn`` on ``n_points`` points of fixed data.
+
+    Returns the output, the input gradient and every parameter gradient.
+    """
+    gen = torch.Generator(device="cuda").manual_seed(n_points)
+    shape = (1, n_points, 128)
+    x_bf16 = (
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.1
+    )
+    grad_out_bf16 = torch.randn(
+        shape, device="cuda", dtype=torch.bfloat16, generator=gen
+    ) / (n_points**0.5)
+    x = x_bf16.to(dtype).detach().requires_grad_(True)
+    grad_out = grad_out_bf16.to(dtype)
+
+    model.zero_grad(set_to_none=True)
+    out = fn(x)
+    out.backward(grad_out)
+    grads = {name: p.grad.detach().clone() for name, p in model.named_parameters()}
+    return out.detach().clone(), x.grad.detach().clone(), grads
+
+
+def _flare_fp32_ref(model: FLARE) -> FLARE:
+    """Return an fp32 copy of ``model`` with identical weights for reference checks."""
+    model32 = FLARE(dim=128, heads=8, dim_head=16, n_global_queries=64, dropout=0.0).to(
+        device="cuda", dtype=torch.float32
+    )
+    model32.load_state_dict({k: v.float() for k, v in model.state_dict().items()})
+    return model32
+
+
+def _assert_flare_steps_match(got, eager, ref, label: str) -> None:
+    """Assert compiled bf16 error against fp32 stays within 2x eager bf16 error."""
+    triples = {"out": (got[0], eager[0], ref[0]), "x.grad": (got[1], eager[1], ref[1])}
+    triples.update({f"param/{n}": (got[2][n], eager[2][n], ref[2][n]) for n in ref[2]})
+    for name, (g, e, r) in triples.items():
+        e_compiled = _rel_l2_error(g, r)
+        e_eager = _rel_l2_error(e, r)
+        assert e_compiled <= 2 * e_eager + 1e-3, (
+            f"{label} {name}: compiled bf16 rel err {e_compiled:.3e} vs "
+            f"eager bf16 {e_eager:.3e} (both against fp32 eager)"
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.timeout(600)
+def test_flare_compile_dynamic_shapes(monkeypatch):
+    """``torch.compile(dynamic=True)`` compiles FLARE once for varying N.
+
+    Dynamo traces point counts as symbolic sizes here. The chunk count needs a
+    concrete size, so the chunked paths must step aside (one chunk) rather than
+    trace a symbolic chunk count, and the encode must not take its attention
+    scale through the autograd function as a traced float.
+    """
+    from physicsnemo.nn.functional import _chunked_sdpa
+
+    model = _flare_for_compile()
+    model32 = _flare_fp32_ref(model)
+    sizes = (16384, 20480)
+    # dynamic=True steps aside to one chunk, so compare against unchunked eager
+    # (chunked eager reduces bf16 rounding on small-norm bias grads, making it
+    # a tighter baseline than plain SDPA).
+    with monkeypatch.context() as mp:
+        mp.setattr(_chunked_sdpa, "_num_chunks", lambda *a, **kw: 1)
+        eager = {n: _flare_step(model, model, n) for n in sizes}
+    ref = {n: _flare_step(model32, model32, n, dtype=torch.float32) for n in sizes}
+
+    torch._dynamo.reset()
+    compiled = torch.compile(model, fullgraph=True, dynamic=True)
+    for n in sizes:
+        _assert_flare_steps_match(
+            _flare_step(model, compiled, n),
+            eager[n],
+            ref[n],
+            f"dynamic=True N={n}",
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.timeout(600)
+def test_flare_compile_default_varying_point_counts(monkeypatch):
+    """The default ``torch.compile`` handles varying N without graph breaks.
+
+    Point counts change from sample to sample at inference, so after the first
+    call Dynamo marks N dynamic. The chunk-count search must not graph-break
+    there (a ``min`` with a non-constant key did), and the number of graphs
+    stays what a plain model gets: one static, then one dynamic.
+    """
+    from torch._dynamo.utils import counters
+
+    from physicsnemo.nn.functional import _chunked_sdpa
+
+    model = _flare_for_compile()
+    model32 = _flare_fp32_ref(model)
+    sizes = (16384, 20480, 24576, 28672)
+    # First call is static (chunked); subsequent calls are dynamic (unchunked).
+    eager = {sizes[0]: _flare_step(model, model, sizes[0])}
+    with monkeypatch.context() as mp:
+        mp.setattr(_chunked_sdpa, "_num_chunks", lambda *a, **kw: 1)
+        for n in sizes[1:]:
+            eager[n] = _flare_step(model, model, n)
+    ref = {n: _flare_step(model32, model32, n, dtype=torch.float32) for n in sizes}
+
+    torch._dynamo.reset()
+    counters.clear()
+    compiled = torch.compile(model)
+    for n in sizes:
+        _assert_flare_steps_match(
+            _flare_step(model, compiled, n),
+            eager[n],
+            ref[n],
+            f"default compile N={n}",
+        )
+
+    assert not counters["graph_break"], dict(counters["graph_break"])
+    assert counters["stats"]["unique_graphs"] <= 2, counters["stats"]["unique_graphs"]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_flare_no_grad_and_inference_mode():
+    """FLARE gives the same output under ``no_grad`` and ``inference_mode``.
+
+    A prime point count takes the chunked encode and decode with their tails.
+    """
+    _assert_chunked_with_tail(1, 8, PRIME_N, 64)
+    model = _flare_for_compile()
+    x = torch.randn(1, PRIME_N, 128, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    ref = model(x).detach()
+    with torch.no_grad():
+        out_no_grad = model(x)
+    with torch.inference_mode():
+        out_inference = model(x)
+
+    assert not out_no_grad.requires_grad
+    assert out_inference.is_inference()
+    _assert_sdpa_close(out_no_grad, ref, torch.bfloat16, "no_grad")
+    _assert_sdpa_close(out_inference, ref, torch.bfloat16, "inference_mode")
