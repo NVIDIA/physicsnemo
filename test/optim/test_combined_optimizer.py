@@ -14,6 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import io
+import pickle
+
 import pytest
 import torch
 import torch.nn as nn
@@ -53,6 +57,14 @@ def optimizers(model):
 def combined_optimizer(optimizers):
     """Create a CombinedOptimizer wrapping the SGD + Adam pair."""
     return CombinedOptimizer(optimizers)
+
+
+def _torch_save_load(obj):
+    """Round-trip ``obj`` through ``torch.save`` and ``torch.load``."""
+    buf = io.BytesIO()
+    torch.save(obj, buf)
+    buf.seek(0)
+    return torch.load(buf, weights_only=False)
 
 
 class TestInitialization:
@@ -267,47 +279,180 @@ class TestStep:
 class TestStateDict:
     """Tests for CombinedOptimizer serialization and deserialization."""
 
-    def test_state_dict_structure(self, combined_optimizer):
-        """Verify state_dict contains an 'optimizers' key with one entry per optimizer."""
+    def test_state_dict_structure(self, combined_optimizer, model):
+        """Verify state_dict has the standard format, numbered across optimizers."""
+        x = torch.randn(4, 10)
+        model(x).sum().backward()
+        combined_optimizer.step()
+
         state = combined_optimizer.state_dict()
-        assert "optimizers" in state
-        assert len(state["optimizers"]) == 2
-        assert isinstance(state["optimizers"][0], dict)
+        assert sorted(state) == ["param_groups", "state"]
+        assert len(state["param_groups"]) == 2
+        # layer1 (SGD): weight, bias -> 0, 1; layer2 (Adam): weight, bias -> 2, 3
+        assert [g["params"] for g in state["param_groups"]] == [[0, 1], [2, 3]]
+        # SGD without momentum keeps no state; Adam does.
+        assert sorted(state["state"]) == [2, 3]
+        assert "exp_avg" in state["state"][2]
+
+    def test_state_reaches_owner(self, combined_optimizer, model):
+        """Verify combined.state reads and writes the owning optimizer's state."""
+        model(torch.randn(4, 10)).sum().backward()
+        combined_optimizer.step()
+        sgd, adam = combined_optimizer.optimizers
+        state = combined_optimizer.state
+        assert state[model.layer2.weight] is adam.state[model.layer2.weight]
+        assert len(state) == len(adam.state) == 2  # SGD without momentum: none
+        state[model.layer1.weight]["marker"] = 1  # created on first access
+        assert sgd.state[model.layer1.weight] == {"marker": 1}
+        with pytest.raises(KeyError):
+            state[torch.nn.Parameter(torch.zeros(1))]
+
+    def test_state_membership_creates_nothing(self, combined_optimizer, model):
+        """Verify `in` and get() on combined.state, like a single optimizer's
+        state, leave no empty entries behind."""
+        state = combined_optimizer.state
+        w = model.layer1.weight
+        assert w not in state
+        assert state.get(w, "missing") == "missing"
+        assert torch.nn.Parameter(torch.zeros(1)) not in state
+        assert not state and len(state) == 0
+        model(torch.randn(4, 10)).sum().backward()
+        combined_optimizer.step()
+        assert model.layer2.weight in state
+        assert state.get(model.layer2.weight) is not None
 
     def test_load_state_dict(self, combined_optimizer, model):
         """Verify a saved state_dict can be loaded into a new CombinedOptimizer."""
-        # Save state
-        state = combined_optimizer.state_dict()
+        model(torch.randn(4, 10)).sum().backward()
+        combined_optimizer.step()
+        state = copy.deepcopy(combined_optimizer.state_dict())
 
-        # Create new optimizer
         opt1 = SGD(model.layer1.parameters(), lr=0.01)
         opt2 = Adam(model.layer2.parameters(), lr=0.001)
         new_combined = CombinedOptimizer([opt1, opt2])
-
-        # Load state
         new_combined.load_state_dict(state)
 
-        # Verify equality (basic check)
-        # Note: strict equality of state dicts might fail due to weak refs or unrelated keys,
-        # so we check structure matches.
         new_state = new_combined.state_dict()
-        assert len(new_state["optimizers"]) == len(state["optimizers"])
+        assert [g["params"] for g in new_state["param_groups"]] == [[0, 1], [2, 3]]
+        assert torch.equal(
+            new_state["state"][2]["exp_avg"], state["state"][2]["exp_avg"]
+        )
+        # Loading replaces each optimizer's state; combined.state follows.
+        assert (
+            new_combined.state[model.layer2.weight] is opt2.state[model.layer2.weight]
+        )
+        assert new_combined.param_groups[1] is opt2.param_groups[0]
 
-    def test_load_state_dict_mismatch_raises(self, combined_optimizer):
-        """Verify ValueError when state_dict has wrong number of optimizers."""
-        state = combined_optimizer.state_dict()
-        state["optimizers"].pop()  # Remove one
+    def test_load_state_dict_name_keys(self, combined_optimizer, model):
+        """Verify loading matches parameters by position whatever the keys,
+        as torch.distributed.checkpoint passes parameter names."""
+        model(torch.randn(4, 10)).sum().backward()
+        combined_optimizer.step()
+        state = copy.deepcopy(combined_optimizer.state_dict())
+        names = [n for n, _ in model.named_parameters()]
+        state["state"] = {names[k]: v for k, v in state["state"].items()}
+        for g in state["param_groups"]:
+            g["params"] = [names[i] for i in g["params"]]
+
+        opt1 = SGD(model.layer1.parameters(), lr=0.01)
+        opt2 = Adam(model.layer2.parameters(), lr=0.001)
+        new_combined = CombinedOptimizer([opt1, opt2])
+        new_combined.load_state_dict(state)
+        assert torch.equal(
+            new_combined.state[model.layer2.weight]["exp_avg"],
+            state["state"]["layer2.weight"]["exp_avg"],
+        )
+
+    def test_load_legacy_state_dict(self, model):
+        """Verify the earlier {"optimizers": [...]} format still loads."""
+        opt1 = SGD(model.layer1.parameters(), lr=0.1, momentum=0.9)
+        opt2 = Adam(model.layer2.parameters(), lr=0.01)
+        model(torch.randn(4, 10)).sum().backward()
+        opt1.step()
+        opt2.step()
+        legacy = copy.deepcopy({"optimizers": [opt1.state_dict(), opt2.state_dict()]})
+
+        new_combined = CombinedOptimizer(
+            [
+                SGD(model.layer1.parameters(), lr=0.1, momentum=0.9),
+                Adam(model.layer2.parameters(), lr=0.01),
+            ]
+        )
+        new_combined.load_state_dict(legacy)
+        assert torch.equal(
+            new_combined.state[model.layer1.weight]["momentum_buffer"],
+            opt1.state[model.layer1.weight]["momentum_buffer"],
+        )
+        assert torch.equal(
+            new_combined.state[model.layer2.weight]["exp_avg"],
+            opt2.state[model.layer2.weight]["exp_avg"],
+        )
+
+    def test_load_legacy_state_dict_mismatch_raises(self, combined_optimizer):
+        """Verify ValueError when a legacy state_dict has the wrong number of optimizers."""
+        legacy = {
+            "optimizers": [opt.state_dict() for opt in combined_optimizer.optimizers]
+        }
+        legacy["optimizers"].pop()
 
         with pytest.raises(ValueError, match="State dict contains 1 optimizer"):
+            combined_optimizer.load_state_dict(legacy)
+
+    def test_load_state_dict_group_mismatch_raises(self, combined_optimizer):
+        """Verify ValueError when the state_dict has the wrong number of groups."""
+        state = combined_optimizer.state_dict()
+        state["param_groups"].pop()
+
+        with pytest.raises(ValueError, match="State dict contains 1 parameter group"):
             combined_optimizer.load_state_dict(state)
 
     def test_load_state_dict_missing_key(self, combined_optimizer):
-        """Verify KeyError when state_dict is missing the 'optimizers' key."""
+        """Verify KeyError when state_dict has neither format."""
         bad_state = {"wrong_key": []}
-        with pytest.raises(
-            KeyError, match="Expected state_dict to contain 'optimizers' key"
-        ):
+        with pytest.raises(KeyError, match="Expected state_dict to contain 'state'"):
             combined_optimizer.load_state_dict(bad_state)
+
+    @pytest.mark.parametrize("torch_compile_kwargs", [None, {"backend": "eager"}])
+    @pytest.mark.parametrize(
+        "roundtrip",
+        [
+            copy.deepcopy,
+            lambda obj: pickle.loads(pickle.dumps(obj)),  # noqa: S301
+            _torch_save_load,
+        ],
+        ids=["deepcopy", "pickle", "torch.save"],
+    )
+    def test_copy_steps_like_original(self, model, roundtrip, torch_compile_kwargs):
+        """A deep-copied, pickled, or saved and loaded optimizer keeps its state
+        and steps its own parameters exactly as the original does."""
+        combined = CombinedOptimizer(
+            [
+                SGD(model.layer1.parameters(), lr=0.1, momentum=0.9),
+                Adam(model.layer2.parameters(), lr=0.01),
+            ],
+            torch_compile_kwargs=torch_compile_kwargs,
+        )
+        # A scheduler leaves an unpicklable wrapper of ``step`` on the optimizer.
+        torch.optim.lr_scheduler.StepLR(combined, step_size=1)
+        x = torch.randn(4, 10)
+
+        def train_step(m, opt):
+            opt.zero_grad()
+            m(x).sum().backward()
+            opt.step()
+
+        train_step(model, combined)  # momentum and Adam moments to carry over
+        model_copy, combined_copy = roundtrip((model, combined))
+        # The copy's state view routes the copied parameters to their owner.
+        w = model_copy.layer2.weight
+        assert (
+            w in combined_copy.state and model.layer2.weight not in combined_copy.state
+        )
+        assert combined_copy.state[w] is combined_copy.optimizers[1].state[w]
+        train_step(model, combined)
+        train_step(model_copy, combined_copy)
+        for p, q in zip(model.parameters(), model_copy.parameters()):
+            torch.testing.assert_close(q, p, rtol=0, atol=0)
 
     def test_state_dict_numeric_correctness(self, model):
         """Verify save/restore preserves optimizer state numerically.

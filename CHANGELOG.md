@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
+  `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
+- `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
+  step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
+  all allow this, such as Muon with fused AdamW. The unified external
+  aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
+  path.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
@@ -30,16 +37,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
 - `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
   and values as from `add_scalar`.
+- `NonBlockingLogger(device_time=True)` also passes `log_fn` the time on the
+  CUDA stream since the previous `log` call, as `device_seconds`. It reads the
+  time once that call's copy has landed, so it times each training step on the
+  GPU without a host sync.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
+  the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
+  samples are unchanged.
+- Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
+  weights over a fixed number of steps (`decay`) or a fixed fraction of the run
+  so far (`relative_std`), that checkpoints as a file of its own next to the
+  model's. The unified external aero recipe uses it for `training.ema_decay` or
+  `training.ema_relative_std`, off by default.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: trains Transolver and GeoTransolver on the
+  converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
+  per case, they read the freestream direction and the standardized speed.
 
 ### Changed
 
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
 - Unified external aero recipe: training steps no longer wait for the GPU to
-  log their values (with `precision: float16`, `GradScaler` still waits once
-  per step), so the datapipe's prefetch overlaps compute. The logged
+  log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
@@ -56,6 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
+- Unified external aero recipe: training freezes the garbage collector's
+  survivors once, after the first epoch, so later full collections skip the
+  long-lived objects and no longer stall every DDP rank.
+- Unified external aero recipe: `infer.py` now reads its cases through the
+  datapipes `DataLoader`, which prepares the next case on the GPU while the
+  current one is predicted. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: the `l2` metrics now use the library's
+  `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
+  of all-zero or near-zero targets change, not training.
 - If a PyTorch release moves one of the private PyTorch APIs that ShardTensor
   uses, `physicsnemo.domain_parallel` now warns and turns itself off instead
   of failing to import, so `physicsnemo.datapipes` and the diffusion samplers
@@ -71,6 +119,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
+- `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
+  pickled, deep-copied, or saved with `torch.save`, as its docstring says.
+  Before, the copy failed at its first step.
 - `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
   measures of zero-area cells by a similarity's constant factor, in eager and
   compiled code alike. Such cells raised before, and lost their measure under
@@ -121,6 +176,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the model's class name, so a resume finds it. They also save and load an
   empty container module, such as an empty `nn.ModuleList`, which they
   silently skipped.
+- The unified external aero recipe reads a config key set to `null`, such as
+  `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
 
 ### Security
 
