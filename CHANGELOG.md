@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
+  `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
   step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
   all allow this, such as Muon with fused AdamW. The unified external
@@ -53,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights that checkpoints as a file of its own next to the model's. The
   unified external aero recipe uses it for `training.ema_decay`, off by default.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
@@ -91,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `infer.py` now reads its cases through the
   datapipes `DataLoader`, which prepares the next case on the GPU while the
   current one is predicted. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: the `l2` metrics now use the library's
+  `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
+  of all-zero or near-zero targets change, not training.
 - Unified external aero recipe: a NaN in any surface cell now gives that
   sample NaN force coefficients, where it used to skip the cell. The force
   summary leaves such samples out, as the field metrics do, and counts them.
@@ -174,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
 
 ### Security
 
