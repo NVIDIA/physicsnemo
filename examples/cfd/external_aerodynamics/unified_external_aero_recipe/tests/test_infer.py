@@ -336,12 +336,15 @@ def test_resolve_checkpoint_path_from_run_id():
     )
 
 
-def test_load_weights_reads_the_averages_with_ema_decay(tmp_path):
+@pytest.mark.parametrize("key", ["ema_decay", "ema_relative_std"])
+def test_load_weights_reads_the_averages_with_either_ema_key(tmp_path, key):
     """From a run saved with an EMA of the weights, ``load_weights`` loads the
-    averages with ``ema_decay`` set and the trained weights without it."""
+    averages with ``ema_decay`` or ``ema_relative_std`` set and the trained
+    weights with neither."""
+    value = {"ema_decay": 0.5, "ema_relative_std": 0.1}[key]
     torch.manual_seed(0)
     model = torch.nn.Linear(2, 1)
-    ema = infer.ExponentialMovingAverage(model, 0.5)
+    ema = infer.ExponentialMovingAverage(model, **{key.removeprefix("ema_"): value})
     ema.update()
     with torch.no_grad():
         model.weight.add_(1.0)
@@ -350,9 +353,10 @@ def test_load_weights_reads_the_averages_with_ema_decay(tmp_path):
     averages = [a.clone() for a in ema.buffers()]
     assert not torch.equal(weights[0], averages[0])
     save_checkpoint(tmp_path, models=[model, ema], epoch=3)
-    for ema_decay, want in ((0.5, averages), (None, weights)):
+    for kwargs, want in (({key: value}, averages), ({}, weights)):
         fresh = torch.nn.Linear(2, 1)
-        assert infer.load_weights(fresh, str(tmp_path), ema_decay, "cpu") == 3
+        ema_decay = kwargs.pop("ema_decay", None)
+        assert infer.load_weights(fresh, str(tmp_path), ema_decay, "cpu", **kwargs) == 3
         assert all(torch.equal(p, w) for p, w in zip(fresh.parameters(), want))
 
 
