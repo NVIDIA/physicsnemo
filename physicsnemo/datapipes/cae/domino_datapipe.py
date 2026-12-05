@@ -43,7 +43,7 @@ from physicsnemo.datapipes.cae.cae_dataset import (
     compute_mean_std_min_max,
 )
 from physicsnemo.distributed import DistributedManager
-from physicsnemo.domain_parallel import ShardTensor, scatter_tensor
+from physicsnemo.domain_parallel import ST_AVAILABLE, ShardTensor, scatter_tensor
 from physicsnemo.models.domino.utils import (
     calculate_center_of_mass,
     create_grid,
@@ -898,13 +898,13 @@ class DoMINODataPipe(Dataset):
         """
 
         # This is a step to make sure we can apply to sharded outputs:
-        if volume_fields is not None and isinstance(volume_fields, ShardTensor):
+        if ST_AVAILABLE and isinstance(volume_fields, ShardTensor):
             volume_spec = volume_fields._spec
             volume_fields = ShardTensor.to_local(volume_fields)
         else:
             volume_spec = None
 
-        if surface_fields is not None and isinstance(surface_fields, ShardTensor):
+        if ST_AVAILABLE and isinstance(surface_fields, ShardTensor):
             surface_spec = surface_fields._spec
             surface_fields = ShardTensor.to_local(surface_fields)
         else:
