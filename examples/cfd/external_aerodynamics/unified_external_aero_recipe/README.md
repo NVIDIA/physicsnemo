@@ -21,9 +21,9 @@ Here, you're able to train (and run inference with) the following models:
 - [AB-UPT](https://arxiv.org/abs/2502.09692v4) (experimental; surface, volume, or joint)
 
 We currently support the following datasets:
-- DrivaerML
 - [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
   `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
+- DrivaerML
 
 Support for these datasets is coming imminently, with pre-processing support from
 PhysicsNeMo-Curator:
