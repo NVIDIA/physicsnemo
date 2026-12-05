@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: step records add `iter_time_s`, each step's
   time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
   `peak_memory_gib`, so models' cost can be compared from the logs.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
+  the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
+  samples are unchanged.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights over a fixed number of steps (`decay`) or a fixed fraction of the run
   so far (`relative_std`), that checkpoints as a file of its own next to the
