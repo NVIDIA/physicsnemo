@@ -708,6 +708,13 @@ _MESH_INPUT_RECIPES: list[tuple[str, str, str, str, list[str]]] = [
     ("globe_surface", "globe_surface", "drivaer_ml_surface", "surface", []),
     ("globe_volume", "globe_volume", "drivaer_ml_volume", "volume", []),
     ("isla_surface", "isla_surface", "drivaer_ml_surface", "surface", _ISLA_SMALL),
+    (
+        "isla_surface_shift_suv",
+        "isla_surface_shift_suv",
+        "shift_suv_estate_surface",
+        "surface",
+        _ISLA_SMALL,
+    ),
     ("isla_volume", "isla_volume", "drivaer_ml_volume", "volume", _ISLA_SMALL),
     (
         "isla_volume_joint",

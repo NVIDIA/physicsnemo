@@ -52,12 +52,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: step records add `iter_time_s`, each step's
   time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
   `peak_memory_gib`, so models' cost can be compared from the logs.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
+  the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
+  samples are unchanged.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
-  weights that checkpoints as a file of its own next to the model's. The
-  unified external aero recipe uses it for `training.ema_decay`, off by default.
+  weights over a fixed number of steps (`decay`) or a fixed fraction of the run
+  so far (`relative_std`), that checkpoints as a file of its own next to the
+  model's. The unified external aero recipe uses it for `training.ema_decay` or
+  `training.ema_relative_std`, off by default.
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: trains Transolver and GeoTransolver on the
+  converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
+  per case, they read the freestream direction and the standardized speed.
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
