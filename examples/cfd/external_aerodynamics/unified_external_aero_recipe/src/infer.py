@@ -52,9 +52,10 @@ Caveats:
   numbers logged during training.  Physical, actionable quantities come
   from the re-dimensionalized fields written to disk and the integrated
   force / moment coefficients (CD/CL/...), not from the metric tables.
-- ``CenterMesh``'s per-sample translation offset is not stored, so the
-  written geometry is physical-*scale* (when ``rescale_geometry=true``)
-  but remains centered at the origin.  Field values are unaffected.
+- ``rescale_geometry=true`` restores physical scale and position: it
+  multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
+  center stored in ``global_data.center``. A dataset that does not store
+  the center stays centered at the origin.  Field values are unaffected.
 - Inference runs at whatever ``sampling_resolution`` allows (default:
   effectively the full mesh).  Very large volume meshes may need a
   smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
@@ -330,17 +331,22 @@ def attach_and_save(
     can still be integrated in physical coordinates. The result is saved with
     :meth:`DomainMesh.save` as a native ``.pdmsh`` tree.
 
-    When *rescale_geometry* is set and ``L_ref`` is available, every mesh
-    in the domain is scaled by ``L_ref`` to recover physical-scale
-    coordinates. ``Mesh.scale`` leaves ordinary ``point_data`` untouched;
-    effective measures scale with their represented dimension.
+    When *rescale_geometry* is set, every mesh in the domain is first
+    scaled by ``L_ref`` when available and then translated by the
+    physical-coordinate center in ``global_data.center`` when available.
+    This inverts the dataset pipelines' center-then-scale order:
+    ``x* = (x - center) / L_ref``. Geometry transforms leave
+    ordinary ``point_data`` untouched; effective measures follow the geometry.
 
     With *target_sources*, each target's ``pred_`` / ``true_`` fields go onto
     its source mesh instead, in place of the source field.
     """
-    if rescale_geometry and "L_ref" in domain.global_data:
-        L_ref = domain.global_data["L_ref"]
-        domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+    if rescale_geometry:
+        if "L_ref" in domain.global_data:
+            L_ref = domain.global_data["L_ref"]
+            domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+        if "center" in domain.global_data:
+            domain = domain.translate(domain.global_data["center"])
 
     if target_sources is not None:
         ### Clone only the data containers; points / topology are not modified.

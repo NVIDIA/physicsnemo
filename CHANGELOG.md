@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
+  `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
   step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
   all allow this, such as Muon with fused AdamW. The unified external
@@ -35,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
 - `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
@@ -51,9 +57,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so far (`relative_std`), that checkpoints as a file of its own next to the
   model's. The unified external aero recipe uses it for `training.ema_decay` or
   `training.ema_relative_std`, off by default.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
 
 ### Changed
 
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
@@ -78,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `infer.py` now reads its cases through the
   datapipes `DataLoader`, which prepares the next case on the GPU while the
   current one is predicted. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: the `l2` metrics now use the library's
+  `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
+  of all-zero or near-zero targets change, not training.
 
 ### Deprecated
 
@@ -89,6 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
 - `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
   pickled, deep-copied, or saved with `torch.save`, as its docstring says.
   Before, the copy failed at its first step.
@@ -144,6 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently skipped.
 - The unified external aero recipe reads a config key set to `null`, such as
   `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
 
 ### Security
 
