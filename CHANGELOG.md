@@ -181,6 +181,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- `SubsampleMesh` on a domain-parallel mesh now keeps the sample split across
+  GPUs. Every GPU held the whole subsample before, and the default
+  `compact=True` crashed.
 
 ### Security
 
