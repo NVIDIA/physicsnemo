@@ -21,7 +21,7 @@ import torch
 from tensordict import TensorDict
 
 from physicsnemo.datapipes.transforms.mesh import NormalizeMeshFields
-from physicsnemo.mesh import Mesh
+from physicsnemo.mesh import DomainMesh, Mesh
 
 
 def _surface_mesh_with_fields() -> Mesh:
@@ -160,3 +160,96 @@ class TestNormalizeMeshFieldsInverseConsistency:
 
         torch.testing.assert_close(td_recovered["pressure"], flat_recovered[..., 0])
         torch.testing.assert_close(td_recovered["wss"], flat_recovered[..., 1:4])
+
+
+def _domain_with_global_fields() -> DomainMesh:
+    """A DomainMesh with the same global fields on the domain and both sub-meshes."""
+    mesh = _surface_mesh_with_fields()
+
+    def _global_data() -> dict[str, torch.Tensor]:
+        ### A scalar and a 3-vector leaf, far from the stats below so a
+        ### forward pass visibly changes them.
+        return {
+            "U_mag": torch.tensor(36.0),
+            "U_inf": torch.tensor([36.0, -3.0, 6.0]),
+        }
+
+    return DomainMesh(
+        interior=mesh.with_data(global_data=_global_data()),
+        boundaries={"wall": mesh.with_data(global_data=_global_data())},
+        global_data=_global_data(),
+    )
+
+
+def _global_stats() -> dict[str, dict]:
+    """Normalization stats for the scalar and vector global fields above."""
+    return {
+        "U_mag": {"type": "scalar", "mean": 30.0, "std": 3.0},
+        "U_inf": {"type": "vector", "mean": [30.0, 0.0, 0.0], "std": 3.0},
+    }
+
+
+class TestNormalizeMeshFieldsDomainMesh:
+    """``apply_to_domain`` normalizes the domain-level ``global_data`` too."""
+
+    def test_global_data_round_trip(self):
+        """Domain and sub-mesh global leaves are normalized and invert back."""
+        domain = _domain_with_global_fields()
+        normalizer = NormalizeMeshFields(
+            association="global_data", fields=_global_stats()
+        )
+        out = normalizer.apply_to_domain(domain)
+
+        expected = TensorDict(
+            {"U_mag": torch.tensor(2.0), "U_inf": torch.tensor([2.0, -1.0, 2.0])}
+        )
+        for gd in (
+            out.global_data,
+            out.interior.global_data,
+            out.boundaries["wall"].global_data,
+        ):
+            torch.testing.assert_close(gd.select("U_mag", "U_inf"), expected)
+
+        roundtripped = normalizer.inverse_td(out.global_data)
+        torch.testing.assert_close(roundtripped, domain.global_data)
+
+    def test_global_data_keeps_a_domain_mesh_subclass(self):
+        """A DomainMesh subclass keeps its type and its own fields."""
+
+        class DomainMeshWithExtra(DomainMesh):
+            extra: torch.Tensor = None  # type: ignore[assignment]
+
+        base = _domain_with_global_fields()
+        domain = DomainMeshWithExtra(
+            interior=base.interior,
+            boundaries=base.boundaries,
+            global_data=base.global_data,
+            extra=torch.ones(2),
+        )
+        out = NormalizeMeshFields(
+            association="global_data", fields=_global_stats()
+        ).apply_to_domain(domain)
+
+        assert type(out) is DomainMeshWithExtra
+        torch.testing.assert_close(out.extra, torch.ones(2))
+        torch.testing.assert_close(out.global_data["U_mag"], torch.tensor(2.0))
+
+    @pytest.mark.parametrize("association", ["point_data", "cell_data"])
+    def test_other_associations_leave_domain_global_data(self, association):
+        """Other associations match the per-mesh call and skip the domain level."""
+        domain = _domain_with_global_fields()
+        normalizer = NormalizeMeshFields(
+            association=association,
+            fields={**_stats_for_pressure_and_wss(), **_global_stats()},
+        )
+        out = normalizer.apply_to_domain(domain)
+
+        torch.testing.assert_close(out.global_data, domain.global_data)
+        for got, mesh in (
+            (out.interior, domain.interior),
+            (out.boundaries["wall"], domain.boundaries["wall"]),
+        ):
+            want = normalizer(mesh)
+            torch.testing.assert_close(got.point_data, want.point_data)
+            torch.testing.assert_close(got.cell_data, want.cell_data)
+            torch.testing.assert_close(got.global_data, mesh.global_data)
