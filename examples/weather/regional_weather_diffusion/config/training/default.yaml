@@ -54,12 +54,23 @@ perf:
 
 # Optimizer configuration
 optimizer:
-  name: "adam" # Optimizer type: "adam", "adamw"
+  name: "adam" # Optimizer type: "adam", "adamw", "muon" (Muon for selected 2-D weights, AdamW with the settings below for the rest)
   lr: 4E-4 # Initial learning rate
   betas: [0.9, 0.999] # Adam beta parameters
   weight_decay: 0.0 # Weight decay (L2 regularization)
   eps: 1.0E-8 # Adam epsilon for numerical stability
   fused: True # Use fused CUDA kernel (faster)
+  # Muon settings (only used with name: "muon"):
+  # muon:
+  #   lr: null # Muon learning rate, null to use optimizer.lr
+  #   weight_decay: null # Muon decoupled weight decay, null to use optimizer.weight_decay
+  #   momentum: 0.95
+  #   nesterov: True
+  #   ns_steps: 5 # Newton-Schulz iterations
+  #   adjust_lr_fn: "match_rms_adamw" # "match_rms_adamw" (LR comparable to AdamW) or "original" (needs a larger LR, e.g. 0.02)
+  #   include: ["blocks."] # 2-D params whose name contains any of these use Muon
+  #   exclude: [] # ... unless their name contains any of these
+  #   min_dim: 0 # 2-D params whose smaller side is below this use AdamW
 
 # Scheduler configuration (optional - warmup is handled via lr_rampup_steps, scheduler handles decay)
 # Any torch.optim.lr_scheduler class is supported. Use exact PyTorch class names.
