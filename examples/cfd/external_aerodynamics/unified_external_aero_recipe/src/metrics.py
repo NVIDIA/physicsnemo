@@ -51,6 +51,7 @@ from utils import (
 )
 
 from physicsnemo.datapipes.keys import NestedKey, as_nested_key
+from physicsnemo.metrics.general.relative_error import relative_l2
 
 ### Recipe-wide alias for the metric-name enum that the dataset YAMLs use.
 MetricName: TypeAlias = Literal["mae", "l1", "l2"]
@@ -104,17 +105,15 @@ def _relative_l2(
     weights: torch.Tensor | None = None,
     eps: float = 1e-8,
 ) -> Float[torch.Tensor, ""]:
-    """``sqrt(sum diff^2) / sqrt(sum target^2)``, over the spatial axis."""
-    diff_sq = (pred - target) ** 2
-    if pred.ndim == 0:
-        return torch.sqrt(diff_sq) / (torch.sqrt(target**2) + eps)
-    target_sq = target**2
-    if weights is not None:
-        diff_sq, target_sq = diff_sq * weights, target_sq * weights
-    spatial_axis = -1
-    num = torch.sqrt(torch.sum(diff_sq, dim=spatial_axis))
-    denom = torch.sqrt(torch.sum(target_sq, dim=spatial_axis))
-    return torch.mean(num / (denom + eps))
+    """``sqrt(sum diff^2 / max(sum target^2, eps))`` over the spatial axis.
+
+    Averaged over the leading axes. This is the library's ``relative_l2``, the
+    square root of the ``relative_mse`` kernel that :mod:`loss` uses: ``eps``
+    floors the summed squared target, so an all-zero target reads
+    ``||diff|| / sqrt(eps)``.
+    """
+    dim = -1 if pred.ndim > 0 else None
+    return relative_l2(pred, target, dim=dim, weights=weights, eps=eps).mean()
 
 
 def _point_weights(
