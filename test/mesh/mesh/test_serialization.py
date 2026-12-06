@@ -16,12 +16,15 @@
 
 """Tests for Mesh serialization round-trips (memmap and pickle).
 
-The tensordict memmap format does not serialize tensors with 0 elements. This means
-that point clouds (where cells has shape (0, 1)) lose their cells tensor on save/load,
-causing downstream failures in n_manifold_dims, repr, and any method that accesses cells.
-These tests verify that __post_init__ correctly restores empty cells tensors.
+Point clouds keep their cells as an empty tensor of shape (0, 1). These tests check
+that it survives a save and a load, so that n_manifold_dims, repr and every method
+that reads cells keep working.
 """
 
+import subprocess
+import sys
+
+import pytest
 import torch
 from tensordict import TensorClass, TensorDict
 
@@ -195,6 +198,30 @@ class TestMemmapRoundTrip:
 
         assert loaded.n_cells == 0
 
+    def test_cached_adjacency_loads_in_a_fresh_process(self, tmp_path):
+        """A mesh saved with a cached adjacency loads in a new interpreter.
+
+        Loading rebuilds the cache, so TensorDict must find the ``Adjacency``
+        class even when nothing has imported ``physicsnemo.mesh.neighbors``.
+        """
+        mesh = two_triangles_2d.load()
+        adjacency = mesh.get_point_to_points_adjacency()
+        path = tmp_path / "mesh.pmsh"
+        mesh.save(path)
+        script = (
+            "from physicsnemo.mesh import Mesh\n"
+            f"adjacency = Mesh.load({str(path)!r}).get_point_to_points_adjacency()\n"
+            f"assert adjacency.offsets.tolist() == {adjacency.offsets.tolist()}\n"
+            f"assert adjacency.indices.tolist() == {adjacency.indices.tolist()}\n"
+        )
+        result = subprocess.run(  # noqa: S603 - interpreter/script are test constants
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
     def test_repr_after_load(self, tmp_path):
         """repr does not raise for a point cloud after memmap round-trip."""
         pc = two_triangles_2d.load().to_point_cloud()
@@ -269,16 +296,47 @@ class TestMemmapRoundTrip:
         assert loaded.n_points == mesh.n_points
         assert loaded.n_cells == mesh.n_cells
 
+    @pytest.mark.parametrize("mode", [None, "r"])
+    def test_loaded_mesh_saves_to_a_new_path(self, tmp_path, mode):
+        """A mesh read from disk holds memory-mapped tensors; save copies them."""
+        mesh = two_triangles_2d.load()
+        mesh.cell_data["c_scalar"] = torch.randn(mesh.n_cells)
+        mesh.save(tmp_path / "a")
+        load_kwargs = {} if mode is None else {"mode": mode}
+        loaded = Mesh.load(tmp_path / "a", **load_kwargs)
+
+        # translate() replaces the points; cells and cell_data stay memory-mapped.
+        loaded.translate([1.0, 0.0]).save(tmp_path / "b")
+        reloaded = Mesh.load(tmp_path / "b")
+
+        assert torch.equal(reloaded.cells, mesh.cells)
+        assert torch.allclose(reloaded.points, mesh.points + torch.tensor([1.0, 0.0]))
+        assert torch.equal(reloaded.cell_data["c_scalar"], mesh.cell_data["c_scalar"])
+        with pytest.raises(RuntimeError, match="copy_existing"):
+            loaded.save(tmp_path / "c", copy_existing=False)
+
+    def test_loaded_domain_mesh_saves_to_a_new_path(self, tmp_path):
+        """A DomainMesh read as the datapipe readers read it saves to a new path."""
+        mesh = two_triangles_2d.load()
+        domain = DomainMesh(
+            interior=mesh,
+            boundaries={"wall": mesh.clone()},
+            global_data={"rho": torch.tensor(1.2)},
+        )
+        domain.save(tmp_path / "a")
+
+        DomainMesh.load(tmp_path / "a", mode="r").save(tmp_path / "b")
+        reloaded = DomainMesh.load(tmp_path / "b")
+
+        assert torch.equal(reloaded.boundaries["wall"].cells, mesh.cells)
+        assert torch.equal(reloaded.global_data["rho"], domain.global_data["rho"])
+
 
 ### Pickle (torch.save / torch.load) Round-Trip Tests ###
 
 
 class TestTorchSaveLoadRoundTrip:
-    """Tests for torch.save() / torch.load() (pickle) round-trip.
-
-    These should already work without the Mesh.load() fix, since pickle
-    preserves empty tensors. Included as regression tests.
-    """
+    """Tests for torch.save() / torch.load() (pickle) round-trip."""
 
     def test_regular_mesh(self, tmp_path):
         """Regular mesh survives torch.save/load round-trip."""

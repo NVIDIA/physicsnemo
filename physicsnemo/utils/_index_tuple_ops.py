@@ -19,6 +19,7 @@
 import math
 
 import torch
+from jaxtyping import Shaped
 
 # Optimal sorting networks for tuples of up to four entries: positions to
 # compare-exchange, in order (Knuth, TAOCP Vol. 3, Section 5.3.4).
@@ -58,6 +59,37 @@ def sort_index_tuples(rows: torch.Tensor) -> torch.Tensor:
     return _sort_by_network(rows, network)
 
 
+def sort_index_tuples_(rows: torch.Tensor) -> torch.Tensor:
+    """Sort the entries of each integer tuple in place where possible.
+
+    Same values as :func:`sort_index_tuples`, for a tensor that the caller owns
+    and no longer needs unsorted, such as a fresh gather. Tuples of at most four
+    entries are sorted in place by the same sorting network (on CPU at any size,
+    on CUDA at the sizes where :func:`sort_index_tuples` uses the network), so no
+    sorted copy and no unused permutation are allocated. Otherwise this returns
+    :func:`sort_index_tuples` of ``rows``.
+
+    Parameters
+    ----------
+    rows : torch.Tensor
+        Integer tensor with shape ``(..., n_columns)``, possibly overwritten.
+
+    Returns
+    -------
+    torch.Tensor
+        ``rows`` sorted in place, or a new sorted tensor of the same shape.
+    """
+    network = _SORTING_NETWORKS.get(rows.shape[-1])
+    if network is None or (rows.is_cuda and rows.numel() < _SORTING_NETWORK_MIN_NUMEL):
+        return sort_index_tuples(rows)
+    for i, j in network:
+        column_i, column_j = rows[..., i], rows[..., j]
+        lower = torch.minimum(column_i, column_j)
+        column_j.clamp_(min=column_i)  # the maximum, in place
+        column_i.copy_(lower)
+    return rows
+
+
 def _sort_by_network(
     rows: torch.Tensor, network: tuple[tuple[int, int], ...]
 ) -> torch.Tensor:
@@ -76,6 +108,55 @@ def _packed_tuple_capacity_fits(index_bound: int, n_columns: int) -> bool:
     if index_bound <= 1:
         return True
     return math.log2(index_bound) * n_columns < 63
+
+
+def unique_rows(
+    rows: Shaped[torch.Tensor, "n_rows n_columns"],
+    *,
+    return_inverse: bool = False,
+    return_counts: bool = False,
+) -> Shaped[torch.Tensor, "n_unique n_columns"] | tuple[torch.Tensor, ...]:
+    """The unique rows of ``rows``, sorted, as ``torch.unique(rows, dim=0)``.
+
+    Returns what ``torch.unique(rows, dim=0, sorted=True, return_inverse=...,
+    return_counts=...)`` returns, for rows of any dtype that :func:`torch.sort`
+    orders. Rows are equal where every entry compares equal, and each unique row
+    is the first of its copies in ``rows``; that also decides which copy stands for
+    rows that differ only in a zero's sign, where ``torch.unique``'s choice is
+    arbitrary. The rows are ordered by stable one-dimensional sorts, last column
+    first, which run as radix sorts on CUDA.
+    It exists because ``torch.unique`` over rows on CUDA runs a merge sort that can
+    read out of range while other streams' kernels run (NVIDIA/cccl#5297, in CCCL
+    3.0.1).
+
+    Parameters
+    ----------
+    rows : torch.Tensor
+        Tensor with shape ``(n_rows, n_columns)``.
+    return_inverse : bool, optional
+        Whether to return, for each row, the index of its unique row.
+    return_counts : bool, optional
+        Whether to return the number of copies of each unique row.
+
+    Returns
+    -------
+    torch.Tensor or tuple[torch.Tensor, ...]
+        Same return structure as ``torch.unique(rows, dim=0, ...)``.
+    """
+    n = rows.shape[0]
+    order = torch.arange(n, device=rows.device)
+    for column in reversed(rows.unbind(1)):
+        order = order[torch.sort(column[order], stable=True).indices]
+    rows = rows[order]
+    new = torch.ones(n, dtype=torch.bool, device=rows.device)
+    new[1:] = (rows[1:] != rows[:-1]).any(1)
+    starts = new.nonzero()[:, 0]
+    out = [rows[starts]]
+    if return_inverse:
+        out.append(torch.empty_like(order).index_put_((order,), new.cumsum(0) - 1))
+    if return_counts:
+        out.append(torch.diff(starts, append=order.new_tensor([n])))
+    return out[0] if len(out) == 1 else tuple(out)
 
 
 def unique_index_tuples(
@@ -114,34 +195,31 @@ def unique_index_tuples(
     if torch.is_floating_point(rows):
         raise TypeError(f"rows must contain integer indices, got {rows.dtype=}.")
     if rows.shape[0] == 0:
-        return torch.unique(
-            rows,
-            dim=0,
-            return_inverse=return_inverse,
-            return_counts=return_counts,
+        return unique_rows(
+            rows, return_inverse=return_inverse, return_counts=return_counts
         )
     if index_bound < 1:
         raise ValueError(f"index_bound must be >= 1, got {index_bound=!r}.")
 
     n_columns = rows.shape[1]
     if n_columns == 0 or not _packed_tuple_capacity_fits(index_bound, n_columns):
-        return torch.unique(
-            rows,
-            dim=0,
-            return_inverse=return_inverse,
-            return_counts=return_counts,
+        return unique_rows(
+            rows, return_inverse=return_inverse, return_counts=return_counts
         )
 
-    rows_i64 = rows.to(dtype=torch.int64)
-    packed = rows_i64[:, 0]
+    # Accumulate the keys in place in a copy, which never aliases ``rows``. A
+    # single column is never written to, so it needs no copy.
+    packed = rows[:, 0].to(dtype=torch.int64, copy=n_columns > 1)
     for column_idx in range(1, n_columns):
-        packed = packed * index_bound + rows_i64[:, column_idx]
+        packed *= index_bound
+        packed += rows[:, column_idx]
 
     unique_result = torch.unique(
         packed,
         return_inverse=return_inverse,
         return_counts=return_counts,
     )
+    del packed
 
     if isinstance(unique_result, tuple):
         unique_packed = unique_result[0]
@@ -149,17 +227,22 @@ def unique_index_tuples(
     else:
         unique_packed = unique_result
         extra_outputs = ()
+    del unique_result
 
-    unique_rows = torch.empty(
+    unique_tuples = torch.empty(
         (unique_packed.numel(), n_columns),
         dtype=rows.dtype,
         device=rows.device,
     )
+    # Unpack by dividing the unique keys in place: this is their last use.
     remainder = unique_packed
+    del unique_packed
     for column_idx in range(n_columns - 1, -1, -1):
-        unique_rows[:, column_idx] = (remainder % index_bound).to(rows.dtype)
-        remainder = remainder // index_bound
+        unique_tuples[:, column_idx] = remainder % index_bound
+        if column_idx > 0:
+            remainder.div_(index_bound, rounding_mode="floor")
+    del remainder
 
     if extra_outputs:
-        return (unique_rows, *extra_outputs)
-    return unique_rows
+        return (unique_tuples, *extra_outputs)
+    return unique_tuples

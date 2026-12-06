@@ -20,8 +20,11 @@ Tests linear, butterfly, and loop subdivision schemes across various
 manifold dimensions, spatial dimensions, and codimensions.
 """
 
+import math
+
 import pytest
 import torch
+from tensordict import TensorDict
 
 from physicsnemo.mesh.mesh import Mesh
 
@@ -143,6 +146,26 @@ class TestLinearSubdivision:
         # After 1 level: 4 + 6 = 10 points, 1 * 8 = 8 tets
         assert subdivided.n_points == 10
         assert subdivided.n_cells == 8
+
+    def test_tet_subdivision_preserves_orientation(self, device):
+        """Regression: every child tet keeps the parent's orientation.
+
+        Midpoint subdivision splits a tet into 8 children of equal volume, so
+        each child's signed volume is 1/8 of the parent's.
+        """
+        mesh = create_tet_mesh(device)
+
+        def signed_volumes(m):
+            v = m.points[m.cells]
+            return torch.linalg.det(v[:, 1:] - v[:, :1]) / 6
+
+        parent_volume = signed_volumes(mesh)[0]
+        assert parent_volume > 0
+        subdivided = mesh.subdivide(levels=1, filter="linear")
+        torch.testing.assert_close(
+            signed_volumes(subdivided),
+            torch.full((8,), parent_volume.item() / 8, device=device),
+        )
 
     def test_multi_level_subdivision(self, device):
         """Test multiple levels of subdivision."""
@@ -345,6 +368,61 @@ class TestButterflySubdivision:
             # Acceptable to not support non-2D manifolds
             assert "manifold" in str(e).lower() or "dimension" in str(e).lower()
 
+    @pytest.mark.parametrize(
+        "cells",
+        [
+            # The colliding edges are both interior edges
+            [
+                [0, 1, 2],
+                [1, 0, 3],
+                [42949, 67297, 4],
+                [67297, 42949, 5],
+            ],
+            # (42949, 67297) is also a wing edge of the interior edge (6, 42949)
+            [
+                [42949, 6, 67297],
+                [6, 42949, 7],
+                [67297, 42949, 8],
+                [0, 1, 2],
+                [1, 0, 3],
+            ],
+        ],
+        ids=["interior_edges", "wing_edge"],
+    )
+    def test_butterfly_int32_cells_match_int64(self, device, cells):
+        """Regression: int32 connectivity gives the same result as int64.
+
+        With 100000 points, edges (0, 1) and (42949, 67297) have edge hashes
+        1 and 2**32 + 1, which collide if the hash is computed in int32. The
+        second case also checks the hashes of the stencil's wing edges.
+        """
+        n_points = 100_000
+        points = torch.rand(
+            n_points, 3, generator=torch.Generator().manual_seed(0), dtype=torch.float64
+        ).to(device)
+        cells = torch.tensor(cells, device=device)
+        expected = Mesh(points=points, cells=cells).subdivide(1, "butterfly")
+        actual = Mesh(points=points, cells=cells.int()).subdivide(1, "butterfly")
+        torch.testing.assert_close(actual.points, expected.points)
+
+    def test_butterfly_float16_far_from_origin(self, device):
+        """Regression (#2248): butterfly sums positions in at least float32. In
+        float16, the boundary rule's sum of two endpoints near x = 33000 passed
+        the float16 maximum of 65504, so edge points were infinite."""
+        mesh = (
+            create_triangle_mesh(device)
+            .scale(1000.0)
+            .translate([33000.0, 0.0])
+            .to(torch.float16)
+        )
+        expected = mesh.to(torch.float64).subdivide(1, filter="butterfly")
+        subdivided = mesh.subdivide(1, filter="butterfly")
+        assert subdivided.points.dtype == torch.float16
+        eps = torch.finfo(torch.float16).eps
+        torch.testing.assert_close(
+            subdivided.points.double(), expected.points, rtol=eps, atol=0
+        )
+
 
 ### Test Loop Subdivision
 
@@ -413,6 +491,80 @@ class TestLoopSubdivision:
             "Loop subdivision should produce reasonably uniform cell areas"
         )
 
+    def test_loop_open_mesh_int32_cells_match_int64(self, device):
+        """Regression: Loop on an open mesh with int32 connectivity."""
+        mesh = create_triangle_mesh(device)
+        expected = mesh.subdivide(levels=1, filter="loop")
+        mesh_int32 = Mesh(points=mesh.points, cells=mesh.cells.int())
+        actual = mesh_int32.subdivide(levels=1, filter="loop")
+        torch.testing.assert_close(actual.points, expected.points)
+        assert torch.equal(actual.cells.long(), expected.cells)
+
+    def test_loop_vertex_rule_float64_precision(self, device):
+        """Regression: Loop weights are computed in float64 for float64 meshes."""
+        from physicsnemo.mesh.primitives.surfaces import icosahedron_surface
+
+        mesh = icosahedron_surface.load(device=device)
+        mesh = Mesh(points=mesh.points.double(), cells=mesh.cells)
+
+        # Every icosahedron vertex has valence 5
+        n = 5
+        beta = (5 / 8 - (3 / 8 + math.cos(2 * math.pi / n) / 4) ** 2) / n
+        neighbor_sums = torch.zeros_like(mesh.points)
+        edges = mesh.cells[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+        # Each edge appears in two triangles, once in each direction
+        neighbor_sums.index_add_(0, edges[:, 0], mesh.points[edges[:, 1]])
+        expected = (1 - n * beta) * mesh.points + beta * neighbor_sums
+
+        subdivided = mesh.subdivide(levels=1, filter="loop")
+        torch.testing.assert_close(
+            subdivided.points[: mesh.n_points], expected, rtol=0, atol=1e-14
+        )
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_loop_keeps_reduced_precision_dtype(self, dtype, device):
+        """Regression: Loop returns float16/bfloat16 points, like linear does."""
+        from physicsnemo.mesh.primitives.surfaces import icosahedron_surface
+
+        # An open mesh (boundary vertex rule) and a closed one (interior rule only)
+        for mesh in (
+            create_triangle_mesh(device),
+            icosahedron_surface.load(device=device),
+        ):
+            expected = mesh.subdivide(levels=1, filter="loop").points
+            reduced = Mesh(points=mesh.points.to(dtype), cells=mesh.cells)
+            subdivided = reduced.subdivide(levels=1, filter="loop")
+            assert subdivided.points.dtype == dtype
+            torch.testing.assert_close(
+                subdivided.points.float(), expected, rtol=0, atol=2e-2
+            )
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_loop_reduced_precision_far_from_origin(self, dtype, device):
+        """Regression: Loop sums positions in at least float32. In float16, the
+        six neighbors of a second-level vertex near x = 12000 summed past the
+        float16 maximum of 65504, as did the boundary and edge rules near 33000."""
+        from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+
+        closed = sphere_icosahedral.load(subdivisions=0, device=device).scale(128.0)
+        open_mesh = create_triangle_mesh(device).scale(1000.0)
+        eps = torch.finfo(dtype).eps
+        for mesh, offset, levels in (
+            (closed, [12000.0, 0.0, 0.0], 2),
+            (open_mesh, [33000.0, 0.0], 1),
+        ):
+            mesh = mesh.translate(offset).to(dtype)
+            expected = mesh.to(torch.float64).subdivide(levels, filter="loop")
+            subdivided = mesh.subdivide(levels, filter="loop")
+            assert subdivided.points.dtype == dtype
+            # Each level rounds the positions to the dtype
+            torch.testing.assert_close(
+                subdivided.points.double(),
+                expected.points,
+                rtol=2 * eps,
+                atol=2 * eps * 128,
+            )
+
 
 ### Test Edge Cases and Validation
 
@@ -464,6 +616,31 @@ class TestSubdivisionValidation:
 
         assert "timestamp" in subdivided.global_data
         assert subdivided.global_data["timestamp"] == 42.0
+
+    @pytest.mark.parametrize("filter", ["linear", "loop", "butterfly"])
+    def test_global_data_container_is_independent(self, device, filter):
+        """Adding global data to the result must not add it to the source."""
+        mesh = create_triangle_mesh(device)
+        mesh.global_data["timestamp"] = torch.tensor(42.0, device=device)
+
+        subdivided = mesh.subdivide(levels=1, filter=filter)
+        subdivided.global_data["new"] = torch.tensor(0.0, device=device)
+
+        assert "new" not in mesh.global_data.keys()
+
+    @pytest.mark.parametrize("filter", ["linear", "loop", "butterfly"])
+    def test_empty_cell_data_takes_cells_device(self, device, filter):
+        """Empty cell data without a device ends up on the cells' device."""
+        mesh = create_triangle_mesh(device)
+        mesh = Mesh(
+            points=mesh.points,
+            cells=mesh.cells,
+            cell_data=TensorDict({}, batch_size=[mesh.n_cells]),
+        )
+
+        subdivided = mesh.subdivide(levels=1, filter=filter)
+
+        assert subdivided.cell_data.device == mesh.cells.device
 
 
 ### Performance and Scaling Tests

@@ -26,6 +26,7 @@ Both methods support intrinsic (tangent space) and extrinsic (ambient space)
 gradients for manifolds embedded in higher-dimensional spaces.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -97,20 +98,33 @@ def compute_gradient_points_lsq(
         Gradient vectors at vertices, shape
         ``(n_points, n_spatial_dims, ...)``.
     """
+    return _compute_gradients_points_lsq(mesh, [point_values], weight_power, intrinsic)[
+        0
+    ]
+
+
+def _compute_gradients_points_lsq(
+    mesh: "Mesh",
+    point_values: Sequence[Float[torch.Tensor, "n_points ..."]],
+    weight_power: float = 2.0,
+    intrinsic: bool = False,
+) -> list[Float[torch.Tensor, "n_points n_spatial_dims ..."]]:
+    """Gradients of several fields of one dtype at vertices, by
+    :func:`compute_gradient_points_lsq`, sharing their LSQ systems."""
     if intrinsic and mesh.codimension > 0:
         # Use intrinsic LSQ (solves in tangent space)
         from physicsnemo.mesh.calculus._lsq_intrinsic import (
-            compute_point_gradient_lsq_intrinsic,
+            _compute_point_gradients_lsq_intrinsic,
         )
 
-        return compute_point_gradient_lsq_intrinsic(mesh, point_values, weight_power)
+        return _compute_point_gradients_lsq_intrinsic(mesh, point_values, weight_power)
     else:
         # Use standard ambient-space LSQ
         from physicsnemo.mesh.calculus._lsq_reconstruction import (
-            compute_point_gradient_lsq,
+            _compute_point_gradients_lsq,
         )
 
-        return compute_point_gradient_lsq(mesh, point_values, weight_power)
+        return _compute_point_gradients_lsq(mesh, point_values, weight_power)
 
 
 def compute_gradient_cells_lsq(
@@ -135,9 +149,53 @@ def compute_gradient_cells_lsq(
         Gradient vectors at cells, shape
         ``(n_cells, n_spatial_dims, ...)``.
     """
-    from physicsnemo.mesh.calculus._lsq_reconstruction import compute_cell_gradient_lsq
+    return _compute_gradients_cells_lsq(mesh, [cell_values], weight_power)[0]
 
-    return compute_cell_gradient_lsq(mesh, cell_values, weight_power)
+
+def _compute_gradients_cells_lsq(
+    mesh: "Mesh",
+    cell_values: Sequence[Float[torch.Tensor, "n_cells ..."]],
+    weight_power: float = 2.0,
+) -> list[Float[torch.Tensor, "n_cells n_spatial_dims ..."]]:
+    """Gradients of several fields of one dtype at cells, by
+    :func:`compute_gradient_cells_lsq`, sharing their LSQ systems."""
+    from physicsnemo.mesh.calculus._lsq_reconstruction import (
+        _compute_cell_gradients_lsq,
+    )
+
+    return _compute_cell_gradients_lsq(mesh, cell_values, weight_power)
+
+
+def _unoriented_point_normals(
+    mesh: "Mesh",
+) -> Float[torch.Tensor, "n_points n_spatial_dims"]:
+    """Unit normals at the points of a codimension-1 mesh, for tangent planes.
+
+    Those of :attr:`~physicsnemo.mesh.Mesh.point_normals`, from the cells
+    around each point oriented consistently first, as
+    :func:`~physicsnemo.mesh.repair.fix_orientation` orients a mesh, but around
+    that point alone. Where neighboring cells are wound oppositely (as in
+    ``get_boundary_mesh`` output or on a Möbius strip), their normals would
+    otherwise cancel in the sum. The orientation follows from connectivity, so
+    the tangent planes do not depend on the winding at any angle between the
+    cells, and consistently wound meshes get ``point_normals`` itself. Cached,
+    as point normals are.
+    """
+
+    def compute() -> torch.Tensor:
+        from physicsnemo.mesh.repair.orientation import _flips_around_points
+
+        # Cached with the topology, as adjacencies are, also when the points
+        # require gradients: the flips depend on the connectivity alone
+        flip = mesh._cache.get(("topology", "flips_around_points"), None)
+        if flip is None:
+            flip = _flips_around_points(mesh.cells, mesh.n_points)
+            mesh._cache["topology", "flips_around_points"] = flip
+        if flip.numel() == 0:  # no cell flips
+            return mesh.point_normals
+        return mesh._compute_point_normals(mesh._point_normal_weighting, flip=flip)
+
+    return mesh._cached(("point", "unoriented_normals"), compute)
 
 
 def project_to_tangent_space(
@@ -172,8 +230,9 @@ def project_to_tangent_space(
     2. project the gradient,
        :math:`\nabla_\text{int} f = \nabla f - (\nabla f \cdot \hat{n}) \, \hat{n}`.
 
-    For higher codimension, PCA on a local neighborhood is used to estimate
-    the tangent space.
+    For higher codimension, each cell's gradient is projected onto the span of
+    that cell's edges (for a segment, its direction); at points, PCA on a local
+    neighborhood is used to estimate the tangent space.
     """
     if mesh.codimension == 0:
         # Manifold fills the space: intrinsic = extrinsic
@@ -185,9 +244,8 @@ def project_to_tangent_space(
             # Use cell normals
             normals = mesh.cell_normals  # (n_cells, n_spatial_dims)
         else:
-            # For points, use area-weighted averaged normals from adjacent cells
-            # This is already computed and cached by mesh.point_normals
-            normals = mesh.point_normals  # (n_points, n_spatial_dims)
+            # For points, use weighted averages of the normals of adjacent cells
+            normals = _unoriented_point_normals(mesh)  # (n_points, n_spatial_dims)
 
         ### Project: grad_intrinsic = grad - (grad·n)n
         # grad·n contracts along the spatial dimension (dim=1 for gradients)
@@ -219,8 +277,20 @@ def project_to_tangent_space(
 
         return grad_intrinsic
 
+    elif location == "cells":
+        ### Higher codimension at cells: project onto each cell's own span
+        cell_vertices = mesh.points[mesh.cells]  # (n_cells, n_verts, n_spatial_dims)
+        edge_vectors = cell_vertices[:, 1:] - cell_vertices[:, :1]
+        # Orthonormal tangent basis: (n_cells, n_spatial_dims, n_manifold_dims)
+        tangents, _ = torch.linalg.qr(edge_vectors.transpose(1, 2))
+        projector = tangents @ tangents.transpose(1, 2)  # (n_cells, n_s, n_s)
+        dtype = torch.promote_types(gradients.dtype, projector.dtype)
+        return torch.einsum(
+            "nij,nj...->ni...", projector.to(dtype), gradients.to(dtype)
+        )
+
     else:
-        ### Higher codimension: use PCA to estimate tangent space
+        ### Higher codimension at points: use PCA to estimate tangent space
         from physicsnemo.mesh.calculus._pca_tangent import (
             project_gradient_to_tangent_space_pca,
         )
