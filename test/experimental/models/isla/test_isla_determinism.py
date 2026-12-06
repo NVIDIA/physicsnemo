@@ -628,6 +628,10 @@ FULL_SIZE = dict(
 #: the prediction points, and the optimizer steps of :func:`_train_full_size`.
 FULL_SIZE_CELLS = {"inlet": 6_000, "outlet": 6_000, "no_slip": 40_000, "slip": 8_000}
 FULL_SIZE_POINTS, FULL_SIZE_STEPS = 30_000, 4
+#: The device memory one process of :func:`_train_full_size` takes at its peak, GiB:
+#: 108.7 reserved by its allocator and 110 in all, its CUDA context included, measured
+#: on a compute capability 10.3 GPU. The test runs its two processes one after the other.
+FULL_SIZE_PEAK_GIB = 110
 
 
 def _train_full_size(path):
@@ -697,7 +701,13 @@ def test_two_processes_train_a_full_size_model_bitwise_alike_on_cuda(tmp_path):
     interior model (compiled blocks, bfloat16 autocast) for a few steps on CUDA from the same seeds
     (:func:`_train_full_size`): every step's loss and every trained parameter are
     bitwise equal. No environment variable asks for it: the blocks compile in
-    Inductor's deterministic mode, so each process compiles the same kernels."""
+    Inductor's deterministic mode, so each process compiles the same kernels. Skipped
+    where the device's free memory is below one process's peak (:data:`FULL_SIZE_PEAK_GIB`)."""
+    free = torch.cuda.mem_get_info()[0] / 2**30
+    if free < FULL_SIZE_PEAK_GIB:
+        pytest.skip(
+            f"needs {FULL_SIZE_PEAK_GIB} GiB of free device memory (one process's measured peak); {free:.1f} GiB free"
+        )
     root = Path(__file__).resolve().parents[4]
     code = (
         "import sys; "
