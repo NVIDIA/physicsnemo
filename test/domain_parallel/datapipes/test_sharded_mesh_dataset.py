@@ -26,7 +26,7 @@ the recipe-style transform chain against an unsharded reference.
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor.placement_types import Shard
+from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from physicsnemo.datapipes import MeshDataset
 from physicsnemo.datapipes._domain_parallel import chunk_bounds
@@ -337,6 +337,36 @@ def test_subsample_mesh_fewer_cells_than_ranks(pmsh_root, distributed_mesh):
     out = _seeded_subsample(dm.device, n_cells=1)(mesh)
     reference = _seeded_subsample(dm.device, n_cells=1, compact=False)(
         _build_full_mesh(0).to(dm.device)
+    )
+    torch.testing.assert_close(out.cells.full_tensor(), reference.cells)
+    torch.testing.assert_close(out.points.full_tensor(), reference.points)
+
+
+def test_subsample_mesh_again_after_fewer_cells_than_ranks(pmsh_root, distributed_mesh):
+    r"""A draw of fewer cells than ranks leaves replicated cells beside the
+    sharded points. Subsampling that mesh again keeps every point too, instead
+    of calling ``unique`` on the replicated cells."""
+    dm = DistributedManager()
+    dataset = _make_dataset(pmsh_root, distributed_mesh)
+    try:
+        mesh, _ = dataset[0]
+    finally:
+        dataset.close()
+    full = _build_full_mesh(0).to(dm.device)
+    cells = full.cells[:5]
+    replicated = Mesh(
+        points=mesh.points,
+        cells=ShardTensor.from_local(
+            cells,
+            distributed_mesh,
+            (Replicate(),),
+            sharding_shapes="chunk",
+            global_shape=tuple(cells.shape),
+        ),
+    )
+    out = _seeded_subsample(dm.device, n_cells=2)(replicated)
+    reference = _seeded_subsample(dm.device, n_cells=2, compact=False)(
+        Mesh(points=full.points, cells=cells)
     )
     torch.testing.assert_close(out.cells.full_tensor(), reference.cells)
     torch.testing.assert_close(out.points.full_tensor(), reference.points)

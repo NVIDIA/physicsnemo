@@ -318,6 +318,11 @@ def _compact_points(mesh: Mesh) -> Mesh:
     )
 
 
+def _is_distributed(x: torch.Tensor) -> bool:
+    """Whether ``x`` is a ShardTensor, sharded or replicated across ranks."""
+    return hasattr(x, "device_mesh")
+
+
 def _is_sharded(x: torch.Tensor) -> bool:
     """Whether ``x`` is a ``Shard(0)`` ShardTensor, as the datapipes shard."""
     from torch.distributed.tensor.placement_types import Shard
@@ -402,7 +407,7 @@ class SubsampleMesh(MeshTransform):
 
     def _draw(self, total: int, k: int, like: torch.Tensor) -> Int[torch.Tensor, " k"]:
         """``k`` of ``total`` indices, split across ranks as ``like`` is."""
-        if self._generator is None and _is_sharded(like):
+        if self._generator is None and _is_distributed(like):
             raise ValueError(
                 "SubsampleMesh on a sharded mesh requires a seed so every rank "
                 "draws the same indices: call set_generator on the dataset (the "
@@ -413,7 +418,9 @@ class SubsampleMesh(MeshTransform):
     def __call__(self, mesh: Mesh) -> Mesh:
         if self.n_cells is not None and mesh.n_cells > self.n_cells:
             n_before = mesh.n_cells
-            compact = self.compact and not _is_sharded(mesh.cells)
+            compact = self.compact and not (
+                _is_distributed(mesh.cells) or _is_distributed(mesh.points)
+            )
             mesh = mesh.slice_cells(self._draw(n_before, self.n_cells, mesh.cells))
             if compact:
                 mesh = _compact_points(mesh)
@@ -424,7 +431,7 @@ class SubsampleMesh(MeshTransform):
             scale_measures(mesh, n_before / self.n_cells)
 
         if self.n_points is not None and mesh.n_points > self.n_points:
-            if mesh.n_cells > 0 and _is_sharded(mesh.points):
+            if mesh.n_cells > 0 and _is_distributed(mesh.points):
                 raise NotImplementedError(
                     "SubsampleMesh(n_points=...) on a sharded mesh with cells is "
                     "not supported, since it would remap the cells across ranks; "
