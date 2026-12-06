@@ -130,9 +130,9 @@ V2_CONFIGS = {
     "dtt_draw_f32": ("dtt_draw", F),  # the in-model draw
 }
 
-#: The release cases' curved meshes, from the exact builders of ``_model_cases.py``
-#: (the shared builders' float32 icosphere and circle change with the CPU; the shell's
-#: points are exact).
+#: The release cases' curved meshes, from the exact float64 builders of
+#: ``_model_cases.py`` (the shared builders' icosphere is float32 and their circle
+#: changes with the CPU; the shell's points are exact).
 V2_MESHES = {
     "dtt": {"wall": lambda: C._exact_sphere_cells(2)},
     "dtt_2d": {"wall": C._exact_circle_cells},
@@ -178,7 +178,7 @@ def _chunks_golden(device: str) -> dict:
     gen = torch.Generator().manual_seed(95)
     proj, scale = [], []
     for p in model.parameters():
-        r = torch.randn(p.shape, generator=gen, dtype=D)
+        r = C.randn(p.shape, generator=gen)
         g = p.grad.detach().cpu().double()
         proj.append((g * r).sum())
         scale.append((g * r).abs().sum())

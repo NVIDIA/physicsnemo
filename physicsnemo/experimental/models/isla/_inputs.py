@@ -55,9 +55,7 @@ def _declare(
                     "boundary input"
                 )
             else:
-                why = (
-                    "see the ISLA module docstring for how higher ranks would enter"
-                )
+                why = "the input invariants of higher ranks grow combinatorially"
             raise NotImplementedError(
                 f"{kind}[{name!r}]: rank {spec.rank} is not supported "
                 f"(maximum {max_rank}; {why})"

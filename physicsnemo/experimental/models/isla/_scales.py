@@ -402,12 +402,10 @@ def case_scales(
     A model needs these scales to make a case's fields dimensionless. They depend
     only on the posed problem: the boundary and the fields that define a scale.
     Another model, or a preprocessing step that makes its inputs dimensionless,
-    gets from this function the numbers ISLA uses. It is as experimental as ISLA,
-    and moves with it out of ``physicsnemo.experimental``: until then a recipe, a
-    script or an experimental model can import it, but ``physicsnemo.models``,
-    ``physicsnemo.datapipes`` and ``physicsnemo.mesh`` cannot, since the layer
-    contract of ``.importlinter`` keeps them from importing
-    ``physicsnemo.experimental``.
+    gets from this function the numbers ISLA uses. Like ISLA it is experimental: a
+    script or another experimental model can import it; ``physicsnemo.models``,
+    ``physicsnemo.datapipes`` and ``physicsnemo.mesh`` cannot (the layer contract
+    in ``.importlinter``).
 
     Parameters
     ----------
@@ -570,7 +568,7 @@ def _rms_scale(unit: str, source, present: Mapping) -> torch.Tensor:
             )
         fields.append((v, measure))
     s0, s2, _ = rms_moments(fields)
-    if not (bool(s0 > 0) and bool(s2 > 0)):
+    if not bool((s0 > 0) & (s2 > 0)):
         raise ValueError(
             f"defines[{unit!r}]: the sources {given!r} have no cells, no measure or are zero "
             "everywhere: the scale is undefined"

@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- ISLA can read prior fields (`prior_schema`), a known approximation of the
+  solution at its prediction points, and predict an output as its prior plus
+  a learned correction (`prior_residual`), optionally with a learned gain per
+  case (`prior_affine`), so that the network learns only the difference.
+- ISLA's `query_chunk_pairs="auto"` and `QueryChunks.spans(max_bytes=...)`
+  size the chunks of prediction points by the memory the GPU can still give,
+  so a large case predicts without choosing a chunk size by hand.
+- `ISLA.query_chunks(ready=...)` runs a training step's parameter-free start
+  on a second CUDA stream, and `QueryChunks.for_model` lets the members of an
+  ensemble share one case's preparation.
+- `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
+  path or its reference, and on CUDA a reference path warns once with its
+  reason (`ISLAReferencePathWarning`).
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
@@ -81,6 +94,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- ISLA learns a gain on each output. Its interior task adds to each
+  even-parity vector output the boundary positions, normals and vector inputs
+  that its boundary read averages, and reads each slice anchor's distance
+  without a pole at the anchor.
+- ISLA's interior task reads at each prediction point a direction that turns
+  smoothly across the boundary's edges and vertices and between its separate
+  pieces, with no constant to choose.
+- ISLA's interior task reads the boundary through trees built from each
+  cluster's own cells' positions and normals, so for the same drawn cells the
+  read does not depend on how the boundary is oriented, up to rounding.
+- ISLA's slice blocks use the tanh approximation of GELU in their MLPs, which
+  makes a training step slightly faster.
+- ISLA falls back to each accelerated path's reference (its Triton kernels,
+  compiled regions and private torch calls) with one `ISLAFallbackWarning`
+  where the installed torch or Triton cannot build it, so a new release slows
+  ISLA down instead of stopping it.
+- The backward passes of ISLA's fused kernels raise under
+  `create_graph=True` instead of leaving out second-order terms. With
+  `reference_kernels = True` ISLA gives second derivatives in its prediction
+  points and parameters, through its geometry too.
+- In prediction, a case's chunks of ISLA prediction points build the
+  boundary's search structures once where memory allows, which makes small
+  chunks much faster with the same outputs.
+- ISLA refuses model files of an earlier version; read them with the code they
+  were trained with.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run

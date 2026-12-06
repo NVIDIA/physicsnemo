@@ -133,6 +133,20 @@ class _OutputLayout:
         set_(self, "n_coeffs", n_free + len(iso))
 
 
+def _contract(x, u, *, overwrite_u: bool = False):
+    """``sum_j x[b, n, j, R] u[b, n, j, a]``, ``(B, N, R, a)``: a small product of its own at
+    every point. With gradients, under autocast or for ``R > 1`` it is the einsum. For
+    ``R = 1`` (a vector's coefficients with its basis vectors) in prediction outside autocast
+    (the head's parameter precision) it is the broadcast product's sum, the same contraction
+    in another summation order, whose temporary is the size of ``u``: cuBLAS runs the
+    einsum's batched product of tiny matrices far below the memory's rate. With
+    ``overwrite_u`` (the caller's own ``u``, not needed after the call) that product is
+    formed in ``u``'s storage instead, the same values with no temporary."""
+    if torch.is_grad_enabled() or torch.is_autocast_enabled(x.device.type) or x.shape[-1] != 1:
+        return torch.einsum("bnjR,bnja->bnRa", x, u)
+    return (u.mul_(x) if overwrite_u else x * u).sum(2, keepdim=True)
+
+
 def _assemble_output(coeffs, layout: _OutputLayout, true_vecs, pseudo_vecs, index):
     """Contract one output's coefficients ``(B, N, n_coeffs)`` with the token basis
     (rank 1 and above; a rank-0 output is its one coefficient).
@@ -157,7 +171,7 @@ def _assemble_output(coeffs, layout: _OutputLayout, true_vecs, pseudo_vecs, inde
     ### (explicit sizes: a -1 is ambiguous for an empty range of points)
     for _ in range(r):
         x = x.reshape(b, n, layout.n_vec, x.shape[-1] // layout.n_vec)  # split j1 from the rest
-        x = torch.einsum("bnjR,bnja->bnRa", x, u)  # (B, N, rest, d)
+        x = _contract(x, u)  # (B, N, rest, d)
         x = x.flatten(2)  # (rest, a1) flattened: j2 leads again
     out = x.reshape(b, n, *layout.spec.shape(layout.dim))
     if layout.iso:

@@ -29,8 +29,8 @@ with :math:`\kappa_{ph}` the pair's kernel term (its basis through the block's k
 weights, a matmul outside this module) and :math:`\log m_p` the source's log measure.
 :func:`segment_softmax_read` materializes it pair by pair, with several
 ``(pairs, heads)`` tensors per block. It is the read on CPU and in float64, and the
-oracle of the fused read (:mod:`fused_read`), which serves CUDA and keeps nothing per
-pair. The fused read shares the plan (:class:`PairPlan`) and its by-source work items.
+oracle of the fused read (:mod:`._fused_read`), which serves CUDA and keeps nothing per
+pair. The fused read shares the plan (:class:`PairPlan`).
 """
 
 from __future__ import annotations
@@ -40,8 +40,7 @@ import math
 from dataclasses import dataclass
 
 import torch
-
-from physicsnemo.mesh.spatial._ragged import _ragged_arange
+from torch.utils.checkpoint import checkpoint
 
 
 def _offsets(sorted_idx: torch.Tensor, n: int) -> torch.Tensor:
@@ -104,14 +103,28 @@ class PairPlan:
         """Each pair's point in the by-source order."""
         return self.by_source[2]
 
-
-def _source_items(plan: PairPlan, chunk: int):
-    """The by-source work items: (source, chunk index) for every chunk of ``chunk``
-    pairs of every source's segment."""
-    counts = plan.b_offsets[1:] - plan.b_offsets[:-1]
-    n_chunks = (counts + (chunk - 1)) // chunk
-    chunk_idx, src = _ragged_arange(torch.zeros_like(n_chunks), n_chunks)
-    return src, chunk_idx
+    def point_chunks(self, max_pairs: int) -> list[tuple[int, int, int, int, "PairPlan"]]:
+        """The points in consecutive ranges ``[a, b)`` of at most ``max_pairs`` pairs each
+        (a point with more is a range of its own), as ``(a, b, first pair, end pair,
+        plan)``: each range's own plan, its points numbered from 0 (the plan itself when
+        there is one range). Built once per ``max_pairs``, with one read of the offsets
+        to the host."""
+        cache = self.__dict__.setdefault("_point_chunks", {})
+        if max_pairs not in cache:
+            off = self.q_offsets.cpu()
+            cuts = [0]
+            while cuts[-1] < self.n_q:
+                a = cuts[-1]
+                b = int(torch.searchsorted(off, off[a] + max_pairs, right=True)) - 1
+                cuts.append(min(max(b, a + 1), self.n_q))
+            spans = [(a, b, int(off[a]), int(off[b])) for a, b in zip(cuts, cuts[1:])]
+            cache[max_pairs] = [
+                (a, b, pa, pb, self if len(spans) == 1 else PairPlan(
+                    self.qi[pa:pb] - a, self.bj[pa:pb], b - a, self.n_b, self.q_offsets[a : b + 1] - pa, self.narrow
+                ))
+                for a, b, pa, pb in spans
+            ]  # fmt: skip
+        return cache[max_pairs]
 
 
 def _eager_segment_softmax_read(ker, logm, q, k, v, plan: PairPlan, scale: float):
@@ -147,3 +160,32 @@ def segment_softmax_read(
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[2])
     return _eager_segment_softmax_read(ker, logm, q, k, v, plan, float(scale))
+
+
+def kernel_read(
+    basis: torch.Tensor,
+    w: torch.Tensor,
+    src_logm: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    plan: PairPlan,
+    scale: float,
+    max_pairs: int,
+) -> torch.Tensor:
+    """:func:`segment_softmax_read` with the kernel term ``basis @ w.T`` (``basis``
+    ``(P, F)``, ``w`` ``(H, F)``) and every source's log measure ``src_logm`` ``(n_b,)``,
+    over ranges of consecutive points of at most ``max_pairs`` pairs each
+    (:meth:`PairPlan.point_chunks`). With more than one range, each is checkpointed under
+    gradient, so that, as in the fused read, nothing per pair but the basis is kept
+    between forward and backward; a point's read is its own, so the ranges give the
+    same values as one read of every pair."""
+
+    def read(basis_c, q_c, sub, w, k, v, src_logm):
+        return segment_softmax_read(basis_c @ w.t(), src_logm[sub.bj.long()], q_c, k, v, sub, scale)
+
+    if plan.qi.shape[0] <= max_pairs:
+        return read(basis, q, plan, w, k, v, src_logm)
+    chunks = plan.point_chunks(max_pairs)
+    wrap = functools.partial(checkpoint, use_reentrant=False) if torch.is_grad_enabled() else (lambda f, *a: f(*a))
+    return torch.cat([wrap(read, basis[pa:pb], q[a:b], sub, w, k, v, src_logm) for a, b, pa, pb, sub in chunks])
