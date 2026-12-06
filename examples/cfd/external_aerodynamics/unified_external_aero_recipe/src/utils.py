@@ -24,17 +24,21 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from tensordict import TensorDict
 from torch.amp import autocast
 
-from physicsnemo.datapipes.keys import as_nested_key
+from physicsnemo.datapipes.keys import NestedKey, as_nested_key, rename_keys
+from physicsnemo.distributed import DistributedManager
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.optim import CombinedOptimizer, Muon
+
+if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
 
 ### Recipe-wide type aliases. Re-exported for use in loss.py, metrics.py,
 ### output_normalize.py, forward_kwargs.py, collate.py, train.py, infer.py,
@@ -83,6 +87,53 @@ def set_seed(seed: int | None, rank: int = 0) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+def build_distributed_meshes(
+    cfg: DictConfig, dist_manager: DistributedManager, logger: Any
+) -> tuple["DeviceMesh | None", "DeviceMesh | None"]:
+    """Build the ``(domain_parallel_mesh, data_parallel_mesh)`` pair for domain parallelism.
+
+    Both are ``None`` when ``domain_size == 1``. The ``domain`` axis varies
+    fastest, so a domain group is a block of consecutive ranks.
+    """
+    domain_size = int(cfg.get("domain_parallelism", {}).get("domain_size", 1))
+    if domain_size <= 1:
+        return None, None
+    if dist_manager.world_size % domain_size != 0:
+        raise ValueError(
+            f"world_size {dist_manager.world_size} is not divisible by "
+            f"domain_parallelism.domain_size {domain_size}"
+        )
+    parallel_mesh = dist_manager.initialize_mesh(
+        mesh_shape=(-1, domain_size), mesh_dim_names=("ddp", "domain")
+    )
+    domain_parallel_mesh = parallel_mesh["domain"]
+    data_parallel_mesh = parallel_mesh["ddp"]
+    logger.info(
+        f"Domain parallelism: ddp={data_parallel_mesh.size()} x domain={domain_size}"
+    )
+    return domain_parallel_mesh, data_parallel_mesh
+
+
+def _can_fuse(params: list[torch.Tensor]) -> bool | None:
+    """``True`` if fused AdamW applies to *params* (all CUDA floating point).
+
+    Fused AdamW consumes ``torch.amp.GradScaler``'s scale and inf flag on
+    device, so with Muon (which does too) the combined optimizer steps under
+    fp16 without a per-step host sync. ``None`` keeps PyTorch's default.
+    """
+    if params and all(p.is_cuda and torch.is_floating_point(p) for p in params):
+        return True
+    return None
+
+
+def _keep_fused(optimizer: torch.optim.Optimizer, state_dict: dict) -> dict:
+    """Keep AdamW fused when it loads a checkpoint saved by an unfused AdamW."""
+    return {
+        **state_dict,
+        "param_groups": [{**g, "fused": True} for g in state_dict["param_groups"]],
+    }
+
+
 def build_muon_optimizer(
     model: torch.nn.Module, cfg: DictConfig, *, compile_optimizer: bool = False
 ) -> torch.optim.Optimizer:
@@ -94,7 +145,7 @@ def build_muon_optimizer(
     Args:
         model: The model (may be DDP-wrapped).
         cfg: Full Hydra config. Reads ``cfg.training.optimizer.*`` for lr,
-            weight_decay, betas, and eps.
+            weight_decay, betas, eps, and muon_cuda_graph.
         compile_optimizer: If True, compile the optimizer step functions
             with ``torch.compile``.
     """
@@ -107,10 +158,21 @@ def build_muon_optimizer(
     weight_decay = opt_cfg.get("weight_decay", 1e-4)
     betas = tuple(opt_cfg.get("betas", [0.9, 0.999]))
     eps = opt_cfg.get("eps", 1e-8)
+    cuda_graph = opt_cfg.get("muon_cuda_graph", False)
 
     compile_kwargs = {} if compile_optimizer else None
 
     if muon_params and other_params:
+        adamw = torch.optim.AdamW(
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
+        )
+        if adamw.defaults["fused"]:
+            adamw.register_load_state_dict_pre_hook(_keep_fused)
         return CombinedOptimizer(
             [
                 Muon(
@@ -118,14 +180,9 @@ def build_muon_optimizer(
                     lr=lr,
                     weight_decay=weight_decay,
                     adjust_lr_fn="match_rms_adamw",
+                    cuda_graph=cuda_graph,
                 ),
-                torch.optim.AdamW(
-                    other_params,
-                    lr=lr,
-                    weight_decay=weight_decay,
-                    betas=betas,
-                    eps=eps,
-                ),
+                adamw,
             ],
             torch_compile_kwargs=compile_kwargs,
         )
@@ -135,14 +192,22 @@ def build_muon_optimizer(
             lr=lr,
             weight_decay=weight_decay,
             adjust_lr_fn="match_rms_adamw",
+            cuda_graph=cuda_graph,
         )
         if compile_optimizer:
             opt.step = torch.compile(opt.step)
         return opt
     else:
         opt = torch.optim.AdamW(
-            other_params, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
         )
+        if opt.defaults["fused"]:
+            opt.register_load_state_dict_pre_hook(_keep_fused)
         if compile_optimizer:
             opt.step = torch.compile(opt.step)
         return opt
@@ -151,6 +216,54 @@ def build_muon_optimizer(
 # ---------------------------------------------------------------------------
 # Field type helpers for target configurations
 # ---------------------------------------------------------------------------
+
+
+def resolve_scheduler(cfg: DictConfig, updates_per_epoch: int) -> None:
+    """Set how often ``training.scheduler`` steps, and fill its step count.
+
+    Each schedule in ``conf/scheduler/`` names the ``update_mode`` it is
+    designed for: ``"step"`` after every optimizer update (OneCycleLR) or
+    ``"epoch"`` once per epoch (StepLR). A ``training.scheduler_update_mode``
+    other than null overrides it. The mode in use replaces
+    ``training.scheduler_update_mode``, which the training loop reads, and
+    ``update_mode`` leaves the schedule's constructor arguments. A schedule's
+    ``steps_per_epoch: ???`` becomes ``updates_per_epoch`` under ``"step"``
+    and 1 under ``"epoch"``. A OneCycleLR warmup (``pct_start``) of one step
+    or less becomes none.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The composed training config, updated in place.
+    updates_per_epoch : int
+        Optimizer updates per epoch: the train loader's length, since the
+        recipe trains one sample per update.
+
+    Raises
+    ------
+    ValueError
+        If the update mode in use is neither ``"step"`` nor ``"epoch"``.
+    """
+    with open_dict(cfg):
+        own = cfg.training.scheduler.pop("update_mode", "epoch")
+        mode = cfg.training.get("scheduler_update_mode") or own
+        if mode not in ("step", "epoch"):
+            raise ValueError(
+                f"scheduler update mode must be 'step' or 'epoch', got {mode!r}"
+            )
+        cfg.training.scheduler_update_mode = mode
+        if OmegaConf.is_missing(cfg.training.scheduler, "steps_per_epoch"):
+            cfg.training.scheduler.steps_per_epoch = (
+                updates_per_epoch if mode == "step" else 1
+            )
+        sched = cfg.training.scheduler
+        if "pct_start" in sched:
+            ### OneCycleLR divides by its warmup's length minus one step, so a
+            ### one-step warmup raises ZeroDivisionError. A warmup of one step or
+            ### less is no warmup, so start at the peak instead.
+            total = sched.get("total_steps") or sched.epochs * sched.steps_per_epoch
+            if sched.pct_start * total <= 1:
+                sched.pct_start = 0.0
 
 
 def field_dim(field_type: FieldType, n_spatial_dims: int = 3) -> int:
@@ -194,6 +307,96 @@ def align_scalar_shapes(
     return p, t
 
 
+def align_target_measure(
+    target_measure: torch.Tensor | TensorDict | None,
+    key: NestedKey,
+    reference: torch.Tensor,
+    field_type: FieldType,
+) -> torch.Tensor | None:
+    """Check and cast the per-point measure of the target field *key*.
+
+    *target_measure* is one measure for every field, or a TensorDict keyed
+    like the targets with one measure per field; a field it lacks counts
+    every point alike. Scalar fields have shape ``(..., N)`` and vector fields
+    ``(..., N, D)``; in both cases the measure must have exactly one value per
+    target point, shape ``(..., N)``. Requiring an exact shape keeps a stale or
+    reordered measure from silently broadcasting across a field.
+    """
+    if isinstance(target_measure, TensorDict):
+        target_measure = target_measure[key] if key in target_measure else None
+    if target_measure is None:
+        return None
+    expected_shape = reference.shape if field_type == "scalar" else reference.shape[:-1]
+    if target_measure.shape != expected_shape:
+        raise ValueError(
+            "target_measure must have one value per target point: expected "
+            f"shape {tuple(expected_shape)} for a {field_type} field with "
+            f"shape {tuple(reference.shape)}, got {tuple(target_measure.shape)}."
+        )
+    return target_measure.to(device=reference.device, dtype=reference.dtype)
+
+
+def normalize_target_measure(target_measure: torch.Tensor) -> torch.Tensor:
+    """Scale per-point measures to mean one over the point axis.
+
+    The relative-error kernels guard their reduced target norm with a fixed
+    ``eps``; mean-one weights keep that ``eps`` independent of the measure's
+    units, and equal measures reproduce the unweighted result.
+    """
+    mean_measure = target_measure.mean(dim=-1, keepdim=True)
+    safe_mean = torch.where(
+        mean_measure > 0, mean_measure, torch.ones_like(mean_measure)
+    )
+    return target_measure / safe_mean
+
+
+def mask_nonfinite(
+    p: torch.Tensor,
+    t: torch.Tensor,
+    field_type: FieldType,
+    weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero *p* and *t* where the target is not finite (any component, for vectors).
+
+    Returns ``(p, t, valid_fraction)``: sums then cover the valid elements only,
+    and a mean divided by ``valid_fraction`` is their mean (0 / 0 if none is valid).
+    With per-point *weights* (``(..., N)``, such as a target measure), the
+    fraction is the valid points' share of the weights, so a weighted mean
+    divided by it is the weighted mean of the valid elements.
+    """
+    valid = torch.isfinite(t)
+    if field_type == "vector":
+        valid = valid.all(dim=-1, keepdim=True)
+    if weights is None:
+        fraction = valid.sum() / valid.numel()
+    else:
+        point_valid = valid.squeeze(-1) if field_type == "vector" else valid
+        fraction = torch.mean(normalize_target_measure(weights) * point_valid)
+    return torch.where(valid, p, 0.0), torch.where(valid, t, 0.0), fraction
+
+
+def by_source_fields(
+    td: TensorDict,
+    target_sources: dict[str, str] | None,
+    fn: Callable[[TensorDict], TensorDict],
+) -> TensorDict:
+    """Apply *fn* to each source mesh's targets renamed to their source field
+    names (the names normalizer and non-dim rules use), then rename them back.
+    """
+    if target_sources is None:
+        return fn(td)
+    paths = {as_nested_key(n): p for n, p in target_sources.items()}
+    groups: dict[str, dict] = {}
+    for key in td.keys(include_nested=True, leaves_only=True):
+        mesh, _, leaf = paths.get(key, "").partition(".point_data.")
+        groups.setdefault(mesh, {})[key] = as_nested_key(leaf) if leaf else key
+    out = td.empty()
+    for group in groups.values():
+        part = fn(rename_keys(td.select(*group), group, strict=True))
+        out.update(rename_keys(part, {v: k for k, v in group.items()}, strict=True))
+    return out
+
+
 def validate_field_coverage(
     target_config: dict[str, FieldType],
     pred: TensorDict,
@@ -219,15 +422,25 @@ def validate_field_coverage(
 
 
 def resolve_dict(cfg: DictConfig, path: str) -> dict[str, Any] | None:
-    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing/empty.
+    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing, null or empty.
 
-    Wraps the OmegaConf incantation
-    ``OmegaConf.to_container(OmegaConf.select(cfg, path, default=...), resolve=True) or None``
-    that would otherwise repeat at every read site.
+    Wraps ``OmegaConf.select`` and ``OmegaConf.to_container(..., resolve=True)``,
+    which would otherwise repeat at every read site.
     """
-    selected = OmegaConf.select(cfg, path, default=OmegaConf.create({}))
-    container = OmegaConf.to_container(selected, resolve=True)
-    return container or None
+    selected = OmegaConf.select(cfg, path)
+    ### Missing, or null (such as an interpolation that resolves to null).
+    if selected is None:
+        return None
+    return OmegaConf.to_container(selected, resolve=True) or None
+
+
+def resolve_field_weights(cfg: DictConfig) -> dict[str, float] | None:
+    """``training.field_weights``, joined by the model's ``extra_task.field_weights``."""
+    weights = {
+        **(resolve_dict(cfg, "training.field_weights") or {}),
+        **(resolve_dict(cfg, "extra_task.field_weights") or {}),
+    }
+    return weights or None
 
 
 # ---------------------------------------------------------------------------

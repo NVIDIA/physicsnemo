@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import warnings
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Literal, cast
@@ -23,20 +24,31 @@ import torch
 from jaxtyping import Int
 from tensordict import TensorDict
 
-from physicsnemo.core.version_check import OptionalImport, require_version_spec
+from physicsnemo.core.version_check import (
+    OptionalImport,
+    get_package_hint,
+    require_version_spec,
+)
 from physicsnemo.mesh.mesh import Mesh
 
 ### Optional dependencies. Construction does not import the package; the
 ### nicely-formatted ``ImportError`` (with the ``[mesh-extras]`` install hint)
-### fires only on first attribute access on ``pv`` / ``vtk``. The
+### fires only on first attribute access on ``pv`` / ``vtk_*``. The
 ### ``@require_version_spec`` decorators on the public entry points raise
 ### that same error proactively, before any function-body work happens.
+### Only the VTK modules in use are imported: ``import vtk`` loads every VTK
+### extension module, which takes seconds, while PyVista already loads these.
 if TYPE_CHECKING:
     import pyvista as pv
     import vtk
+    from vtkmodules import vtkCommonCore as vtk_core
+    from vtkmodules import vtkCommonDataModel as vtk_data_model
 else:
     pv = OptionalImport("pyvista")
-    vtk = OptionalImport("vtk")
+    vtk_core = OptionalImport("vtkmodules.vtkCommonCore", get_package_hint("vtk"))
+    vtk_data_model = OptionalImport(
+        "vtkmodules.vtkCommonDataModel", get_package_hint("vtk")
+    )
 
 _PARENT_CELL_ID_KEY = "__physicsnemo_parent_cell_id"
 _ORIGINAL_POINT_ID_KEY = "vtkOriginalPointIds"
@@ -74,6 +86,9 @@ def _vtk_data_to_tensor_dict(
     tensor_data: dict[str | tuple[str, ...], torch.Tensor] = {}
     for key, value in dict(data).items():
         array = np.asarray(value)
+        if array.ndim == 0:
+            # PyVista returns a complex array of one tuple as a 0-d array.
+            array = array.reshape(1)
         if not np.issubdtype(array.dtype, np.number) and array.dtype != np.bool_:
             continue
         if indices is not None:
@@ -937,14 +952,14 @@ def _validate_selected_polyhedra_for_tetrahedralization(
         return
 
     source_point_dtype = pyvista_mesh.points.dtype
-    vtk_version = vtk.vtkVersion()
+    vtk_version = vtk_core.vtkVersion()
     trust_vtk_result = (
         vtk_version.GetVTKMajorVersion(),
         vtk_version.GetVTKMinorVersion(),
     ) >= (9, 6)
 
     for parent_id in polyhedron_parent_ids:
-        polyhedron = vtk.vtkPolyhedron.SafeDownCast(
+        polyhedron = vtk_data_model.vtkPolyhedron.SafeDownCast(
             pyvista_mesh.GetCell(int(parent_id))
         )
         if polyhedron is None:
@@ -1077,10 +1092,9 @@ def _triangulate_with_parent_ids(
             f"output cell: expected {triangulated.n_cells}, got "
             f"{len(output_parent_ids)}."
         )
-    unexpected_parent_ids = np.setdiff1d(
-        np.unique(output_parent_ids),
-        parent_ids,
-        assume_unique=True,
+    # np.isin, not np.unique: a lookup table is much faster on parent IDs.
+    unexpected_parent_ids = np.unique(
+        output_parent_ids[~np.isin(output_parent_ids, parent_ids)]
     )
     if len(unexpected_parent_ids) > 0:
         raise ValueError(
@@ -1088,6 +1102,188 @@ def _triangulate_with_parent_ids(
             f"{unexpected_parent_ids.tolist()}."
         )
     return triangulated, output_parent_ids
+
+
+def _polygon_cycles(
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    rows: Int[np.ndarray, " n_rows"],
+) -> tuple[
+    Int[np.ndarray, " n_polygons"],
+    Int[np.ndarray, " n_vertices"],
+    Int[np.ndarray, " n_vertices"],
+    Int[np.ndarray, " n_polygons_plus_1"],
+]:
+    """Gather polygons without vertices that repeat the next one.
+
+    Returns the rows that keep at least 3 vertices, their vertex IDs, the
+    polygon (index into the returned rows) of each vertex, and the offsets of
+    the polygons' vertices.
+    """
+    vertex_ids, owners, row_offsets = _gather_vtk_rows(offsets, connectivity, rows)
+    following = np.roll(vertex_ids, -1)
+    following[row_offsets[1:] - 1] = vertex_ids[row_offsets[:-1]]
+    counts = np.bincount(owners[vertex_ids != following], minlength=len(rows))
+    is_polygon = counts >= 3
+    keep = (vertex_ids != following) & is_polygon[owners]
+    return (
+        rows[is_polygon],
+        vertex_ids[keep],
+        (np.cumsum(is_polygon) - 1)[owners[keep]],
+        np.r_[0, np.cumsum(counts[is_polygon])],
+    )
+
+
+def _refan_failed_polygons(
+    triangles: Int[np.ndarray, "n_triangles 3"],
+    parent_ids: Int[np.ndarray, " n_triangles"],
+    polygon_ids: Int[np.ndarray, " n_polygons"],
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    n_points: int,
+) -> tuple[
+    Int[np.ndarray, "n_out 3"], Int[np.ndarray, " n_out"], Int[np.ndarray, " n_fans"]
+]:
+    """Replace each wrong VTK polygon split by a fan around a new center point.
+
+    VTK's ear cutting can give up partway (fewer than n - 2 triangles, so
+    polygon edges and vertices are lost), repeat a triangle, write local vertex
+    numbers as point IDs, or pick a diagonal that is also an edge of another
+    cell. Each such polygon is split instead as OpenFOAM does: into n triangles
+    ``(v_i, v_{i+1}, center)``, wound like the polygon, around a new point at
+    its vertex mean. Every other polygon keeps VTK's triangles. A vertex that
+    repeats the next one is ignored, and a polygon left with 3 vertices becomes
+    that triangle; one left with fewer keeps VTK's split.
+
+    Parameters
+    ----------
+    triangles : np.ndarray
+        Shape ``(n_triangles, 3)``, VTK's triangles in source point IDs.
+    parent_ids : np.ndarray
+        Shape ``(n_triangles,)``, the row of ``offsets`` of each triangle's
+        parent cell.
+    polygon_ids : np.ndarray
+        Sorted rows of ``offsets`` that are polygons (vertices in cyclic order)
+        to check.
+    offsets, connectivity : np.ndarray
+        VTK cell array of the parent cells.
+    n_points : int
+        Number of source points; the center of the k-th polygon fanned around
+        a center gets point ID ``n_points + k``.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray]
+        The triangles and their parent rows, ordered by parent, and the sorted
+        rows of the polygons fanned around a new center point.
+    """
+    arities = offsets[polygon_ids + 1] - offsets[polygon_ids]
+    polygon_ids, vertex_ids, owners, vertex_offsets = _polygon_cycles(
+        offsets, connectivity, polygon_ids[arities > 3]
+    )
+    if len(polygon_ids) == 0:
+        return triangles, parent_ids, polygon_ids
+
+    ### Find each child vertex among its polygon's vertices, by (polygon, point).
+    n_vertices = len(vertex_ids)
+    vertex_keys = owners * n_points + vertex_ids
+    vertex_order = np.argsort(vertex_keys, kind="stable")
+    sorted_vertex_keys = vertex_keys[vertex_order]
+    position = np.minimum(
+        np.searchsorted(polygon_ids, parent_ids), len(polygon_ids) - 1
+    )
+    children = np.flatnonzero(polygon_ids[position] == parent_ids)
+    owner = position[children]
+    child_keys = owner[:, None] * n_points + triangles[children]
+    found = np.minimum(np.searchsorted(sorted_vertex_keys, child_keys), n_vertices - 1)
+    foreign = (sorted_vertex_keys[found] != child_keys).any(axis=1)
+    vertex = vertex_order[found]  # (n_children, 3) indices into vertex_ids
+    following = np.roll(vertex, -1, axis=1)
+    n = np.diff(vertex_offsets)[owner][:, None]
+    step = (following - vertex) % n
+    on_boundary = ((step == 1) | (step == n - 1)) & ~foreign[:, None]
+    is_diagonal = np.zeros(triangles.shape, dtype=bool)  # edge (k, k + 1 mod 3)
+    is_diagonal[children] = ~on_boundary & ~foreign[:, None]
+
+    ### A polygon needs n - 2 children of its own vertices, each polygon edge
+    ### (from vertex i to vertex i + 1) in one child and each diagonal in two.
+    boundary_counts = np.bincount(
+        np.where(step == 1, vertex, following)[on_boundary], minlength=n_vertices
+    )
+    diagonal_keys = np.sort(
+        (np.minimum(vertex, following) * n_vertices + np.maximum(vertex, following))[
+            is_diagonal[children]
+        ],
+        kind="stable",  # fast here: children come grouped by polygon
+    )
+    run_starts = np.flatnonzero(np.diff(diagonal_keys, prepend=-1))
+    run_lengths = np.diff(np.r_[run_starts, len(diagonal_keys)])
+    is_bad = np.bincount(owner, minlength=len(polygon_ids)) != (
+        np.diff(vertex_offsets) - 2
+    )
+    is_bad[owner[foreign]] = True
+    is_bad[owners[boundary_counts != 1]] = True
+    is_bad[owners[diagonal_keys[run_starts[run_lengths != 2]] // n_vertices]] = True
+
+    ### A diagonal that is in another cell's triangles too is non-manifold.
+    following = np.roll(triangles, -1, axis=1)
+    edge_keys = np.minimum(triangles, following) * n_points + np.maximum(
+        triangles, following
+    )
+    all_keys = np.sort(edge_keys.ravel())
+    run_starts = np.flatnonzero(np.diff(all_keys, prepend=-1))
+    run_lengths = np.diff(np.r_[run_starts, len(all_keys)])
+    shared = np.isin(edge_keys[is_diagonal], all_keys[run_starts[run_lengths != 2]])
+    fanned = np.union1d(
+        polygon_ids[is_bad],
+        np.broadcast_to(parent_ids[:, None], triangles.shape)[is_diagonal][shared],
+    )
+
+    ### Fan each wrong polygon around its center: (v_i, v_{i+1}, center).
+    ### A polygon with only 3 distinct vertices becomes that triangle instead.
+    if len(fanned) == 0:
+        return triangles, parent_ids, fanned
+    _, vertex_ids, owners, fan_offsets = _polygon_cycles(offsets, connectivity, fanned)
+    has_center = np.diff(fan_offsets) > 3
+    in_fan = has_center[owners]
+    next_vertex = np.arange(1, len(vertex_ids) + 1)
+    next_vertex[fan_offsets[1:] - 1] = fan_offsets[:-1]
+    centers = n_points + np.cumsum(has_center) - 1
+    fans = np.stack([vertex_ids, vertex_ids[next_vertex], centers[owners]], axis=1)
+    keep = ~np.isin(parent_ids, fanned)
+    parent_ids = np.concatenate(
+        [parent_ids[keep], fanned[owners[in_fan]], fanned[~has_center]]
+    )
+    triangles = np.concatenate(
+        [triangles[keep], fans[in_fan], vertex_ids[~in_fan].reshape(-1, 3)]
+    )
+    order = np.argsort(parent_ids, kind="stable")
+    return triangles[order], parent_ids[order], fanned[has_center]
+
+
+def _with_fan_centers(
+    values: torch.Tensor,
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    fanned: Int[np.ndarray, " n_fans"],
+) -> torch.Tensor:
+    """Append one value per fan center of :func:`_refan_failed_polygons`.
+
+    The center's value is the mean of the polygon's vertex values for floating
+    dtypes, and the value of its first vertex otherwise.
+    """
+    _, vertex_ids, _, fan_offsets = _polygon_cycles(offsets, connectivity, fanned)
+    if values.is_floating_point():
+        centers = _vertex_means(
+            values.reshape(len(values), -1).numpy(),
+            fan_offsets,
+            vertex_ids,
+            np.arange(len(fanned)),
+        )
+        centers = torch.from_numpy(centers).to(values.dtype)
+    else:
+        centers = values[vertex_ids[fan_offsets[:-1]]]
+    return torch.cat([values, centers.reshape(-1, *values.shape[1:])])
 
 
 def _polydata_surface_triangles(
@@ -1167,11 +1363,9 @@ def _polydata_surface_triangles(
         first_face_parent + n_faces + n_strips,
         dtype=np.int64,
     )
-    missing_parent_ids = np.setdiff1d(
-        selected_surface_parents,
-        np.unique(output_parent_ids),
-        assume_unique=True,
-    )
+    missing_parent_ids = selected_surface_parents[
+        ~np.isin(selected_surface_parents, output_parent_ids)
+    ]
     if len(missing_parent_ids) > 0:
         raise ValueError(
             "VTK triangulation dropped selected PolyData surface parents "
@@ -1260,12 +1454,9 @@ def _select_and_linearize_unstructured_grid(
     linearized = cast("pv.UnstructuredGrid", linearized_mesh)
 
     ### Every selected parent must generate at least one output simplex.
-    produced_parent_ids = np.unique(output_parent_ids)
-    missing_parent_ids = np.setdiff1d(
-        selected_parent_ids,
-        produced_parent_ids,
-        assume_unique=True,
-    )
+    missing_parent_ids = selected_parent_ids[
+        ~np.isin(selected_parent_ids, output_parent_ids)
+    ]
     if len(missing_parent_ids) > 0:
         missing_details = ", ".join(
             f"parent {int(parent_id)} "
@@ -1334,12 +1525,15 @@ def from_pyvista(
         - ``"vertices"`` (default): Mesh vertices become points, ``point_data``
           is preserved. ``manifold_dim`` controls cell topology as usual.
         - ``"cell_centroids"``: Cell centroids become points, ``cell_data``
-          is mapped to ``point_data``. With ``manifold_dim=0`` the result is
-          a point cloud; with ``manifold_dim=1`` the result is a dual graph
-          whose edges connect cells that share a facet (an edge for surface
-          meshes, a face for volume meshes) in the original mesh. This mode
-          avoids expensive tetrahedralization and is suitable for large
-          polyhedral meshes.
+          is mapped to ``point_data``. The centroid of a linear cell is the
+          mean of its vertices, as in ``Mesh.cell_centroids``. With
+          ``manifold_dim=0`` the result is a point cloud; with
+          ``manifold_dim=1`` the result is a dual graph whose edges connect
+          cells that share a facet (an edge for surface meshes, a face for
+          volume meshes, and a facet of the lower-dimensional cell for cells
+          of different dimensions) in the original mesh. This mode avoids
+          expensive tetrahedralization and is suitable for large polyhedral
+          meshes.
     warn_on_lost_data : bool
         If True, emit a ``UserWarning`` when the conversion discards non-empty
         data arrays. Cell-data values are lost when
@@ -1373,6 +1567,15 @@ def from_pyvista(
     normalize the returned mesh and its floating data to ``float32``, use
     ``from_pyvista(...).to(torch.float32)``.
 
+    Polygons are split into triangles by VTK. Where VTK's split of a polygon
+    is wrong (it loses polygon edges, repeats a triangle, uses points outside
+    the polygon, or shares a diagonal with another cell), the polygon is split
+    instead into a fan of triangles around a new point at its vertex mean,
+    appended after the input points. Its point data is the mean of the
+    polygon's vertex values for floating dtypes, and the first vertex's value
+    otherwise. A polygon with only three distinct vertices (a collapsed quad,
+    for example) becomes that triangle instead, without a new point.
+
     Topology conversion is limited to explicitly supported linear VTK cell
     families. Higher-order, control-net, parametric, abstract, and generic
     convex-point-set cells are rejected because globally conforming
@@ -1381,7 +1584,8 @@ def from_pyvista(
     ``UnstructuredGrid`` connectivity. Centroid point-cloud filtering
     additionally accepts fixed-size quadratic and cubic cells, which do not
     require tessellation, and rejects ``EMPTY_CELL`` parents because VTK omits
-    their centers.
+    their centers. The centroid of a quadratic or cubic cell is VTK's
+    parametric cell center, which lies on the curved cell.
 
     Polyhedron auxiliary-array structure is checked before any VTK topology
     filter runs. Closed-shell face complexes are checked in bounded batches
@@ -1464,7 +1668,7 @@ def from_pyvista(
                     "omitting them would break cell_data alignment."
                 )
         return _from_pyvista_cell_centroids(
-            pyvista_mesh, manifold_dim, warn_on_lost_data, force_copy
+            pyvista_mesh, manifold_dim, warn_on_lost_data, force_copy, polydata_topology
         )
 
     ### Determine native mesh dimension (used for auto-detection, data-loss
@@ -1659,6 +1863,10 @@ def from_pyvista(
             if polydata_tri_faces is None:
                 raise RuntimeError("PolyData surface triangles were not initialized.")
             tri_faces = _maybe_copy(polydata_tri_faces)
+        elif homogeneous_simplex_selected:
+            # All cells are 3-point TRIANGLEs (_homogeneous_simplex_dimension);
+            # copy the connectivity view into independent storage.
+            tri_faces = np.asarray(pyvista_mesh.cell_connectivity).reshape(-1, 3).copy()
         elif isinstance(pyvista_mesh, pv.UnstructuredGrid):
             # cells_dict materializes independent regular connectivity arrays.
             tri_faces = pyvista_mesh.cells_dict[np.uint8(pv.CellType.TRIANGLE)]
@@ -1671,23 +1879,63 @@ def from_pyvista(
     elif manifold_dim == 3:
         # Tetrahedral cells - extract from cells
         # After triangulation, all cells should be tetrahedra
-        cells_dict = pyvista_mesh.cells_dict
-        if pv.CellType.TETRA not in cells_dict:
-            cell_type_names = ", ".join(
-                _vtk_cell_type_name(int(cell_type)) for cell_type in cells_dict
-            )
-            raise ValueError(
-                "Expected TETRA cells after triangulation, but got "
-                f"{cell_type_names or 'no cells'}."
-            )
-        # cells_dict materializes independent regular connectivity arrays.
-        tetra_cells = cells_dict[np.uint8(pv.CellType.TETRA)]
+        if homogeneous_simplex_selected:
+            # All cells are 4-point TETRAs (_homogeneous_simplex_dimension);
+            # copy the connectivity view into independent storage.
+            tetra_cells = np.asarray(pyvista_mesh.cell_connectivity)
+            tetra_cells = tetra_cells.reshape(-1, 4).copy()
+        else:
+            cells_dict = pyvista_mesh.cells_dict
+            if pv.CellType.TETRA not in cells_dict:
+                cell_type_names = ", ".join(
+                    _vtk_cell_type_name(int(cell_type)) for cell_type in cells_dict
+                )
+                raise ValueError(
+                    "Expected TETRA cells after triangulation, but got "
+                    f"{cell_type_names or 'no cells'}."
+                )
+            # cells_dict materializes independent regular connectivity arrays.
+            tetra_cells = cells_dict[np.uint8(pv.CellType.TETRA)]
         cells = torch.from_numpy(tetra_cells).long()
 
     ### Restore source point IDs after dimension selection compacted the grid.
     if original_point_ids is not None and cells is not None:
         point_id_map = torch.from_numpy(original_point_ids).long()
         cells = point_id_map[cells]
+
+    ### Fan the polygons that VTK split wrongly around new center points.
+    fanned_polygons = np.empty(0, dtype=np.int64)
+    if manifold_dim == 2 and output_parent_ids is not None:
+        if polydata_topology is not None:
+            polygon_offsets, polygon_connectivity = polydata_topology["faces"]
+            first_polygon = (
+                source_pyvista_mesh.GetNumberOfVerts()
+                + source_pyvista_mesh.GetNumberOfLines()
+            )
+            polygon_ids = np.arange(len(polygon_offsets) - 1)
+        else:
+            polygon_offsets = np.asarray(source_pyvista_mesh.cell_offsets)
+            polygon_connectivity = np.asarray(source_pyvista_mesh.cell_connectivity)
+            first_polygon = 0
+            polygon_ids = np.flatnonzero(
+                np.isin(
+                    source_pyvista_mesh.celltypes,
+                    [pv.CellType.POLYGON, pv.CellType.QUAD],
+                )
+            )
+        triangles, output_parent_ids, fanned_polygons = _refan_failed_polygons(
+            cells.numpy(),
+            output_parent_ids - first_polygon,
+            polygon_ids,
+            polygon_offsets,
+            polygon_connectivity,
+            len(points),
+        )
+        cells = torch.from_numpy(triangles)
+        output_parent_ids = output_parent_ids + first_polygon
+        points = _with_fan_centers(
+            points, polygon_offsets, polygon_connectivity, fanned_polygons
+        )
 
     ### Warn only after target selection and all topology filters succeeded.
     if warn_on_lost_data:
@@ -1725,12 +1973,19 @@ def from_pyvista(
     else:
         output_cell_data = {}
 
+    point_data = _vtk_data_to_tensor_dict(
+        geometry_source.point_data, force_copy, nested_names=nested_names
+    )
+    if len(fanned_polygons) > 0:
+        point_data = point_data.apply(
+            lambda values: _with_fan_centers(
+                values, polygon_offsets, polygon_connectivity, fanned_polygons
+            )
+        )
     return Mesh(
         points=points,
         cells=cells,
-        point_data=_vtk_data_to_tensor_dict(
-            geometry_source.point_data, force_copy, nested_names=nested_names
-        ),
+        point_data=point_data,
         cell_data=output_cell_data,
         global_data=_vtk_data_to_tensor_dict(
             source_pyvista_mesh.field_data, force_copy, nested_names=nested_names
@@ -1758,7 +2013,8 @@ def to_pyvista(
     Returns
     -------
     pv.PolyData or pv.UnstructuredGrid or pv.PointSet
-        PyVista mesh (PointSet for 0D, PolyData for 1D/2D, UnstructuredGrid for 3D).
+        PyVista mesh: PointSet for a point cloud without cells, PolyData for
+        vertex cells (0D) and for 1D/2D, UnstructuredGrid for 3D.
 
     Raises
     ------
@@ -1795,20 +2051,33 @@ def to_pyvista(
 
     ### Convert based on manifold dimension
     if mesh.n_manifold_dims == 0:
-        pv_mesh = pv.PointSet(points_np)
+        if mesh.n_cells == 0:
+            pv_mesh = pv.PointSet(points_np)
+        else:
+            # Explicit VERTEX cells, so that cell_data has cells to attach to.
+            # Like lines, they share storage with mesh.cells unless force_copy.
+            cells_np = mesh.cells.cpu().numpy()
+            verts = pv.CellArray.from_regular_cells(cells_np, deep=force_copy)
+            pv_mesh = pv.PolyData(points_np, verts=verts)
 
     elif mesh.n_manifold_dims == 1:
         cells_np = mesh.cells.cpu().numpy()
         if mesh.n_cells == 0:
-            pv_mesh = pv.PolyData(points_np)
+            # Set points after construction: pv.PolyData(points) would add one
+            # VERTEX cell per point.
+            pv_mesh = pv.PolyData()
+            pv_mesh.points = points_np
         else:
-            # _to_vtk_cell_array returns independent VTK-format connectivity.
-            pv_mesh = pv.PolyData(points_np, lines=_to_vtk_cell_array(cells_np))
+            # Offsets-free connectivity; it shares storage with mesh.cells
+            # (kept alive by VTK) unless force_copy requests a deep copy.
+            lines = pv.CellArray.from_regular_cells(cells_np, deep=force_copy)
+            pv_mesh = pv.PolyData(points_np, lines=lines)
 
     elif mesh.n_manifold_dims == 2:
         cells_np = mesh.cells.cpu().numpy()
         if mesh.n_cells == 0:
-            pv_mesh = pv.PolyData(points_np)
+            pv_mesh = pv.PolyData()
+            pv_mesh.points = points_np
         else:
             if force_copy:
                 cells_np = cells_np.copy()
@@ -1823,11 +2092,12 @@ def to_pyvista(
                 points_np,
             )
         else:
-            celltypes = np.full(mesh.n_cells, pv.CellType.TETRA, dtype=np.uint8)
-            # _to_vtk_cell_array returns independent VTK-format connectivity.
-            pv_mesh = pv.UnstructuredGrid(
-                _to_vtk_cell_array(cells_np), celltypes, points_np
-            )
+            # Offsets-free connectivity; it shares storage with mesh.cells
+            # (kept alive by VTK) unless force_copy requests a deep copy.
+            cell_array = pv.CellArray.from_regular_cells(cells_np, deep=force_copy)
+            pv_mesh = pv.UnstructuredGrid()
+            pv_mesh.points = points_np
+            pv_mesh.SetCells(pv.CellType.TETRA, cell_array)
 
     else:
         raise ValueError(f"Unsupported {mesh.n_manifold_dims=}. Must be 0, 1, 2, or 3.")
@@ -1848,12 +2118,50 @@ def to_pyvista(
                 name = _VTK_KEY_SEPARATOR.join(k)
                 nested_names.append(name)
             arr = _tensor_to_vtk_numpy(v)
-            arr = arr.reshape(arr.shape[0], -1) if arr.ndim > 2 else arr
-            target[name] = arr.copy() if force_copy else arr
+            if arr.ndim > 2:
+                arr = arr.reshape(arr.shape[0], math.prod(arr.shape[1:]))
+            if arr.ndim == 2 and arr.shape[0] == 0 and arr.dtype.kind in "biuf":
+                # PyVista's setter rejects empty arrays with components, so give
+                # it the array without them, then restore them. The setter also
+                # stores bool arrays, which VTK lacks.
+                target[name] = arr.reshape(0)
+                target.VTKObject.GetArray(name).SetNumberOfComponents(arr.shape[1])
+            else:
+                target[name] = arr.copy() if force_copy else arr
     if nested_names:
         pv_mesh.field_data[_NESTED_KEYS_MARKER] = np.array(sorted(set(nested_names)))
 
     return pv_mesh
+
+
+def _vertex_means(
+    points: np.ndarray,
+    offsets: np.ndarray,
+    connectivity: np.ndarray,
+    cell_ids: np.ndarray,
+    chunk_size: int = 1 << 16,
+) -> np.ndarray:
+    """Return the mean of the points of each selected VTK cell, in float64.
+
+    Each cell's points are scaled into [-1, 1] before they are summed, so that
+    the sum cannot overflow (or wrap, for integer points) when the mean is
+    finite. Cells are averaged in chunks, to bound the temporary memory.
+    """
+    means = np.empty((len(cell_ids), points.shape[1]))
+    for start in range(0, len(cell_ids), chunk_size):
+        point_ids, _, cell_offsets = _gather_vtk_rows(
+            offsets, connectivity, cell_ids[start : start + chunk_size]
+        )
+        counts = np.diff(cell_offsets)
+        starts = cell_offsets[:-1]
+        cell_points = points[point_ids].astype(np.float64, copy=False)
+        scale = np.maximum.reduceat(np.abs(cell_points), starts, axis=0)
+        scale[(scale == 0) | ~np.isfinite(scale)] = 1.0
+        scaled_sums = np.add.reduceat(
+            cell_points / np.repeat(scale, counts, axis=0), starts, axis=0
+        )
+        means[start : start + chunk_size] = scaled_sums / counts[:, None] * scale
+    return means
 
 
 def _from_pyvista_cell_centroids(
@@ -1861,6 +2169,7 @@ def _from_pyvista_cell_centroids(
     manifold_dim: int | Literal["auto"],
     warn_on_lost_data: bool,
     force_copy: bool,
+    polydata_topology: dict[str, tuple[np.ndarray, np.ndarray]] | None,
 ) -> Mesh:
     """Build a Mesh from cell centroids, mapping cell_data to point_data.
 
@@ -1875,11 +2184,16 @@ def _from_pyvista_cell_centroids(
         Emit a warning if non-empty point_data will be discarded.
     force_copy : bool
         Copy attached data arrays instead of sharing their storage.
+    polydata_topology : dict or None
+        Validated ``(offsets, connectivity)`` per PolyData cell array, from
+        :func:`_validate_polydata_topology`, or None if the input is not
+        PolyData.
 
     Returns
     -------
     Mesh
-        Mesh whose points are the cell centroids.
+        Mesh whose points are the cell centroids: vertex means for linear
+        cells, parametric centers for higher-order cells.
     """
     if manifold_dim == "auto":
         manifold_dim = 0
@@ -1898,9 +2212,62 @@ def _from_pyvista_cell_centroids(
             warning_stacklevel=5,
         )
 
-    ### Compute cell centroids with VTK's fast C++ filter.
-    centroids_np = pyvista_mesh.cell_centers().points
-    points = torch.from_numpy(centroids_np.copy())
+    ### Centroids are vertex means, as in Mesh.cell_centroids. VTK's fast
+    ### cell_centers() filter evaluates each cell at its parametric center,
+    ### which is the vertex mean only where all vertices weigh the same there:
+    ### in vertex, line, triangle, quad, tetrahedron and hexahedron cells.
+    ### Average the points of every other linear cell here. Higher-order cells
+    ### keep the parametric center, which lies on the curved cell.
+    cell_blocks = []
+    if isinstance(pyvista_mesh, pv.UnstructuredGrid):
+        vtk_center_is_vertex_mean = {
+            int(pv.CellType.VERTEX),
+            int(pv.CellType.LINE),
+            int(pv.CellType.TRIANGLE),
+            int(pv.CellType.QUAD),
+            int(pv.CellType.TETRA),
+            int(pv.CellType.HEXAHEDRON),
+        }
+        needs_mean = np.isin(
+            pyvista_mesh.celltypes,
+            [t for t in _linear_cell_specs() if t not in vtk_center_is_vertex_mean],
+        )
+        cell_blocks = [
+            (
+                np.asarray(pyvista_mesh.cell_offsets),
+                np.asarray(pyvista_mesh.cell_connectivity),
+                needs_mean,
+            )
+        ]
+    elif polydata_topology is not None:
+        # PolyData cell IDs run over verts, lines, polys and strips in turn;
+        # VTK reads cells of 1, 2, 3 and 4 points as vertices, lines,
+        # triangles and quads.
+        for association, min_mean_arity in (
+            ("verts", 2),
+            ("lines", 3),
+            ("faces", 5),
+            ("strips", 3),
+        ):
+            offsets, connectivity = polydata_topology[association]
+            cell_blocks.append(
+                (offsets, connectivity, np.diff(offsets) >= min_mean_arity)
+            )
+    n_means = sum(int(needs_mean.sum()) for *_, needs_mean in cell_blocks)
+    if 0 < n_means == pyvista_mesh.n_cells:
+        # Every cell is averaged below, so skip VTK, which is slow on
+        # polyhedra. np.empty gives float64, as cell_centers() does.
+        centroids_np = np.empty((n_means, 3))
+    else:
+        centroids_np = pyvista_mesh.cell_centers().points.copy()
+    first_cell_id = 0
+    for offsets, connectivity, needs_mean in cell_blocks:
+        cell_ids = np.flatnonzero(needs_mean)
+        centroids_np[first_cell_id + cell_ids] = _vertex_means(
+            pyvista_mesh.points, offsets, connectivity, cell_ids
+        )
+        first_cell_id += len(offsets) - 1
+    points = torch.from_numpy(centroids_np)
     if not points.is_floating_point() or points.element_size() < 4:
         points = points.float()
 
@@ -1922,28 +2289,6 @@ def _from_pyvista_cell_centroids(
             pyvista_mesh.field_data, force_copy, nested_names=nested_names
         ),
     )
-
-
-def _to_vtk_cell_array(cells_np: np.ndarray) -> np.ndarray:
-    """Prepend per-cell vertex counts to a regular connectivity array.
-
-    Converts an ``(n_cells, n_verts_per_cell)`` array into the flat
-    VTK cell-array format ``[n_verts, v0, v1, ..., n_verts, v0, ...]``.
-
-    Parameters
-    ----------
-    cells_np : np.ndarray
-        Shape ``(n_cells, n_verts_per_cell)``.
-
-    Returns
-    -------
-    np.ndarray
-        Flattened 1-D array of dtype ``int64``.
-    """
-    n_verts = cells_np.shape[1]
-    return np.column_stack(
-        [np.full(len(cells_np), n_verts, dtype=np.int64), cells_np]
-    ).ravel()
 
 
 def _cell_facet_point_ids(cell: "vtk.vtkCell") -> Iterator[list[int]]:
@@ -1991,6 +2336,218 @@ def _cell_facet_point_ids(cell: "vtk.vtkCell") -> Iterator[list[int]]:
         yield [sub.GetPointId(p) for p in range(sub.GetNumberOfPoints())]
 
 
+### Local (d-1)-facets of LINE, TRIANGLE and TETRA cells, keyed by cell size, in
+### VTK's canonical order (vtkLine points, vtkTriangle edges, vtkTetra faces).
+_SIMPLEX_FACETS = {
+    2: np.array([[0], [1]]),
+    3: np.array([[0, 1], [1, 2], [2, 0]]),
+    4: np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3], [0, 2, 1]]),
+}
+
+
+def _homogeneous_simplex_cells(
+    pyvista_mesh: "pv.PolyData | pv.UnstructuredGrid",
+) -> np.ndarray | None:
+    """Return ``(n_cells, k)`` connectivity if all cells are one LINE/TRIANGLE/TETRA type.
+
+    Returns ``None`` for any other mesh (mixed types, polygons, polylines,
+    strips, vertices, or other cell types).
+    """
+    n_cells = pyvista_mesh.n_cells
+    if isinstance(pyvista_mesh, pv.UnstructuredGrid):
+        cell_types = np.asarray(pyvista_mesh.celltypes)
+        cell_type = int(cell_types[0])
+        cell_sizes = {
+            int(pv.CellType.LINE): 2,
+            int(pv.CellType.TRIANGLE): 3,
+            int(pv.CellType.TETRA): 4,
+        }
+        if (
+            cell_type not in cell_sizes
+            or int(cell_types.min()) != cell_type
+            or int(cell_types.max()) != cell_type
+        ):
+            return None
+        cell_size = cell_sizes[cell_type]
+        cell_array = pyvista_mesh.GetCells()
+    elif isinstance(pyvista_mesh, pv.PolyData):
+        # PolyData resolves 2-point lines to VTK_LINE and 3-point polys to
+        # VTK_TRIANGLE; any vertex or strip cell rules out the fast path.
+        if pyvista_mesh.GetNumberOfVerts() > 0 or pyvista_mesh.GetNumberOfStrips() > 0:
+            return None
+        if pyvista_mesh.GetNumberOfPolys() == n_cells:
+            cell_size, cell_array = 3, pyvista_mesh.GetPolys()
+        elif pyvista_mesh.GetNumberOfLines() == n_cells:
+            cell_size, cell_array = 2, pyvista_mesh.GetLines()
+        else:
+            return None
+    else:
+        return None
+    if int(cell_array.IsHomogeneous()) != cell_size:
+        return None
+    connectivity = np.asarray(cell_array.GetConnectivityArray())
+    return connectivity.reshape(n_cells, cell_size)
+
+
+def _packed_facet_keys(
+    cells: np.ndarray,
+    local_facets: np.ndarray,
+) -> np.ndarray | None:
+    """Pack each cell's sorted facets into one ``int64`` key per facet.
+
+    With base ``n_points``, the key orders facets exactly like their sorted
+    vertex tuples, so a stable argsort of the keys equals the lexsort of the
+    tuples. Returns ``None`` (use the tuple lexsort) when the keys could
+    overflow ``int64`` or a point id is negative.
+
+    Parameters
+    ----------
+    cells : np.ndarray
+        Shape ``(n_cells, k)`` connectivity.
+    local_facets : np.ndarray
+        Shape ``(n_facets, k - 1)`` local vertex indices of each facet.
+
+    Returns
+    -------
+    np.ndarray or None
+        Shape ``(n_cells * n_facets,)``, row ``cell * n_facets + facet``.
+    """
+    n_cells = len(cells)
+    n_facets, facet_size = local_facets.shape
+    if int(cells.min()) < 0:
+        return None
+    n_points = int(cells.max()) + 1
+    if n_points**facet_size > np.iinfo(np.int64).max:
+        return None
+    keys = np.empty((n_cells, n_facets), dtype=np.int64)
+    for f, facet in enumerate(local_facets):
+        facet_vertices = np.sort(cells[:, facet], axis=1)
+        key = facet_vertices[:, 0].astype(np.int64)
+        for c in range(1, facet_size):
+            key *= n_points
+            key += facet_vertices[:, c]
+        keys[:, f] = key
+    return keys.reshape(-1)
+
+
+def _sorted_facets(
+    cells: np.ndarray,
+    local_facets: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sort every facet's vertices, then sort all facets so equal ones are adjacent.
+
+    Parameters
+    ----------
+    cells : np.ndarray
+        Shape ``(n_cells, k)`` connectivity.
+    local_facets : np.ndarray
+        Shape ``(n_facets, k - 1)`` local vertex indices of each facet.
+
+    Returns
+    -------
+    owner : np.ndarray
+        Shape ``(n_cells * n_facets,)``, the cell of each sorted facet.
+    local_index : np.ndarray
+        Shape ``(n_cells * n_facets,)`` with dtype ``int8``, the local index
+        of each sorted facet in its cell.
+    same : np.ndarray
+        Shape ``(n_cells * n_facets,)``. ``same[t]`` says sorted facets ``t``
+        and ``t + 1`` are equal. The last entry is ``False``.
+    """
+    n_facets = len(local_facets)
+    keys = _packed_facet_keys(cells, local_facets)
+    if keys is not None:
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+        same = keys[1:] == keys[:-1]
+    else:
+        facets = cells[:, local_facets]
+        facets.sort(axis=2)
+        facets = facets.reshape(len(cells) * n_facets, -1)
+        order = np.lexsort(facets.T[::-1])
+        facets = facets[order]
+        same = (facets[1:] == facets[:-1]).all(axis=1)
+    local_index = (order % n_facets).astype(np.int8)
+    return order // n_facets, local_index, np.append(same, False)
+
+
+def _shared_facet_pairs(
+    cells: np.ndarray,
+    local_facets: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Find the pairs of cells that share a facet, once per shared facet.
+
+    Parameters
+    ----------
+    cells : np.ndarray
+        Shape ``(n_cells, k)`` connectivity without repeated vertices.
+    local_facets : np.ndarray
+        Shape ``(n_facets, k - 1)`` local vertex indices of each facet.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray]
+        ``(i, f, j)``, each of shape ``(n_pairs,)``: cells ``i < j`` share
+        the local facet ``f`` of cell ``i``.
+    """
+    owner, local_index, same = _sorted_facets(cells, local_facets)
+    # The empty first slices let the lists concatenate when no facet is shared.
+    pairs_i, pairs_f, pairs_j = [owner[:0]], [local_index[:0]], [owner[:0]]
+
+    ### Pair facets at distance d inside each run of equal facets (d = 1, 2, ...).
+    # a holds each t whose sorted facets t..t+d are all equal.
+    a = np.flatnonzero(same)
+    d = 1
+    while len(a):
+        b = a + d
+        # Emit each pair once, from the lower cell id, as the VTK loop does.
+        a_is_lower = owner[a] < owner[b]
+        pairs_i.append(np.where(a_is_lower, owner[a], owner[b]))
+        pairs_j.append(np.where(a_is_lower, owner[b], owner[a]))
+        pairs_f.append(np.where(a_is_lower, local_index[a], local_index[b]))
+        # Keep only the runs that go on past b, so a pass costs only its pairs.
+        a = a[same[b]]
+        d += 1
+    return np.concatenate(pairs_i), np.concatenate(pairs_f), np.concatenate(pairs_j)
+
+
+def _simplex_dual_graph_edges(
+    cells: np.ndarray,
+) -> np.ndarray | None:
+    """Vectorized dual-graph edges of a homogeneous LINE/TRIANGLE/TETRA mesh.
+
+    Produces exactly the pairs of the VTK loop in :func:`_build_dual_graph_edges`,
+    in the same order: ``(i, j)`` with ``j > i``, sorted by ``i``, then by the
+    VTK local facet index of ``i``, then by ``j``. Non-manifold facets (shared
+    by more than two cells) and duplicate cells are handled.
+
+    Parameters
+    ----------
+    cells : np.ndarray
+        Shape ``(n_cells, k)`` with ``k`` in ``{2, 3, 4}``.
+
+    Returns
+    -------
+    np.ndarray or None
+        Shape ``(n_edges, 2)`` with dtype ``int64``, or ``None`` if a cell
+        repeats a vertex (VTK's point-set neighbor matching then differs from
+        facet matching, so the caller must use the VTK loop).
+    """
+    # Without repeated vertices, a cell contains all points of another cell's
+    # facet exactly when it has that facet, and only once, so matching facets
+    # reproduces GetCellNeighbors' point-set matching.
+    if (np.diff(np.sort(cells, axis=1), axis=1) == 0).any():
+        return None
+    # Each step is its own function, so its full-size arrays are freed when it
+    # returns. This keeps the peak memory low.
+    i, f, j = _shared_facet_pairs(cells, _SIMPLEX_FACETS[cells.shape[1]])
+    order = np.lexsort((j, f, i))
+    edges = np.empty((len(i), 2), dtype=np.int64)
+    edges[:, 0] = i[order]
+    edges[:, 1] = j[order]
+    return edges
+
+
 @require_version_spec("vtk")
 def _build_dual_graph_edges(
     pyvista_mesh: "pv.PolyData | pv.UnstructuredGrid",
@@ -2005,11 +2562,19 @@ def _build_dual_graph_edges(
     directly to chunked numpy buffers to minimize Python-level overhead
     (~10x faster than the equivalent PyVista ``cell_neighbors`` wrapper).  The
     overall cost is one pass over all cells and their facets; for very large
-    meshes (>10M cells) this may still take minutes.  A fully vectorized
-    facet-hashing pass (sorting each cell's facets and matching duplicates) is
-    ~6-10x faster again, but only for homogeneous, manifold meshes; the VTK
-    ``GetCellNeighbors`` path is kept here because it also handles mixed cell
-    types, polyhedra, and non-manifold facets generically.
+    meshes (>10M cells) this may still take minutes.  Homogeneous LINE,
+    TRIANGLE and TETRA meshes instead take a vectorized facet-sorting pass
+    (:func:`_simplex_dual_graph_edges`, ~30x faster) with identical output;
+    the VTK ``GetCellNeighbors`` loop handles everything else (mixed cell
+    types, polyhedra, degenerate cells) generically.
+
+    Two cells of the same dimension get one edge per facet they share. When
+    the dimensions differ, a facet of one cell can lie in the other without
+    the converse (a line's endpoint lies in a triangle, while no edge of the
+    triangle lies in the line), so the pair gets one edge per facet of its
+    lower-dimensional cell that lies in the other cell, whatever the order of
+    the two cells. Between overlapping or degenerate cells of the same
+    dimension, the edges can still depend on the order of the cells.
 
     Parameters
     ----------
@@ -2021,23 +2586,34 @@ def _build_dual_graph_edges(
     torch.Tensor
         Shape ``(n_edges, 2)`` with dtype ``torch.long``.
     """
-    pyvista_mesh.BuildLinks()
     n_cells = pyvista_mesh.n_cells
 
     if n_cells == 0:
         return torch.empty((0, 2), dtype=torch.long)
 
-    facet_pt_ids = vtk.vtkIdList()
-    nbr_ids = vtk.vtkIdList()
+    simplex_cells = _homogeneous_simplex_cells(pyvista_mesh)
+    if simplex_cells is not None:
+        edges = _simplex_dual_graph_edges(simplex_cells)
+        if edges is not None:
+            return torch.from_numpy(edges)
+
+    pyvista_mesh.BuildLinks()
+
+    facet_pt_ids = vtk_core.vtkIdList()
+    nbr_ids = vtk_core.vtkIdList()
 
     # Collect upper-triangular neighbor pairs into chunked numpy buffers.
     _CHUNK = 1 << 20
     chunks: list[np.ndarray] = []
     buf = np.empty((_CHUNK, 2), dtype=np.int64)
     idx = 0
+    # Pairs (j, i), j < i, found from the facets of a lower-dimensional cell i.
+    cell_dims = np.empty(n_cells, dtype=np.int8)
+    lower_dim_pairs: list[tuple[int, int]] = []
 
     for i in range(n_cells):
         cell = pyvista_mesh.GetCell(i)
+        cell_dims[i] = cell.GetCellDimension()
         for facet_ids in _cell_facet_point_ids(cell):
             facet_pt_ids.Reset()
             for point_id in facet_ids:
@@ -2055,13 +2631,22 @@ def _build_dual_graph_edges(
                     if idx == _CHUNK:
                         chunks.append(buf.copy())
                         idx = 0
+                elif cell_dims[j] > cell_dims[i]:
+                    lower_dim_pairs.append((j, i))
 
     if idx > 0:
         chunks.append(buf[:idx].copy())
 
-    if not chunks:
-        return torch.empty((0, 2), dtype=torch.long)
-    return torch.from_numpy(np.concatenate(chunks, axis=0))
+    edges = np.concatenate([buf[:0], *chunks], axis=0)
+    if cell_dims.min() != cell_dims.max():
+        # Count each pair of cells of different dimensions from the facets of
+        # its lower-dimensional cell, whichever of the two comes first.
+        edges = edges[cell_dims[edges[:, 0]] <= cell_dims[edges[:, 1]]]
+        edges = np.concatenate(
+            [edges, np.array(lower_dim_pairs, dtype=np.int64).reshape(-1, 2)]
+        )
+        edges = edges[np.argsort(edges[:, 0], kind="stable")]
+    return torch.from_numpy(edges)
 
 
 def _detect_native_dimensions(

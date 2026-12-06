@@ -26,7 +26,11 @@ import pytest
 import torch
 
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.mesh.calculus.measure import (
+    point_measures,
+    set_cell_measures,
+    set_point_measures,
+)
 from physicsnemo.mesh.primitives.planar import structured_grid
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from physicsnemo.mesh.transformations.geometric import (
@@ -80,6 +84,8 @@ def _assert_same_mesh(actual: Mesh, expected: Mesh) -> None:
         ([1.0, 2.0, 3.0], (True, False)),
         ([2.0, -2.0, 2.0], (True, True)),  # a reflection is still a similarity
         ([1.0, 0.0, 1.0], (False, False)),
+        ([1e-3, 1.5e-3, 1e-3], (True, False)),  # small, but 50% anisotropic
+        ([1e-200, 1.5e-200, 1e-200], (False, False)),  # its squares underflow to 0
         (1e160, (True, True)),  # |det| overflows to inf
         ([1e160, 1e-160, 1.0], (True, False)),  # 1e160 ** 2 overflows to inf
         (torch.tensor(2.0), (None, True)),
@@ -87,7 +93,7 @@ def _assert_same_mesh(actual: Mesh, expected: Mesh) -> None:
     ],
 )
 def test_scale_assumptions(factor, expected):
-    assert _scale_assumptions(factor, 3) == expected
+    assert _scale_assumptions(factor, 3, torch.float64) == expected
 
 
 @pytest.mark.parametrize(
@@ -101,7 +107,13 @@ def test_scale_matches_runtime_tests(factor, device):
 
 
 @pytest.mark.parametrize(
-    "factor", [[1e160, 1e-160, 1.0], [1e200, 1e200, 1e-200], [1e-200, 1e-200, 1e-200]]
+    "factor",
+    [
+        [1e160, 1e-160, 1.0],
+        [1e200, 1e200, 1e-200],
+        [1e-200, 1e-200, 1e-200],
+        [1e-200, 1.5e-200, 1e-200],
+    ],
 )
 def test_extreme_scale_assumptions_match_runtime_tests(factor):
     """Factors whose products overflow or underflow in float64 decide alike."""
@@ -110,7 +122,27 @@ def test_extreme_scale_assumptions_match_runtime_tests(factor):
         bool(torch.linalg.det(matrix).abs() > 1e-10),
         _is_similarity_transform(matrix),
     )
-    assert _scale_assumptions(factor, 3) == runtime
+    assert _scale_assumptions(factor, 3, torch.float64) == runtime
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "factor",
+    [
+        [1e-8, 3000.0, 3000.0],  # 1e-8 rounds to zero in float16
+        [1.0, 1.0, 1.02],  # anisotropic in each dtype
+        [1.0, 1.0, 1.01],  # within bfloat16 rounding of isotropic
+        [1.0, 1.0, 1.001],  # within float16 rounding of isotropic
+        [2.0, -2.0, 2.0],
+    ],
+)
+def test_scale_assumptions_match_runtime_tests_in_mesh_dtype(factor, dtype):
+    """Python factors decide as the runtime tests do on their matrix in the mesh
+    dtype, so a list and a tensor of these factors scale a mesh alike."""
+    matrix = scale_matrix(factor, 3, torch.device("cpu"), dtype)
+    det = torch.linalg.det(matrix.to(torch.promote_types(dtype, torch.float32)))
+    runtime = (bool(det.abs() > 1e-10), _is_similarity_transform(matrix))
+    assert _scale_assumptions(factor, 3, dtype) == runtime
 
 
 @pytest.mark.parametrize("axis", [[0.0, 0.0, 2.0], "z", (1.0, 1.0, 0.0)])
@@ -186,6 +218,48 @@ def test_assume_similarity_scales_point_measures(device):
     )
     with pytest.raises(ValueError, match="support geometry"):
         transform(surface, stretch, assume_similarity=False)
+
+
+def test_similarity_test_is_independent_of_overall_scale(device):
+    """Scaling a map by a constant never changes whether it is a similarity."""
+    mesh = _surface(device).to(dtype=torch.float64)
+    cloud = Mesh(points=mesh.points)
+    set_point_measures(
+        cloud, torch.ones(cloud.n_points, device=device).double(), dimension=2
+    )
+    stretch = torch.diag(mesh.points.new_tensor([1.0, 1.5, 1.0]))
+    rotation = rotation_matrix(0.4, "z", 3, mesh.points.device, mesh.points.dtype)
+
+    for k in (1.0, 1e-3):
+        assert _is_similarity_transform(k * rotation)
+        assert not _is_similarity_transform(k * stretch)
+        moved = transform(mesh, k * stretch)
+        fresh = Mesh(points=moved.points, cells=moved.cells)
+        torch.testing.assert_close(moved.point_normals, fresh.point_normals)
+        with pytest.raises(ValueError, match="support geometry"):
+            transform(cloud, k * stretch)
+    # Near the dtype's limits, where the Gram matrix itself underflows
+    for dtype, k in ((torch.float32, 1e-22), (torch.float64, 1e-200)):
+        assert _is_similarity_transform((k * rotation).to(dtype))
+        assert not _is_similarity_transform((k * stretch).to(dtype))
+    assert _is_similarity_transform(torch.zeros(3, 3, device=device))
+    assert not _is_similarity_transform(torch.full((3, 3), torch.inf, device=device))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_similarity_test_tolerates_only_16_bit_rounding(dtype):
+    """Regression: orthogonal maps rounded to 16 bits, once or twice, are
+    similarities, but 2% stretches and shears are not (at a tolerance of four
+    epsilons, bfloat16 took them for similarities)."""
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(500):
+        q = torch.linalg.qr(torch.randn(3, 3, generator=generator).double()).Q
+        assert _is_similarity_transform(q.to(dtype))
+        assert _is_similarity_transform(300.0 * q.to(dtype))
+    assert not _is_similarity_transform(torch.diag(torch.tensor([1.0, 1.02])).to(dtype))
+    assert not _is_similarity_transform(
+        torch.tensor([[1.0, 0.02], [0.0, 1.0]]).to(dtype)
+    )
 
 
 def test_rotation_axis_validation(device):
@@ -327,3 +401,18 @@ def test_random_augmentations_are_sync_free():
         for t in transforms:
             t(mesh)
     torch.cuda.synchronize()
+
+
+@requires_cuda
+def test_default_similarity_test_runs_once():
+    """Regression: under the default flag, point normals and cell measures each
+    ran the similarity test, and each read a device scalar to the host."""
+    mesh = _surface("cuda")
+    set_cell_measures(mesh, mesh.cell_areas.clone())
+    matrix = rotation_matrix(0.3, "z", 3, mesh.points.device, mesh.points.dtype)
+    transform(mesh, matrix, assume_invertible=True)  # warm up
+    torch.cuda.synchronize()
+
+    with _cuda_sync_budget(1):
+        moved = transform(mesh, matrix, assume_invertible=True)
+    assert ("point", "normals") in _cache_keys(moved)

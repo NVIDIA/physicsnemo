@@ -55,9 +55,11 @@ pipeline:
         high:
           _target_: torch.tensor
           data: [1.0, 1.0, 0.0]
+        validate_args: false
   transforms:
     - _target_: ${dp:CenterMesh}
       use_area_weighting: false
+      store_center_as: center
     - _target_: ${dp:ComputeSurfaceNormals}
       store_as: cell_data
       field_name: normals
@@ -98,3 +100,9 @@ targets:
   density: scalar
   velocity: vector
   tau_wall: vector
+
+# Conventions of the stored surface, read by the integrated force coefficients
+# (src/forces.py). The surface is wound so that its normals point into the
+# aircraft. The wall shear stress is the stress the fluid exerts on it.
+surface_normals_point: inward
+wall_shear_acts_on: body

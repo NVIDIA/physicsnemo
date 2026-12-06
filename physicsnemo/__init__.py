@@ -14,12 +14,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pkgutil
+
 # This is to ensure warp is quiet at startup:
 import warp as wp
+
+# Allow sibling distributions to contribute physicsnemo.<subpackage> portions.
+__path__ = pkgutil.extend_path(__path__, __name__)
 
 from .core.meta import ModelMetaData  # noqa E402
 from .core.module import Module  # noqa E402
 
 wp.config.log_level = wp.LOG_WARNING
 
-__version__ = "2.3.0a0"
+__version__ = "2.4.0a0"

@@ -314,6 +314,21 @@ class TestRandomSampling:
         ### Note: alpha != 1.0 is not supported under torch.compile
         # so we don't test it here to avoid the NotImplementedError
 
+    def test_small_alpha_samples_stay_in_cell(self):
+        """Small alpha gives Dirichlet rows whose raw Gamma sums are tiny; the
+        samples must still lie in the cell x >= 1, y >= 1, x + y <= 3."""
+        torch.manual_seed(0)
+        points = torch.tensor([[1.0, 1.0], [2.0, 1.0], [1.0, 2.0]], dtype=torch.float64)
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2]]))
+
+        sampled = sample_random_points_on_cells(
+            mesh, cell_indices=torch.zeros(20_000, dtype=torch.long), alpha=0.05
+        )
+
+        tol = 1e-12
+        assert (sampled >= 1.0 - tol).all()
+        assert (sampled.sum(dim=-1) <= 3.0 + tol).all()
+
     def test_empty_cell_indices(self):
         """Test sampling with empty cell_indices."""
         torch.manual_seed(42)
@@ -570,3 +585,23 @@ def test_random_sampling_preserves_mesh_dtype():
         mesh, cell_indices=torch.zeros(64, dtype=torch.int64)
     )
     assert samples.dtype == torch.float64
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("alpha", [1.0, 2.0])
+def test_random_sampling_reduced_precision(dtype, alpha):
+    """Regression: float16/bfloat16 meshes sample for any alpha (CPU has no
+    reduced-precision Gamma kernel) and return points in the mesh dtype."""
+    torch.manual_seed(0)
+    points = torch.tensor([[1.0, 1.0], [2.0, 1.0], [1.0, 2.0]], dtype=dtype)
+    mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2]]))
+    samples = sample_random_points_on_cells(
+        mesh, cell_indices=torch.zeros(256, dtype=torch.int64), alpha=alpha
+    )
+    assert samples.dtype == dtype
+    assert samples.shape == (256, 2)
+    # Inside the cell x >= 1, y >= 1, x + y <= 3, up to the dtype's rounding
+    tol = 2 * torch.finfo(dtype).eps * 3
+    samples = samples.double()
+    assert (samples >= 1.0 - tol).all()
+    assert (samples.sum(dim=-1) <= 3.0 + tol).all()

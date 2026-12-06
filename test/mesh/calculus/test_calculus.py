@@ -27,6 +27,8 @@ This module consolidates tests from:
 - Code coverage tests (error handling, edge conditions)
 """
 
+import math
+
 import pytest
 import torch
 
@@ -307,6 +309,18 @@ class TestGradient:
         # Laplacian should be positive (correct sign)
         assert mean_lap > 0, "Laplacian should be positive for convex function"
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("gradient_type", ["intrinsic", "extrinsic"])
+    def test_integer_field_raises(self, dtype, gradient_type):
+        """LSQ gradients of integer fields raise, rather than truncate."""
+        from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+
+        mesh = sphere_icosahedral.load(subdivisions=1).to(dtype=dtype)
+        labels = (10 * mesh.points[:, 0]).round().long()
+
+        with pytest.raises(TypeError, match="floating-point"):
+            mesh.gradient(labels, gradient_type=gradient_type)
+
 
 class TestDivergence:
     """Test divergence computation with analytical fields."""
@@ -375,6 +389,22 @@ class TestDivergence:
         # ∂(yz)/∂x + ∂(xz)/∂y + ∂(xy)/∂z = 0 + 0 + 0 = 0
         # Quadratic components have O(h) LSQ error; lumpy_ball is moderate resolution.
         assert divergence.abs().mean() < 0.15
+
+    def test_dec_divergence_millimetre_tet_float32(self):
+        """div(x) = 3 is scale-free, so a float32 tet mesh a few mm across in
+        metres gives 3 at its interior points, as at unit scale."""
+        from physicsnemo.mesh.primitives.volumes import cube_volume
+
+        cube = cube_volume.load(subdivisions=4)
+        mesh = Mesh(points=2e-3 * cube.points, cells=cube.cells)
+        p = mesh.points
+        inner = ((p > p.min(0).values + 1e-9) & (p < p.max(0).values - 1e-9)).all(1)
+
+        divergence = mesh.divergence(mesh.points, method="dec")
+
+        torch.testing.assert_close(
+            divergence[inner], torch.full((int(inner.sum()),), 3.0), rtol=1e-4, atol=0
+        )
 
 
 class TestCurl:
@@ -565,9 +595,149 @@ class TestLaplacian:
         mean_error = (lap - expected).abs().mean()
         assert mean_error < 0.05, f"Mean error: {mean_error:.4f}"
 
+    def test_dec_laplacian_gradient_after_no_grad_call(self):
+        """A DEC Laplacian call under no_grad leaves a later gradient unchanged."""
+        from physicsnemo.mesh.calculus.laplacian import compute_laplacian_points_dec
+        from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+
+        sphere = sphere_icosahedral.load(subdivisions=1)
+        phi = sphere.points[:, 0].double() ** 2
+
+        def points_gradient(call_under_no_grad_first: bool) -> torch.Tensor:
+            points = sphere.points.double().clone().requires_grad_()
+            mesh = Mesh(points=points, cells=sphere.cells)
+            if call_under_no_grad_first:
+                with torch.no_grad():
+                    compute_laplacian_points_dec(mesh, phi)
+            compute_laplacian_points_dec(mesh, phi).sum().backward()
+            return points.grad
+
+        torch.testing.assert_close(points_gradient(True), points_gradient(False))
+
+
+def _hinge(fold_degrees: float, reverse_second_flap: bool = False) -> Mesh:
+    """Two flaps of four triangles on the hinge x = 0..2, whose normals are
+    ``fold_degrees`` apart when consistently wound."""
+    half = math.radians(90 - fold_degrees / 2)  # of each flap from the y axis
+    c, s = math.cos(half), math.sin(half)
+    hinge = torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0]])
+    points = torch.cat(
+        [hinge, hinge + torch.tensor([0, c, s]), hinge + torch.tensor([0, c, -s])]
+    )
+    cells = torch.tensor([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]])
+    second = torch.tensor([[1, 0, 6], [1, 6, 7], [2, 1, 7], [2, 7, 8]])
+    if reverse_second_flap:
+        second = second[:, [0, 2, 1]]
+    return Mesh(points=points, cells=torch.cat([cells, second]))
+
 
 class TestManifolds:
     """Test calculus on manifolds (surfaces in higher dimensions)."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("name", ["sphere", "torus", "cone", "wedge"])
+    def test_intrinsic_gradient_on_consistently_wound_mesh(self, name, dtype):
+        """Consistently wound meshes take their tangent planes from
+        point_normals, bit for bit, also at the cone's apex and at the fold of
+        a 10 degree wedge."""
+        from physicsnemo.mesh.calculus.gradient import _unoriented_point_normals
+        from physicsnemo.mesh.primitives.surfaces import cone, sphere_icosahedral, torus
+
+        if name == "wedge":
+            mesh = _hinge(170)
+        else:
+            loaders = {"sphere": sphere_icosahedral, "torus": torus, "cone": cone}
+            mesh = loaders[name].load()
+        mesh = mesh.to(dtype=dtype)
+        p = mesh.points
+        phi = p @ torch.tensor([1.0, -2.0, 0.5], dtype=dtype) + p[:, 0] ** 2
+
+        # The LSQ tangent bases are built from these normals
+        assert torch.equal(_unoriented_point_normals(mesh), mesh.point_normals)
+        extrinsic = mesh.gradient(phi, method="dec", gradient_type="extrinsic")
+        normals = mesh.point_normals
+        projected = extrinsic - (extrinsic * normals).sum(-1, keepdim=True) * normals
+        assert torch.equal(mesh.gradient(phi, method="dec"), projected)
+
+    @pytest.mark.parametrize("method", ["lsq", "dec"])
+    @pytest.mark.parametrize(
+        "case", ["sphere", "hinge-30", "hinge-90", "hinge-135", "cube", "square"]
+    )
+    def test_intrinsic_gradient_does_not_depend_on_winding(self, case, method):
+        """Intrinsic gradients are those of the same mesh wound consistently,
+        at any angle between neighboring cells: tangent planes have no
+        orientation. The meshes reverse a random half of a sphere's cells, one
+        flap of a hinge, or come from get_boundary_mesh(), whose facets carry no
+        orientation: there the edges and corners of a cube and of a square."""
+        from physicsnemo.mesh.primitives.planar import unit_square
+        from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+        from physicsnemo.mesh.primitives.volumes import cube_volume
+        from physicsnemo.mesh.repair import fix_orientation
+
+        if case == "sphere":
+            consistent = sphere_icosahedral.load(subdivisions=2)
+            torch.manual_seed(0)
+            flip = torch.rand(consistent.n_cells) < 0.5
+            cells = consistent.cells
+            mixed = Mesh(
+                points=consistent.points,
+                cells=torch.where(flip[:, None], cells[:, [0, 2, 1]], cells),
+            )
+        elif case.startswith("hinge"):
+            fold = float(case.split("-")[1])
+            consistent, mixed = _hinge(fold), _hinge(fold, reverse_second_flap=True)
+        else:
+            volume = {"cube": cube_volume, "square": unit_square}[case].load()
+            mixed = volume.get_boundary_mesh()
+            consistent, _ = fix_orientation(mixed)
+        consistent, mixed = consistent.to(torch.float64), mixed.to(torch.float64)
+        p = mixed.points
+        g = torch.tensor([1.0, -2.0, 0.5][: mixed.n_spatial_dims], dtype=p.dtype)
+        phi = p @ g + p[:, 0] ** 2
+
+        torch.testing.assert_close(
+            mixed.gradient(phi, method=method),
+            consistent.gradient(phi, method=method),
+            rtol=0,
+            atol=1e-12,
+        )
+
+    def test_intrinsic_gradient_on_boundary_of_volume_mesh(self):
+        """The facets of get_boundary_mesh() carry no orientation; the intrinsic
+        gradient of a linear field is still exact inside the faces of a cube."""
+        from physicsnemo.mesh.primitives.volumes import cube_volume
+
+        volume = cube_volume.load(subdivisions=3).to(dtype=torch.float64)
+        surface = volume.get_boundary_mesh()
+        p = surface.points
+        on_face = (p - p.min(0).values).abs().lt(1e-9) | (p - p.max(0).values).abs().lt(
+            1e-9
+        )
+        face_interior = on_face.sum(1) == 1  # on one face, not on a cube edge
+        g = torch.tensor([1.0, 2.0, -3.0], dtype=p.dtype)
+        expected = g.expand(int(face_interior.sum()), 3).clone()
+        expected[on_face[face_interior]] = 0.0  # projection onto the face
+
+        for method in ("lsq", "dec"):
+            gradient = surface.gradient(p @ g, method=method)
+            torch.testing.assert_close(
+                gradient[face_interior], expected, rtol=0, atol=1e-12
+            )
+
+    def test_intrinsic_gradient_on_mobius_strip_is_tangent(self):
+        """The Mobius strip has no consistent winding; its intrinsic gradients
+        are tangent to it, normal to the plane of each vertex's 1-ring."""
+        from physicsnemo.mesh.primitives.surfaces import mobius_strip
+
+        mesh = mobius_strip.load().to(dtype=torch.float64)
+        g = torch.tensor([1.0, 2.0, -3.0], dtype=torch.float64)
+        gradient = mesh.gradient(mesh.points @ g)
+
+        adjacency = mesh.get_point_to_points_adjacency()
+        for i, neighbors in enumerate(adjacency.to_list()):
+            offsets = mesh.points[neighbors] - mesh.points[i]
+            normal = torch.linalg.svd(offsets)[2][-1]  # of the 1-ring's best plane
+            assert (gradient[i] @ normal).abs() < 0.1 * g.norm()
 
     def test_intrinsic_gradient_orthogonal_to_normal(self):
         """Intrinsic gradient should be perpendicular to surface normal."""
@@ -598,6 +768,40 @@ class TestManifolds:
         # Extrinsic gradient should be finite and have correct shape
         assert torch.all(torch.isfinite(grad_extrinsic))
         assert grad_extrinsic.shape == grad_intrinsic.shape
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_intrinsic_gradient_of_surface_in_4d(self, dtype):
+        """A flat quad of two triangles in R^4: the intrinsic gradient of a
+        linear field is its projection onto the plane at all four vertices,
+        two of which have only two neighbors."""
+        u = torch.tensor([0.0, 0.6, 0.0, 0.8], dtype=dtype)
+        v = torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=dtype)
+        uv = torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=dtype)
+        points = uv[:, :1] * u + uv[:, 1:] * v + torch.tensor([1.0, 2, 3, 4])
+        mesh = Mesh(points=points.to(dtype), cells=torch.tensor([[0, 1, 2], [0, 2, 3]]))
+        g = torch.tensor([1.0, 2.0, -3.0, 0.5], dtype=dtype)
+
+        gradient = mesh.gradient(mesh.points @ g)
+
+        expected = ((g @ u) * u + (g @ v) * v).expand(4, 4)
+        torch.testing.assert_close(gradient, expected)
+
+    def test_dec_intrinsic_gradient_at_curve_endpoints(self):
+        """At the endpoints of a polyline in 3D, the intrinsic DEC gradient of a
+        linear field is its projection onto the end edge."""
+        points = torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 2.0, 2.0], [2.0, 2.0, 4.0], [3.0, 4.0, 3.0]],
+            dtype=torch.float64,
+        )
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1], [1, 2], [2, 3]]))
+        g = torch.tensor([1.0, 2.0, -3.0], dtype=torch.float64)
+
+        gradient = mesh.gradient(points @ g, method="dec")
+
+        for end, neighbor in ((0, 1), (3, 2)):
+            edge = points[neighbor] - points[end]
+            expected = (g @ edge) * edge / (edge @ edge)
+            torch.testing.assert_close(gradient[end], expected)
 
 
 class TestCalculusIdentities:
@@ -1307,6 +1511,21 @@ class TestLaplacianManifoldDimensions:
         assert laplacian.shape == scalar_values.shape
         assert torch.isfinite(laplacian).all()
 
+    def test_laplacian_millimetre_tet_float32(self):
+        """Lap(|x|^2) is scale-free, so a 1-mm float32 tet in metres gives the
+        unit tet's values: dual volumes h^3/24 and origin-edge weights h/6
+        give 12 at the origin and -4 at the other vertices."""
+        from physicsnemo.mesh.calculus.laplacian import compute_laplacian_points_dec
+
+        points = 1e-3 * torch.cat([torch.zeros(1, 3), torch.eye(3)])
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2, 3]]))
+
+        laplacian = compute_laplacian_points_dec(mesh, (points**2).sum(dim=-1))
+
+        torch.testing.assert_close(
+            laplacian, torch.tensor([12.0, -4.0, -4.0, -4.0]), rtol=1e-5, atol=1e-5
+        )
+
     def test_laplacian_flat_mesh_quadratic(self):
         r"""Verify \Delta(x^2+y^2) = 4 on flat 2D mesh.
 
@@ -1491,6 +1710,97 @@ class TestDECOperators:
         # Just verify it runs and returns correct shape
         assert grad.shape == (mesh.n_points, mesh.n_spatial_dims)
         assert torch.isfinite(grad).all()
+
+    def test_dec_gradient_2d_ignores_padding(self):
+        """The zero-area cells of Mesh.pad do not change the DEC gradient of
+        a planar mesh at its real points."""
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+
+        points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2], [1, 3, 2]]))
+        padded = mesh.pad(target_n_cells=4)  # on a real point, with no new points
+        phi = points @ torch.tensor([1.0, 2.0])
+
+        grad = compute_gradient_points_dec(padded, phi)
+
+        torch.testing.assert_close(grad, compute_gradient_points_dec(mesh, phi))
+
+    def test_dec_gradient_2d_with_collinear_triangle(self):
+        """A zero-area triangle of distinct collinear vertices contributes
+        nothing to the DEC gradient, as for the same mesh embedded in 3D."""
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+
+        points = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 2.0]],
+            dtype=torch.float64,
+        )
+        cells = torch.tensor([[0, 1, 2], [1, 3, 2], [0, 3, 4]])
+        phi = points @ torch.tensor([1.0, 2.0], dtype=torch.float64)
+        embedded = Mesh(points=torch.nn.functional.pad(points, (0, 1)), cells=cells)
+
+        grad = compute_gradient_points_dec(Mesh(points=points, cells=cells), phi)
+
+        torch.testing.assert_close(
+            grad, compute_gradient_points_dec(embedded, phi)[:, :2]
+        )
+
+    @pytest.mark.parametrize("n_cells", [1, 3])
+    def test_flat_operator_matches_per_component(self, n_cells):
+        """flat on a field with several trailing dims applies the vector flat
+        to each component (one triangle has as many edges as spatial dims)."""
+        from physicsnemo.mesh.calculus._exterior_derivative import exterior_derivative_0
+        from physicsnemo.mesh.calculus._sharp_flat import flat
+
+        torch.manual_seed(0)
+        points = torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 0.9]]
+        )
+        cells = torch.tensor([[0, 1, 2], [1, 3, 2], [0, 1, 3]])[:n_cells]
+        mesh = Mesh(points=points, cells=cells)
+        _, edges = exterior_derivative_0(mesh, torch.zeros(mesh.n_points))
+        tensor_field = torch.randn(mesh.n_points, 3, 2, 4)
+
+        edge_form = flat(mesh, tensor_field, edges)
+
+        expected = torch.stack(
+            [
+                torch.stack(
+                    [flat(mesh, tensor_field[:, :, i, j], edges) for j in range(4)],
+                    dim=-1,
+                )
+                for i in range(2)
+            ],
+            dim=-2,
+        )
+        assert edge_form.shape == (len(edges), 2, 4)
+        torch.testing.assert_close(edge_form, expected)
+
+    @pytest.mark.parametrize("field_shape", [(), (2,)])
+    def test_dec_operators_float32_field_on_float64_mesh(self, field_shape):
+        """DEC gradient, divergence and Laplacian accept a float32 field on a
+        float64 mesh and match the all-float64 result."""
+        from physicsnemo.mesh.calculus.divergence import compute_divergence_points_dec
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+        from physicsnemo.mesh.calculus.laplacian import compute_laplacian_points_dec
+
+        points = torch.tensor(
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.6]],
+            dtype=torch.float64,
+        )
+        cells = torch.tensor([[0, 1, 4], [0, 4, 2], [1, 3, 4], [4, 3, 2]])
+        mesh = Mesh(points=points, cells=cells)
+        torch.manual_seed(0)
+        f32 = torch.randn(mesh.n_points, *field_shape)
+        v32 = torch.randn(mesh.n_points, 2)
+
+        for operator, field in [
+            (compute_gradient_points_dec, f32),
+            (compute_laplacian_points_dec, f32),
+            (compute_divergence_points_dec, v32),
+        ]:
+            result = operator(mesh, field)
+            assert result.dtype == torch.float64
+            torch.testing.assert_close(result, operator(mesh, field.double()))
 
 
 class TestExteriorDerivative:
@@ -1717,6 +2027,29 @@ class TestEdgeCases:
 
         laplacian = compute_laplacian_points_dec(mesh, phi)
         assert torch.allclose(laplacian, torch.zeros_like(laplacian), atol=1e-5)
+
+    @pytest.mark.parametrize("field_shape", [(), (2,), (2, 3)])
+    def test_derivatives_on_mesh_without_cells(self, field_shape):
+        """On a mesh without cells, LSQ cell gradients are empty and DEC
+        gradients and Laplacians are zero, for fields of any rank."""
+        from physicsnemo.mesh.calculus import (
+            compute_gradient_cells_lsq,
+            compute_gradient_points_dec,
+            compute_laplacian_points_dec,
+        )
+
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            cells=torch.empty(0, 3, dtype=torch.long),
+        )
+        point_values = torch.ones(mesh.n_points, *field_shape)
+
+        cell_grad = compute_gradient_cells_lsq(mesh, torch.empty(0, *field_shape))
+        assert torch.equal(cell_grad, torch.zeros(0, 2, *field_shape))
+        point_grad = compute_gradient_points_dec(mesh, point_values)
+        assert torch.equal(point_grad, torch.zeros(3, 2, *field_shape))
+        laplacian = compute_laplacian_points_dec(mesh, point_values)
+        assert torch.equal(laplacian, torch.zeros(3, *field_shape))
 
     def test_curl_on_2d_raises(self):
         """Test that curl on 2D data raises ValueError."""
@@ -2001,6 +2334,43 @@ class TestProjectionEdgeCases:
         original_norms = torch.norm(gradients, dim=-1)
         # Most should be smaller (allowing some numerical tolerance)
         assert (projected_norms <= original_norms + 1e-5).float().mean() > 0.7
+
+    @pytest.mark.parametrize("closed", [False, True])
+    @pytest.mark.parametrize("field_shape", [(), (2,)])
+    def test_projection_higher_codimension_cells(self, closed, field_shape):
+        """On a curve in 3D, an intrinsic cell gradient is the extrinsic one
+        projected onto that cell's own direction, on open curves and on closed
+        curves (where n_cells == n_points)."""
+        from physicsnemo.mesh.calculus.gradient import project_to_tangent_space
+
+        torch.manual_seed(0)
+        points = torch.tensor(
+            [
+                [1.0, 0.0, 0.0],
+                [0.5, 0.9, 0.3],
+                [-0.5, 0.9, -0.2],
+                [-1.0, 0.0, 0.4],
+                [-0.5, -0.9, -0.1],
+                [0.5, -0.9, 0.6],
+            ]
+        )
+        cells = torch.stack([torch.arange(6), torch.arange(1, 7) % 6], dim=-1)
+        mesh = Mesh(points=points, cells=cells if closed else cells[:-1])
+        gradients = torch.randn(mesh.n_cells, 3, *field_shape)
+
+        projected = project_to_tangent_space(mesh, gradients, "cells")
+
+        directions = points[mesh.cells[:, 1]] - points[mesh.cells[:, 0]]
+        directions = directions / directions.norm(dim=-1, keepdim=True)
+        t = directions.view(mesh.n_cells, 3, *([1] * len(field_shape)))
+        expected = (gradients * t).sum(dim=1, keepdim=True) * t
+        torch.testing.assert_close(projected, expected)
+
+        # The same path through the Mesh API
+        f = torch.randn(mesh.n_cells)
+        extrinsic = mesh.gradient(f, gradient_type="extrinsic", data_source="cells")
+        expected = (extrinsic * directions).sum(dim=-1, keepdim=True) * directions
+        torch.testing.assert_close(mesh.gradient(f, data_source="cells"), expected)
 
 
 class TestTangentSpaceProjection:
@@ -2710,3 +3080,81 @@ class TestMeshCalculusConvenienceMethods:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestDECGradientIsExactForLinearFields:
+    """The DEC gradient uses the edges of every cell, in any manifold dimension."""
+
+    def test_barycentric_gradients_of_segments(self):
+        from physicsnemo.mesh.geometry.interpolation import (
+            compute_barycentric_gradients,
+        )
+
+        points = torch.tensor([[0.0, 0.0, 0.0], [2.0, 1.0, 2.0], [2.0, 4.0, 6.0]])
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1], [2, 1]]))
+        gradients = compute_barycentric_gradients(mesh)  # (n_cells, 2, 3)
+
+        edges = points[mesh.cells[:, 1]] - points[mesh.cells[:, 0]]
+        # Each phi rises from 0 to 1 along its edge, and the two sum to one
+        torch.testing.assert_close((gradients[:, 1] * edges).sum(-1), torch.ones(2))
+        torch.testing.assert_close(gradients.sum(dim=1), torch.zeros(2, 3))
+
+    def test_straight_polyline(self):
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+
+        x = torch.tensor([0.0, 0.3, 1.0, 1.2, 2.0], dtype=torch.float64)
+        mesh = Mesh(
+            points=torch.stack([x, torch.zeros_like(x)], dim=1),
+            cells=torch.tensor([[0, 1], [1, 2], [2, 3], [3, 4]]),
+        )
+        gradient = compute_gradient_points_dec(mesh, 2.0 * x)
+        expected = torch.tensor([2.0, 0.0], dtype=torch.float64).expand(5, 2)
+        torch.testing.assert_close(gradient, expected)
+
+    @pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+    def test_float32_polyline_at_any_scale(self, scale):
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+
+        x = torch.tensor([0.0, 0.3, 1.0, 1.2, 2.0]) * scale
+        mesh = Mesh(
+            points=torch.stack([x, torch.zeros_like(x)], dim=1),
+            cells=torch.tensor([[0, 1], [1, 2], [2, 3], [3, 4]]),
+        )
+        gradient = compute_gradient_points_dec(mesh, x)
+        torch.testing.assert_close(gradient, torch.tensor([1.0, 0.0]).expand(5, 2))
+
+    def test_barycentric_gradients_of_zero_length_segment_are_finite(self):
+        from physicsnemo.mesh.geometry.interpolation import (
+            compute_barycentric_gradients,
+        )
+
+        mesh = Mesh(points=torch.ones(2, 2), cells=torch.tensor([[0, 1]]))
+        assert torch.isfinite(compute_barycentric_gradients(mesh)).all()
+
+    def test_barycentric_gradients_of_millimetre_triangle_in_3d(self):
+        """grad phi = n x e / (2A) has units 1/length: a 1-mm float32 triangle
+        in metres gets the unit triangle's gradients divided by 1e-3, and a
+        degenerate triangle gets zero gradients."""
+        from physicsnemo.mesh.geometry.interpolation import (
+            compute_barycentric_gradients,
+        )
+
+        points = 1e-3 * torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        )
+        mesh = Mesh(points=points, cells=torch.tensor([[0, 1, 2], [0, 1, 1]]))
+        gradients = compute_barycentric_gradients(mesh)
+
+        expected = torch.tensor([[-1.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        torch.testing.assert_close(gradients[0], expected / 1e-3)
+        torch.testing.assert_close(gradients[1], torch.zeros(3, 3))
+
+    def test_tetrahedra(self):
+        from physicsnemo.mesh.calculus.gradient import compute_gradient_points_dec
+        from physicsnemo.mesh.primitives.volumes import cube_volume
+
+        mesh = cube_volume.load(subdivisions=3)
+        mesh = Mesh(points=mesh.points.double(), cells=mesh.cells)
+        slope = torch.tensor([2.0, 3.0, -1.0], dtype=torch.float64)
+        gradient = compute_gradient_points_dec(mesh, mesh.points @ slope)
+        torch.testing.assert_close(gradient, slope.expand(mesh.n_points, 3))

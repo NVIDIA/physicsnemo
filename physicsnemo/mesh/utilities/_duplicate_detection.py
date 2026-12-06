@@ -26,14 +26,25 @@ Algorithm
 2. Build a BVH over those degenerate cells.
 3. Query the BVH with the same points, expanded by ``tolerance``.
 4. Filter candidate pairs by exact L2 distance.
-5. (Optional) Cluster pairs into equivalence classes via vectorised
-   union-find with path compression.
+5. (Optional) Cluster pairs into equivalence classes via a concurrent
+   union-find.
 """
 
+import functools
+import importlib.util
 import warnings
 
 import torch
 from jaxtyping import Float, Int
+
+#: Warp refuses arrays of this many elements or more, as in ``cluster_tree``.
+_WARP_MAX_ELEMENTS = 2**31
+
+
+@functools.cache
+def _warp_available() -> bool:
+    """Whether Warp can be imported (checked without importing it)."""
+    return importlib.util.find_spec("warp") is not None
 
 
 def vectorized_connected_components(
@@ -41,7 +52,12 @@ def vectorized_connected_components(
 ) -> Int[torch.Tensor, " n_elements"]:
     """Compute connected components from pairwise connections.
 
-    Uses iterative vectorized union-find with path compression.
+    Uses a concurrent union-find in two Warp kernels, the same on CPU and CUDA
+    and with no host sync (:mod:`~physicsnemo.mesh.utilities._union_find_warp`).
+    Where Warp is missing, the device is neither CPU nor CUDA, or there are
+    ``2**31`` or more elements or pairs, it warns and falls back to an
+    iterative union-find in torch, which waits for the device once per
+    iteration.
 
     Parameters
     ----------
@@ -58,31 +74,50 @@ def vectorized_connected_components(
         representative of element i's component.
     """
     device = pairs.device
+    if not _warp_available():
+        reason = "Warp is not installed"
+    elif device.type not in ("cpu", "cuda"):
+        reason = f"Warp does not run on {device.type!r} tensors"
+    elif max(n_elements, len(pairs)) >= _WARP_MAX_ELEMENTS:
+        reason = "the input has more elements or pairs than Warp can index"
+    else:
+        from physicsnemo.mesh.utilities._union_find_warp import connected_components
+
+        return connected_components(pairs, n_elements)
+    ### One message per reason, so Python shows it once rather than per input size.
+    warnings.warn(
+        "vectorized_connected_components falls back to a torch union-find that "
+        f"waits for the device once per iteration, since {reason}",
+        stacklevel=2,
+    )
+
     parent = torch.arange(n_elements, dtype=torch.long, device=device)
 
     if len(pairs) == 0:
         return parent
 
     ### Iterative union-find: repeat union + path compression until stable
+    # Invariant: parent[i] <= i, since parent starts as arange and both the
+    # "amin" scatter and path compression only lower it. Hence merging the
+    # roots of a pair needs only the scatter of the smaller root lo into the
+    # larger root hi: the reverse scatter would be a no-op, as
+    # parent[lo] <= lo <= hi. Merging the raw pairs as well
+    # is not needed: in the first iteration parent[pairs] == pairs, and
+    # afterwards parent[max(a, b)] <= min(a, b) already holds and stays true.
+    first = pairs[:, 0]
+    second = pairs[:, 1]
     max_iterations = 100
     for _ in range(max_iterations):
         prev = parent.clone()
 
-        # Union step: merge to smaller index
-        merge_from = torch.maximum(pairs[:, 0], pairs[:, 1])
-        merge_to = torch.minimum(pairs[:, 0], pairs[:, 1])
-        # Also need to merge through current parent pointers
-        parent_from = parent[pairs[:, 0]]
-        parent_to = parent[pairs[:, 1]]
-        all_merge_from = torch.cat([merge_from, torch.maximum(parent_from, parent_to)])
-        all_merge_to = torch.cat([merge_to, torch.minimum(parent_from, parent_to)])
-
-        parent.scatter_reduce_(
-            dim=0,
-            index=all_merge_from,
-            src=all_merge_to,
-            reduce="amin",
-        )
+        # Union step: merge the larger root of each pair to the smaller root
+        root_first = parent[first]
+        root_second = parent[second]
+        smaller_root = torch.minimum(root_first, root_second)
+        larger_root = root_first.clamp_(min=root_second)  # the maximum, in place
+        del root_first, root_second
+        parent.scatter_reduce_(0, larger_root, smaller_root, reduce="amin")
+        del larger_root, smaller_root
 
         # Path compression
         parent = parent[parent]
@@ -140,7 +175,7 @@ def find_duplicate_pairs(
     ### BVH query: L∞ candidate pairs within tolerance
     candidate_adjacency = bvh.find_candidate_cells(
         query_points=points,
-        max_candidates_per_point=100,
+        max_candidates_per_point=None,
         aabb_tolerance=tolerance,
     )
 

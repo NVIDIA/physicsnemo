@@ -16,6 +16,8 @@
 
 """Tests for physicsnemo.mesh.io module - to_pyvista conversion."""
 
+import gc
+
 import numpy as np
 import pytest
 import torch
@@ -112,6 +114,90 @@ class TestToPyvista:
         assert isinstance(pv_mesh, pv.PointSet)
         assert pv_mesh.n_points == 50
         assert np.allclose(pv_mesh.points, points.numpy())
+
+    def test_vertex_cells_to_polydata_verts(self):
+        """Vertex cells export as PolyData verts that carry the cell_data."""
+        points = torch.rand(4, 3)
+        cells = torch.tensor([[2], [0]])
+        mesh = Mesh(
+            points=points, cells=cells, cell_data={"p": torch.tensor([5.0, 7.0])}
+        )
+        pv_mesh = to_pyvista(mesh)
+
+        assert isinstance(pv_mesh, pv.PolyData)
+        assert pv_mesh.n_points == 4
+        assert pv_mesh.n_verts == pv_mesh.n_cells == 2
+        np.testing.assert_array_equal(pv_mesh.verts, [1, 2, 1, 0])
+        np.testing.assert_array_equal(pv_mesh.cell_data["p"], [5.0, 7.0])
+
+    def test_vertex_cells_share_storage_unless_force_copy(self):
+        """Like lines, vertex cells share mesh.cells' storage unless force_copy,
+        and the shared connectivity outlives the source Mesh."""
+        cells = torch.tensor([[2], [0]])
+        mesh = Mesh(points=torch.rand(4, 3), cells=cells)
+        shared = to_pyvista(mesh)
+        copied = to_pyvista(mesh, force_copy=True)
+
+        assert np.shares_memory(shared.GetVerts().cell_connectivity, cells.numpy())
+        assert not np.shares_memory(copied.GetVerts().cell_connectivity, cells.numpy())
+
+        del mesh, cells
+        gc.collect()
+        _ = [torch.full((1000, 4), -1) for _ in range(100)]
+        np.testing.assert_array_equal(shared.verts, [1, 2, 1, 0])
+
+    @pytest.mark.parametrize("n_vertices_per_cell", [2, 3])
+    def test_empty_line_and_triangle_meshes_have_no_cells(self, n_vertices_per_cell):
+        """Empty 1D/2D meshes export with zero cells, so empty cell_data fits."""
+        mesh = Mesh(
+            points=torch.rand(4, 3),
+            cells=torch.empty((0, n_vertices_per_cell), dtype=torch.long),
+            cell_data={"p": torch.empty(0)},
+        )
+        pv_mesh = to_pyvista(mesh)
+
+        assert isinstance(pv_mesh, pv.PolyData)
+        assert pv_mesh.n_points == 4
+        assert pv_mesh.n_cells == 0
+        assert pv_mesh.cell_data["p"].shape == (0,)
+
+    @pytest.mark.parametrize("n_vertices_per_cell", [None, 2, 3, 4])
+    def test_empty_mesh_with_vector_and_tensor_data(self, n_vertices_per_cell):
+        """Empty fields of rank 2 or more, bool ones included, export,
+        flattened, and read back."""
+        from physicsnemo.mesh.io.io_pyvista import from_pyvista
+
+        mesh = Mesh(
+            points=torch.empty((0, 3)),
+            cells=None
+            if n_vertices_per_cell is None
+            else torch.empty((0, n_vertices_per_cell), dtype=torch.long),
+            point_data={
+                "v": torch.empty((0, 2)),
+                "mask": torch.empty((0, 2), dtype=torch.bool),
+            },
+            global_data={"stress": torch.empty((0, 3, 3), dtype=torch.float64)},
+        )
+        if n_vertices_per_cell is not None:
+            mesh.cell_data["normals"] = torch.empty((0, 3))
+            mesh.cell_data["ids"] = torch.empty((0, 3, 3), dtype=torch.int32)
+            mesh.cell_data["flags"] = torch.empty((0, 3), dtype=torch.bool)
+
+        pv_mesh = to_pyvista(mesh)
+        back = from_pyvista(pv_mesh)
+
+        assert back.point_data["v"].shape == (0, 2)
+        assert back.point_data["mask"].shape == (0, 2)
+        assert back.point_data["mask"].dtype == torch.bool
+        assert back.global_data["stress"].shape == (0, 9)
+        assert back.global_data["stress"].dtype == torch.float64
+        if n_vertices_per_cell is not None:
+            assert pv_mesh.n_cells == 0
+            assert pv_mesh.cell_data["normals"].shape == (0, 3)
+            assert pv_mesh.cell_data["ids"].shape == (0, 9)
+            assert pv_mesh.cell_data["ids"].dtype == np.int32
+            assert pv_mesh.cell_data["flags"].shape == (0, 3)
+            assert pv_mesh.cell_data["flags"].dtype == np.bool_
 
     def test_data_preservation_to_pyvista(self):
         """Test that point_data, cell_data, and global_data are preserved."""
