@@ -56,6 +56,10 @@ training:
   # training.ema_decay set. Each checkpoint saves them in a file of their own; the
   # model's file keeps the trained weights.
   ema_decay: null
+  # Or, in place of ema_decay, the width of a power-function average of the
+  # weights as a fraction of the steps so far (for example 0.05), which needs no
+  # tuning to the run's length. Set at most one of the two.
+  ema_relative_std: null
   optimizer:
     weight_decay: 1.0e-4
     betas: [0.9, 0.999]
