@@ -15,8 +15,9 @@
 # limitations under the License.
 
 """Torch 2.14's split-reduction threshold for ISLA's compiles under torch 2.13 on
-compute capability 10.x (:mod:`physicsnemo.experimental.models.isla._inductor_choices`),
-on device properties given to Inductor's heuristic, so no GPU is needed."""
+compute capability 10 and above
+(:mod:`physicsnemo.experimental.models.isla._inductor_choices`), on device properties
+given to Inductor's heuristic, so no GPU is needed."""
 
 import threading
 import types
