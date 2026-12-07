@@ -106,25 +106,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ISLA's interior task reads each slice anchor's distance without a pole at the
   anchor, so a prediction point at an anchor gets a finite input.
 - ISLA's interior task reads at each prediction point a direction that turns
-  smoothly across the boundary's edges and vertices and between its separate
-  pieces, with no constant to choose.
+  continuously on the convex side of the boundary's edges and vertices and
+  between its separate pieces.
 - ISLA's interior task reads the boundary through trees built from each
   cluster's own cells' positions and normals, so for the same drawn cells the
-  read does not depend on how the boundary is oriented, up to rounding, except
-  at exact ties (symmetric boundaries, uniform grid patches such as a box's
-  faces), where the trees, and so the outputs at `tree_read_theta > 0`, can
-  differ between poses and between CPU and CUDA.
+  read does not depend on how the boundary is oriented, up to rounding. At
+  exact ties (symmetric boundaries, uniform grid patches such as a box's faces)
+  the trees, and so the outputs at `tree_read_theta > 0`, can differ between
+  poses and between CPU and CUDA.
 - ISLA's slice blocks use the tanh approximation of GELU in their MLPs.
-- ISLA falls back to each accelerated path's reference (its Triton kernels,
-  compiled regions and private torch calls) with one `ISLAFallbackWarning`
-  where the installed torch or Triton cannot build it, so a new release slows
-  ISLA down instead of stopping it.
+- ISLA falls back to each accelerated path's reference, with one
+  `ISLAFallbackWarning`, where the installed packages cannot build it, so a new
+  release leaves ISLA working instead of stopping it.
 - In prediction, a case's chunks of ISLA prediction points build the
   boundary's search structures once where memory allows, so a chunk no longer
   repeats that work, with the same outputs.
 - ISLA refuses model files of any other version, PhysicsNeMo 2.3.0's
-  included, the one breaking change for its users: read them with the code
-  they were trained with.
+  included: read them with the code they were trained with.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
