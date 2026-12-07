@@ -16,8 +16,8 @@
 
 # Refresh the testmon database after every merge to main so PR runs compare
 # against the latest main, not last night's. The nightly still rebuilds it.
-# The cache keys and extras below must match github-nightly-uv.yml (`env` is
-# not available in a reusable workflow's `with`).
+# The reusable workflow reads .github/physicsnemo-ci.toml, so it uses the same
+# environment and cache keys as github-pr.yml and github-nightly-uv.yml.
 name: Testmon refresh
 
 on:
@@ -37,13 +37,5 @@ concurrency:
 jobs:
   refresh:
     uses: NVIDIA/physicsnemo-testing/.github/workflows/testmon-refresh.yml@v0.1.1
-    with:
-      python-version: "3.12"
-      uv-version: "0.13.5"
-      extras: "cu13,natten-cu13,utils-extras,mesh-extras,nn-extras,model-extras,datapipes-extras,uq-extras,gnns,sym,transformer-engine-cu13"
-      uv-cache-key-prefix: "uv-cache-nightly-cuda13.3.1-devel-ubuntu24.04-py3.12-uv0.13.5-torch2.13-fullextras"
-      testmon-cache-key-prefix: "testmon-nightly-cu13"
-      jit-cache-key-prefix: "jit-cache-cuda13.3.1-devel-ubuntu24.04-py3.12"
-      pytest-args: "--ignore-glob=*docs* --ignore-glob=*examples*"
     secrets:
       HF_CI_DATA_TOKEN: ${{ secrets.HF_CI_DATA_TOKEN }}
