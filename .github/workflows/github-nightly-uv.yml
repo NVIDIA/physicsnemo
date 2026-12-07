@@ -131,6 +131,7 @@ jobs:
   build-environment:
     name: Build Environment
     runs-on: linux-amd64-cpu8
+    timeout-minutes: 60
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -190,6 +191,8 @@ jobs:
     name: Testmon
     needs: build-environment
     runs-on: linux-amd64-gpu-h100-latest-1
+    # The full suite takes ~2 h; anything past 3 h is a hang.
+    timeout-minutes: 180
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -241,7 +244,7 @@ jobs:
       run: |
         # Workflow-level UV_NO_SYNC=1 + UV_FROZEN=1 keep `uv run` strictly
         # read-only, so the .venv cannot be mutated mid-job.
-        uv run --no-sync python -m pytest --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync python -m pytest --timeout=900 --timeout-method=thread --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
 
     # --- JIT compilation cache (static key, delete-before-save) ---
     #
@@ -292,6 +295,8 @@ jobs:
     name: Coverage
     needs: build-environment
     runs-on: linux-amd64-gpu-h100-latest-1
+    # The full suite under coverage takes ~2.5 h; anything past 4 h is a hang.
+    timeout-minutes: 240
     env:
       # Single source of truth for the coverage gate, kept in lockstep
       # with github-pr.yml.
@@ -328,11 +333,11 @@ jobs:
     - name: Run core tests for coverage report
       run: |
         # See note in testmon job re: workflow-level UV_NO_SYNC / UV_FROZEN.
-        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --ignore-glob="*docs*" --ignore-glob="*examples*" --junitxml=coverage-core-report.xml
+        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --timeout=900 --timeout-method=thread --ignore-glob="*docs*" --ignore-glob="*examples*" --junitxml=coverage-core-report.xml
 
     - name: Run doc tests (testmon not supported for doctests)
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*" --junitxml=coverage-doctest-report.xml
+        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --timeout=900 --timeout-method=thread --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*" --junitxml=coverage-doctest-report.xml
 
     - name: Upload core test JUnit XML
       if: ${{ !cancelled() }}
@@ -439,6 +444,7 @@ jobs:
     needs: [coverage]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@v5

@@ -89,6 +89,8 @@ jobs:
   testmon:
     name: Testmon
     runs-on: linux-amd64-gpu-h100-latest-1
+    # A full rerun takes ~2 h; anything past 3 h is a hang.
+    timeout-minutes: 180
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -144,12 +146,14 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync python -m pytest --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync python -m pytest --timeout=900 --timeout-method=thread --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
 
   # Stage 2: Run coverage tests and upload artifacts
   coverage:
     name: Coverage
     runs-on: linux-amd64-gpu-h100-latest-1
+    # A full rerun under coverage takes ~2.5 h; anything past 4 h is a hang.
+    timeout-minutes: 240
     env:
       # Single source of truth for the coverage gate; read by both the
       # "Coverage %" check run (display) and the enforcement step (gate).
@@ -229,7 +233,7 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --testmon --testmon-nocollect --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --timeout=900 --timeout-method=thread --testmon --testmon-nocollect --ignore-glob="*docs*" --ignore-glob="*examples*"
 
     - name: Run doc tests (testmon not supported for doctests)
       env:
@@ -237,7 +241,7 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*"
+        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --timeout=900 --timeout-method=thread --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*"
 
     - name: Merge coverage reports
       run: |
