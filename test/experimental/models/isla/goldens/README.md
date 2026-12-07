@@ -1,4 +1,4 @@
-# ISLA module goldens
+# ISLA Module Goldens
 
 Characterization goldens of ISLA's modules: the A/B harness that proves a refactor or
 a library move bitwise, and the committed CI golden that guards against regressions.
@@ -49,7 +49,7 @@ inputs, outputs and the gradients of a fixed cotangent. The models' parameters a
 flat input (`in.params`, one hash), and the golden keeps 4 elements of each parameter's
 gradient (beside its summaries) to stay within budget.
 
-## A/B: prove a change bitwise
+## Prove a Change Bitwise with A/B Records
 
 Record the base and the head **each in its own process** (custom ops such as
 `physicsnemo::isla_closest_candidates` register process-wide, so two versions in one
@@ -65,17 +65,17 @@ python -m $G.compare /tmp/a /tmp/b   # exit 0 PASS, 1 FAIL
 `--groups G-GEO G-READ` and `--cases 'tree_read_*'` select cases. Each record prints the
 file and md5 of every ISLA module it imported and the `physicsnemo::isla_*` ops
 registered: check that each side ran the code you meant. CPU records run on one
-thread (`--threads`). On CUDA (`--device cuda`) each case runs 5 times in-process
+thread (`--threads`). On CUDA (`--device cuda`) each case runs five times in-process
 (`--repeats`).
 
-How compare.py reads the records:
+How `compare.py reads` the records:
 
 - **CPU: bitwise**, every input, output and gradient.
 - **CUDA, kernels auto: bitwise** (the draw's kept cells and weights included: its
   line is exact int64 arithmetic, so it repeats bitwise on CUDA), except:
   - the outputs a case declares as its `family` (float atomics: the reference read's
     node means, the eager segment softmax's `dk`/`dv`, the exact geometry's vertex
-    gradient) must lie within twice the run-to-run spread of the 5 repeats of either
+    gradient) must lie within twice the run-to-run spread of the five repeats of either
     side (`compare.FAMILY_SLACK`: five runs estimate the spread from below; a family
     that repeats bitwise demands bitwise), and that spread must stay under a ceiling,
     `compare.FAMILY_RTOL` of `max|A|` (float32 1e-4, float64 1e-11; measured at most
@@ -86,12 +86,12 @@ How compare.py reads the records:
 - A tensor that varies between the repeats of one side without being declared a
   family fails: the change made something non-deterministic.
 
-## The CI golden
+## The CI Golden
 
 `test_isla_goldens.py` runs every case's CPU variants (and, with CUDA, its CUDA
 variants) against `data/goldens_v1.pt`: inputs and integer outputs exact, float
 outputs within `rtol * max|golden|` on 16 stored elements and three summaries over
-every element within `sqrt(n) * rtol * max|golden|` (see the test's docstring and
+every element within `sqrt(n) * rtol * max|golden|` (refer to the test's docstring and
 `CPU_RTOL`/`CUDA_RTOL` for the bounds and their measurements). For the two large
 bfloat16 gradients (`kernel_read_bf16`'s `grad.basis`, `segment_softmax_read_bf16`'s
 `grad.ker`), whose summaries' slack exceeds their largest element, the golden also
