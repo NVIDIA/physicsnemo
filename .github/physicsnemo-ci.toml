@@ -69,6 +69,6 @@ build = 60
 testmon = 300     # full suite 1.8-3.3 h
 coverage = 360    # full suite under coverage 2.4-4.4 h
 reports = 15
-multigpu-dynamic = 45
+multigpu-dynamic = 90    # a cold uv cache adds ~40 min of source builds
 multigpu-static = 90
 test = 15
