@@ -97,15 +97,10 @@ class ISLAFallbackWarning(RuntimeWarning):
     Warp, and its reference runs instead."""
 
 
-class _UntestedVersionWarning(ISLAFallbackWarning):
-    r"""An :class:`ISLAFallbackWarning` of a path that runs only on the versions it is
-    tested on, on another version: nothing failed to build."""
-
-
 class ISLAReferencePathWarning(RuntimeWarning):
     r"""On CUDA, an accelerated path of ISLA does not take a forward pass or a call, and
-    its reference runs instead: its inputs or configuration are outside what it takes,
-    or it fell back earlier in the process (of which one :class:`ISLAFallbackWarning`
+    its reference runs instead: its inputs, its configuration or the installed versions
+    are outside what it takes, or it fell back earlier in the process (of which one :class:`ISLAFallbackWarning`
     warned). Not itself a fallback: not an :class:`ISLAFallbackWarning`."""
 
 
@@ -135,26 +130,23 @@ def _summary(error: BaseException) -> str:
     return " ".join(parts)
 
 
-def disable(component: str, error: BaseException | str, untested: bool = False) -> None:
+def disable(component: str, error: BaseException | str) -> None:
     r"""Switch ``component`` to its reference for the rest of the process, with one
     :class:`ISLAFallbackWarning` (and the same text through ISLA's logger). ``error`` is
-    the build error, or its summary; with ``untested``, the reason a path that runs only
-    on the versions it is tested on does not run on these (a
-    :class:`_UntestedVersionWarning`)."""
+    the build error, or its summary."""
     if component not in COMPONENTS:
         raise KeyError(f"unknown ISLA component {component!r}; one of {sorted(COMPONENTS)}")
     if component in _DISABLED:
         return
     why = error if isinstance(error, str) else _summary(error)
-    state = "runs only on the versions it is tested on, not" if untested else "cannot be built"
     message = (
-        f"ISLA: the {component} {state} on {_versions()} ({why}); "
+        f"ISLA: the {component} cannot be built on {_versions()} ({why}); "
         f"running its reference path from now on: {COMPONENTS[component]}. The model computes the same "
         "function up to rounding, more slowly."
     )
     logger.warning(message)
     ### Warned first: where the warning is an error (a test suite), the component stays as it was.
-    warnings.warn(message, _UntestedVersionWarning if untested else ISLAFallbackWarning, stacklevel=3)
+    warnings.warn(message, ISLAFallbackWarning, stacklevel=3)
     _DISABLED[component] = why
 
 

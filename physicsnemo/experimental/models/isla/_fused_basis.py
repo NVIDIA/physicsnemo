@@ -103,6 +103,8 @@ BACKWARD_PROGRAMS_PER_SM = 12
 GLUON_TRITON_VERSIONS = ("3.7.1",)
 GLUON_CAPABILITIES = ((10, 0), (10, 3))
 _GLUON = "Gluon kernel basis"
+#: The message of a Triton the Gluon kernels are not tested on, once told (once per process).
+_UNTESTED_TOLD: set[str] = set()
 
 
 def _pow2_at_least_16(n: int) -> bool:
@@ -462,12 +464,13 @@ def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
     memory, and to a float32 MLP's IEEE forward (not under float32 emulation) where one
     program of it fits a multiprocessor's shared memory, on a CUDA GPU of :data:`GLUON_CAPABILITIES`
     (checked per device), and to nothing else, silently:
-    elsewhere the Triton kernels are the design, not a fallback. On such a GPU, a Triton
-    whose version string is not one of :data:`GLUON_TRITON_VERSIONS` (exactly), or one
-    whose Gluon kernels cannot be imported (checked in that order, and the import only
-    then), switches the "Gluon kernel basis" to the Triton kernels for the rest of the
-    process, on every device, with one :class:`~._fallback.ISLAFallbackWarning`; so does
-    a Gluon kernel that cannot be built (:func:`_on_gluon`)."""
+    elsewhere the Triton kernels are the design, not a fallback. So they are on such a
+    GPU under a Triton whose version string is not one of :data:`GLUON_TRITON_VERSIONS`
+    (exactly), with one :class:`~._fallback.ISLAReferencePathWarning` per process. Under
+    a tested Triton, Gluon kernels that cannot be imported (checked only then) switch
+    the "Gluon kernel basis" to the Triton kernels for the rest of the process, on
+    every device, with one :class:`~._fallback.ISLAFallbackWarning`; so does a Gluon
+    kernel that cannot be built (:func:`_on_gluon`)."""
     ### A float32 forward under float32 emulation takes the Triton kernel's bf16x6 dots.
     shape = (
         meta["HID"] in (64, 128) if meta["NARROW"] else not backward and _triton.float32_dot_precision(device) == "ieee"
@@ -477,10 +480,13 @@ def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
     if torch.version.hip is not None or _capability(device) not in GLUON_CAPABILITIES:
         return None
     if triton.__version__ not in GLUON_TRITON_VERSIONS:
-        tested = ", ".join(GLUON_TRITON_VERSIONS)
-        _fallback.disable(
-            _GLUON, f"Triton {triton.__version__} is untested with its Gluon kernels (tested: {tested})", untested=True
+        message = (
+            f"ISLA: the Gluon kernel basis runs only on the Triton versions it is tested on "
+            f"({', '.join(GLUON_TRITON_VERSIONS)}), not on Triton {triton.__version__}; running its Triton kernels."
         )
+        if message not in _UNTESTED_TOLD:
+            _UNTESTED_TOLD.add(message)
+            _fallback.not_taken(message)
         return None
     try:
         kernels = importlib.import_module("physicsnemo.experimental.models.isla._fused_basis_gluon")

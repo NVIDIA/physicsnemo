@@ -2506,12 +2506,13 @@ def _on_triton_kernels(monkeypatch):
     )
 
 
-def _gluon_warnings(record) -> list[str]:
+def _gluon_warnings(record, kind=None) -> list[str]:
+    """The messages of ``record``'s warnings of ``kind``, by default an
+    ISLAFallbackWarning."""
     from physicsnemo.experimental.models.isla._fallback import ISLAFallbackWarning
 
-    return [
-        str(w.message) for w in record if issubclass(w.category, ISLAFallbackWarning)
-    ]
+    kind = kind or ISLAFallbackWarning
+    return [str(w.message) for w in record if issubclass(w.category, kind)]
 
 
 @pytest.mark.cuda
@@ -2707,6 +2708,7 @@ def _gluon_fallback_case(monkeypatch, dtype=torch.bfloat16):
     """A fused-basis step (under bfloat16 autocast, or in float32), its Triton kernels'
     result, and a clean fallback state."""
     from physicsnemo.experimental.models.isla import _fallback
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
 
     monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
     case, seed, _ = _gluon_basis_case(3, 1)
@@ -2720,6 +2722,7 @@ def _gluon_fallback_case(monkeypatch, dtype=torch.bfloat16):
         _on_triton_kernels(m)
         want = step()
     monkeypatch.setattr(_fallback, "_DISABLED", {})
+    monkeypatch.setattr(fused_basis, "_UNTESTED_TOLD", set())
     return step, want
 
 
@@ -2749,13 +2752,16 @@ def _gluon_fallback_case(monkeypatch, dtype=torch.bfloat16):
 def test_the_gluon_basis_where_it_cannot_run_warns_once_and_runs_the_triton_kernels(
     fails, dtype, monkeypatch
 ):
-    """On a tested GPU, an untested Triton, a Gluon that cannot be imported, or a Gluon
-    kernel that cannot be built (its forward, or its backward after a Gluon forward)
-    gives one ISLAFallbackWarning naming the Gluon kernel basis and the versions, and the
-    Triton kernels' basis and gradients bit for bit, from then on: for a 16-bit MLP and
-    for a float32 one (whose backward is the Triton kernel's anyway)."""
+    """On a tested GPU, a Gluon that cannot be imported, or a Gluon kernel that cannot
+    be built (its forward, or its backward after a Gluon forward) gives one
+    ISLAFallbackWarning naming the Gluon kernel basis and the versions, and an untested
+    Triton one ISLAReferencePathWarning naming the tested ones (a path by design, not a
+    fallback), and the Triton kernels' basis and gradients bit for bit, from then on:
+    for a 16-bit MLP and for a float32 one (whose backward is the Triton kernel's
+    anyway)."""
     import sys
 
+    from physicsnemo.experimental.models.isla import _fallback
     from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
     from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
     from physicsnemo.experimental.models.isla._triton import triton
@@ -2789,20 +2795,21 @@ def test_the_gluon_basis_where_it_cannot_run_warns_once_and_runs_the_triton_kern
         warnings.simplefilter("always")
         got = step()
         again = step()
-    messages = _gluon_warnings(record)
-    assert len(messages) == 1, messages
-    state = (
-        "runs only on the versions it is tested on"
-        if fails == "version"
-        else "cannot be built"
-    )
-    assert f"the Gluon kernel basis {state}" in messages[0]
-    assert (
-        f"Triton {triton.__version__}" in messages[0]
-        and f"torch {torch.__version__}" in messages[0]
-    )
+    fallbacks = _gluon_warnings(record)
+    paths = _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
     if fails == "version":
-        assert "untested with its Gluon kernels (tested: 0.0.0)" in messages[0]
+        assert not fallbacks and len(paths) == 1, (fallbacks, paths)
+        assert (
+            "the Gluon kernel basis runs only on the Triton versions it is tested on "
+            f"(0.0.0), not on Triton {triton.__version__}"
+        ) in paths[0]
+    else:
+        assert len(fallbacks) == 1 and not paths, (fallbacks, paths)
+        assert "the Gluon kernel basis cannot be built" in fallbacks[0]
+        assert (
+            f"Triton {triton.__version__}" in fallbacks[0]
+            and f"torch {torch.__version__}" in fallbacks[0]
+        )
     assert all(torch.equal(a, b) for a, b in zip(got, want))
     assert all(torch.equal(a, b) for a, b in zip(again, want))
 
@@ -2837,8 +2844,9 @@ def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
     multiprocessor's tensor memory, forward and backward, and to a float32 MLP's forward
     where one program fits a multiprocessor, on a tested CUDA GPU with a tested Triton; a
     float32 backward, another width, an untested GPU or ROCm take the Triton kernels
-    silently; a tested GPU with an untested Triton, or a Gluon that cannot be imported,
-    warns once and takes them for the rest of the process."""
+    silently; a tested GPU with an untested Triton takes them with one
+    ISLAReferencePathWarning, and a Gluon that cannot be imported with one
+    ISLAFallbackWarning, for the rest of the process."""
     import sys
     import types
 
@@ -2859,6 +2867,7 @@ def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, name, stand_in)
     monkeypatch.setattr(_fallback, "_DISABLED", {})
+    monkeypatch.setattr(fused_basis, "_UNTESTED_TOLD", set())
     monkeypatch.setattr(
         fused_basis, "GLUON_TRITON_VERSIONS", (fused_basis.triton.__version__,)
     )
@@ -2900,17 +2909,17 @@ def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
             )
             assert fused_basis.gluon_kernels(dev, meta) is None
             assert fused_basis.gluon_kernels(dev, meta) is None
-        assert len(_gluon_warnings(record)) == 1
-        assert "+git0123abc is untested" in _gluon_warnings(record)[0]
-        assert (
-            fused_basis.gluon_kernels(dev, meta) is None
-        )  # for the rest of the process
-        monkeypatch.setattr(_fallback, "_DISABLED", {})
+        paths = _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
+        assert len(paths) == 1 and "+git0123abc;" in paths[0]
+        assert not _gluon_warnings(record) and _fallback.enabled(fused_basis._GLUON)
         monkeypatch.setitem(sys.modules, "triton.experimental.gluon", None)
         monkeypatch.delitem(sys.modules, name)
         assert fused_basis.gluon_kernels(dev, meta) is None
+        assert (
+            fused_basis.gluon_kernels(dev, meta) is None
+        )  # for the rest of the process
     messages = _gluon_warnings(record)
-    assert len(messages) == 2 and "ImportError" in messages[1].replace(
+    assert len(messages) == 1 and "ImportError" in messages[0].replace(
         "ModuleNotFoundError", "ImportError"
     ), messages
 

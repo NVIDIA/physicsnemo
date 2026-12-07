@@ -220,21 +220,6 @@ def test_a_fallback_s_reason_names_each_error_of_a_cyclic_cause_chain_once():
     assert _fallback._summary(a) == "RuntimeError: first ValueError: second"
 
 
-def test_a_path_on_a_version_it_is_not_tested_on_warns_without_failing_the_tests():
-    """A path that runs only on the versions it is tested on (the Gluon kernels) says
-    so where it falls back on another, and this directory's tests take that warning as
-    a warning (its own tests skip there), where any other fallback is an error."""
-    _fallback.disable("Gluon kernel basis", "Triton 0.0.0 is untested", untested=True)
-    assert not _fallback.enabled("Gluon kernel basis")
-    with pytest.warns(_fallback.ISLAFallbackWarning, match="runs only on the versions"):
-        _fallback._DISABLED.clear()
-        _fallback.disable(
-            "Gluon kernel basis", "Triton 0.0.0 is untested", untested=True
-        )
-    with pytest.raises(_fallback.ISLAFallbackWarning, match="cannot be built"):
-        _fallback.disable("Triton import", "forced")
-
-
 def test_run_falls_back_once_and_lets_errors_of_the_run_raise():
     """A build error warns once and switches the component to its reference for good; an
     error of the run raises and leaves it as it was; so does a reference that raises."""
