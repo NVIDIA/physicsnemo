@@ -2715,9 +2715,10 @@ class ISLA(Module):
         The result is the same in every bit, and the draw consumes the global RNG at
         this call either way. Four rules come with ``ready``:
 
-        - The inputs are complete on the caller's stream once ``ready`` has
-          completed, and nothing writes them between ``ready`` and this call's
-          return.
+        - ``ready`` is recorded on the caller's stream after the inputs are
+          written, so that the inputs are complete once it has completed, and
+          nothing writes them between ``ready`` and this call's return. The call
+          refuses an event never recorded, but cannot tell one recorded too early.
         - No input requires a gradient (the call raises): a backward pass would run
           the inputs' part of the graph on the second stream.
         - The result, with every chunk and :meth:`QueryChunks.backward`, is used
@@ -2741,7 +2742,7 @@ class ISLA(Module):
         global_data : TensorDict or Mapping[str, torch.Tensor], optional, default=None
             The case's per-case fields, as in ``forward``.
         ready : torch.cuda.Event, optional, default=None
-            An event on the caller's stream after which the inputs are complete, to
+            An event recorded on the caller's stream after the inputs are written, to
             run the part of this call that reads no parameter on a second stream
             (above). ``None``: everything runs on the current stream.
 
