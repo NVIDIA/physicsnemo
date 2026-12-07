@@ -149,6 +149,24 @@ def test_intrinsic_nodes_are_the_rules(device, d):
     assert torch.allclose(table[fin, 19].double(), d_eff[fin], rtol=1e-6, atol=1e-12)
 
 
+def test_the_torch_build_gives_the_warp_build_s_trees(monkeypatch):
+    """The torch build (:func:`_build_reference`, the Warp build's fallback) on CPU: the
+    Warp build's nodes (the rule's), each of the same cells with the same measure,
+    centroid and mean normal to rounding."""
+    pts, nrm, w, groups = _case(1500)
+    want = _build(pts, nrm, w, groups)
+    monkeypatch.setitem(_fallback._DISABLED, "intrinsic tree build", "forced")
+    monkeypatch.setattr(tree_intrinsic, "_build_warp", None)  # never called
+    got = _build(pts, nrm, w, groups)
+    place = {s: i for i, s in enumerate(_node_sets(got))}
+    assert len(place) == len(_node_sets(want))
+    assert set(place) == set(_rule(pts, nrm, w, groups))
+    same = torch.tensor([place[s] for s in _node_sets(want)])
+    for a, b in ((got.measure, want.measure), (got.center, want.center)):
+        assert torch.allclose(a[same], b, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(got.normal[same], want.normal, rtol=0, atol=1e-12)
+
+
 def test_the_split_axes_are_float64_eigenvectors():
     """Every node's frame (float64, from the build) has e1 the position part, off e0,
     of the top eigenvector of the node's C_yy (computed here by eigh) to 1e-10 where
