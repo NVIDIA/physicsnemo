@@ -48,15 +48,18 @@ The rule commutes with rotations, reflections and translations of the cells and 
 a rescale of their measures, away from its limits: a tied top eigenvalue, or cells on
 a split plane, which rounding then decides. A node of zero measure has no centroid:
 its virtual cell's centre and mean normal are zero, as :func:`intrinsic_structure`
-makes them, it does not split, and no point reads it as one cell (its diameter is NaN).
+makes them, it does not split, and no point reads it as one cell (its table's centre is
+NaN, so no admission test holds).
 
 The build is level-synchronous in Warp, with one host read per level. The level's
 cells stay in their nodes' order, so each node's cells are contiguous. A node's sums
 come from threads that each add up to ``_CHUNK`` consecutive cells, in order, and from
 rounds that add up to ``_CHUNK`` consecutive partial sums, in order, until one is
 left: a fixed order, with no atomic addition and no prefix sum of floating-point
-values, so a build is bitwise reproducible and its sums do not cancel (the counts of
-the partition are exact integer prefix sums and atomics). Two passes give a node's
+values, so a build is bitwise reproducible on a device and its sums do not cancel
+(the counts of the partition are exact integer prefix sums and atomics). CPU and CUDA
+round some sums otherwise, so at a tie (cells exactly on a split plane, a tied top
+eigenvalue) their trees can differ. Two passes give a node's
 moments: the first moments, then the centred second moments :math:`C_{xx}`,
 :math:`C_{xn}`, :math:`C_{nn}` (and the radius), from which :math:`C_{yy}` is
 assembled. Cyclic Jacobi in float32 gives the span of its top two eigenvectors, a
@@ -733,7 +736,7 @@ def _build_warp(x, n, w, cell, seg, bounds, leaf_size):
     Also each node's own frame ``(M, 9)`` (rows ``e0``, ``e1``, ``e2``:
     :func:`_node_frames`) and the extents ``(M, 3)`` twice (least and greatest) of its
     cells' offsets from its centroid along them (:func:`_box_extent`), level by level
-    as the stats."""
+    as the stats. The inputs are the build's first work buffers: it writes over them."""
     device = x.device
     n_cells = x.shape[0]
     i32, f64 = torch.int32, torch.float64
@@ -954,7 +957,8 @@ def box_table(frames, lo, hi, stats, theta: float) -> torch.Tensor:
     (1 - |\bar n|)` and :math:`D = \min(|hi - lo|, 2 R)`, the smaller of the box's
     diagonal and the sphere's diameter (each bounds every distance between two of the
     node's cells), infinite where :math:`c \ge \theta` (an incoherent node, or every
-    node at :math:`\theta = 0`, never read as one) and NaN at a node of zero measure (never read). A zero row of the frame
+    node at :math:`\theta = 0`, never read as one) and at a node of zero measure, whose
+    centre is NaN (never read). A zero row of the frame
     leaves its slab all of space, so the box is unbounded across it and its diagonal
     infinite: there :math:`D = 2 R`."""
     mu, nbar, radius = stats[:, 1:4], stats[:, 4:7], stats[:, 7]

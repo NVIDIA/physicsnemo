@@ -94,31 +94,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
-- ISLA learns a gain on each output. Its interior task adds to each
-  even-parity vector output the boundary positions, normals and vector inputs
-  that its boundary read averages, and reads each slice anchor's distance
-  without a pole at the anchor.
+- ISLA learns a gain on each output, so an output's magnitude can follow the
+  case linearly in a logarithm.
+- ISLA's interior task adds to each even-parity vector output the boundary
+  positions, normals and vector inputs that its boundary read averages, weighted
+  pair by pair, so the boundary's overall symmetry does not fix those outputs'
+  directions.
+- ISLA's interior task reads each slice anchor's distance without a pole at the
+  anchor, so a prediction point at an anchor gets a finite input.
 - ISLA's interior task reads at each prediction point a direction that turns
   smoothly across the boundary's edges and vertices and between its separate
   pieces, with no constant to choose.
 - ISLA's interior task reads the boundary through trees built from each
   cluster's own cells' positions and normals, so for the same drawn cells the
-  read does not depend on how the boundary is oriented, up to rounding.
-- ISLA's slice blocks use the tanh approximation of GELU in their MLPs, which
-  makes a training step slightly faster.
+  read does not depend on how the boundary is oriented, up to rounding, away
+  from exact ties: on symmetric boundaries and uniform grid patches, such as a
+  box's faces, the trees, and so the outputs at `tree_read_theta > 0`, can
+  differ between poses and between CPU and CUDA.
+- ISLA's slice blocks use the tanh approximation of GELU in their MLPs.
 - ISLA falls back to each accelerated path's reference (its Triton kernels,
   compiled regions and private torch calls) with one `ISLAFallbackWarning`
   where the installed torch or Triton cannot build it, so a new release slows
   ISLA down instead of stopping it.
-- The backward passes of ISLA's fused kernels raise under
-  `create_graph=True` instead of leaving out second-order terms. With
-  `reference_kernels = True` ISLA gives second derivatives in its prediction
-  points and parameters, through its geometry too.
 - In prediction, a case's chunks of ISLA prediction points build the
-  boundary's search structures once where memory allows, which makes small
-  chunks much faster with the same outputs.
-- ISLA refuses model files of an earlier version; read them with the code they
-  were trained with.
+  boundary's search structures once where memory allows, so a chunk no longer
+  repeats that work, with the same outputs.
+- ISLA refuses model files of any other version, PhysicsNeMo 2.3.0's
+  included, the one breaking change for its users: read them with the code
+  they were trained with.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
@@ -177,6 +180,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On macOS it could split the face's edges instead.
 - `Mesh.cell_normals` and `Mesh.point_normals` compile with `fullgraph=True`
   on Python 3.11.
+- The backward passes of ISLA's fused kernels raise under
+  `create_graph=True`, where they left out second-order terms and so gave
+  wrong second derivatives without a word. With `reference_kernels = True`
+  ISLA gives second derivatives in its prediction points and parameters,
+  through its geometry too.
+- ISLA's routing prototypes read the magnitude of each block's learned gain,
+  so a gain trained negative no longer puts a pole in them.
 - ISLA's tree read at `tree_read_theta > 0` now passes gradients with respect
   to the boundary's vertices through its clusters, which shape sensitivities
   need. Predictions and training are unchanged.

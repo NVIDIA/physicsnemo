@@ -51,8 +51,11 @@ frame. Its boundary read
 takes no frame of the whole boundary: each node of its trees splits at its cells'
 centroid across the principal axis of their positions and normals together, bounded
 by its sphere and its own box (``_tree_intrinsic``), so the read's clusters are a
-function of the tokens alone, up to the trees' ties (a tied top eigenvalue, cells on
-a split plane). The full model is therefore exactly covariant, up to roundoff, when
+function of the tokens alone, up to the trees' ties: a tied top eigenvalue, or cells
+exactly on a split plane, as on a symmetric boundary or a uniform grid patch (a box's
+faces, say). Rounding decides a split at a tie, so there the trees, and with them the
+outputs at ``tree_read_theta > 0``, can differ between poses and between CPU and CUDA.
+Away from ties the full model is therefore exactly covariant, up to roundoff, when
 the canonical frame is unique. The draw is not a continuous function of the
 coordinates, though: a rotation applied in floating point moves them by roundoff,
 which can change the drawn cells of a dense boundary close to a tie (two nearly
@@ -223,7 +226,11 @@ and walk run Warp, with torch references only where Warp cannot build them
 reason; :attr:`~physicsnemo.experimental.models.isla.ISLA.resolved_kernels` reports
 the choices. Setting
 :attr:`~physicsnemo.experimental.models.isla.ISLA.reference_kernels` to ``True`` runs
-every reference; it is an execution choice, not stored in a checkpoint. On GPUs of
+the geometry region, the search and the tree read on their references; it is an
+execution choice, not stored in a checkpoint. In prediction under CUDA autocast, the
+slice blocks' MLPs take their first product, bias and GELU in one cuBLASLt kernel on
+either setting: the same function up to the rounding of the product before the
+activation. On GPUs of
 compute capability 10.0 and 10.3, ``CUBLAS_EMULATE_SINGLE_PRECISION=1``, with
 ``CUBLASLT_WORKSPACE_SIZE=32768``, both set before the process starts, makes cuBLAS
 compute float32 products through bfloat16 tensor-core products, which can shorten a
@@ -1851,7 +1858,8 @@ class ISLA(Module):
         them), and their reference paths otherwise. ``True`` runs every one on its
         reference path: the eager geometry region, the reference search and the
         reference tree read. Both compute the same outputs up to summation order
-        (module docstring, *Kernels*). The read's forest build and walk run Warp
+        (module docstring, *Kernels*). The slice blocks' fused GELU product in
+        prediction under CUDA autocast runs on either setting. The read's forest build and walk run Warp
         either way, and their torch references only where Warp cannot build them
         (the reference build's trees agree with Warp's up to near-ties). A checkpoint does not store this
         execution choice, and a loaded model starts at ``False``. Second-order
@@ -2154,7 +2162,12 @@ class ISLA(Module):
         is passed as its options (``torch._inductor.list_mode_options``) and the
         option is added to ``options`` unless they set it, as are the slice blocks'
         other Inductor options (a split-reduction threshold for compute capability
-        10.x under torch 2.13); another backend gets the arguments as given.
+        10 and above under torch 2.13); another backend gets the arguments as given.
+        Unlike ``compile_blocks``' compiles, the whole-model compile is not in
+        Inductor's deterministic mode, which would override a ``mode`` that tunes on
+        the device: two processes can compile different kernels, so its outputs are
+        not bitwise between processes. Pass ``options={"deterministic": True}`` for
+        that.
 
         Parameters
         ----------
@@ -3414,8 +3427,9 @@ class QueryChunks:
     one graph, without leaves).
 
     A chunk's part that reads no parameter, its points' geometry and pair lists,
-    runs on the device's second stream in prediction: on CUDA, for
-    a model in eval mode, under ``torch.no_grad()``. Its many small kernels and
+    runs on the device's second stream in prediction with the chunks of
+    :meth:`ISLA.query_chunks` (not ``ISLA.forward``'s): on CUDA, for a model in eval
+    mode, under ``torch.no_grad()``. Its many small kernels and
     host waits then wait for that stream alone, so the host gets through them while
     the caller's stream still runs the chunks before (or the boundary side, for the
     first), which the host has already queued there. The outputs are the same in
@@ -3949,8 +3963,8 @@ class QueryChunks:
     def _shared(self, start: int, stop: int) -> "_ChunkShared":
         r"""What the prediction points ``start`` to ``stop`` read that depends on no
         parameter: their geometry (signed distance and direction) and each forest's
-        pair lists. In prediction (on CUDA, eval mode, no graph) made on the device's
-        second stream (class docstring).
+        pair lists. In prediction (on CUDA, eval mode, no graph) with the chunks of
+        :meth:`ISLA.query_chunks`, made on the device's second stream (class docstring).
 
         Parameters
         ----------
@@ -4031,10 +4045,6 @@ class QueryChunks:
         ----------
         start, stop : int
             The range of prediction points, as in ``prediction_points[start:stop]``.
-        _shared : _ChunkShared, optional, default=None
-            Internal: the range's parameter-free part (:meth:`_shared`), from this
-            object or another of the same case inputs (:meth:`for_model`); ``None``:
-            made here.
 
         Returns
         -------
@@ -4042,12 +4052,10 @@ class QueryChunks:
             The point-cloud ``Mesh`` that ``ISLA.forward`` returns, restricted to
             those points: its rows equal ``ISLA.forward``'s up to summation
             order, differentiable in the parameters and the leaves.
-
-        Raises
-        ------
-        ValueError
-            If ``_shared`` is another range's, or another case's.
         """
+        ### _shared (internal): the range's parameter-free part (_shared), from this object or
+        ### another of the same case inputs (for_model), None: made here; another range's or
+        ### case's raises a ValueError.
         points = self._out_points[start:stop]
         return Mesh(
             points=points, point_data=self._fields(start, stop, _shared)[0].to(points.device), global_data=self._global_td

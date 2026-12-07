@@ -54,6 +54,8 @@ def _declare(
                     "broadcast the tensor to the boundary cells and declare it as a "
                     "boundary input"
                 )
+            elif kind == "prior_schema":
+                why = "a prior is a scalar or vector field, added to an output of its rank"
             else:
                 why = "the input invariants of higher ranks grow combinatorially"
             raise NotImplementedError(
@@ -61,10 +63,15 @@ def _declare(
                 f"(maximum {max_rank}; {why})"
             )
         if spec.parity == "odd" and not allow_odd:
+            why = (
+                "a prior is a true scalar or vector field"
+                if kind == "prior_schema"
+                else "input invariants are formed with true vectors only so that they "
+                "are invariant under reflections"
+            )
             raise NotImplementedError(
-                f"{kind}[{name!r}]: pseudotensor (parity='odd') inputs are not supported; "
-                "input invariants are formed with true vectors only so that they are "
-                "invariant under reflections"
+                f"{kind}[{name!r}]: pseudotensor (parity='odd') inputs are not "
+                f"supported; {why}"
             )
     return out
 

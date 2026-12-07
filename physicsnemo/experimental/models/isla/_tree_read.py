@@ -82,8 +82,10 @@ gauge, boundary-refinement and measure-scale invariance. At finite :math:`\theta
 forest reads no frame: each node's split, bounds and own frame are functions of its
 cells alone. A rotation, reflection, translation or rescale of the case then gives, for
 the same cells, the same clusters and the same lists for every point, up to the trees'
-ties (a tied top eigenvalue, cells on a split plane) and the pose's rounding, so the
-read is the same approximation in every pose (in ISLA the cells are the drawn tokens,
+ties (a tied top eigenvalue, cells exactly on a split plane, as on a symmetric boundary
+or a uniform grid patch) and the pose's rounding, so the read is the same
+approximation in every pose. Rounding decides a split at a tie, so there the trees can
+differ between poses and between CPU and CUDA (in ISLA the cells are the drawn tokens,
 whose draw orders them in the boundary's canonical frame: :mod:`~.model`, *Where the
 covariance is exact*). At
 :math:`\theta > 0` the read is piecewise smooth: the output jumps where a cluster's

@@ -16,7 +16,7 @@
 
 r"""Inductor's split-reduction heuristic of torch 2.14 for ISLA's compiles under torch 2.13.
 
-On a GPU of compute capability 10.x, torch 2.13's Inductor splits a reduction along its
+On a GPU of compute capability 10 and above, torch 2.13's Inductor splits a reduction along its
 reduced dimension only above 524,288 elements per output, so a reduction of a few
 outputs over 100,000s of elements runs as one program per output and leaves most of the
 GPU idle. Torch 2.14 lowers that threshold to 32,768 below one output per SM and to
@@ -68,7 +68,7 @@ def _fall_back(error: BaseException | str) -> None:
 
 def _split_reduction_choices():
     r"""The ``inductor_choices_class`` factory: Inductor's choices with torch 2.14's
-    threshold for inner split reductions on compute capability 10.x (built where the
+    threshold for inner split reductions on compute capability 10 and above (built where the
     options are made, :func:`_split_reduction_options`)."""
     return _choices_class()()
 
@@ -90,7 +90,7 @@ def _split_factor_214(
     device, reduction_numel_hint: int, numel_hint: int, own: int
 ) -> int:
     r"""Torch 2.14's split count of an inner reduction on ``device``, given Inductor's
-    own count ``own``: different only on compute capability 10.x, between 2.14's threshold and
+    own count ``own``: different only on compute capability 10 and above, between 2.14's threshold and
     2.13's (524,288), below 2 x num_sm outputs."""
     from torch._inductor.runtime.hints import DeviceProperties
 
@@ -214,7 +214,7 @@ def _torch_version() -> tuple[int, int]:
 @functools.cache
 def split_reduction_options() -> dict:
     r"""The ``torch.compile`` options that give a compile torch 2.14's split-reduction
-    threshold on compute capability 10.x (module docstring), built at the first call:
+    threshold on compute capability 10 and above (module docstring), built at the first call:
     empty from torch 2.14 on, and where the installed torch has no such option or the
     choices subclass cannot be built."""
     from torch._inductor import config

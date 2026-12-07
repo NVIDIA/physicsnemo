@@ -144,9 +144,10 @@ Its README documents how the dataset maps to the model's inputs.
 .. automodule:: physicsnemo.experimental.models.isla.model
     :no-members:
 
-.. autoclass:: physicsnemo.experimental.models.isla.QueryChunks
+.. autoclass:: physicsnemo.experimental.models.isla.QueryChunks()
     :members:
-    :special-members: __call__
+
+    .. automethod:: __call__(start, stop)
 
 .. autofunction:: physicsnemo.experimental.models.isla.case_scales
 
