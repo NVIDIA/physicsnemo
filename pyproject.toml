@@ -33,6 +33,7 @@ dependencies = [
     "urllib3>=2.8.0",
     "GitPython>=3.1.62",
     "s3fs>=2026.9.0",
+    "obstore>=0.6.0",
     "packaging>=26.0",
     "timm>=1.0.30",
     "einops>=0.8.2",
