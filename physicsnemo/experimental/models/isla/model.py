@@ -2168,10 +2168,10 @@ class ISLA(Module):
         other Inductor options (a split-reduction threshold for compute capability
         10 and above under torch 2.13); another backend gets the arguments as given.
         Unlike ``compile_blocks``' compiles, the whole-model compile is not in
-        Inductor's deterministic mode, which would override a ``mode`` that tunes on
-        the device: two processes can compile different kernels, so its outputs are
-        not bitwise between processes. Pass ``options={"deterministic": True}`` for
-        that.
+        Inductor's deterministic mode, so that a caller may ask it to autotune (a
+        ``mode`` that tunes on the device, which deterministic mode would override):
+        two processes can compile different kernels, so its outputs are not bitwise
+        between processes. Pass ``options={"deterministic": True}`` for that.
 
         Parameters
         ----------
