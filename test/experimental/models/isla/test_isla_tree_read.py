@@ -2791,7 +2791,12 @@ def test_the_gluon_basis_where_it_cannot_run_warns_once_and_runs_the_triton_kern
         again = step()
     messages = _gluon_warnings(record)
     assert len(messages) == 1, messages
-    assert "the Gluon kernel basis cannot be built" in messages[0]
+    state = (
+        "runs only on the versions it is tested on"
+        if fails == "version"
+        else "cannot be built"
+    )
+    assert f"the Gluon kernel basis {state}" in messages[0]
     assert (
         f"Triton {triton.__version__}" in messages[0]
         and f"torch {torch.__version__}" in messages[0]

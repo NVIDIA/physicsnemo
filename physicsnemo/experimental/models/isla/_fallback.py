@@ -88,7 +88,7 @@ COMPONENTS = {
     "intrinsic tree build": "the torch build (torch.linalg.eigh per node, a level at a time): the same rule, other bits, not bitwise repeatable on CUDA",
     "intrinsic box walk": "the torch walk (a level at a time, the same float32 test): the same lists, more memory",
     "fused GELU product": "the slice block MLP's first product (with its bias) and tanh GELU as two kernels, the GELU on the rounded product",
-    "split-reduction threshold": "Inductor's own split-reduction heuristic in the compiled regions, slower on compute capability 10.x",
+    "split-reduction threshold": "Inductor's own split-reduction heuristic in the compiled regions, slower on compute capability 10 and above",
 }
 
 
@@ -97,10 +97,16 @@ class ISLAFallbackWarning(RuntimeWarning):
     Warp, and its reference runs instead."""
 
 
+class _UntestedVersionWarning(ISLAFallbackWarning):
+    r"""An :class:`ISLAFallbackWarning` of a path that runs only on the versions it is
+    tested on, on another version: nothing failed to build."""
+
+
 class ISLAReferencePathWarning(RuntimeWarning):
-    r"""On CUDA, an accelerated path of ISLA does not take a forward pass or a call (its
-    inputs or configuration are outside what it takes), and its reference runs instead.
-    Not a build failure: not an :class:`ISLAFallbackWarning`."""
+    r"""On CUDA, an accelerated path of ISLA does not take a forward pass or a call, and
+    its reference runs instead: its inputs or configuration are outside what it takes,
+    or it fell back earlier in the process (of which one :class:`ISLAFallbackWarning`
+    warned). Not itself a fallback: not an :class:`ISLAFallbackWarning`."""
 
 
 #: The components that fell back, each with the error that made it fall back.
@@ -129,23 +135,26 @@ def _summary(error: BaseException) -> str:
     return " ".join(parts)
 
 
-def disable(component: str, error: BaseException | str) -> None:
+def disable(component: str, error: BaseException | str, untested: bool = False) -> None:
     r"""Switch ``component`` to its reference for the rest of the process, with one
     :class:`ISLAFallbackWarning` (and the same text through ISLA's logger). ``error`` is
-    the build error, or its summary."""
+    the build error, or its summary; with ``untested``, the reason a path that runs only
+    on the versions it is tested on does not run on these (a
+    :class:`_UntestedVersionWarning`)."""
     if component not in COMPONENTS:
         raise KeyError(f"unknown ISLA component {component!r}; one of {sorted(COMPONENTS)}")
     if component in _DISABLED:
         return
     why = error if isinstance(error, str) else _summary(error)
+    state = "runs only on the versions it is tested on, not" if untested else "cannot be built"
     message = (
-        f"ISLA: the {component} cannot be built on {_versions()} ({why}); "
+        f"ISLA: the {component} {state} on {_versions()} ({why}); "
         f"running its reference path from now on: {COMPONENTS[component]}. The model computes the same "
         "function up to rounding, more slowly."
     )
     logger.warning(message)
     ### Warned first: where the warning is an error (a test suite), the component stays as it was.
-    warnings.warn(message, ISLAFallbackWarning, stacklevel=3)
+    warnings.warn(message, _UntestedVersionWarning if untested else ISLAFallbackWarning, stacklevel=3)
     _DISABLED[component] = why
 
 
@@ -279,7 +288,9 @@ def run(component: str, fast: Callable[[], T], reference: Callable[[], T], priva
     try:
         out = reference()
     except BaseException as error:
-        error.add_note(f"ISLA: raised by the reference path of the {component}, run after its build error ({why})")
+        error.add_note(
+            f"ISLA: raised by the reference path of the {component}, run after its accelerated path raised ({why})"
+        )
         raise
     disable(component, why)
     return out

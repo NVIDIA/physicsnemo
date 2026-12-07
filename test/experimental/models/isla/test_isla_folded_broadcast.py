@@ -175,3 +175,17 @@ def test_the_fused_gelu_product_s_gelu_is_the_tanh_approximation(no_tf32_matmul)
     y = F.linear(x, w, b)
     tanh, exact = F.gelu(y, approximate="tanh"), F.gelu(y)
     assert (got - tanh).abs().max() < 0.1 * (exact - tanh).abs().max()
+
+
+@pytest.mark.cuda
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_the_fused_gelu_product_passes_opcheck(dtype):
+    """``torch.library.opcheck`` of ``physicsnemo::isla_gelu_product`` (its schema, fake
+    tensor and dispatch registrations) on CUDA, in each dtype prediction runs it in."""
+    g = torch.Generator().manual_seed(0)
+    x, w, b = (
+        torch.randn(*s, generator=g).to("cuda", dtype)
+        for s in ((40, 16), (32, 16), (32,))
+    )
+    torch.library.opcheck(torch.ops.physicsnemo.isla_gelu_product.default, (b, x, w))

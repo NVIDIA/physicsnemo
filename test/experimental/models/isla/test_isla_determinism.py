@@ -579,8 +579,8 @@ def test_the_model_repeats_bitwise_on_cuda_with_kernels_auto(task, dims, autocas
 
 
 # --------------------------------------------------------------------------- two processes
-#: A full-size interior model: four boundary conditions carrying the fields of a RANS
-#: case with a transition model, a density and a dimensionless global, 512 wide and
+#: A full-size interior model: four boundary conditions carrying the fields of a
+#: turbulent flow with two transported scalars, a density and a dimensionless global, 512 wide and
 #: 12 deep with compiled blocks, and 40,000 boundary tokens (the default is 200,000)
 #: so that two processes train it in minutes.
 FULL_SIZE = dict(
@@ -590,8 +590,8 @@ FULL_SIZE = dict(
         "nut": {"rank": 0, "units": {"U": 1, "L": 1}},
         "tke": {"rank": 0, "units": {"U": 2}},
         "omega": {"rank": 0, "units": {"U": 1, "L": -1}},
-        "intermittency": {"rank": 0},
-        "retheta": {"rank": 0},
+        "temperature": {"rank": 0},
+        "concentration": {"rank": 0},
         "wss": {"rank": 1, "units": {"U": 2, "rho": 1}},
     },
     boundary_schemas={
@@ -599,16 +599,16 @@ FULL_SIZE = dict(
             "bc_velocity": {"rank": 1, "units": {"U": 1}, "defines": "U"},
             "bc_tke": {"rank": 0, "units": {"U": 2}},
             "bc_omega": {"rank": 0, "units": {"U": 1, "L": -1}},
-            "bc_intermittency": {"rank": 0},
-            "bc_retheta": {"rank": 0},
+            "bc_temperature": {"rank": 0},
+            "bc_concentration": {"rank": 0},
         },
         "outlet": {
             "bc_pressure": {"rank": 0, "units": {"U": 2, "rho": 1}},
             "bc_velocity_reverse": {"rank": 1, "units": {"U": 1}},
             "bc_tke_reverse": {"rank": 0, "units": {"U": 2}},
             "bc_omega_reverse": {"rank": 0, "units": {"U": 1, "L": -1}},
-            "bc_intermittency_reverse": {"rank": 0},
-            "bc_retheta_reverse": {"rank": 0},
+            "bc_temperature_reverse": {"rank": 0},
+            "bc_concentration_reverse": {"rank": 0},
         },
         "no_slip": {},
         "slip": {},

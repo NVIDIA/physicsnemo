@@ -18,15 +18,12 @@
 with, shared with the tests that compare against those files, and the writers of the
 reference outputs and checkpoints (:data:`WRITERS`).
 
-Regenerate reference files on the CPU with::
-
-    python -m test.experimental.models.isla._release_cases FILE ... | all
-
-Regenerate only what a change is meant to move, and say so in the commit.
+Regenerate reference files with ``goldens/record.py --regenerate`` (its docstring),
+the one command that writes ``data/``. Regenerate only what a change is meant to move,
+and say so in the commit.
 """
 
 import dataclasses
-import sys
 from pathlib import Path
 
 import torch
@@ -254,11 +251,3 @@ def regenerate(names=None, log=print) -> None:
         if names is None or name in names:
             WRITERS[name]()
             log(f"wrote {DATA_DIR / name} ({(DATA_DIR / name).stat().st_size} bytes)")
-
-
-if __name__ == "__main__":
-    wanted = sys.argv[1:]
-    if not wanted or (wanted != ["all"] and not set(wanted) <= set(WRITERS)):
-        sys.exit(f"name the files to write ({', '.join(WRITERS)}) or `all`")
-    torch.set_num_threads(1)  # the reference files are recorded on one CPU thread
-    regenerate(None if wanted == ["all"] else set(wanted))

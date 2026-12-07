@@ -93,11 +93,14 @@ def accelerated_paths(monkeypatch):
 def pytest_collection_modifyitems(config, items):
     """Make an ISLAFallbackWarning an error in this directory's tests (a kernel that
     cannot be built would otherwise fall back, and a test of it would compare the
-    reference with itself; a test that expects one catches it), and skip the ``slow``
+    reference with itself; a test that expects one catches it), but not one of a path
+    that runs only on the versions it is tested on (the Gluon kernels on a newer
+    Triton), whose tests skip there; and skip the ``slow``
     tests unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the run's ``-m`` expression selects
     ``slow``."""
     fallback = pytest.mark.filterwarnings(
-        "error::physicsnemo.experimental.models.isla._fallback.ISLAFallbackWarning"
+        "error::physicsnemo.experimental.models.isla._fallback.ISLAFallbackWarning",
+        "default::physicsnemo.experimental.models.isla._fallback._UntestedVersionWarning",
     )
     for item in items:
         if _HERE in Path(item.fspath).parents:

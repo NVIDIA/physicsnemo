@@ -40,7 +40,8 @@ import torch
 from tensordict import TensorDict
 from torch._inductor.utils import fresh_cache
 
-from physicsnemo.experimental.models.isla import ISLA
+import physicsnemo.experimental.models.isla.model as isla_model
+from physicsnemo.experimental.models.isla import ISLA, QueryChunks
 from physicsnemo.experimental.models.isla._inductor_choices import (
     split_reduction_options,
 )
@@ -221,13 +222,19 @@ def test_whole_model_compiles_fullgraph_with_dynamic_shapes_and_matches_eager(
 
 @pytest.mark.cuda
 @requires_cuda
-@pytest.mark.parametrize("budget", ["auto", "quarter"])
-def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(budget):
-    """An interior model's prediction on CUDA, compiled whole by Dynamo alone
-    (``backend="eager"``), gives the eager outputs in every bit, in the chunks of
-    ``"auto"`` and in chunks of a quarter of the case's pairs, whose first holds the
-    surface's side of their geometry: the reads of the device's free memory that
-    size and share the chunks are left out of the trace."""
+def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(monkeypatch):
+    """An interior model's prediction on CUDA in two chunks of ``"auto"``, compiled
+    whole by Dynamo alone (``backend="eager"``), gives the eager outputs in every bit:
+    the reads of the device's free memory that size the chunks and decide whether they
+    hold the surface's side of their geometry are left out of the trace. (The case's
+    inputs, the points' geometry and the boundary side run eagerly inside the compiled
+    call, which keeps the trace to the chunks.)"""
+    for cls, name in (
+        (ISLA, "_case_inputs"),
+        (ISLA, "_points_geometry"),
+        (QueryChunks, "__init__"),
+    ):
+        monkeypatch.setattr(cls, name, torch.compiler.disable(getattr(cls, name)))
     torch.manual_seed(0)
     m = ISLA(
         output_schema={"p": {"rank": 0}},
@@ -237,12 +244,12 @@ def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(budget):
         hidden=32,
         n_layers=2,
         n_slices=8,
+        query_chunk_pairs="auto",
     )
     m = m.cuda().eval()
     pts, nrm, w, drv = cloud(200, seed=0, dtype=torch.float32)
-    q = pts[:150] + 0.3 * torch.randn(
-        150, 3, generator=torch.Generator().manual_seed(1)
-    )
+    g = torch.Generator().manual_seed(1)
+    q = pts[:150] + 0.3 * torch.randn(150, 3, generator=g)
     case = {
         "boundary_meshes": {"wall": soup(pts, nrm, w).to("cuda")},
         "prediction_points": q.cuda(),
@@ -250,9 +257,10 @@ def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(budget):
     }
     with torch.no_grad():
         total = int(m.query_chunks(**case).pair_counts.sum())
-        m.query_chunk_pairs = "auto" if budget == "auto" else total // 4
+        monkeypatch.setattr(isla_model, "_QUERY_CHUNK_PAIRS", total // 2)
         eager = m(**case).point_data["p"]
-        compiled = torch.compile(m, backend="eager")(**case).point_data["p"]
+        with torch._dynamo.config.patch(recompile_limit=1):
+            compiled = torch.compile(m, backend="eager")(**case).point_data["p"]
     assert torch.equal(compiled, eager)
 
 

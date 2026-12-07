@@ -30,10 +30,11 @@ r"""Release-readiness tests for ISLA (MODELS_IMPLEMENTATION.md MOD-008a/b/c).
   forward), a checkpoint round trip over schemas, and the refusal of another version
   on every loading path.
 
-**Regenerating the data.** Every file in ``data/`` is written by one command, and
-only by it (a missing file fails; nothing is created on the fly)::
+**Regenerating the data.** Every file in ``data/`` but PhysicsNeMo 2.3.0's model file
+(``isla_dtt_physicsnemo_2_3_0.mdlus``, as that release wrote it) is written by one
+command, and only by it (a missing file fails; nothing is created on the fly)::
 
-    python -m test.experimental.models.isla._release_cases FILE ... | all
+    python -m test.experimental.models.isla.goldens.record --regenerate FILE ... | all
 
 with the named files (e.g. ``isla_release_v2.pth``), or ``all`` for every file.
 Regenerate only what a change is meant to move, and say so in the commit: the
@@ -751,14 +752,6 @@ def test_isla_checkpoint_round_trip(tmp_path, schema):
 OTHER_RELEASE = "another"
 
 
-def _previous_release() -> str:
-    """The release before this model's, as its checkpoints' metadata names it: the
-    state-dict version (``ISLA._version``) is the release's minor number."""
-    major, minor, _ = ISLA.__model_checkpoint_version__.split(".")
-    assert int(minor) == ISLA._version
-    return f"{major}.{ISLA._version - 1}.0"
-
-
 def _rewritten(src: Path, dst: Path, version=None, state_dict=None, args=None) -> Path:
     """A copy of the checkpoint ``src`` with its metadata version and/or its weights
     (``model.pt``) replaced, and the constructor arguments ``args`` added."""
@@ -783,20 +776,16 @@ def _rewritten(src: Path, dst: Path, version=None, state_dict=None, args=None) -
 
 @pytest.mark.parametrize(
     "other, release",
-    [
-        (ISLA._version - 1, OTHER_RELEASE),
-        (ISLA._version + 1, OTHER_RELEASE),
-        (ISLA._version - 1, _previous_release()),
-    ],
-    ids=["older", "newer", "previous"],
+    [(ISLA._version - 1, OTHER_RELEASE), (ISLA._version + 1, OTHER_RELEASE)],
+    ids=["older", "newer"],
 )
 @pytest.mark.parametrize("file_name", list(CHECKPOINTS))
 def test_isla_checkpoint_of_another_version_is_refused(
     tmp_path, file_name, other, release
 ):
     """ISLA keeps no upgrade path. A reference checkpoint relabelled as written by another
-    version (its metadata version and its weights' state-dict version), the previous
-    release among them, is refused by ``Module.from_checkpoint`` with an error naming
+    version (its metadata version and its weights' state-dict version), older or
+    newer, is refused by ``Module.from_checkpoint`` with an error naming
     both versions, and by ``Module.load`` into a current model with the state-dict
     version named; with only its weights' state-dict version other (the metadata
     current), ``from_checkpoint`` refuses it too, and so do ``load_state_dict`` and a
@@ -838,6 +827,25 @@ def test_isla_checkpoint_of_another_version_is_refused(
         torch.nn.ModuleDict({"module": fresh}).load_state_dict(wrapped)
     fresh.load(str(src))  # the current checkpoint loads
     _assert_dict_close(fresh.state_dict(), sd, atol=0.0, rtol=0.0)
+
+
+def test_a_physicsnemo_2_3_0_checkpoint_is_refused():
+    """A model file of PhysicsNeMo 2.3.0's ISLA (``isla_dtt_physicsnemo_2_3_0.mdlus``,
+    its interior reference checkpoint, metadata version 0.16.0 and state-dict version
+    16) is refused by ``Module.from_checkpoint``, and by ``Module.load`` into a current
+    model, each with an error naming its version."""
+    src = DATA_DIR / "isla_dtt_physicsnemo_2_3_0.mdlus"
+    current = ISLA.__model_checkpoint_version__
+    with pytest.raises(
+        IOError,
+        match=re.escape(
+            f"version 0.16.0 is not compatible with current version {current}"
+        ),
+    ):
+        Module.from_checkpoint(str(src))
+    cfg, _ = CHECKPOINTS["isla_dtt_v1.mdlus"]
+    with pytest.raises(RuntimeError, match="state-dict version 16; ISLA"):
+        ISLA(**cfg).load(str(src))
 
 
 def test_isla_state_dict_of_reordered_fields_is_refused(tmp_path):

@@ -78,7 +78,7 @@ MLP_RATIO = 4
 ### token tile to the per-slice sums whenever the token count is not a multiple of the
 ### tile height, and so compute a different function from the eager model. Remove
 ### these options and ISLA.compile once the minimum torch has the fix. On compute
-### capability 10.x, torch 2.13's Inductor runs a reduction over the points (the softmax
+### capability 10 and above, torch 2.13's Inductor runs a reduction over the points (the softmax
 ### over points and its backward, 128 or 1 outputs over 200,000 tokens) as one program
 ### per output; split_reduction_options give the compile torch 2.14's split threshold
 ### instead (._inductor_choices; empty from torch 2.14 on), built at the first compile.
@@ -510,12 +510,11 @@ class _SliceBlock(nn.Module):
         tanh GELU are one kernel (:func:`_gelu_product`): the same function up to the
         rounding of the product before the activation. A float64 input, which autocast
         leaves as it is, runs the module."""
-        lin1, act, lin2 = self.mlp
+        lin1, _, lin2 = self.mlp
         dev = x.device.type
         if (
             torch.is_grad_enabled()
             or dev != "cuda"
-            or act.approximate != "tanh"
             or not torch.is_autocast_enabled(dev)
             or x.dtype == torch.float64
         ):

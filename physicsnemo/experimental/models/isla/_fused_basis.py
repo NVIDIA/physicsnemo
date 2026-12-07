@@ -478,7 +478,9 @@ def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
         return None
     if triton.__version__ not in GLUON_TRITON_VERSIONS:
         tested = ", ".join(GLUON_TRITON_VERSIONS)
-        _fallback.disable(_GLUON, f"Triton {triton.__version__} is untested with its Gluon kernels (tested: {tested})")
+        _fallback.disable(
+            _GLUON, f"Triton {triton.__version__} is untested with its Gluon kernels (tested: {tested})", untested=True
+        )
         return None
     try:
         kernels = importlib.import_module("physicsnemo.experimental.models.isla._fused_basis_gluon")
