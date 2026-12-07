@@ -2092,8 +2092,7 @@ def _nearest_piece_cells_kernel(
     the least of all the cells' (a NaN one aside) and each piece within the band has
     the least of its cells'. The pieces in the band and these distances, though not
     which of equally near cells is kept, are then the same with the slabs as without,
-    which the search builds or not by the number of queries
-    (:data:`_SLAB_CELLS_PER_QUERY`), and in any order of the traversal."""
+    and in any order of the traversal."""
     q = rows[wp.tid()]
     x = query32[q]
     pq = pad[q]
@@ -2176,11 +2175,7 @@ def _nearest_piece_cells(query, simplex, tree, children, bits, leaf_piece, n_pie
     order and at most 1.8 in a probe over thin tilted patches and far queries, and the
     error of the cells' own float32 distances below the exact ones, at most 1.4 in a
     probe over slivers, needles and far queries (Ericson's method errs high on slivers,
-    which is safe here), so no cell nearer than a test is skipped. (The kernel's
-    docstring names a cap on the slabs that the search does not have: it builds them
-    whatever its number of queries, :func:`_search_setup`. That text stays as it is,
-    since a Warp kernel's text names its compiled symbol, and under another symbol
-    this kernel can round its float32 distances otherwise, by an ulp.)"""
+    which is safe here), so no cell nearer than a test is skipped."""
     lo, hi = tree[5:]
     dev = query.device
     nearest = torch.zeros(query.shape[0], dtype=torch.int64, device=dev)
