@@ -226,11 +226,10 @@ and walk run Warp, with torch references only where Warp cannot build them
 reason; :attr:`~physicsnemo.experimental.models.isla.ISLA.resolved_kernels` reports
 the choices. Setting
 :attr:`~physicsnemo.experimental.models.isla.ISLA.reference_kernels` to ``True`` runs
-the geometry region, the search and the tree read on their references; it is an
-execution choice, not stored in a checkpoint. In prediction under CUDA autocast, the
-slice blocks' MLPs take their first product, bias and GELU in one cuBLASLt kernel on
-either setting: the same function up to the rounding of the product before the
-activation. On GPUs of
+every reference; it is an execution choice, not stored in a checkpoint. Otherwise, in
+prediction under CUDA autocast, the slice blocks' MLPs take their first product, bias
+and GELU in one cuBLASLt kernel: the same function up to the rounding of the product
+before the activation. On GPUs of
 compute capability 10.0 and 10.3, ``CUBLAS_EMULATE_SINGLE_PRECISION=1``, with
 ``CUBLASLT_WORKSPACE_SIZE=32768``, both set before the process starts, makes cuBLAS
 compute float32 products through bfloat16 tensor-core products, which can shorten a
@@ -1856,11 +1855,12 @@ class ISLA(Module):
         Under ``False`` the geometry region of every slice layer, the search of the
         prediction points' boundary geometry and the interior task's tree read run
         their fast kernels where their requirements hold (CUDA and Triton among
-        them), and their reference paths otherwise. ``True`` runs every one on its
-        reference path: the eager geometry region, the reference search and the
-        reference tree read. Both compute the same outputs up to summation order
-        (module docstring, *Kernels*). The slice blocks' fused GELU product in
-        prediction under CUDA autocast runs on either setting. The read's forest build and walk run Warp
+        them), and their reference paths otherwise, and in prediction under CUDA
+        autocast the slice blocks' MLPs fuse their first product and GELU. ``True``
+        runs every one on its reference path: the eager geometry region, the
+        reference search, the reference tree read and the MLPs' modules. Both
+        compute the same outputs up to summation order and rounding (module
+        docstring, *Kernels*). The read's forest build and walk run Warp
         either way, and their torch references only where Warp cannot build them
         (the reference build's trees agree with Warp's up to near-ties). A checkpoint does not store this
         execution choice, and a loaded model starts at ``False``. Second-order
@@ -1876,7 +1876,8 @@ class ISLA(Module):
         bool
             ``True`` when every region is set to its reference path.
         """
-        return all(getattr(self, name) == path for name, path in _REFERENCE_KERNELS.items())
+        regions = all(getattr(self, name) == path for name, path in _REFERENCE_KERNELS.items())
+        return regions and not any(block.fuse_gelu for block in self.blocks)
 
     @reference_kernels.setter
     def reference_kernels(self, value: bool) -> None:
@@ -1884,6 +1885,8 @@ class ISLA(Module):
             raise TypeError(f"reference_kernels must be True or False, not {value!r}")
         for name, path in _REFERENCE_KERNELS.items():
             setattr(self, name, path if value else "auto")
+        for block in self.blocks:
+            block.fuse_gelu = not value
 
     @property
     def resolved_kernels(self) -> dict[str, str | None]:
@@ -3953,7 +3956,8 @@ class QueryChunks:
                 ("class", type(model) is type(lead)),
                 ("constructor arguments", model._args == lead._args),
                 ("knobs", all(getattr(model, k) == getattr(lead, k) for k in ("n_boundary_tokens", "tree_read_theta"))),
-                ("execution choices", all(getattr(model, k) == getattr(lead, k) for k in _KERNEL_CHOICES)),
+                ("execution choices", all(getattr(model, k) == getattr(lead, k) for k in _KERNEL_CHOICES)
+                 and [b.fuse_gelu for b in model.blocks] == [b.fuse_gelu for b in lead.blocks]),
                 ("parameter dtype or device", (model.head.weight.dtype, model.head.weight.device) == (lead.head.weight.dtype, lead.head.weight.device)),
             )
             if not same

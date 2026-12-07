@@ -824,23 +824,29 @@ def test_the_execution_attributes_are_validated():
 
 
 def test_reference_kernels_sets_every_execution_choice():
-    """``reference_kernels`` is ``False`` on a new model, every region at ``"auto"``;
-    ``True`` puts every region on its reference path and ``False`` puts them back at
-    ``"auto"``; a region forced off its reference path reads as ``False``; a non-bool
-    is refused."""
-    m = _isla(hidden=32, n_layers=1, n_slices=8, interior=True)
+    """``reference_kernels`` is ``False`` on a new model, every region at ``"auto"`` and
+    every slice block's GELU product fused; ``True`` puts every region on its reference
+    path and the products on the MLPs' modules, and ``False`` puts them back; a region
+    or a block forced off its reference path reads as ``False``; a non-bool is
+    refused."""
+    m = _isla(hidden=32, n_layers=2, n_slices=8, interior=True)
 
     def kernels():
-        return m._geo_kernel, m._geometry_kernel, m._tree_read_kernel
+        fused = tuple(block.fuse_gelu for block in m.blocks)
+        return m._geo_kernel, m._geometry_kernel, m._tree_read_kernel, fused
 
-    assert m.reference_kernels is False and kernels() == ("auto",) * 3
+    default = ("auto",) * 3 + ((True, True),)
+    assert m.reference_kernels is False and kernels() == default
     m.reference_kernels = True
     assert m.reference_kernels is True
-    assert kernels() == ("eager", "reference", "reference")
+    assert kernels() == ("eager", "reference", "reference", (False, False))
     m.reference_kernels = False
-    assert m.reference_kernels is False and kernels() == ("auto",) * 3
+    assert m.reference_kernels is False and kernels() == default
     m.reference_kernels = True
     m._geo_kernel = "fused"
+    assert m.reference_kernels is False
+    m.reference_kernels = True
+    m.blocks[1].fuse_gelu = True
     assert m.reference_kernels is False
     for bad in ("no", 1, None):
         with pytest.raises(TypeError, match="reference_kernels must be True or False"):

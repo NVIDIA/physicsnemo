@@ -343,6 +343,8 @@ class _SliceBlock(nn.Module):
             nn.GELU(approximate="tanh"),
             nn.Linear(mlp_ratio * hidden, hidden),
         )
+        ### Whether _mlp may fuse (ISLA.reference_kernels sets it): an execution choice, not state.
+        self.fuse_gelu = True
 
     def forward(
         self,
@@ -506,15 +508,17 @@ class _SliceBlock(nn.Module):
         return h + self._mlp(self.norm_mlp(h))
 
     def _mlp(self, x):
-        r"""``self.mlp(x)``. In prediction under autocast on CUDA its first product, bias and
-        tanh GELU are one kernel (:func:`_gelu_product`): the same function up to the
-        rounding of the product before the activation. A float64 input, which autocast
-        leaves as it is, or a GELU set to another form runs the module."""
+        r"""``self.mlp(x)``. In prediction under autocast on CUDA, with ``fuse_gelu``, its
+        first product, bias and tanh GELU are one kernel (:func:`_gelu_product`): the
+        same function up to the rounding of the product before the activation. A float64
+        input, which autocast leaves as it is, or a GELU set to another form runs the
+        module."""
         lin1, act, lin2 = self.mlp
         dev = x.device.type
         if (
             torch.is_grad_enabled()
             or dev != "cuda"
+            or not self.fuse_gelu
             or act.approximate != "tanh"
             or not torch.is_autocast_enabled(dev)
             or x.dtype == torch.float64

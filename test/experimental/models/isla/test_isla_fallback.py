@@ -1231,3 +1231,26 @@ def test_training_never_calls_the_fused_gelu_product(monkeypatch):
             block.mlp[1].approximate = "none"
             assert torch.equal(block._mlp(x), block.mlp(x))
     assert _fallback.enabled("fused GELU product")
+
+
+@pytest.mark.cuda
+@requires_cuda
+def test_reference_kernels_keep_prediction_off_the_fused_gelu_product(monkeypatch):
+    """A prediction under bfloat16 autocast calls the fused GELU product (its private
+    torch API) under ``reference_kernels = False`` only: ``True`` runs the MLPs'
+    modules."""
+    calls, fused = [], torch._addmm_activation
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return fused(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_addmm_activation", counted)
+    inputs, q, _ = _case(n=200, n_q=50)
+    m = _model().eval()
+    for reference in (False, True):
+        m.reference_kernels = reference
+        calls.clear()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            m(**inputs, prediction_points=q)
+        assert bool(calls) is not reference
