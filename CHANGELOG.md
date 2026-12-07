@@ -107,9 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pieces, with no constant to choose.
 - ISLA's interior task reads the boundary through trees built from each
   cluster's own cells' positions and normals, so for the same drawn cells the
-  read does not depend on how the boundary is oriented, up to rounding, away
-  from exact ties: on symmetric boundaries and uniform grid patches, such as a
-  box's faces, the trees, and so the outputs at `tree_read_theta > 0`, can
+  read does not depend on how the boundary is oriented, up to rounding, except
+  at exact ties (symmetric boundaries, uniform grid patches such as a box's
+  faces), where the trees, and so the outputs at `tree_read_theta > 0`, can
   differ between poses and between CPU and CUDA.
 - ISLA's slice blocks use the tanh approximation of GELU in their MLPs.
 - ISLA falls back to each accelerated path's reference (its Triton kernels,
