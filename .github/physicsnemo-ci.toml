@@ -66,8 +66,8 @@ nproc = 2
 # Minutes. Job timeouts stop a hung run; `test` is the per-test limit.
 [timeouts]
 build = 60
-testmon = 180     # full suite ~2 h
-coverage = 240    # full suite under coverage ~2.5 h
+testmon = 300     # full suite 1.8-3.3 h
+coverage = 360    # full suite under coverage 2.4-4.4 h
 reports = 15
 multigpu-dynamic = 45
 multigpu-static = 90
