@@ -128,9 +128,29 @@ jobs:
   # the wheels implied by the current lockfile before the downstream GPU
   # jobs start.  Each downstream job does its own `uv sync --frozen`, but
   # that sync is fast because it hits the warm cache this job publishes.
+  # Timeouts come from .github/physicsnemo-ci.toml.
+  config:
+    name: Read CI config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.config.outputs.build }}
+      testmon: ${{ steps.config.outputs.testmon }}
+      coverage: ${{ steps.config.outputs.coverage }}
+      reports: ${{ steps.config.outputs.reports }}
+      test-seconds: ${{ steps.config.outputs.test-seconds }}
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        sparse-checkout: .github
+    - id: config
+      uses: NVIDIA/physicsnemo-testing/.github/actions/read-ci-config@v0.1.1
+
   build-environment:
     name: Build Environment
+    needs: config
     runs-on: linux-amd64-cpu8
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.build) }}
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -188,8 +208,11 @@ jobs:
   # Stage 2: Run testmon tests and cache the database
   testmon:
     name: Testmon
-    needs: build-environment
+    needs: [config, build-environment]
     runs-on: linux-amd64-gpu-h100-latest-1
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.testmon) }}
+    env:
+      PYTEST_TIMEOUT: ${{ needs.config.outputs.test-seconds }}
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -241,7 +264,7 @@ jobs:
       run: |
         # Workflow-level UV_NO_SYNC=1 + UV_FROZEN=1 keep `uv run` strictly
         # read-only, so the .venv cannot be mutated mid-job.
-        uv run --no-sync python -m pytest --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync python -m pytest --timeout-method=thread --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
 
     # --- JIT compilation cache (static key, delete-before-save) ---
     #
@@ -290,9 +313,11 @@ jobs:
   # Stage 3: Run coverage tests and upload artifacts
   coverage:
     name: Coverage
-    needs: build-environment
+    needs: [config, build-environment]
     runs-on: linux-amd64-gpu-h100-latest-1
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.coverage) }}
     env:
+      PYTEST_TIMEOUT: ${{ needs.config.outputs.test-seconds }}
       # Single source of truth for the coverage gate, kept in lockstep
       # with github-pr.yml.
       COVERAGE_FAIL_UNDER: "70"
@@ -328,11 +353,11 @@ jobs:
     - name: Run core tests for coverage report
       run: |
         # See note in testmon job re: workflow-level UV_NO_SYNC / UV_FROZEN.
-        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --ignore-glob="*docs*" --ignore-glob="*examples*" --junitxml=coverage-core-report.xml
+        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --timeout-method=thread --ignore-glob="*docs*" --ignore-glob="*examples*" --junitxml=coverage-core-report.xml
 
     - name: Run doc tests (testmon not supported for doctests)
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*" --junitxml=coverage-doctest-report.xml
+        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --timeout-method=thread --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*" --junitxml=coverage-doctest-report.xml
 
     - name: Upload core test JUnit XML
       if: ${{ !cancelled() }}
@@ -436,9 +461,10 @@ jobs:
   # Stage 4: Generate browsable test reports from JUnit XML
   test-reports:
     name: Test Reports
-    needs: [coverage]
+    needs: [config, coverage]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.reports) }}
 
     steps:
     - uses: actions/checkout@v5

@@ -86,9 +86,31 @@ jobs:
   # cu13`.  The sync is fast because the warm uv cache already has the
   # wheels.  If the PR bumped uv.lock, any new wheels are downloaded on
   # demand and the cache is simply not quite as warm.
+  # Timeouts come from .github/physicsnemo-ci.toml.
+  config:
+    name: Read CI config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.config.outputs.build }}
+      testmon: ${{ steps.config.outputs.testmon }}
+      coverage: ${{ steps.config.outputs.coverage }}
+      reports: ${{ steps.config.outputs.reports }}
+      test-seconds: ${{ steps.config.outputs.test-seconds }}
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        sparse-checkout: .github
+    - id: config
+      uses: NVIDIA/physicsnemo-testing/.github/actions/read-ci-config@v0.1.1
+
   testmon:
     name: Testmon
+    needs: config
     runs-on: linux-amd64-gpu-h100-latest-1
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.testmon) }}
+    env:
+      PYTEST_TIMEOUT: ${{ needs.config.outputs.test-seconds }}
     container:
       image: nvidia/cuda:13.3.1-devel-ubuntu24.04
       # /dev/shm defaults to 64 MiB in docker, which DALI's multiprocess
@@ -144,13 +166,16 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync python -m pytest --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync python -m pytest --timeout-method=thread --testmon --ignore-glob="*docs*" --ignore-glob="*examples*"
 
   # Stage 2: Run coverage tests and upload artifacts
   coverage:
     name: Coverage
+    needs: config
     runs-on: linux-amd64-gpu-h100-latest-1
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.coverage) }}
     env:
+      PYTEST_TIMEOUT: ${{ needs.config.outputs.test-seconds }}
       # Single source of truth for the coverage gate; read by both the
       # "Coverage %" check run (display) and the enforcement step (gate).
       COVERAGE_FAIL_UNDER: "70"
@@ -229,7 +254,7 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --testmon --testmon-nocollect --ignore-glob="*docs*" --ignore-glob="*examples*"
+        uv run --no-sync coverage run --rcfile='test/coverage.pytest.rc' -m pytest --timeout-method=thread --testmon --testmon-nocollect --ignore-glob="*docs*" --ignore-glob="*examples*"
 
     - name: Run doc tests (testmon not supported for doctests)
       env:
@@ -237,7 +262,7 @@ jobs:
         TRITON_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/triton
         TORCHINDUCTOR_CACHE_DIR: ${{ env.JIT_CACHE_DIR }}/inductor
       run: |
-        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*"
+        uv run --no-sync coverage run --rcfile='test/coverage.docstring.rc' -m pytest --timeout-method=thread --doctest-modules physicsnemo/ --ignore-glob="*internal*" --ignore-glob="*experimental*"
 
     - name: Merge coverage reports
       run: |
