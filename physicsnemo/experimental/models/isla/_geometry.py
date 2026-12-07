@@ -37,10 +37,12 @@ from physicsnemo.experimental.models.isla._second_stream import SideStream, run_
 from physicsnemo.mesh.geometry import compute_cell_normals
 from physicsnemo.mesh.spatial import canonical_frame, frame_coordinates
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
-from physicsnemo.mesh.spatial.cluster_tree import _WARP_MAX_ELEMENTS as WARP_MAX_ELEMENTS
 from physicsnemo.mesh.utilities._duplicate_detection import vectorized_connected_components
 from physicsnemo.nn.functional.geometry.sdf import _closest_point_weights
 from physicsnemo.utils._index_tuple_ops import unique_rows
+
+#: A Warp array holds fewer than this many entries.
+WARP_MAX_ELEMENTS = 2**31
 
 ### The (query, cell) pairs per chunk of the two-dimensional search, and the (point,
 ### direction) pairs per chunk of the least-norm solver: a bound on their blocks.

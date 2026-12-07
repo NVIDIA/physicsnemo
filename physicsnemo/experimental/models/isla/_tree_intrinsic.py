@@ -86,9 +86,12 @@ import warp as wp
 from physicsnemo.core.function_spec import FunctionSpec
 from physicsnemo.experimental.models.isla import _fallback
 from physicsnemo.mesh.spatial._point_walk_warp import _target_ranges  # an in-repo helper of the mesh walk
-from physicsnemo.mesh.spatial.cluster_tree import _CUDA_SORT_MAX_ELEMENTS as CUDA_SORT_MAX_ELEMENTS
-from physicsnemo.mesh.spatial.cluster_tree import _WARP_MAX_ELEMENTS as WARP_MAX_ELEMENTS
 from physicsnemo.mesh.utilities._scan import group_prefix_sums
+
+#: A Warp array holds fewer than this many entries.
+WARP_MAX_ELEMENTS = 2**31
+#: torch's CUDA sort refuses this many elements or more.
+CUDA_SORT_MAX_ELEMENTS = 2**31
 
 #: Cells (or partial sums) one thread adds up, in order. It sets the sums' order, and
 #: so their rounding, never what they sum.

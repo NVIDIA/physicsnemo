@@ -716,6 +716,17 @@ def test_the_walk_fills_its_lists_in_ranges_of_points_past_warp_s_array_limit(
         f.frame_pairs(pf)
 
 
+def test_the_array_and_sort_limits_are_the_mesh_library_s():
+    """ISLA's own Warp array and CUDA sort limits (the intrinsic trees' and the
+    geometry's) equal those of the mesh library's cluster tree."""
+    from physicsnemo.experimental.models.isla import _geometry
+    from physicsnemo.mesh.spatial import cluster_tree
+
+    assert tree_intrinsic.WARP_MAX_ELEMENTS == cluster_tree._WARP_MAX_ELEMENTS
+    assert _geometry.WARP_MAX_ELEMENTS == cluster_tree._WARP_MAX_ELEMENTS
+    assert tree_intrinsic.CUDA_SORT_MAX_ELEMENTS == cluster_tree._CUDA_SORT_MAX_ELEMENTS
+
+
 def test_a_tree_deeper_than_the_walk_s_stack_raises_where_its_pairs_are_counted():
     """The Warp box walk holds a stack of ``_BOX_STACK`` nodes per point. A tree deeper
     than it (a line of cells whose measures double one by one) raises a clear error,
