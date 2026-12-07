@@ -211,6 +211,15 @@ def test_build_errors_are_told_from_errors_of_the_run():
     assert [_fallback.build_error(e) for e in run] == [False] * len(run)
 
 
+def test_a_fallback_s_reason_names_each_error_of_a_cyclic_cause_chain_once():
+    """The reason a fallback gives (``_summary``) is each error's type and first line,
+    then its cause's, and ends where the chain of causes comes back to an error it
+    has named."""
+    a, b = RuntimeError("first\nmore"), ValueError("second")
+    a.__cause__, b.__cause__ = b, a
+    assert _fallback._summary(a) == "RuntimeError: first ValueError: second"
+
+
 def test_run_falls_back_once_and_lets_errors_of_the_run_raise():
     """A build error warns once and switches the component to its reference for good; an
     error of the run raises and leaves it as it was; so does a reference that raises."""
@@ -763,21 +772,37 @@ class _RefusedBf16x6:
 
 
 @pytest.mark.parametrize(
-    "value,precision",
-    [(None, "ieee"), ("0", "ieee"), ("true", "ieee"), ("1", "bf16x6")],
+    "value,capability,precision",
+    [
+        (None, (10, 0), "ieee"),
+        ("0", (10, 0), "ieee"),
+        ("true", (10, 3), "ieee"),
+        ("1", (10, 0), "bf16x6"),
+        ("1", (10, 3), "bf16x6"),
+        ("1", (9, 0), "ieee"),
+        ("1", (12, 0), "ieee"),
+    ],
 )
 def test_float32_dots_follow_cublas_float32_emulation_switch(
-    value, precision, monkeypatch
+    value, capability, precision, monkeypatch
 ):
     """The float32 Triton dots are bf16x6 only where the process opts into cuBLAS's
-    float32 emulation (``CUBLAS_EMULATE_SINGLE_PRECISION=1``), else IEEE float32."""
+    float32 emulation (``CUBLAS_EMULATE_SINGLE_PRECISION=1``) and cuBLAS emulates on
+    the device (compute capability 10.0 or 10.3, CUDA 12.9 or later), else IEEE
+    float32; always IEEE off CUDA. (A stand-in for the device's capability.)"""
     if value is None:
         monkeypatch.delenv("CUBLAS_EMULATE_SINGLE_PRECISION", raising=False)
     else:
         monkeypatch.setenv("CUBLAS_EMULATE_SINGLE_PRECISION", value)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d=None: capability)
+    monkeypatch.setattr(torch.version, "hip", None)
     isla_triton.float32_dot_precision.cache_clear()
     try:
-        assert isla_triton.float32_dot_precision() == precision
+        for cuda, want in (("12.9", precision), ("12.8", "ieee")):
+            monkeypatch.setattr(torch.version, "cuda", cuda)
+            isla_triton.float32_dot_precision.cache_clear()
+            assert isla_triton.float32_dot_precision(torch.device("cuda", 0)) == want
+            assert isla_triton.float32_dot_precision(torch.device("cpu")) == "ieee"
     finally:
         isla_triton.float32_dot_precision.cache_clear()
 
@@ -790,7 +815,7 @@ def test_without_float32_emulation_the_read_sums_float32_kernel_terms_in_ieee(
     """Without the opt-in, the float32 training step builds no bf16x6 dot, in the read
     or in the basis: it is bitwise the step with bf16x6 disabled from the start, and
     warns of nothing."""
-    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda: "ieee")
+    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda device: "ieee")
     case = _case()
     for component in _BF16X6:
         monkeypatch.setitem(_fallback._DISABLED, component, "from the start")
@@ -816,7 +841,7 @@ def test_a_triton_without_bf16x6_dots_sums_the_float32_kernel_terms_bitwise(
     component), bitwise the step with both components on their fallbacks from the
     start. (Under emulation the float32 basis runs on its Triton kernels, not the Gluon
     forward.)"""
-    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda: "bf16x6")
+    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda device: "bf16x6")
     case = _case()
     for component in _BF16X6:
         monkeypatch.setitem(_fallback._DISABLED, component, "from the start")

@@ -83,12 +83,9 @@ import warp as wp
 from physicsnemo.core.function_spec import FunctionSpec
 from physicsnemo.experimental.models.isla import _fallback
 from physicsnemo.mesh.spatial._point_walk_warp import _target_ranges  # an in-repo helper of the mesh walk
+from physicsnemo.mesh.spatial.cluster_tree import _CUDA_SORT_MAX_ELEMENTS as CUDA_SORT_MAX_ELEMENTS
+from physicsnemo.mesh.spatial.cluster_tree import _WARP_MAX_ELEMENTS as WARP_MAX_ELEMENTS
 from physicsnemo.mesh.utilities._scan import group_prefix_sums
-
-#: A Warp array holds fewer than this many entries.
-WARP_MAX_ELEMENTS = 2**31
-#: torch's CUDA sort refuses this many elements or more.
-CUDA_SORT_MAX_ELEMENTS = 2**31
 
 #: Cells (or partial sums) one thread adds up, in order. It sets the sums' order, and
 #: so their rounding, never what they sum.
@@ -1384,13 +1381,17 @@ def _box_pairs_warp(walk: dict, points_f: torch.Tensor, theta: float, count_only
             _box_count, dim=n_q * n_t, inputs=[*args(pts), L(n_near), L(n_far), L(n_visit), L(overflow)],
             device=wp_device, stream=stream,
         )  # fmt: skip
-    if count_only:
-        return n_near.view(n_q, n_t).sum(1) + n_far.view(n_q, n_t).sum(1)
-    ends = [c.cumsum(0) for c in counts]
-    ### The walk's one host read: the lists' and the scratch's sizes.
+    ends = [] if count_only else [c.cumsum(0) for c in counts]
+    ### The walk's one host read: the lists' and the scratch's sizes (the overflow alone with count_only, whose
+    ### counts stop at the stack).
     *totals, overflowed = torch.cat([*(e[-1:] for e in ends), overflow]).tolist()
     if overflowed:
-        raise RuntimeError(f"the intrinsic box walk passed its stack of {_BOX_STACK} nodes: a tree deeper than it")
+        raise RuntimeError(
+            f"the intrinsic box walk passed its stack of {_BOX_STACK} nodes: the read's tree is deeper than "
+            f"{_BOX_STACK - 2} levels"
+        )
+    if count_only:
+        return n_near.view(n_q, n_t).sum(1) + n_far.view(n_q, n_t).sum(1)
     ### A Warp array holds fewer than WARP_MAX_ELEMENTS entries: the fill takes the points
     ### in as few consecutive ranges as keep each of its arrays under it (one range where
     ### they fit; a host read per range where they do not). A point's entries are its own

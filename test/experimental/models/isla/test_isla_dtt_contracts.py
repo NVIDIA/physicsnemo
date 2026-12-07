@@ -500,7 +500,8 @@ def test_spans_by_memory_respect_the_budget_and_fall_with_it():
     point would not fit), and never more ranges for more memory, in prediction and
     in a training step's grad mode; a budget below one point raises
     ``torch.OutOfMemoryError``. A chunk's predicted memory grows with its pairs and points, and is larger with a
-    gradient than without."""
+    gradient than without. A bound that is not a positive integer of pairs, or an
+    integer of bytes or ``"free"``, raises ``ValueError``."""
     m = _model()
     mesh, drv, q = _case()
     kw = {
@@ -559,6 +560,12 @@ def test_spans_by_memory_respect_the_budget_and_fall_with_it():
             assert len(both) > 1
     with pytest.raises(ValueError, match="a bound"):
         chunks.spans()
+    for bad in (0, -5, True, 2.5):
+        with pytest.raises(ValueError, match="max_pairs must be a positive integer"):
+            chunks.spans(bad)
+    for bad in (True, 2.5, "all"):
+        with pytest.raises(ValueError, match="max_bytes is a number of bytes"):
+            chunks.spans(max_bytes=bad)
 
 
 def test_planned_bytes_grow_with_the_pieces_as_the_search_s_table(monkeypatch):

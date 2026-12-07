@@ -628,7 +628,6 @@ def _field_order(module) -> dict[str, list[str]]:
     for name, schema in module.boundary_schemas.items():
         for rank in range(module.MAX_INPUT_RANK + 1):
             order[f"boundary_schemas[{name!r}] rank-{rank}"] = [k for k, s in schema.items() if s.rank == rank]
-    order["prior_schema"] = list(module.prior_schema)
     return {group: names for group, names in order.items() if names}
 
 
@@ -1060,9 +1059,9 @@ class ISLA(Module):
         residual.
 
         Every covariance contract and the similarity hold with the priors
-        transformed as the fields they declare. ``prior_affine_head`` is drawn
-        under a forked RNG after every other module, so every other parameter,
-        and every later random draw, is the model's without it; with no prior
+        transformed as the fields they declare. ``prior_affine_head`` is made
+        after every other module without a draw of any RNG, so every other
+        parameter, and every later random draw, is the model's without it; with no prior
         declared it does not exist. The priors are data: no derivative is taken
         through whatever computed them, and a derivative of the outputs, with
         respect to the prediction points too, holds the priors fixed.
@@ -1333,6 +1332,8 @@ class ISLA(Module):
         self.compile_blocks = bool(compile_blocks)
         self._block_forwards: list | None = None
         self._block_graphs: list | None = None
+        ### The boundary sides whose blocks replayed the CUDA graphs (QueryChunks._check_in_time).
+        self._graphed_sides = 0
         self._block_reads: list | None = None
         ### Filled once a block with an activation budget has run outside torch.compile
         ### with gradients on and the model has said so (_compile_block); a list, so
@@ -1661,7 +1662,7 @@ class ISLA(Module):
     def _init_priors(self, prior_schema, residual, affine, sc, hidden: int) -> None:
         r"""The prior fields (the docstring, ``prior_schema``): the parsed schema, its
         units, the residual and affine outputs, and the affine's matrix, zero at
-        construction and drawn under a forked RNG."""
+        construction and made without a draw of any RNG."""
         schema, extras = split_scale_keys("prior_schema", prior_schema)
         self.prior_schema = _declare("prior_schema", schema, max_rank=1, allow_odd=False)
         if residual is not None and not isinstance(residual, Mapping):
@@ -1670,6 +1671,9 @@ class ISLA(Module):
         if isinstance(affine, str) or (affine is not None and not isinstance(affine, Sequence)):
             raise TypeError(f"prior_affine must be a sequence of output names; got {affine!r}")
         self.prior_affine = [str(n) for n in (affine or ())]
+        repeated = sorted({n for n in self.prior_affine if self.prior_affine.count(n) > 1})
+        if repeated:
+            raise ValueError(f"prior_affine names {repeated!r} more than once; it takes one gain per output")
         self._args["__args__"]["prior_schema"] = merged(self.prior_schema, extras) or None
         self._args["__args__"]["prior_residual"] = self.prior_residual or None
         self._args["__args__"]["prior_affine"] = self.prior_affine or None
@@ -1717,12 +1721,13 @@ class ISLA(Module):
         unused = [n for n in self.prior_schema if n not in self.prior_residual.values()]
         if unused:
             raise ValueError(f"prior_schema declares {unused!r}, the prior of no output of prior_residual (its only use)")
-        with torch.random.fork_rng(devices=[]):
-            ### prior_affine: a gain per output.
-            if self.prior_affine:
-                self.prior_affine_head = nn.Linear(hidden, len(self.prior_affine))
-                nn.init.zeros_(self.prior_affine_head.weight)
-                nn.init.zeros_(self.prior_affine_head.bias)
+        ### prior_affine: a gain per output, made without a draw of any RNG (skip_init) and zeroed.
+        if self.prior_affine:
+            self.prior_affine_head = nn.utils.skip_init(
+                nn.Linear, hidden, len(self.prior_affine), device=torch.get_default_device()
+            )
+            nn.init.zeros_(self.prior_affine_head.weight)
+            nn.init.zeros_(self.prior_affine_head.bias)
 
     def _prior_values(self, data: TensorDict, dtype: torch.dtype) -> TensorDict:
         r"""The prior fields of ``data`` (point or cell data) in ``dtype``, as given
@@ -2732,7 +2737,8 @@ class ISLA(Module):
         ------
         ValueError
             If the model is a surface model (``interior=False``), or ``ready`` is
-            given and an input requires a gradient.
+            given and the model is not on CUDA, ``ready`` was never recorded, or an
+            input that the case reads requires a gradient.
         """
         if not self.interior:
             raise ValueError(
@@ -2744,13 +2750,22 @@ class ISLA(Module):
             return QueryChunks(self, self._case_inputs(*given))
         if not is_tracing():
             self._validate_meshes(boundary_meshes, prediction_points, None)
+        device = self.head.weight.device
+        if device.type != "cuda":
+            raise ValueError("query_chunks(ready=...) needs a model on CUDA, whose second stream it runs on")
+        if ready.cuda_event == 0:
+            raise ValueError(
+                "query_chunks(ready=...) takes an event recorded after the inputs were made (an event never "
+                "recorded completes at once, so the second stream would read them unfinished)"
+            )
+        ### What the case's inputs read: the points, the declared fields and given measures, the
+        ### declared globals (the priors are read detached).
         leaves = [prediction_points.points if isinstance(prediction_points, Mesh) else prediction_points]
-        if self.prior_schema:
-            leaves.append(prediction_points.point_data)
-        leaves += [t for mesh in boundary_meshes.values() for t in (mesh.points, mesh.cell_data)]
-        if global_data is not None:
-            leaves += [global_data] if isinstance(global_data, TensorDict) else global_data.values()
-        if any(t.requires_grad for t in leaves):
+        for name, mesh in boundary_meshes.items():
+            keys = [FieldSchema.key(k) for k in self.boundary_schemas[name]] + [EFFECTIVE_MEASURE_KEY]
+            leaves += [mesh.points, *(mesh.cell_data.get(k, None) for k in keys)]
+        leaves += list(self._select_global_data(global_data, device).values(include_nested=True, leaves_only=True))
+        if any(isinstance(t, torch.Tensor) and t.requires_grad for t in leaves):
             raise ValueError(
                 "query_chunks(ready=...) takes inputs that require no gradient: a backward pass would run "
                 "their part of the graph on the second stream. Call without ready."
@@ -3531,7 +3546,13 @@ class QueryChunks:
         ### CUDA graphs replay one shape: where the boundary tokens fill their budget,
         ### every case's is the same.
         graphs = h.is_cuda and h.requires_grad and n_cells == model.n_boundary_tokens
-        for i, block in enumerate(model._block_callables(graphs)):
+        blocks = model._block_callables(graphs)
+        ### (a later boundary side's replays write over the graphs' state that these chunks read)
+        self._graphed_side = None
+        if model._block_graphs is not None and blocks is model._block_graphs:
+            model._graphed_sides += 1
+            self._graphed_side = model._graphed_sides
+        for i, block in enumerate(blocks):
             h, slices = block(
                 h, log_w, r, tokens["n_hat"], tokens["g_hat"], _EPS, vecs, tens, geo_kernel=self._geo_kernel, slices=True
             )
@@ -3560,7 +3581,16 @@ class QueryChunks:
         r"""Raise if a later :meth:`ISLA.query_chunks` call with ``ready`` was made
         on the device of this result of one: the second stream keeps what it made
         for the reads issued before its next call, and may write that memory after
-        it (:class:`~physicsnemo.experimental.models.isla._second_stream.SecondStream`)."""
+        it (:class:`~physicsnemo.experimental.models.isla._second_stream.SecondStream`);
+        or if this result's blocks replayed CUDA graphs (``compile_blocks``) and a later
+        boundary side of its model replayed them again, writing over the state its
+        chunks read."""
+        if self._graphed_side is not None and self._model._graphed_sides != self._graphed_side:
+            raise RuntimeError(
+                "this QueryChunks' boundary side ran its blocks as CUDA graphs, and a later boundary side of its "
+                "model replayed them, writing over the state its chunks read. Use every chunk and backward() "
+                "before the next training step's boundary side, and clone what is to be kept."
+            )
         if self._second is not None and self._second.calls != self._second_call:
             raise RuntimeError(
                 "this QueryChunks came from query_chunks(ready=...), and a later such call was made on its "
@@ -3592,7 +3622,8 @@ class QueryChunks:
         Parameters
         ----------
         max_pairs : int, optional, default=None
-            The most walk pairs (:attr:`pair_counts`) a range may hold.
+            The most walk pairs (:attr:`pair_counts`) a range may hold, a
+            positive integer.
         max_bytes : int or "free", optional, default=None
             The most memory a range may take above what is allocated when it
             starts, as the model predicts it from its dimensions, the surface's
@@ -3625,11 +3656,18 @@ class QueryChunks:
 
         Raises
         ------
+        ValueError
+            If neither bound is given, ``max_pairs`` is not a positive integer, or
+            ``max_bytes`` is neither an integer nor ``"free"``.
         torch.OutOfMemoryError
             If one point alone is predicted to take more than ``max_bytes``.
         """
         if max_pairs is None and max_bytes is None:
             raise ValueError("spans takes a bound: max_pairs, max_bytes or both")
+        if max_pairs is not None:
+            max_pairs = _integer_knob("max_pairs", max_pairs)
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, (numbers.Integral, str, type(None))):
+            raise ValueError(f"max_bytes is a number of bytes or 'free'; got {max_bytes!r}")
         if isinstance(max_bytes, str):
             if max_bytes != "free":
                 raise ValueError(f"max_bytes is a number of bytes or 'free'; got {max_bytes!r}")
@@ -3863,9 +3901,9 @@ class QueryChunks:
         ----------
         model : ISLA
             An interior ISLA of this object's model's class in eval mode, built with
-            equal arguments, with equal knobs (``n_boundary_tokens``,
-            ``tree_read_theta``, ``query_chunk_pairs``), execution choices, parameter
-            dtype and device.
+            equal arguments, with equal knobs (``n_boundary_tokens`` and
+            ``tree_read_theta``; ``query_chunk_pairs`` is ``forward``'s alone),
+            execution choices, parameter dtype and device.
 
         Returns
         -------
@@ -3892,7 +3930,7 @@ class QueryChunks:
             for what, same in (
                 ("class", type(model) is type(lead)),
                 ("constructor arguments", model._args == lead._args),
-                ("knobs", all(getattr(model, k) == getattr(lead, k) for k in sorted(ISLA._overridable_args))),
+                ("knobs", all(getattr(model, k) == getattr(lead, k) for k in ("n_boundary_tokens", "tree_read_theta"))),
                 ("execution choices", all(getattr(model, k) == getattr(lead, k) for k in _KERNEL_CHOICES)),
                 ("parameter dtype or device", (model.head.weight.dtype, model.head.weight.device) == (lead.head.weight.dtype, lead.head.weight.device)),
             )

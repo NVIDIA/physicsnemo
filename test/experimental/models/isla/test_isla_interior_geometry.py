@@ -1815,3 +1815,22 @@ def test_tie_search_on_cuda_matches_cpu(dim):
     assert torch.allclose(d2.cpu(), d, atol=1e-6, rtol=0)
     assert torch.allclose(u2.cpu(), u, atol=1e-5, rtol=0)
     assert torch.equal(u2.cpu().norm(dim=-1) < 1 - 1e-5, u.norm(dim=-1) < 1 - 1e-5)
+
+
+@pytest.mark.filterwarnings("error:The .grad attribute:UserWarning")
+def test_the_search_hands_warp_its_vertices_without_their_graph():
+    """Warp reads the ``.grad`` of a tensor that requires one: the search gives it
+    the vertices detached, so a geometry differentiable in vertices that are not a
+    leaf (of two pieces, whose search runs outside its custom op) reads no ``.grad``
+    of a tensor that is not a leaf, which torch warns of."""
+    s = sphere_icosahedral.load(radius=1.0, subdivisions=1)
+    shift = torch.tensor([3.0, 0.0, 0.0])
+    cells = torch.cat([s.cells, s.cells + s.points.shape[0]])
+    points = torch.cat([s.points, s.points + shift]).double().requires_grad_()
+    q = 1.5 * torch.randn(
+        20, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0)
+    )
+    moved = points + 0.0  # (vertices that are not a leaf, as a model's moved boundary)
+    d, u = geometry._signed_geometry(*geometry._closest_features(q, moved, cells)[0])
+    (d.sum() + u.sum()).backward()
+    assert torch.isfinite(points.grad).all()

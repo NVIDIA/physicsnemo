@@ -40,6 +40,7 @@ from tensordict import TensorDict
 from physicsnemo.core.module import Module
 from physicsnemo.experimental.models.isla import ISLA
 from physicsnemo.mesh import Mesh
+from test.experimental.models.isla._marks import requires_cuda
 from test.experimental.models.isla._meshes import (
     cloud,
     law,
@@ -647,12 +648,36 @@ def test_a_checkpoint_keeps_the_priors(tmp_path, interior):
     assert same(_run(loaded, meshes, gd, q), _run(m, meshes, gd, q), atol=0.0)
 
 
-def test_a_reordered_prior_schema_is_refused():
-    m = _fresh("residual")
+@EVERY
+def test_a_reordered_prior_schema_loads_and_predicts_the_same(form):
+    """No weight follows the prior fields' order (each output reads its prior by
+    name), so a state dict loads into a model that declares its priors in another
+    order, whose outputs are bitwise the same."""
+    m = _model(form)
     reordered = dict(reversed(list(PRIORS.items())))
-    other = ISLA(**{**KW, "prior_schema": reordered, "prior_residual": RESIDUAL})
-    with pytest.raises(RuntimeError, match="prior_schema"):
-        other.load_state_dict(m.state_dict())
+    other = ISLA(**{**KW, "prior_schema": reordered, **FORMS[form]}).double().eval()
+    other.load_state_dict(m.state_dict())
+    other.tree_read_theta = m.tree_read_theta
+    meshes, gd, q = _task_case(True)
+    assert same(_run(other, meshes, gd, q), _run(m, meshes, gd, q), atol=0.0)
+
+
+@pytest.mark.cuda
+@requires_cuda
+def test_the_gain_head_draws_from_no_rng_under_a_cuda_default_device():
+    """Under a CUDA default device, the gain's head is made there, and neither the CPU
+    nor the CUDA RNG advances for it: every other parameter is bitwise the model's
+    without it."""
+    with torch.device("cuda"):
+        torch.manual_seed(0)
+        base = ISLA(**KW)
+        states = torch.get_rng_state(), torch.cuda.get_rng_state()
+        m = _fresh("affine")
+        assert torch.equal(states[0], torch.get_rng_state())
+        assert torch.equal(states[1], torch.cuda.get_rng_state())
+    assert m.prior_affine_head.weight.is_cuda
+    a, b = base.state_dict(), m.state_dict()
+    assert all(torch.equal(b[k], a[k]) for k in a)
 
 
 def test_refusals():
@@ -676,6 +701,10 @@ def test_refusals():
         (
             dict(base, prior_residual={"v": "prior.velocity"}, prior_affine="v"),
             "sequence",
+        ),
+        (
+            dict(base, prior_residual=RESIDUAL, prior_affine=["p", "p"]),
+            "more than once",
         ),
         (
             dict(KW, prior_schema={"a": {"rank": 0, "units": {"rho": 1}}}),

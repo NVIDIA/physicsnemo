@@ -34,6 +34,7 @@ import importlib
 import importlib.util
 import os
 
+import torch
 from packaging.version import parse
 
 from physicsnemo.core import version_check
@@ -57,15 +58,27 @@ def triton_available(min_version: str = TRITON_MIN_VERSION) -> bool:
     return parse(importlib.import_module("triton").__version__) >= parse(min_version)
 
 
+#: The compute capabilities on which cuBLAS emulates float32 products by bfloat16 ones
+#: (its BF16x9 emulation, from CUDA 12.9 on), as its documentation's *Floating Point
+#: Emulation* lists them.
+CUBLAS_FLOAT32_EMULATION_CAPABILITIES = ((10, 0), (10, 3))
+
+
 @functools.cache
-def float32_dot_precision() -> str:
-    r"""The input precision of ISLA's float32 Triton dots: ``"bf16x6"`` (each operand split
-    into three bfloat16 terms, six of their nine products on the tensor cores: float32
-    accuracy, not IEEE float32's bits) in a process that opts into cuBLAS's float32
-    emulation with ``CUBLAS_EMULATE_SINGLE_PRECISION=1``, else ``"ieee"``. The same
+def float32_dot_precision(device: torch.device) -> str:
+    r"""The input precision of ISLA's float32 Triton dots on ``device``: ``"bf16x6"``
+    (each operand split into three bfloat16 terms, six of their nine products on the
+    tensor cores: float32 accuracy, not IEEE float32's bits) where cuBLAS emulates its
+    own float32 products, else ``"ieee"``: in a process that opts into cuBLAS's float32
+    emulation with ``CUBLAS_EMULATE_SINGLE_PRECISION=1``, on a CUDA device of
+    :data:`CUBLAS_FLOAT32_EMULATION_CAPABILITIES` with CUDA 12.9 or later. The same
     switch as cuBLAS's (PyTorch 2.13 has no setting of its own for it), read once per
-    process as cuBLAS reads it; any other value, or none, keeps IEEE float32."""
-    return "bf16x6" if os.environ.get("CUBLAS_EMULATE_SINGLE_PRECISION") == "1" else "ieee"
+    process and device as cuBLAS reads it; any other value, or none, keeps IEEE float32."""
+    if os.environ.get("CUBLAS_EMULATE_SINGLE_PRECISION") != "1" or device.type != "cuda":
+        return "ieee"
+    if torch.version.hip is not None or torch.version.cuda is None or parse(torch.version.cuda) < parse("12.9"):
+        return "ieee"
+    return "bf16x6" if torch.cuda.get_device_capability(device) in CUBLAS_FLOAT32_EMULATION_CAPABILITIES else "ieee"
 
 
 triton = tl = libdevice = None

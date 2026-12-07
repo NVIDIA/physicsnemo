@@ -470,7 +470,7 @@ def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
     a Gluon kernel that cannot be built (:func:`_on_gluon`)."""
     ### A float32 forward under float32 emulation takes the Triton kernel's bf16x6 dots.
     shape = (
-        meta["HID"] in (64, 128) if meta["NARROW"] else not backward and _triton.float32_dot_precision() == "ieee"
+        meta["HID"] in (64, 128) if meta["NARROW"] else not backward and _triton.float32_dot_precision(device) == "ieee"
     )
     if not (shape and _fallback.enabled(_GLUON)):
         return None
@@ -524,15 +524,15 @@ def _geometry_args(geometry: dict) -> tuple[tuple[torch.Tensor, ...], int]:
     return geo + ((sv if pb else geometry["src_r"]).detach().contiguous(), geometry["g_unit"].detach().contiguous()), pb
 
 
-def _with_kernel_options(launch, narrow: bool):
+def _with_kernel_options(launch, narrow: bool, device: torch.device):
     r"""``launch(PTX, F32_DOT)``: a basis kernel whose 16-bit GELU tables (``narrow``) are
     read by PTX's non-coherent load where the installed Triton builds it, else by
     ``tl.load`` of the same entries (the "PTX table load" falls back; the same bits);
     whose float32 dots (not ``narrow``) are IEEE float32 or, in a process that opts into
-    float32 emulation (:func:`~._triton.float32_dot_precision`), bf16x6 where it builds
+    float32 emulation (:func:`~._triton.float32_dot_precision` of ``device``), bf16x6 where it builds
     those (else the "float32 basis dots by bfloat16 products" fall back to IEEE)."""
     if not narrow:
-        if _triton.float32_dot_precision() != "bf16x6":
+        if _triton.float32_dot_precision(device) != "bf16x6":
             return launch(False, "ieee")
         return _fallback.run(
             "float32 basis dots by bfloat16 products", lambda: launch(False, "bf16x6"), lambda: launch(False, "ieee")
@@ -585,7 +585,7 @@ class _FusedBasis(torch.autograd.Function):
                         BLOCK=block, num_warps=BASIS_WARPS if meta["NARROW"] else BASIS_WARPS_FLOAT32,
                         enable_fp_fusion=False, PTX=ptx, F32_DOT=f32_dot, **meta,
                     ),
-                    meta["NARROW"],
+                    meta["NARROW"], qi.device,
                 ),
             )  # fmt: skip
         ctx.save_for_backward(qi, si, qr, qn, qw, sr, sn, sv, gu, w1, b1, w2, b2, w3, b3)
@@ -630,7 +630,7 @@ class _FusedBasis(torch.autograd.Function):
                         dout, parts, eps, BLOCK=BACKWARD_BLOCK, num_warps=BACKWARD_WARPS, enable_fp_fusion=False,
                         PTX=ptx, F32_DOT=f32_dot, **meta,
                     ),
-                    meta["NARROW"],
+                    meta["NARROW"], qi.device,
                 )  # fmt: skip
             return parts
 

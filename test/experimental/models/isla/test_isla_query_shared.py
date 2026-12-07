@@ -228,8 +228,9 @@ def test_a_chunk_with_a_graph_given_its_shared_part_equals_the_chunk_alone(reque
 
 def test_models_that_differ_beyond_their_weights_are_refused():
     """``for_model`` refuses a model of another width, one in training mode (or a
-    first model in training mode), one with another knob set after construction, and
-    one with another execution choice."""
+    first model in training mode), one with another knob that its chunks read set
+    after construction, and one with another execution choice; it takes one with
+    another ``query_chunk_pairs``, which only ``forward`` reads."""
     kw = _case()
     with torch.no_grad():
         chunks = _member(1).query_chunks(**kw)
@@ -243,6 +244,10 @@ def test_models_that_differ_beyond_their_weights_are_refused():
         other.tree_read_theta = 0.5 * other.tree_read_theta
         with pytest.raises(ValueError, match="knobs"):
             chunks.for_model(other)
+        ### (query_chunk_pairs is forward's alone: no QueryChunks reads it)
+        other = _member(2)
+        other.query_chunk_pairs = "auto"
+        assert chunks.for_model(other).n_points == chunks.n_points
         other = _member(2)
         other.reference_kernels = True
         with pytest.raises(ValueError, match="execution choices"):

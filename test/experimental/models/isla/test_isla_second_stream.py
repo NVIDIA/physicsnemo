@@ -796,6 +796,56 @@ def test_query_chunks_with_ready_refuses_inputs_that_require_a_gradient(device, 
     assert m.query_chunks(**case).n_points == 136
 
 
+def test_query_chunks_with_ready_refuses_a_model_off_cuda():
+    """``ready`` runs a part of the call on a CUDA stream: a model off CUDA raises
+    ISLA's error, before any event is read."""
+    m, case = _model(), _case(1)
+    with pytest.raises(ValueError, match="needs a model on CUDA"):
+        m.query_chunks(**case, ready=object())
+
+
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])
+def test_query_chunks_with_ready_refuses_an_event_never_recorded(device):
+    """An event never recorded completes at once, so the second stream would read
+    the inputs unfinished: it raises."""
+    m, case = _model().to(device), _case(1, device=device)
+    with pytest.raises(ValueError, match="never recorded"):
+        m.query_chunks(**case, ready=torch.cuda.Event())
+
+
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])
+def test_query_chunks_with_ready_takes_what_the_case_does_not_read_as_it_is(device):
+    """With ``ready``, the check for inputs that require a gradient reads only what
+    the case reads: a field no condition declares may require one, and a global may
+    be a plain number, as without ``ready``; the outputs are those without it."""
+    m, case = _model().to(device).eval(), _case(1, device=device)
+    mesh = case["boundary_meshes"]["wall"]
+    extra = torch.ones(mesh.n_cells, device=device, requires_grad=True)
+    mesh.cell_data["undeclared"] = extra
+    case["global_data"]["unused"] = 2.0
+    with torch.no_grad():
+        want = outputs(m.query_chunks(**case)(0, 136))
+        ready = torch.cuda.current_stream().record_event()
+        got = outputs(m.query_chunks(**case, ready=ready)(0, 136))
+    assert all(torch.equal(got[k], want[k]) for k in want)
+
+
+def test_a_result_used_after_a_later_graphed_boundary_side_raises(monkeypatch):
+    """Where a result's blocks replayed CUDA graphs, a later boundary side of its model
+    replays them over the state its chunks read: a chunk of the earlier result then
+    raises, and the later one runs. (The graphs stand in for the eager blocks here.)"""
+    m, case = _model(), _case(1)
+    m._block_graphs = list(m.blocks)
+    monkeypatch.setattr(
+        type(m), "_block_callables", lambda self, graphs=False: self._block_graphs
+    )
+    first = m.query_chunks(**case)
+    second = m.query_chunks(**case)
+    with pytest.raises(RuntimeError, match="CUDA graphs"):
+        first(0, 10)
+    assert second(0, 10).n_points == 10
+
+
 @pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])
 def test_a_result_used_after_a_later_call_with_ready_raises(device):
     """The second stream keeps what it made for a call until the next call with

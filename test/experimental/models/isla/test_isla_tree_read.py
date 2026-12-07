@@ -2654,7 +2654,7 @@ def test_the_float32_basis_under_float32_emulation_keeps_float32_accuracy(monkey
     monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
     case, seed, exact = _gluon_basis_case(3, 1)
     ieee = _basis_step(*case, seed, weights=True)
-    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda: "bf16x6")
+    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda device: "bf16x6")
     emulated = _basis_step(*case, seed, weights=True)
     ### Both passes take bf16x6 dots: the basis and the MLP's gradients round otherwise.
     assert not torch.equal(emulated[0], ieee[0])
@@ -2840,7 +2840,7 @@ def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
     from physicsnemo.experimental.models.isla import _fallback, _triton
     from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
 
-    monkeypatch.setattr(_triton, "float32_dot_precision", lambda: "ieee")
+    monkeypatch.setattr(_triton, "float32_dot_precision", lambda device: "ieee")
     name = "physicsnemo.experimental.models.isla._fused_basis_gluon"
     stand_in = types.ModuleType(name)
     stand_in.TMEM_COLUMNS = 512
@@ -2874,7 +2874,7 @@ def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
         assert fused_basis.gluon_kernels(dev, meta, True) is stand_in
         with monkeypatch.context() as m:
             ### Under float32 emulation the float32 forward takes the Triton kernel's bf16x6 dots.
-            m.setattr(_triton, "float32_dot_precision", lambda: "bf16x6")
+            m.setattr(_triton, "float32_dot_precision", lambda device: "bf16x6")
             assert fused_basis.gluon_kernels(dev, dict(meta, NARROW=False)) is None
             assert fused_basis.gluon_kernels(dev, meta) is stand_in
         assert fused_basis.gluon_kernels(dev, dict(meta, HID=32)) is None

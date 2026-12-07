@@ -716,15 +716,20 @@ def test_the_walk_fills_its_lists_in_ranges_of_points_past_warp_s_array_limit(
         f.frame_pairs(pf)
 
 
-def test_the_array_and_sort_limits_are_the_mesh_library_s():
-    """ISLA's own Warp array and CUDA sort limits (the intrinsic trees' and the
-    geometry's) equal those of the mesh library's cluster tree."""
-    from physicsnemo.experimental.models.isla import _geometry
-    from physicsnemo.mesh.spatial import cluster_tree
-
-    assert tree_intrinsic.WARP_MAX_ELEMENTS == cluster_tree._WARP_MAX_ELEMENTS
-    assert _geometry.WARP_MAX_ELEMENTS == cluster_tree._WARP_MAX_ELEMENTS
-    assert tree_intrinsic.CUDA_SORT_MAX_ELEMENTS == cluster_tree._CUDA_SORT_MAX_ELEMENTS
+def test_a_tree_deeper_than_the_walk_s_stack_raises_where_its_pairs_are_counted():
+    """The Warp box walk holds a stack of ``_BOX_STACK`` nodes per point. A tree deeper
+    than it (a line of cells whose measures double one by one) raises a clear error,
+    in the walk and where it only counts each point's pairs, which would otherwise stop
+    short."""
+    n = 130
+    x = torch.arange(n, dtype=torch.float64)
+    pts = torch.stack([x, torch.zeros_like(x)], 1)
+    nrm = torch.tensor([[0.0, 1.0]], dtype=torch.float64).expand(n, 2).contiguous()
+    f = BoundaryForest.build(pts, 2.0 ** (x - n), nrm, None, theta=0.0, leaf_size=LEAF)
+    pf = f.frame_points(pts[::25] + torch.tensor([0.0, 0.1], dtype=torch.float64))
+    for count_only in (True, False):
+        with pytest.raises(RuntimeError, match="deeper than"):
+            tree_intrinsic._box_pairs_warp(f.box_walk, pf, 0.0, count_only, f.n_cells)
 
 
 @requires_cuda

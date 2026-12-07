@@ -119,11 +119,14 @@ def _versions() -> str:
 
 
 def _summary(error: BaseException) -> str:
-    r"""The error's type and first line, and its cause's (Dynamo's wrapper of a backend's
-    error says only that the backend raised)."""
-    first = f"{type(error).__name__}: {next(iter(str(error).strip().splitlines()), '')}"
-    cause = getattr(error, "inner_exception", None) or error.__cause__
-    return first if cause is None else f"{first} {_summary(cause)}"
+    r"""The error's type and first line, and its causes' (Dynamo's wrapper of a backend's
+    error says only that the backend raised), each once."""
+    parts, seen = [], set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        parts.append(f"{type(error).__name__}: {next(iter(str(error).strip().splitlines()), '')}")
+        error = getattr(error, "inner_exception", None) or error.__cause__
+    return " ".join(parts)
 
 
 def disable(component: str, error: BaseException | str) -> None:

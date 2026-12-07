@@ -797,13 +797,13 @@ def _plan_source_items(plan: PairPlan):
     return items
 
 
-def _with_f32_dot(launch, narrow: bool):
+def _with_f32_dot(launch, narrow: bool, device: torch.device):
     r"""``launch(F32_DOT)``: a read kernel whose float32 kernel terms (not ``narrow``) are
     IEEE float32 broadcast sums, or, in a process that opts into float32 emulation
-    (:func:`~._triton.float32_dot_precision`), a bf16x6 dot where the installed Triton
+    (:func:`~._triton.float32_dot_precision` of ``device``), a bf16x6 dot where the installed Triton
     builds it (else the "float32 kernel terms by bfloat16 products" component falls
     back to the sums)."""
-    if narrow or _triton.float32_dot_precision() != "bf16x6":
+    if narrow or _triton.float32_dot_precision(device) != "bf16x6":
         return launch("")
     return _fallback.run(
         "float32 kernel terms by bfloat16 products", lambda: launch("bf16x6"), lambda: launch("")
@@ -839,7 +839,7 @@ class _FusedKernelRead(torch.autograd.Function):
                 T=TILE_ROWS, S=_slots(h), NARROW=_narrow(basis), BF16=_bf16(k, v), CARRIED=bool(m), M=max(m, 1),
                 MP=mp, F32_DOT=f32_dot, num_warps=NUM_WARPS,
                 **({} if torch.version.hip else {"maxnreg": FORWARD_MAXNREG_WIDE if wide else FORWARD_MAXNREG}),
-            ), _narrow(basis))  # fmt: skip
+            ), _narrow(basis), q.device)  # fmt: skip
         ctx.save_for_backward(basis, w, logm, q, k, v, carried, out, outc, lse)
         ctx.plan, ctx.scale, ctx.grad, ctx.m, ctx.out_dtype = plan, scale, grad, m, out_dtype
         ctx.autocast = _fallback.autocast_state(q.device.type)
@@ -925,7 +925,7 @@ class _FusedKernelRead(torch.autograd.Function):
                 BASIS_GRAD=acc is not None, FIRST=first, NARROW=narrow, BF16=_bf16(k, v), CARRIED=bool(m),
                 M=max(m, 1), MP=mp, F32_DOT=f32_dot, num_warps=NUM_WARPS,
                 **({"maxnreg": POINT_MAXNREG} if cap else {}),
-            ), narrow)  # fmt: skip
+            ), narrow, q.device)  # fmt: skip
             ctx.basis_done = acc is not None  # the basis gradient is in acc, whatever fails after
         if plan.n_b:
             ### Each source's dk and dv: every item's part, then their sum in item order.
