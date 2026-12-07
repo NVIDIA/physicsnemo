@@ -769,3 +769,22 @@ def test_refusals():
     with pytest.raises(ValueError, match="prior_schema"):
         _run(surface, stripped, gd, None)
     assert same(_run(m, cell_nan, gd, q), _run(m, meshes, gd, q), atol=0.0)
+
+
+@EVERY
+def test_a_surface_task_reads_priors_at_its_prediction_boundaries_only(form):
+    """A surface task's prediction points are its prediction boundaries' cells, whose
+    priors alone it reads: a boundary read as a condition only (the inlet) needs none,
+    and its prior values, where given, change no output."""
+    m = _model(form, interior=False)
+    meshes, gd, _ = _case()
+    inlet = meshes["inlet"]
+    data = _flat(inlet.cell_data)
+    want = _run(m, meshes, gd, None)
+    bare = {k: t for k, t in data.items() if k not in PRIORS}
+    shifted = {k: t + 5.0 if k in PRIORS else t for k, t in data.items()}
+    for given in (bare, shifted):
+        mesh = Mesh(
+            points=inlet.points, cells=inlet.cells, cell_data=_td(given, inlet.n_cells)
+        )
+        assert same(_run(m, {**meshes, "inlet": mesh}, gd, None), want, atol=0.0)

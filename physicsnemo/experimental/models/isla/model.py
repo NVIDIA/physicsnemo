@@ -1047,7 +1047,8 @@ class ISLA(Module):
         (possibly dotted) name, so it takes no ``scale``: in an interior task
         from ``prediction_points.point_data``, a value at every prediction
         point, and in a surface task, whose prediction points are cells, from
-        the ``cell_data`` of every given boundary, a value at every cell. A
+        the ``cell_data`` of each of the ``prediction_boundaries``, a value at
+        every cell (a boundary read as a condition only needs none). A
         prior's values read as boundary inputs are boundary data, declared in
         ``boundary_schemas`` like any posed value.
     prior_residual : Mapping[str, str], optional, default=None
@@ -1092,8 +1093,8 @@ class ISLA(Module):
         centroid, its normal the cell normal, and its quadrature measure the
         cell's effective measure (``cell_data["_effective_measure"]``) when
         present, else the cell's geometric measure. Each condition's
-        ``boundary_schemas`` fields, and in a surface task every mesh's
-        ``prior_schema`` fields, are read from its mesh's ``cell_data`` by their
+        ``boundary_schemas`` fields, and in a surface task each prediction
+        boundary's ``prior_schema`` fields, are read from its mesh's ``cell_data`` by their
         (possibly dotted) names; other cell data are ignored. A surface
         task's tokens are every cell of every given boundary: those of its
         prediction boundaries and those read as conditions only (a tunnel's
@@ -2449,7 +2450,7 @@ class ISLA(Module):
                 mesh.n_cells,
                 f"boundary_meshes[{name!r}].cell_data",
             )
-            if self.prior_schema and not self.interior:
+            if self.prior_schema and not self.interior and name in (prediction_boundaries or ()):
                 label = f"boundary_meshes[{name!r}].cell_data (prior_schema)"
                 self._check_fields(self.prior_schema, mesh.cell_data, mesh.n_cells, label)
         if prediction_points is None:
@@ -2920,10 +2921,17 @@ class ISLA(Module):
             dim=1,
         )
         ### A surface task's prediction points are its cells: their priors, as given
-        ### (prior_residual), as the interior task's query carries them.
+        ### (prior_residual), as the interior task's query carries them; the cells of a
+        ### boundary read as a condition only carry zeros, which no output reads.
         if self.prior_schema and prediction_points is None:
             values = []
             for name, m in zip(names, meshes):
+                if name not in prediction_boundaries:
+                    zeros = TensorDict({}, batch_size=[m.n_cells], device=like.device)
+                    for field, spec in self.prior_schema.items():
+                        zeros.set(FieldSchema.key(field), like.new_zeros(m.n_cells, *spec.shape(self.n_spatial_dims)))
+                    values.append(TensorDict(prior=zeros, batch_size=[m.n_cells]))
+                    continue
                 if not is_tracing():
                     for field in self.prior_schema:
                         tests.append(
