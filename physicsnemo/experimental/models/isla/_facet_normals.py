@@ -865,9 +865,8 @@ def _unit(v: torch.Tensor):
 def _direction(off: torch.Tensor) -> torch.Tensor:
     r"""The unit vector of the offsets ``off`` ``(..., d)`` from the closest point to
     the query, at any length above zero (zero stays zero: the wall's rows, which take
-    the closest-point direction)."""
-    r = off.norm(dim=-1, keepdim=True)
-    return off / torch.where(r > 0, r, 1.0)
+    the closest-point direction): :func:`_unit`'s vector."""
+    return _unit(off)[0]
 
 
 def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
