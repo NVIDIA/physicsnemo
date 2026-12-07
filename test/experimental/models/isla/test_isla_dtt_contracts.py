@@ -584,8 +584,9 @@ def test_planned_bytes_grow_with_the_pieces_as_the_search_s_table(monkeypatch):
         return out
 
     monkeypatch.setattr(_geometry, "_nearest_piece_cells", spy)
-    ### (40 points of float64 geometry results, 32 bytes each: at once with 40 pieces, not 120)
-    monkeypatch.setattr(isla_model, "_SECOND_STREAM_GEOMETRY_POINTS", 1000)
+    ### (40 points of float64 geometry, results and working memory 1,952 bytes each, against a bound of
+    ### 64 such points: at once with 40 pieces' tables, 17 bytes per point and piece, not with 120)
+    monkeypatch.setattr(isla_model, "_SECOND_STREAM_GEOMETRY_POINTS", 64)
     m = _model()
     rates = []
     for n in (40, 120):

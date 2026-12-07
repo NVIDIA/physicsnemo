@@ -807,10 +807,14 @@ def test_query_chunks_with_ready_refuses_a_model_off_cuda():
 @pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])
 def test_query_chunks_with_ready_refuses_an_event_never_recorded(device):
     """An event never recorded completes at once, so the second stream would read
-    the inputs unfinished: it raises."""
+    the inputs unfinished: it raises. A generic ``torch.Event``, which does not say
+    whether it was recorded, is taken as given."""
     m, case = _model().to(device), _case(1, device=device)
     with pytest.raises(ValueError, match="never recorded"):
         m.query_chunks(**case, ready=torch.cuda.Event())
+    ready = torch.Event(device=device)
+    ready.record()
+    m.query_chunks(**case, ready=ready)
 
 
 @pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])

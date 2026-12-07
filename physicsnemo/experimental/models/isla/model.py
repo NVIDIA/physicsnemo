@@ -373,13 +373,22 @@ _TOKEN_ALIGNMENT = 32
 #: :meth:`ISLA.query_chunks` with ``ready`` measures its prediction points' geometry
 #: at once, on its second stream, where the bytes of it that grow with the points are
 #: at most those of this many points on a surface of one piece: the results (a
-#: distance and a direction per point) and, on a surface of several connected pieces,
-#: the search's dense tables over the points and pieces (:func:`_piece_bytes`).
-#: Otherwise each chunk of :class:`QueryChunks` measures its own, so that the
-#: geometry's memory follows the chunk and not the point count. At this bound on a
-#: surface of one piece, the search's working memory that grows with the points is
-#: about 0.4 GiB (3-D, float32), beside its boundary-side part; the results are 8 MiB.
+#: distance and a direction per point), the search's working memory
+#: (:data:`_GEOMETRY_WORK_VALUES`) and, on a surface of several connected pieces, the
+#: search's dense tables over the points and pieces (:func:`_piece_bytes`). Otherwise
+#: each chunk of :class:`QueryChunks` measures its own, so that the geometry's memory
+#: follows the chunk and not the point count. At this bound on a surface of one piece,
+#: the search's working memory is about 0.4 GiB (3-D, float32), beside its
+#: boundary-side part; the results are 8 MiB.
 _SECOND_STREAM_GEOMETRY_POINTS = 2**19
+#: The geometry search's working memory per prediction point on a surface of one piece,
+#: beside its results and its boundary side, in values of the points' dtype: 791 to 901
+#: bytes per point measured in three dimensions in float32 (the fast search on CUDA,
+#: surfaces of 1,280 and 20,480 cells, 2**15 to 2**17 points), rounded up. With it, a
+#: surface of a few pieces keeps nearly the whole bound of
+#: :data:`_SECOND_STREAM_GEOMETRY_POINTS` (two pieces: 97% in float32), and one of many pieces
+#: measures at once only as many points as its tables leave room for.
+_GEOMETRY_WORK_VALUES = 240
 #: The default of ``query_chunk_pairs``: the most walk pairs (prediction point,
 #: boundary source) an interior task's :meth:`ISLA.forward` reads in one chunk of
 #: prediction points. Above it the points run in chunks of consecutive points, each
@@ -2687,7 +2696,7 @@ class ISLA(Module):
         CUDA graphs (``compile_blocks`` in the class docstring: a training step on
         CUDA), the graphs hold the boundary side's state: use the result, every chunk and
         ``chunks.backward()`` before the next training step's boundary side runs
-        on the device, which writes that state over.
+        on the device, which writes that state over. A later use raises.
 
         Each chunk computes its own points' geometry (their signed distance and
         direction), so the geometry's memory grows with the chunk, not with all
@@ -2771,7 +2780,9 @@ class ISLA(Module):
         device = self.head.weight.device
         if device.type != "cuda":
             raise ValueError("query_chunks(ready=...) needs a model on CUDA, whose second stream it runs on")
-        if ready.cuda_event == 0:
+        ### A torch.cuda.Event never recorded has no CUDA event yet (a generic torch.Event does not
+        ### say, and is taken as given).
+        if getattr(ready, "cuda_event", None) == 0:
             raise ValueError(
                 "query_chunks(ready=...) takes an event recorded after the inputs were made (an event never "
                 "recorded completes at once, so the second stream would read them unfinished)"
@@ -2810,10 +2821,10 @@ class ISLA(Module):
         ### many to measure at once. Otherwise the forest's structures are made while
         ### the host waits for the geometry's searches (set_aside).
         q_points, geometry = inputs.query["points"][0], None
-        results = (1 + q_points.shape[1]) * q_points.dtype.itemsize
-        at_once = _SECOND_STREAM_GEOMETRY_POINTS * results
+        per_point = (1 + q_points.shape[1] + _GEOMETRY_WORK_VALUES) * q_points.dtype.itemsize
+        at_once = _SECOND_STREAM_GEOMETRY_POINTS * per_point
         if q_points.shape[0] > _SECOND_STREAM_GEOMETRY_POINTS or q_points.shape[0] * (
-            results + _piece_bytes(inputs.surface, q_points.dtype)
+            per_point + _piece_bytes(inputs.surface, q_points.dtype)
         ) > at_once:
             return inputs, tree_read_structures(**forest), geometry
         with set_aside(lambda: tree_read_structures(**forest), list(forest.values()), q_points.device) as structures:

@@ -94,8 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
-- ISLA learns a gain on each output, so an output's magnitude can follow the
-  case linearly in a logarithm.
+- ISLA learns a gain on each output, the exponential of a linear map of the
+  state, so an output's scale can vary by orders of magnitude between cases.
 - ISLA's interior task adds to each even-parity vector output the boundary
   positions, normals and vector inputs that its boundary read averages, weighted
   pair by pair, so the boundary's overall symmetry does not fix those outputs'
