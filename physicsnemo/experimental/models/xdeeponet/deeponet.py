@@ -611,7 +611,7 @@ class DeepONet(Module):
         x_branch2: Float[Tensor, "..."] | None,
         target_times: Float[Tensor, "..."] | None,
     ) -> Float[Tensor, "..."]:
-        """Evaluate the selected input convention with an explicit channel axis."""
+        r"""Evaluate the selected input convention with an explicit channel axis."""
         if self.auto_pad:
             if self.trunk is None:
                 # Trunkless packed mode: ``model(x)`` only.
