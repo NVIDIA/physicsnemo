@@ -592,6 +592,33 @@ def test_every_parameter_receives_a_gradient(form, interior):
 
 
 @TASK
+def test_the_priors_are_data(interior):
+    """The priors are data: a prior computed with autograd gets no gradient through
+    the model, and query_chunks' chunks, which all read it, each run their backward
+    pass."""
+    meshes, gd, q = _task_case(interior)
+    src = torch.ones((), dtype=D, requires_grad=True)
+    fields = [mesh.cell_data for mesh in meshes.values()]
+    for data in fields + ([q.point_data] if q is not None else []):
+        for name in PRIORS:
+            key = tuple(name.split("."))
+            data[key] = data[key] * src
+    m = _model("affine", interior=interior).train()
+    sum(o.square().sum() for o in _run(m, meshes, gd, q, grad=True).values()).backward()
+    assert src.grad is None
+    if not interior:
+        return
+    chunks = m.query_chunks(boundary_meshes=meshes, prediction_points=q, global_data=gd)
+    for a in range(0, chunks.n_points, 11):
+        sum(
+            o.square().sum()
+            for o in outputs(chunks(a, min(a + 11, chunks.n_points))).values()
+        ).backward()
+    chunks.backward()
+    assert src.grad is None
+
+
+@TASK
 @EVERY
 def test_a_bf16_autocast_step_is_finite(form, interior):
     m = _wake_prior_head(live(_fresh(form, interior=interior)))

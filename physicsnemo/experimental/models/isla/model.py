@@ -1041,7 +1041,8 @@ class ISLA(Module):
         under a forked RNG after every other module, so every other parameter,
         and every later random draw, is the model's without it; with no prior
         declared it does not exist. The priors are data: no derivative is taken
-        through whatever computed them.
+        through whatever computed them, and a derivative of the outputs, with
+        respect to the prediction points too, holds the priors fixed.
 
     Forward
     -------
@@ -1702,8 +1703,8 @@ class ISLA(Module):
 
     def _prior_values(self, data: TensorDict, dtype: torch.dtype) -> TensorDict:
         r"""The prior fields of ``data`` (point or cell data) in ``dtype``, as given
-        (physical units), a TensorDict keyed by the fields' names."""
-        return data.select(*(FieldSchema.key(n) for n in self.prior_schema)).apply(lambda t: t.to(dtype))
+        (physical units) and detached, a TensorDict keyed by the fields' names."""
+        return data.select(*(FieldSchema.key(n) for n in self.prior_schema)).apply(lambda t: t.detach().to(dtype))
 
     @staticmethod
     def _offsets(widths) -> tuple[int, ...]:
