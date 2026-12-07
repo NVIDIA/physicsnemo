@@ -21,6 +21,7 @@ against float64 arithmetic; its splits do not depend on the read's angle."""
 
 import ctypes
 import itertools
+import warnings
 
 import pytest
 import torch
@@ -727,20 +728,40 @@ def test_the_array_and_sort_limits_are_the_mesh_library_s():
     assert tree_intrinsic.CUDA_SORT_MAX_ELEMENTS == cluster_tree._CUDA_SORT_MAX_ELEMENTS
 
 
-def test_a_tree_deeper_than_the_walk_s_stack_raises_where_its_pairs_are_counted():
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("theta", [0.0, 1.0])
+def test_a_tree_deeper_than_the_walk_s_stack_takes_the_torch_walk(
+    device, theta, monkeypatch
+):
     """The Warp box walk holds a stack of ``_BOX_STACK`` nodes per point. A tree deeper
-    than it (a line of cells whose measures double one by one) raises a clear error,
-    in the walk and where it only counts each point's pairs, which would otherwise stop
-    short."""
-    n = 130
-    x = torch.arange(n, dtype=torch.float64)
+    than it (a line of cells whose measures grow by a fifth one by one) has the torch
+    walk walk it: its lists and counts are the torch walk's, with one
+    ISLAReferencePathWarning on CUDA."""
+    n = 1000
+    x = torch.arange(n, dtype=D, device=device)
     pts = torch.stack([x, torch.zeros_like(x)], 1)
-    nrm = torch.tensor([[0.0, 1.0]], dtype=torch.float64).expand(n, 2).contiguous()
-    f = BoundaryForest.build(pts, 2.0 ** (x - n), nrm, None, theta=0.0, leaf_size=LEAF)
-    pf = f.frame_points(pts[::25] + torch.tensor([0.0, 0.1], dtype=torch.float64))
-    for count_only in (True, False):
-        with pytest.raises(RuntimeError, match="deeper than"):
-            tree_intrinsic._box_pairs_warp(f.box_walk, pf, 0.0, count_only, f.n_cells)
+    nrm = torch.tensor([[0.0, 1.0]], dtype=D, device=device).expand(n, 2).contiguous()
+    f = BoundaryForest.build(
+        pts, 1.2 ** (x - x.max()), nrm, None, theta=theta, leaf_size=LEAF
+    )
+    pf = f.frame_points(pts[::25] + torch.tensor([0.0, 0.1], dtype=D, device=device))
+    monkeypatch.setattr(tree_intrinsic, "_DEEP_TREE_TOLD", set())
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always", _fallback.ISLAReferencePathWarning)
+        pairs, counts = f.frame_pairs(pf), f.frame_pairs(pf, count_only=True)
+    told = [w for w in record if w.category is _fallback.ISLAReferencePathWarning]
+    assert len(told) == (device == "cuda") and _fallback.enabled("intrinsic box walk")
+    qi, si, n_node = tree_intrinsic._box_pairs_reference(
+        f.box_walk, pf, theta, False, f.n_cells
+    )
+    assert (
+        torch.equal(pairs[0], qi) and torch.equal(pairs[1], si) and pairs[2] == n_node
+    )
+    ref_counts = tree_intrinsic._box_pairs_reference(
+        f.box_walk, pf, theta, True, f.n_cells
+    )
+    assert torch.equal(counts, ref_counts)
+    assert torch.equal(counts, pairs[0].bincount(minlength=pf.shape[-2]))
 
 
 @requires_cuda

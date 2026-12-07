@@ -69,7 +69,8 @@ The launches are recorded once per build and replayed level by level, on buffers
 that seldom grow. Where Warp cannot build the module or replay its launches, the
 build, the walk and the launches fall back to their references with one warning
 (:mod:`._fallback`): the torch build (:func:`_build_reference`), the torch walk
-(:func:`_box_pairs_reference`) and plain launches. In two dimensions the cells are
+(:func:`_box_pairs_reference`) and plain launches. A tree deeper than the walk's stack
+has the torch walk walk it, with one warning on CUDA. In two dimensions the cells are
 embedded in three, with a zero third coordinate, which changes no split.
 
 A node's moments, axis and frame are a function of its cells in their order alone,
@@ -983,6 +984,8 @@ def box_table(frames, lo, hi, stats, theta: float) -> torch.Tensor:
 #: node per level, plus two.
 _BOX_STACK = 96
 _box_stack = wp.types.vector(length=_BOX_STACK, dtype=wp.int32)
+#: The message of a tree deeper than the walk's stack, once told (once per process).
+_DEEP_TREE_TOLD: set[str] = set()
 
 
 @wp.struct
@@ -1354,7 +1357,9 @@ def _box_pairs_warp(walk: dict, points_f: torch.Tensor, theta: float, count_only
     (each tree's row of the points); or with ``count_only`` each point's number of pairs ``(Q,)``. In float32 whatever
     the points' dtype (:func:`_box_far`'s certificate), in Warp on the points' device:
     each point's cells first, tree by tree, then its nodes, tree by tree, each tree's in
-    its walk's order."""
+    its walk's order. A tree deeper than the walk's stack has
+    :func:`_box_pairs_reference` walk it, the first time with one
+    :class:`~._fallback.ISLAReferencePathWarning` on CUDA (logged elsewhere)."""
     device = points_f.device
     n_q = points_f.shape[-2]
     if n_q == 0:
@@ -1393,10 +1398,17 @@ def _box_pairs_warp(walk: dict, points_f: torch.Tensor, theta: float, count_only
     ### counts stop at the stack).
     *totals, overflowed = torch.cat([*(e[-1:] for e in ends), overflow]).tolist()
     if overflowed:
-        raise RuntimeError(
-            f"the intrinsic box walk passed its stack of {_BOX_STACK} nodes: the read's tree is deeper than "
-            f"{_BOX_STACK - 2} levels"
+        message = (
+            f"ISLA: a tree of the read is deeper than the intrinsic box walk's stack of {_BOX_STACK} nodes; "
+            "running the torch walk for the calls that walk one."
         )
+        if message not in _DEEP_TREE_TOLD:
+            _DEEP_TREE_TOLD.add(message)
+            if points_f.is_cuda:
+                _fallback.not_taken(message)
+            else:
+                _fallback.logger.info(message)
+        return _box_pairs_reference(walk, points_f, theta, count_only, n_cells)
     if count_only:
         return n_near.view(n_q, n_t).sum(1) + n_far.view(n_q, n_t).sum(1)
     ### A Warp array holds fewer than WARP_MAX_ELEMENTS entries: the fill takes the points
