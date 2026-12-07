@@ -28,18 +28,18 @@ named fields of declared rank: scalars, vectors, and tensors up to rank 4.
 Each output field is covariant according to its rank. The attention uses only
 invariants of each cell's and each point's vectors, such as its position, its
 normal, and the global directions. The output heads rebuild each field from
-those vectors, so the network is exactly covariant by construction. The full
+those vectors, so that the network is exactly covariant by construction. The full
 model is exactly covariant, up to roundoff, except on some symmetric or nearly
-symmetric boundaries: the interior task draws its boundary tokens, and in three
-dimensions orders its distance search, in the boundary's canonical frame. The
-module docstring below (*Where the covariance is exact*) says where the model is
-exact and why.
+symmetric boundaries. This exception arises because the interior task draws its
+boundary tokens, and in three dimensions orders its distance search, in the
+boundary's canonical frame. The module docstring below (*Where the covariance is
+exact*) says where the model is exact and why.
 
 Either task can also read a known approximation of its solution at its
 prediction points, such as a cheaper model's fields, declared in
 ``prior_schema``. Each output named in ``prior_residual`` then adds its prior,
-optionally with a learned gain per case (``prior_affine``), so that the network
-predicts the difference.
+optionally with a learned gain for each case (``prior_affine``), so that the
+network predicts the difference.
 
 ISLA is in ``physicsnemo.experimental.models.isla`` and can change between
 releases. The class docstring below documents its inputs and outputs, and the
@@ -52,7 +52,7 @@ Citation
 The architecture and its guarantees are described in Peter Sharpe, *ISLA: A
 Coordinate-Free, Measure-Weighted Transformer for Boundary-Driven PDEs*, arXiv
 preprint `arXiv:2611.17141 <https://arxiv.org/abs/2611.17141>`__, 2026. If you
-use or extend ISLA, please cite:
+use or extend ISLA, cite:
 
 .. code-block:: bibtex
 
@@ -99,7 +99,7 @@ sphere as the body, and a plane below it as the floor:
 
 For an interior task, set ``interior=True`` and pass ``prediction_points``, a
 point-cloud ``Mesh`` or an ``(N, n_spatial_dims)`` tensor, instead of
-``prediction_boundaries``. Pass the boundaries at full resolution: the forward
+``prediction_boundaries``. Pass the boundaries at full resolution. The forward
 pass samples up to ``n_boundary_tokens`` of their cells as boundary tokens. Each
 prediction depends only on its own point and the boundary, so ``forward``
 runs a large request in chunks of points (``query_chunk_pairs``), and
