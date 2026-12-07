@@ -64,26 +64,60 @@ defaults:
   run:
     shell: bash
 
+# Python, uv, container, extras, runner, nproc, label, timeouts and cache-key
+# prefixes come from .github/physicsnemo-ci.toml ([multigpu] and friends). The
+# MULTIGPU_* repository variables still override the runner and nproc, e.g. to
+# exercise the four-rank cases when that pool is available.
 env:
-  PYTHON_VERSION: "3.12"
-  UV_VERSION: "0.13.5"
-  EXTRAS_TAG: "cu13,natten-cu13,utils-extras,mesh-extras,nn-extras,model-extras,datapipes-extras,uq-extras,gnns,sym,transformer-engine-cu13"
-  UV_CACHE_KEY_PREFIX: "uv-cache-nightly-cuda13.3.1-devel-ubuntu24.04-py3.12-uv0.13.5-torch2.13-fullextras"
-  JIT_CACHE_KEY: "jit-cache-cuda13.3.1-devel-ubuntu24.04-py3.12-latest"
   JIT_CACHE_DIR: "/root/.cache/jit"
-  # Two GPUs match the runner inventory already used by this repository.
-  # Set both static repository variables together to exercise the cases that
-  # intentionally require four ranks when that pool becomes available.
-  MULTIGPU_DYNAMIC_NPROC: ${{ vars.MULTIGPU_DYNAMIC_NPROC || '2' }}
-  MULTIGPU_STATIC_NPROC: ${{ vars.MULTIGPU_STATIC_NPROC || '2' }}
   UV_FROZEN: "1"
   UV_NO_SYNC: "1"
   PYVISTA_OFF_SCREEN: "true"
 
 jobs:
+  config:
+    name: Read CI config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.config.outputs.python }}
+      uv: ${{ steps.config.outputs.uv }}
+      container: ${{ steps.config.outputs.container }}
+      container-options: ${{ steps.config.outputs.container-options }}
+      extras: ${{ steps.config.outputs.extras }}
+      runner-build: ${{ steps.config.outputs.runner-build }}
+      runner-gpu: ${{ steps.config.outputs.runner-gpu }}
+      runner-multigpu: ${{ steps.config.outputs.runner-multigpu }}
+      uv-cache-key-prefix: ${{ steps.config.outputs.uv-cache-key-prefix }}
+      testmon-cache-key-prefix: ${{ steps.config.outputs.testmon-cache-key-prefix }}
+      coverage-cache-key-prefix: ${{ steps.config.outputs.coverage-cache-key-prefix }}
+      jit-cache-key-prefix: ${{ steps.config.outputs.jit-cache-key-prefix }}
+      pytest-args: ${{ steps.config.outputs.pytest-args }}
+      doctest-args: ${{ steps.config.outputs.doctest-args }}
+      ci-data: ${{ steps.config.outputs.ci-data }}
+      coverage-omit-args: ${{ steps.config.outputs.coverage-omit-args }}
+      coverage-fail-under: ${{ steps.config.outputs.coverage-fail-under }}
+      multigpu: ${{ steps.config.outputs.multigpu }}
+      multigpu-label: ${{ steps.config.outputs.multigpu-label }}
+      multigpu-nproc: ${{ steps.config.outputs.multigpu-nproc }}
+      timeout-build: ${{ steps.config.outputs.timeout-build }}
+      timeout-testmon: ${{ steps.config.outputs.timeout-testmon }}
+      timeout-coverage: ${{ steps.config.outputs.timeout-coverage }}
+      timeout-reports: ${{ steps.config.outputs.timeout-reports }}
+      timeout-multigpu-dynamic: ${{ steps.config.outputs.timeout-multigpu-dynamic }}
+      timeout-multigpu-static: ${{ steps.config.outputs.timeout-multigpu-static }}
+      test-seconds: ${{ steps.config.outputs.test-seconds }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - id: config
+        uses: NVIDIA/physicsnemo-testing/.github/actions/read-ci-config@v0.1.1
+
   select:
     name: multi-GPU selection
-    if: ${{ github.event_name == 'push' }}
+    needs: config
+    if: ${{ github.event_name == 'push' && needs.config.outputs.multigpu == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -99,6 +133,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF_NAME: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
+          LABEL: ${{ needs.config.outputs.multigpu-label }}
         run: |
           set -euo pipefail
           if [[ "$REF_NAME" =~ ^pull-request/([1-9][0-9]*)$ ]]; then
@@ -110,7 +145,7 @@ jobs:
           labels=$(gh api "repos/${REPOSITORY}/pulls/${pr_number}" \
             --jq '[.labels[].name] | join("\n")')
           run=false
-          if grep -qxF "ci:multi-gpu" <<<"$labels"; then
+          if grep -qxF "$LABEL" <<<"$labels"; then
             run=true
           fi
           echo "run=${run}" >> "$GITHUB_OUTPUT"
@@ -119,27 +154,27 @@ jobs:
             echo
             echo "PR #${pr_number}: multi-GPU=${run}"
             echo
-            echo "Opt in with the \`ci:multi-gpu\` label before the next"
+            echo "Opt in with the \`${LABEL}\` label before the next"
             echo "mirror push, or use the manual workflow dispatch."
           } >> "$GITHUB_STEP_SUMMARY"
 
   multigpu_dynamic:
     name: multigpu-dynamic
-    needs: select
+    needs: [config, select]
     if: >-
-      ${{ !cancelled() &&
+      ${{ !cancelled() && needs.config.outputs.multigpu == 'true' &&
           (github.event_name == 'schedule' ||
            (github.event_name == 'workflow_dispatch' &&
             (inputs.stream == 'both' || inputs.stream == 'dynamic')) ||
            needs.select.outputs.run == 'true') }}
-    runs-on: ${{ vars.MULTIGPU_DYNAMIC_RUNNER || 'linux-amd64-gpu-h100-latest-2' }}
-    timeout-minutes: 45
+    runs-on: ${{ vars.MULTIGPU_DYNAMIC_RUNNER || needs.config.outputs.runner-multigpu }}
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.timeout-multigpu-dynamic) }}
     permissions:
       actions: read
       contents: read
     container:
-      image: nvidia/cuda:13.3.1-devel-ubuntu24.04
-      options: --shm-size=2g
+      image: ${{ needs.config.outputs.container }}
+      options: ${{ needs.config.outputs.container-options }}
 
     steps:
       - uses: actions/checkout@v5
@@ -147,37 +182,37 @@ jobs:
         uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
         with:
           stream: dynamic
-          nproc: ${{ env.MULTIGPU_DYNAMIC_NPROC }}
+          nproc: ${{ vars.MULTIGPU_DYNAMIC_NPROC || needs.config.outputs.multigpu-nproc }}
           collect-coverage: >-
             ${{ github.event_name == 'schedule' ||
                 (github.event_name == 'workflow_dispatch' &&
                  inputs['publish-coverage'] && github.ref_type == 'branch' &&
                  github.ref_name == github.event.repository.default_branch) }}
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-          extras: ${{ env.EXTRAS_TAG }}
-          uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
-          jit-cache-key: ${{ env.JIT_CACHE_KEY }}
+          python-version: ${{ needs.config.outputs.python }}
+          uv-version: ${{ needs.config.outputs.uv }}
+          extras: ${{ needs.config.outputs.extras }}
+          uv-cache-key-prefix: ${{ needs.config.outputs.uv-cache-key-prefix }}
+          jit-cache-key: ${{ needs.config.outputs.jit-cache-key-prefix }}-latest
           jit-cache-dir: ${{ env.JIT_CACHE_DIR }}
           hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
   multigpu_static:
     name: multigpu-static
-    needs: select
+    needs: [config, select]
     if: >-
-      ${{ !cancelled() &&
+      ${{ !cancelled() && needs.config.outputs.multigpu == 'true' &&
           (github.event_name == 'schedule' ||
            (github.event_name == 'workflow_dispatch' &&
             (inputs.stream == 'both' || inputs.stream == 'static')) ||
            needs.select.outputs.run == 'true') }}
-    runs-on: ${{ vars.MULTIGPU_STATIC_RUNNER || 'linux-amd64-gpu-h100-latest-2' }}
-    timeout-minutes: 90
+    runs-on: ${{ vars.MULTIGPU_STATIC_RUNNER || needs.config.outputs.runner-multigpu }}
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.timeout-multigpu-static) }}
     permissions:
       actions: read
       contents: read
     container:
-      image: nvidia/cuda:13.3.1-devel-ubuntu24.04
-      options: --shm-size=2g
+      image: ${{ needs.config.outputs.container }}
+      options: ${{ needs.config.outputs.container-options }}
 
     steps:
       - uses: actions/checkout@v5
@@ -185,17 +220,17 @@ jobs:
         uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
         with:
           stream: static
-          nproc: ${{ env.MULTIGPU_STATIC_NPROC }}
+          nproc: ${{ vars.MULTIGPU_STATIC_NPROC || needs.config.outputs.multigpu-nproc }}
           collect-coverage: >-
             ${{ github.event_name == 'schedule' ||
                 (github.event_name == 'workflow_dispatch' &&
                  inputs['publish-coverage'] && github.ref_type == 'branch' &&
                  github.ref_name == github.event.repository.default_branch) }}
-          python-version: ${{ env.PYTHON_VERSION }}
-          uv-version: ${{ env.UV_VERSION }}
-          extras: ${{ env.EXTRAS_TAG }}
-          uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
-          jit-cache-key: ${{ env.JIT_CACHE_KEY }}
+          python-version: ${{ needs.config.outputs.python }}
+          uv-version: ${{ needs.config.outputs.uv }}
+          extras: ${{ needs.config.outputs.extras }}
+          uv-cache-key-prefix: ${{ needs.config.outputs.uv-cache-key-prefix }}
+          jit-cache-key: ${{ needs.config.outputs.jit-cache-key-prefix }}-latest
           jit-cache-dir: ${{ env.JIT_CACHE_DIR }}
           hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
