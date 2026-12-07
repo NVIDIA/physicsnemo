@@ -14,14 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import sys
-from pathlib import Path
-
-# physicsnemo.testing is kept outside the physicsnemo/ package directory so it
-# is never built into the nvidia-physicsnemo wheel. Put its source root on
-# sys.path; the namespace anchor in physicsnemo/__init__.py merges it in.
-sys.path.insert(0, str(Path(__file__).parent / "physicsnemo-testing" / "src"))
-
 # Shared pytest setup (options, markers, fixtures, hooks) for the test suite.
 # pytest only accepts pytest_plugins in the root conftest.py.
 pytest_plugins = ["physicsnemo.testing.pytest_plugin"]
