@@ -600,6 +600,7 @@ def test_virtual_cells_pass_gradcheck_in_their_cells(build):
     assert torch.autograd.gradcheck(virtual_cells, ins, fast_mode=True, **GRADCHECK)
 
 
+@pytest.mark.slow  # 12 s on CPU: two full gradchecks, each building the forest about 720 times
 @pytest.mark.parametrize("build", ["reference", "fast"])
 def test_node_means_pass_gradcheck_in_their_weights(build):
     """``read_node_means`` at ``theta > 0``: every node's mean of the cells' rows, as

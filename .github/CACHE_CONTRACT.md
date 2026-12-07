@@ -209,7 +209,7 @@ encapsulates that recipe:
 ```yaml
 - name: Replace <some> cache
   if: <caller-supplied gate>
-  uses: ./.github/actions/replace-cache
+  uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
   with:
     path: <one or more paths>
     key:  <foo>-latest
@@ -246,7 +246,7 @@ is fast because the warm uv cache already has every wheel locally.
 
 ```yaml
 - name: Setup uv environment from cache
-  uses: ./.github/actions/setup-uv-env
+  uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
   with:
     uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
     uv-cache-key-suffix: "latest"

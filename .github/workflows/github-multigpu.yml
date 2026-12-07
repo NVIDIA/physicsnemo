@@ -144,7 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Run dynamic multi-GPU stream
-        uses: ./.github/actions/run-multigpu-tests
+        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
         with:
           stream: dynamic
           nproc: ${{ env.MULTIGPU_DYNAMIC_NPROC }}
@@ -182,7 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Run static multi-GPU stream
-        uses: ./.github/actions/run-multigpu-tests
+        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
         with:
           stream: static
           nproc: ${{ env.MULTIGPU_STATIC_NPROC }}
@@ -287,7 +287,7 @@ jobs:
           name: coverage-multigpu-dynamic
           path: .
       - name: Replace dynamic coverage cache
-        uses: ./.github/actions/replace-cache
+        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
         with:
           path: .coverage.pytest.multigpu-dynamic*
           key: coverage-multigpu-dynamic-latest
@@ -316,7 +316,7 @@ jobs:
           name: coverage-multigpu-static
           path: .
       - name: Replace static coverage cache
-        uses: ./.github/actions/replace-cache
+        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
         with:
           path: .coverage.pytest.multigpu-static*
           key: coverage-multigpu-static-latest

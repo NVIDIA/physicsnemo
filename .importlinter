@@ -3,7 +3,7 @@ root_package = physicsnemo
 include_external_packages = True
 exclude_type_checking_imports = True
 contract_types =
-    forbidden_import: test.ci_tests.prevent_untracked_imports.ForbiddenImportContract
+    forbidden_import: physicsnemo_ci.prevent_untracked_imports.ForbiddenImportContract
 
 [importlinter:contract:physicsnemo-modules]
 name = Prevent Upward Imports in the PhysicsNemo Structure

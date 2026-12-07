@@ -143,14 +143,14 @@ jobs:
     - uses: actions/checkout@v5
 
     - name: Bootstrap cuDNN CI container
-      uses: ./.github/actions/bootstrap-cudnn-ci
+      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
       id: setup-uv-env
-      uses: ./.github/actions/setup-uv-env
+      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -178,7 +178,7 @@ jobs:
 
     - name: Replace uv download cache
       if: steps.setup-uv-env.outputs.uv_cache_hit != 'true'
-      uses: ./.github/actions/replace-cache
+      uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
       with:
         path: ~/.cache/uv
         key: ${{ env.UV_CACHE_KEY_PREFIX }}-latest
@@ -202,7 +202,7 @@ jobs:
     - uses: actions/checkout@v5
 
     - name: Bootstrap cuDNN CI container
-      uses: ./.github/actions/bootstrap-cudnn-ci
+      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
@@ -212,7 +212,7 @@ jobs:
     # frozen lockfile.  With the cache warm the sync is dominated by
     # local file copies, not network I/O.
     - name: Setup uv environment from cache
-      uses: ./.github/actions/setup-uv-env
+      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -229,7 +229,7 @@ jobs:
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
 
     - name: Download CI test data
-      uses: ./.github/actions/download-ci-data
+      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
@@ -253,7 +253,7 @@ jobs:
     # JIT artifacts produced before the failure.
     - name: Replace JIT compilation cache
       if: always()
-      uses: ./.github/actions/replace-cache
+      uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
       with:
         path: ${{ env.JIT_CACHE_DIR }}
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
@@ -277,7 +277,7 @@ jobs:
     # the DB with whatever progress was made.
     - name: Replace testmon database cache
       if: always()
-      uses: ./.github/actions/replace-cache
+      uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
       with:
         path: |
           .testmondata
@@ -308,20 +308,20 @@ jobs:
     - uses: actions/checkout@v5
 
     - name: Bootstrap cuDNN CI container
-      uses: ./.github/actions/bootstrap-cudnn-ci
+      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
-      uses: ./.github/actions/setup-uv-env
+      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
         extras: ${{ env.EXTRAS_TAG }}
 
     - name: Download CI test data
-      uses: ./.github/actions/download-ci-data
+      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
@@ -355,7 +355,7 @@ jobs:
     # unchanged lockfile.  Migrated to a -latest slot via replace-cache
     # for parity with testmon and JIT.
     - name: Replace coverage baseline cache
-      uses: ./.github/actions/replace-cache
+      uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
       with:
         path: .coverage*
         key: ${{ env.COVERAGE_CACHE_KEY_PREFIX }}-latest
