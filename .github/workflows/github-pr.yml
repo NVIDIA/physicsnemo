@@ -43,6 +43,12 @@ permissions:
   actions: write
   checks: write
 
+# A new push to a PR replaces the run for the previous revision. Safe to
+# cancel: this workflow only restores caches, it never saves one.
+concurrency:
+  group: pr-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 defaults:
   run:
     shell: bash
