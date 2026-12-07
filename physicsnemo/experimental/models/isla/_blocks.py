@@ -509,12 +509,13 @@ class _SliceBlock(nn.Module):
         r"""``self.mlp(x)``. In prediction under autocast on CUDA its first product, bias and
         tanh GELU are one kernel (:func:`_gelu_product`): the same function up to the
         rounding of the product before the activation. A float64 input, which autocast
-        leaves as it is, runs the module."""
-        lin1, _, lin2 = self.mlp
+        leaves as it is, or a GELU set to another form runs the module."""
+        lin1, act, lin2 = self.mlp
         dev = x.device.type
         if (
             torch.is_grad_enabled()
             or dev != "cuda"
+            or act.approximate != "tanh"
             or not torch.is_autocast_enabled(dev)
             or x.dtype == torch.float64
         ):
