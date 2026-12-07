@@ -706,21 +706,24 @@ def _private_pools_idle() -> int:
 
 
 @pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])
-def test_a_result_with_ready_reports_its_second_stream_s_idle_memory(device):
-    """``QueryChunks._unavailable_bytes`` of a call with ``ready`` is its device's
-    second stream's idle memory, with what the device's private pools hold idle (CUDA
-    graphs that earlier tests on the device may have left)."""
+def test_a_result_with_ready_leaves_the_second_stream_s_idle_memory_out_of_its_free_memory(
+    device,
+):
+    """``QueryChunks._free_bytes`` of a call with ``ready``, the memory its chunks are
+    planned against, leaves out its device's second stream's idle memory and what the
+    device's private pools hold idle (CUDA graphs that earlier tests on the device
+    may have left)."""
     m, case = _model().to(device), _case(1, device=device)
     chunks = m.query_chunks(**case, ready=torch.cuda.current_stream().record_event())
-    idle = second_stream(m.head.weight.device).idle_bytes()
-    assert chunks._unavailable_bytes == idle + _private_pools_idle() and idle > 0
-
-
-def test_a_result_without_ready_holds_nothing_idle():
-    """``QueryChunks._unavailable_bytes`` is 0 for a call without ``ready`` off CUDA
-    (no second or side stream ran, and none is asked)."""
-    m, case = _model(), _case(1)
-    assert m.query_chunks(**case)._unavailable_bytes == 0
+    dev = m.head.weight.device
+    idle = second_stream(dev).idle_bytes()
+    free, total = torch.cuda.mem_get_info(dev)
+    reserved = torch.cuda.memory_reserved(dev)
+    fraction = torch.cuda.get_per_process_memory_fraction(dev)
+    room = max(min(free, int(fraction * total) - reserved), 0)
+    unallocated = reserved - torch.cuda.memory_allocated(dev)
+    assert idle > 0
+    assert chunks._free_bytes() == room + unallocated - idle - _private_pools_idle()
 
 
 @pytest.mark.parametrize("device", [pytest.param("cuda", marks=CUDA)])

@@ -2223,6 +2223,22 @@ def _nearest_piece_cells(query, simplex, tree, children, bits, leaf_piece, n_pie
     return nearest, piece_cell.reshape(-1, n_pieces)
 
 
+def piece_table_bytes(dim: int, dtype: torch.dtype) -> int:
+    r"""The most bytes per (query, piece) that the search's dense tables over the
+    surface's connected pieces hold at once (:func:`_search_query`, on a surface of
+    two or more pieces), from the dtypes of their allocations. In three dimensions:
+    each piece's float32 squared distance and int64 nearest cell
+    (:func:`_nearest_piece_cells`), then that cell with the flag of whether the piece
+    has one and the flags' int64 cast, where they are counted per query. In two: each
+    piece's least squared distance in the queries' ``dtype``
+    (:func:`_segment_candidates`), at its join with the chunks', then with its flags,
+    and with the flags and their count's cast."""
+    e, i64, b = dtype.itemsize, torch.int64.itemsize, torch.bool.itemsize
+    if dim == 3:
+        return max(torch.float32.itemsize + i64, i64 + b + i64)
+    return max(2 * e + b, e + b + i64)
+
+
 def _segment_candidates(query: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, margin: torch.Tensor, ends=None):
     r"""The (query, segment) pairs whose distance, computed in the queries'
     precision, is within ``margin`` ``(Q,)`` of the query's least: a brute force

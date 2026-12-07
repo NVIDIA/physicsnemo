@@ -628,12 +628,17 @@ def test_the_compiled_blocks_cuda_graphs_train_as_the_compiled_blocks_bitwise(pa
 @pytest.mark.cuda
 @requires_cuda_triton
 def test_the_cuda_graphs_pool_is_unavailable_to_the_chunks():
-    """After CUDA-graphed training steps, a step's ``QueryChunks._unavailable_bytes``
-    holds what the graphs' private pool holds outside the allocator's books, the
-    replays' live tensors included, which ``torch.cuda.memory_allocated`` does not
-    count: what is reserved, less that and less what is allocated, is the default
-    pool's own idle memory, which the chunks can take."""
-    from physicsnemo.experimental.models.isla._second_stream import side_stream
+    """After CUDA-graphed training steps, the memory a step's ``QueryChunks`` plans
+    against (``_free_bytes``) leaves out what the graphs' private pool holds outside
+    the allocator's books, the replays' live tensors included, which
+    ``torch.cuda.memory_allocated`` does not count: what is reserved, less that and
+    less what is allocated, is the default pool's own idle memory, which the chunks
+    can take."""
+    from physicsnemo.experimental.models.isla._second_stream import (
+        aside_stream,
+        second_stream,
+        side_stream,
+    )
 
     inputs, _ = _boundary(700)
     q = torch.randn(300, 3, generator=torch.Generator().manual_seed(5)).cuda() * 3.0
@@ -659,13 +664,26 @@ def test_the_cuda_graphs_pool_is_unavailable_to_the_chunks():
     device = torch.cuda.current_device()
     segments = [s for s in torch.cuda.memory_snapshot() if s["device"] == device]
     private = [s for s in segments if tuple(s["segment_pool_id"]) != (0, 0)]
-    held = chunks._unavailable_bytes
+    streams = {
+        s.cuda_stream
+        for s in (
+            second_stream(q.device).stream,
+            side_stream(q.device),
+            aside_stream(q.device),
+        )
+    }
+    free, total = torch.cuda.mem_get_info()
+    reserved = torch.cuda.memory_reserved()
+    room = max(
+        min(free, int(torch.cuda.get_per_process_memory_fraction() * total) - reserved),
+        0,
+    )
+    held = room + reserved - torch.cuda.memory_allocated() - chunks._free_bytes()
     assert sum(s["total_size"] for s in private) > 0
     assert held == sum(s["total_size"] - s["allocated_size"] for s in private) + sum(
         s["total_size"] - s["allocated_size"]
         for s in segments
-        if tuple(s["segment_pool_id"]) == (0, 0)
-        and s["stream"] == side_stream(q.device).cuda_stream
+        if tuple(s["segment_pool_id"]) == (0, 0) and s["stream"] in streams
     )
     ### The slice states the chunks read are the graphs' outputs, in the private pool.
     slices = {t.untyped_storage().data_ptr(): t for g in chunks._slices for t in g}
@@ -678,8 +696,7 @@ def test_the_cuda_graphs_pool_is_unavailable_to_the_chunks():
     default_idle = sum(
         s["total_size"] - s["allocated_size"]
         for s in segments
-        if tuple(s["segment_pool_id"]) == (0, 0)
-        and s["stream"] != side_stream(q.device).cuda_stream
+        if tuple(s["segment_pool_id"]) == (0, 0) and s["stream"] not in streams
     )
     assert (
         torch.cuda.memory_reserved() - held - torch.cuda.memory_allocated()

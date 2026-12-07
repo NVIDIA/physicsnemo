@@ -338,6 +338,7 @@ from physicsnemo.experimental.models.isla._geometry import (
     _search_setup,
     _surface_normals,
     _unaliased,
+    _weld,
     _welded_pieces,
     _cross_expansion,
     _grouped_min_norm,
@@ -1241,6 +1242,20 @@ def _(points, cells, fast):
         cells.new_empty(3 * f if dim == 3 else 0, 2, dtype=long), cells.new_empty(dim * f, dtype=torch.bool),
         cells.new_empty(dim * f, dtype=torch.bool),
     ]  # fmt: skip
+
+
+def connected_pieces(
+    points: Float[torch.Tensor, "vertices dim"], cells: Int[torch.Tensor, "cells dim"], dtype: torch.dtype
+) -> int:
+    r"""The number of connected pieces of the surface ``points``, ``cells`` that
+    :func:`interpolated_normal_geometry` blends over for queries of ``dtype``: those
+    of its cells welded in that precision (module docstring, *The blend over the
+    pieces*), at least the search's. One read of the device."""
+    if cells.shape[0] == 0:
+        return 0
+    with torch.no_grad():
+        welded = _weld(points.detach().to(dtype))[cells]
+        return int(_welded_pieces(welded, points.shape[0]).max()) + 1
 
 
 def prepared_bytes(n_cells: int, n_vertices: int, dim: int) -> int:

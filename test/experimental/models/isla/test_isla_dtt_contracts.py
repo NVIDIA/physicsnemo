@@ -34,7 +34,7 @@ import pytest
 import torch
 
 import physicsnemo.experimental.models.isla.model as isla_model
-from physicsnemo.experimental.models.isla import ISLA
+from physicsnemo.experimental.models.isla import ISLA, _geometry
 from physicsnemo.experimental.models.isla._tree_read import TREE_READ_THETA
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
@@ -559,6 +559,54 @@ def test_spans_by_memory_respect_the_budget_and_fall_with_it():
             assert len(both) > 1
     with pytest.raises(ValueError, match="a bound"):
         chunks.spans()
+
+
+def test_planned_bytes_grow_with_the_pieces_as_the_search_s_table(monkeypatch):
+    """A chunk's predicted memory counts the geometry search's table of every point
+    and connected piece, a stage of its own: the points times the pieces times
+    ``piece_table_bytes``, on the table the search allocates (one row per point, one
+    column per piece of a soup, each cell its own piece), and nothing on a surface of
+    one piece. With ``ready``, the points' geometry is measured at once only where
+    the bytes of it that grow with the points, the table included, are within the
+    bound's (``_SECOND_STREAM_GEOMETRY_POINTS`` points on a surface of one piece)."""
+    real, tables = _geometry._nearest_piece_cells, []
+
+    def spy(*args, **kw):
+        out = real(*args, **kw)
+        tables.append(tuple(out[1].shape))
+        return out
+
+    monkeypatch.setattr(_geometry, "_nearest_piece_cells", spy)
+    ### (40 points of float64 geometry results, 32 bytes each: at once with 40 pieces, not 120)
+    monkeypatch.setattr(isla_model, "_SECOND_STREAM_GEOMETRY_POINTS", 1000)
+    m = _model()
+    rates = []
+    for n in (40, 120):
+        mesh, drv, q = _case(n=n, nq=40)
+        given = ({"wall": mesh}, points_mesh(q), {"g": drv})
+        chunks = m.query_chunks(
+            boundary_meshes=given[0], prediction_points=given[1], global_data=given[2]
+        )
+        with torch.no_grad():
+            chunks(0, chunks.n_points)
+            assert tables[-1] == (chunks.n_points, n)
+            assert chunks._piece_bytes == n * _geometry.piece_table_bytes(3, D)
+            for grad in (False, True):
+                with torch.set_grad_enabled(grad):
+                    stage = chunks._chunk_cost(False)[-1]
+                    assert stage[:2] == (0, chunks._piece_bytes)
+                    assert chunks._chunk_bytes(0, 40) >= 40 * stage[1] + stage[2]
+            rates.append(chunks._piece_bytes)
+            assert (m._second_stream_part(*given)[2] is None) == (n == 120)
+    assert rates[1] - rates[0] == (120 - 40) * _geometry.piece_table_bytes(3, D)
+    sphere = sphere_icosahedral.load(radius=1.0, subdivisions=1)
+    mesh = Mesh(points=sphere.points.to(D), cells=sphere.cells)
+    one = m.query_chunks(
+        boundary_meshes={"wall": mesh},
+        prediction_points=points_mesh(1.5 * mesh.points),
+        global_data={"g": drv},
+    )
+    assert one._piece_bytes == 0
 
 
 def test_spans_by_memory_take_the_wide_rate_only_past_2_31_pairs():

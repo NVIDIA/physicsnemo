@@ -219,6 +219,43 @@ def test_whole_model_compiles_fullgraph_with_dynamic_shapes_and_matches_eager(
             _assert_close(flat(grads), flat(ref_grads), device, rel=5e-2)
 
 
+@pytest.mark.cuda
+@requires_cuda
+@pytest.mark.parametrize("budget", ["auto", "quarter"])
+def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(budget):
+    """An interior model's prediction on CUDA, compiled whole by Dynamo alone
+    (``backend="eager"``), gives the eager outputs in every bit, in the chunks of
+    ``"auto"`` and in chunks of a quarter of the case's pairs, whose first holds the
+    surface's side of their geometry: the reads of the device's free memory that
+    size and share the chunks are left out of the trace."""
+    torch.manual_seed(0)
+    m = ISLA(
+        output_schema={"p": {"rank": 0}},
+        global_schema={"g": {"rank": 1}},
+        boundary_schemas={"wall": {}},
+        interior=True,
+        hidden=32,
+        n_layers=2,
+        n_slices=8,
+    )
+    m = m.cuda().eval()
+    pts, nrm, w, drv = cloud(200, seed=0, dtype=torch.float32)
+    q = pts[:150] + 0.3 * torch.randn(
+        150, 3, generator=torch.Generator().manual_seed(1)
+    )
+    case = {
+        "boundary_meshes": {"wall": soup(pts, nrm, w).to("cuda")},
+        "prediction_points": q.cuda(),
+        "global_data": {"g": drv.cuda()},
+    }
+    with torch.no_grad():
+        total = int(m.query_chunks(**case).pair_counts.sum())
+        m.query_chunk_pairs = "auto" if budget == "auto" else total // 4
+        eager = m(**case).point_data["p"]
+        compiled = torch.compile(m, backend="eager")(**case).point_data["p"]
+    assert torch.equal(compiled, eager)
+
+
 def test_the_blocks_compile_in_inductor_s_deterministic_mode(monkeypatch):
     """``compile_blocks`` compiles every block's forward and read, and the boundary
     read's projections, with Inductor's deterministic mode beside mix-order reduction

@@ -174,8 +174,16 @@ The token reads :math:`s = d / L` and :math:`\operatorname{asinh}(s / 10^{-6})`
 (``soft_log_length``), and as its direction a blend over the surface's connected
 pieces of each piece's interpolated normal (``_geometry._blend_pieces``,
 :mod:`~physicsnemo.experimental.models.isla._facet_normals`), signed by the distance.
-Both are continuous through the surface, functions of the surface and its
-orientation alone, the same for every draw, and differentiable. The boundary read
+Both are functions of the surface and its orientation alone, the same for every draw,
+and differentiable. Both are continuous through the surface inside a cell. The
+direction is continuous on the convex side of edges and vertices and between
+pieces. It steps across the wall at an edge or a vertex, and across the medial
+surfaces of one piece (inside a pipe, say), by much less than the closest point's
+direction does there. A connected piece is a set of cells joined by welded vertices
+(bitwise equal positions). The search's memory and time grow with the prediction
+points times the pieces: it keeps a table of every point and piece, and it resolves
+each (point, piece) pair within its band. So weld the coincident vertices of a
+surface given as a soup or as separate patches. The boundary read
 also takes :math:`\log(r / |d|)`, floored at :math:`|d| = 10^{-12} L`, which is not
 continuous at the wall: predict boundary values at a small offset into the domain,
 the offset the model was trained at. The search is a Warp BVH in three dimensions
@@ -192,7 +200,8 @@ its Horvitz-Thompson weight :math:`a_i / \pi_i`, so every measure-weighted read 
 unbiased quadrature of the full surface, exact on a boundary kept whole. The weight
 takes the gradient of :math:`a_i` with the kept cells and :math:`\pi_i` held fixed.
 In training the draw's start is uniform from the global torch RNG; in evaluation it
-is fixed, so inference is deterministic. A surface task samples none.
+is fixed, so inference is deterministic (with ``query_chunk_pairs="auto"``, up to the
+rounding of the chunks that the device's free memory sets). A surface task samples none.
 
 **Prior fields.** Either task may read a known approximation of its solution,
 declared like the outputs in ``prior_schema`` (rank 0 or 1, with ``units``), at its
@@ -267,11 +276,12 @@ from physicsnemo.experimental.models.isla._blocks import (
     _softmax_over_points,
 )
 from physicsnemo.experimental.models.isla._facet_normals import (
+    connected_pieces,
     interpolated_normal_geometry,
     prepared_bytes,
     prepared_surface,
 )
-from physicsnemo.experimental.models.isla._geometry import soft_log_length
+from physicsnemo.experimental.models.isla._geometry import piece_table_bytes, soft_log_length
 from physicsnemo.experimental.models.isla._heads import (
     _assemble_output,
     _contract,
@@ -301,10 +311,8 @@ from physicsnemo.experimental.models.isla._scales import (
 )
 from physicsnemo.experimental.models.isla._second_stream import (
     SecondStream,
-    idle_bytes,
     second_stream,
     set_aside,
-    side_stream,
 )
 from physicsnemo.experimental.models.isla._tree_read import (
     KERNEL_READ_BASIS,
@@ -356,13 +364,15 @@ _EVAL_START = 0.5
 #: reduction over more than 65,536 rows takes its aligned path only for a multiple
 #: of its 32-row tile.
 _TOKEN_ALIGNMENT = 32
-#: The most prediction points whose geometry :meth:`ISLA.query_chunks` with ``ready``
-#: measures at once, on its second stream. With more, each chunk of
-#: :class:`QueryChunks` measures its own, so that the geometry's memory follows the
-#: chunk and not the point count. The search's working memory that grows with the
-#: points also grows with the surface's connected pieces (the direction's search
-#: keeps a distance and a cell for each point and piece: 6 MiB per piece at this
-#: bound), beside its boundary-side part; the results are 8 MiB.
+#: :meth:`ISLA.query_chunks` with ``ready`` measures its prediction points' geometry
+#: at once, on its second stream, where the bytes of it that grow with the points are
+#: at most those of this many points on a surface of one piece: the results (a
+#: distance and a direction per point) and, on a surface of several connected pieces,
+#: the search's dense tables over the points and pieces (:func:`_piece_bytes`).
+#: Otherwise each chunk of :class:`QueryChunks` measures its own, so that the
+#: geometry's memory follows the chunk and not the point count. At this bound on a
+#: surface of one piece, the search's working memory that grows with the points is
+#: about 0.4 GiB (3-D, float32), beside its boundary-side part; the results are 8 MiB.
 _SECOND_STREAM_GEOMETRY_POINTS = 2**19
 #: The default of ``query_chunk_pairs``: the most walk pairs (prediction point,
 #: boundary source) an interior task's :meth:`ISLA.forward` reads in one chunk of
@@ -511,6 +521,16 @@ def _free_bytes(device: torch.device) -> int | None:
     free = max(min(free, int(torch.cuda.get_per_process_memory_fraction(device) * total) - reserved), 0)
     held = second_stream(device).idle_bytes(private_pools=True)
     return free + reserved - torch.cuda.memory_allocated(device) - held
+
+
+def _piece_bytes(surface: tuple[torch.Tensor, torch.Tensor], dtype: torch.dtype) -> int:
+    r"""The bytes per prediction point of the geometry search's dense tables over the
+    connected pieces of ``surface`` (``(points, cells)``, :class:`_CaseInputs`), for
+    points of ``dtype``: the pieces (``connected_pieces``) times ``piece_table_bytes``,
+    0 on a surface of one piece, which has none. One read of the device."""
+    points, cells = surface
+    n = connected_pieces(points, cells, dtype)
+    return 0 if n < 2 else n * piece_table_bytes(points.shape[1], dtype)
 
 
 def _chunk_pairs_knob(name: str, value) -> int | Literal["auto"]:
@@ -917,10 +937,13 @@ class ISLA(Module):
         summation order. ``"auto"``: without a gradient, the default's chunks,
         made smaller where the device's free memory at that call would not take
         them, as the model predicts their memory (:meth:`QueryChunks.spans`
-        with both bounds); the default where the
+        with both bounds, whose prediction leaves out the geometry search's rows
+        of the pieces near each point: *Interior geometry*); the default where the
         device gives no free memory (off CUDA), where not even a chunk of one
-        point is predicted to fit, and under a gradient, when every chunk's graph
-        is kept.
+        point is predicted to fit, under :func:`torch.compile`, and under a
+        gradient, when every chunk's graph is kept. Its outputs then depend at
+        rounding level on the free memory at the call, which sets the chunks;
+        an integer budget gives the same outputs at every call.
         :meth:`query_chunks` takes its chunks from the caller. A positive integer
         or ``"auto"``; a surface task takes only the default. This knob, ``n_boundary_tokens``
         and ``tree_read_theta`` may also be set after construction, where their
@@ -2579,7 +2602,8 @@ class ISLA(Module):
             budget, free = self.query_chunk_pairs, None
             if budget == "auto":
                 budget = _QUERY_CHUNK_PAIRS
-                free = None if torch.is_grad_enabled() else chunks._free_bytes()
+                ### (not under torch.compile, which cannot trace the allocator's snapshot)
+                free = None if torch.is_grad_enabled() or is_tracing() else chunks._free_bytes()
                 if free is not None:
                     ### Each chunk's outputs stay until they are joined, twice over at the join.
                     free -= 2 * chunks.n_points * chunks._output_bytes()
@@ -2662,8 +2686,10 @@ class ISLA(Module):
         recorded at that take: the host then gets through that part while the device
         finishes the step before, instead of making it wait first. The part is the
         case's inputs with the token draw, the structure of the forest, and the
-        prediction points' geometry, measured there once for every point when there
-        are at most ``2**19`` of them (otherwise per chunk, as without ``ready``).
+        prediction points' geometry, measured there once for every point where its
+        memory that grows with the points is at most that of ``2**19`` points on a
+        surface of one piece (fewer on a surface of many connected pieces, class
+        docstring, *Interior geometry*; otherwise per chunk, as without ``ready``).
         The result is the same in every bit, and the draw consumes the global RNG at
         this call either way. Four rules come with ``ready``:
 
@@ -2751,7 +2777,11 @@ class ISLA(Module):
         ### many to measure at once. Otherwise the forest's structures are made while
         ### the host waits for the geometry's searches (set_aside).
         q_points, geometry = inputs.query["points"][0], None
-        if q_points.shape[0] > _SECOND_STREAM_GEOMETRY_POINTS:
+        results = (1 + q_points.shape[1]) * q_points.dtype.itemsize
+        at_once = _SECOND_STREAM_GEOMETRY_POINTS * results
+        if q_points.shape[0] > _SECOND_STREAM_GEOMETRY_POINTS or q_points.shape[0] * (
+            results + _piece_bytes(inputs.surface, q_points.dtype)
+        ) > at_once:
             return inputs, tree_read_structures(**forest), geometry
         with set_aside(lambda: tree_read_structures(**forest), list(forest.values()), q_points.device) as structures:
             geometry = self._points_geometry(q_points, inputs.surface)
@@ -3526,38 +3556,6 @@ class QueryChunks:
         """
         return int(self._query.shape[1])
 
-    @property
-    def _unavailable_bytes(self) -> int:
-        r"""The memory that the device holds reserved outside the caching allocator's
-        books of what is allocated, and that the chunks, on the caller's stream,
-        cannot take: what the device's second stream holds
-        idle, with its side streams'
-        (:meth:`~physicsnemo.experimental.models.isla._second_stream.SecondStream.idle_bytes`:
-        what :meth:`ISLA.query_chunks` with ``ready`` made there, and what chunks'
-        shared parts (:meth:`_shared`) made there in prediction, class docstring; without ``ready`` in
-        training mode, the side stream's alone, where each chunk's geometry runs a
-        part), and what every private pool holds, the CUDA graphs' of the compiled
-        blocks among them (``compile_blocks``), their live outputs included, which
-        ``torch.cuda.memory_allocated`` does not count. :meth:`_free_bytes` counts it as
-        unavailable. The same in every run of the same calls with ``ready`` alone (a
-        shared part's memory comes back when the caller's stream has passed its reads).
-        Reading it takes the allocator's snapshot (milliseconds).
-
-        Returns
-        -------
-        int
-            Bytes; 0 off CUDA.
-        """
-        device = self._query["points"].device
-        if device.type != "cuda":
-            return 0
-        second = self._second
-        if second is None and self._walked is not None:
-            second = second_stream(device)
-        if second is None:
-            return idle_bytes(side_stream(device), private_pools=True)
-        return second.idle_bytes(private_pools=True)
-
     def _check_in_time(self) -> None:
         r"""Raise if a later :meth:`ISLA.query_chunks` call with ``ready`` was made
         on the device of this result of one: the second stream keeps what it made
@@ -3597,9 +3595,13 @@ class QueryChunks:
             The most walk pairs (:attr:`pair_counts`) a range may hold.
         max_bytes : int or "free", optional, default=None
             The most memory a range may take above what is allocated when it
-            starts, as the model predicts it from its dimensions and this grad mode
-            (with a gradient: the range's forward and backward, a training step's
-            chunk; without: its forward). Give one of the two bounds or both.
+            starts, as the model predicts it from its dimensions, the surface's
+            connected pieces and this grad mode (with a gradient: the range's
+            forward and backward, a training step's chunk; without: its forward).
+            The prediction leaves out the geometry search's rows of the (point,
+            piece) pairs within its band, which grow with the pieces near each
+            point: weld coincident vertices to keep them few (class docstring,
+            *Interior geometry*). Give one of the two bounds or both.
             ``"free"``: the memory of this process that the chunks can take now,
             on the chunks' CUDA device. First what no pool of the caching allocator
             holds (the device's free memory, within the process's memory fraction,
@@ -3720,9 +3722,12 @@ class QueryChunks:
         pair plan's indices, the kernel basis and, with a gradient, its gradient and
         the read's per-pair work in its backward; per point, the activations of the
         width ``hidden`` that each of the ``n_layers`` blocks keeps or has live at
-        once, and the tree read's own state; and, with a gradient, the gradients of
-        what the chunks read of the boundary side, made at the first chunk's
-        backward.
+        once, and the tree read's own state, and, on a surface of several connected
+        pieces, the geometry search's table of each point and piece; and, with a
+        gradient, the gradients of what the chunks read of the boundary side, made at
+        the first chunk's backward. Not counted: the search's rows of the (point,
+        piece) pairs within its band, which grow with the pieces near each point
+        (class docstring, *Interior geometry*).
 
         Parameters
         ----------
@@ -3741,9 +3746,10 @@ class QueryChunks:
 
     def _chunk_cost(self, wide: bool) -> list[tuple[int, int, int]]:
         r""":meth:`_chunk_bytes`' rates, per stage of a chunk whose peak may come at
-        either: ``(bytes per pair, bytes per point, fixed bytes)``, the pair plan's
+        any of them: ``(bytes per pair, bytes per point, fixed bytes)``, the pair plan's
         indices 64-bit when ``wide`` (2**31 pairs or points or more, as
-        ``PairPlan.build`` narrows them)."""
+        ``PairPlan.build`` narrows them). The last stage is the chunk's geometry
+        search's dense tables over the surface's pieces (:attr:`_piece_bytes`)."""
         m = self._model
         e = self._dtype.itemsize  # the chunks' activations, the kernel basis and the points' queries
         ### What the tree read accumulates and its backward works in, and LayerNorm's outputs under autocast:
@@ -3777,7 +3783,7 @@ class QueryChunks:
             ### as its key and value slices').
             n_sources = sum(self._walk.n_cells + f.n_nodes for f in self._walk.forests)
             fixed = n_sources * (m.n_layers * kv * e + (2 * kv + 1) * f32 + 2 * kv * e) + _CHUNK_UNATTRIBUTED_BYTES
-            return [(per_pair, per_point, fixed)]
+            return [(per_pair, per_point, fixed), (0, self._piece_bytes, fixed)]
         ### Without a gradient the peak is at one of two stages. Making the pairs: the walk's
         ### lists (64-bit), the plan's indices and the kernel basis; per point the plan's offset
         ### and the points' token states (float32 at most).
@@ -3790,7 +3796,17 @@ class QueryChunks:
             live_e += 2 * m.mlp_ratio + 1
         live = width * (live_e * e + live_f32 * f32) + (2 * m.n_slices + KERNEL_READ_WIDTH + heads) * f32
         blocks = (2 * idx + basis * e, live + heads * KERNEL_READ_KEY * e + offset, _CHUNK_UNATTRIBUTED_BYTES)
-        return [lists, blocks]
+        return [lists, blocks, (0, self._piece_bytes, _CHUNK_UNATTRIBUTED_BYTES)]
+
+    @functools.cached_property
+    def _piece_bytes(self) -> int:
+        r"""The bytes per point of a chunk's geometry search's dense tables over the
+        surface's connected pieces (:func:`_piece_bytes`), a stage of
+        :meth:`_chunk_cost` before the chunk's pairs: 0 where the chunks measure no
+        geometry (it was measured with the inputs) or the surface is one piece."""
+        if self._geometry is not None:
+            return 0
+        return _piece_bytes(self._surface, self._query["points"].dtype)
 
     def _free_bytes(self) -> int | None:
         r"""The memory the device can give the chunks now (:func:`_free_bytes` of
@@ -3915,7 +3931,8 @@ class QueryChunks:
         self._check_in_time()
         grad, ready = torch.is_grad_enabled(), self._walked
         partial = self._geometry is None and (start, stop) != (0, self.n_points)
-        if partial and not grad and not self._model.training and not self._prepared["decided"]:
+        ### (not under torch.compile, which cannot trace the allocator's snapshot)
+        if partial and not grad and not self._model.training and not self._prepared["decided"] and not is_tracing():
             self._hold_surface(start, stop)
             if ready is not None:
                 ### (the second stream reads what this stream made of the surface)
