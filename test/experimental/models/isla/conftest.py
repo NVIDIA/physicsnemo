@@ -16,11 +16,13 @@
 
 """pytest configuration of the ISLA tests.
 
-The tests marked ``slow`` (mostly ``torch.compile`` runs, tens of seconds each on a
-CPU) are skipped unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the run selects them with
-``-m slow``. Elsewhere in the repository a ``slow`` test runs unless it is
-deselected; here it is the other way round, because the repository's CI runs every
-test it collects and these take about as long as the rest of the directory together.
+The tests marked ``slow`` are skipped unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the
+run selects them with ``-m slow``. They are every test that compiles with Inductor
+(``torch.compile`` of the model, its blocks or its draw, on CPU or CUDA) and the
+longest checks, tens of seconds each. Elsewhere in the repository a ``slow`` test runs
+unless it is deselected; here it is the other way round, because the repository's CI
+runs every test it collects and these take longer than the rest of the directory
+together.
 Run every ISLA test with::
 
     ISLA_RUN_SLOW_TESTS=1 pytest test/experimental/models/isla
@@ -35,8 +37,24 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
 
 _HERE = Path(__file__).parent
+
+
+@pytest.fixture
+def no_tf32_matmul():
+    """Run the test with full float32 matmuls (no TF32), then restore the setting.
+
+    Uses ``torch.set_float32_matmul_precision`` rather than
+    ``monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)``: on
+    newer torch, monkeypatch's undo deletes ``allow_tf32`` instead of restoring it,
+    which fails at teardown and leaves the precision setting half-changed for the
+    tests that follow."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(previous)
 
 
 def pytest_configure(config):

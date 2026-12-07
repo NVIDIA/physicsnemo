@@ -56,6 +56,7 @@ pipeline:
   transforms:
     - _target_: ${dp:CenterMesh}
       use_area_weighting: true
+      store_center_as: center
     - _target_: ${dp:NonDimensionalizeByMetadata}
       fields:
         pressure_average: pressure
@@ -76,8 +77,25 @@ pipeline:
       n_cells: ${sampling_resolution}
     # Terminal: convert the surface Mesh into a DomainMesh per the recipe
     # contract. cell_data_targets are auto-injected from the `targets:` block.
-    - _target_: ${dp:MeshToDomainMesh}
+    # SurfaceMeshToDomainMesh is MeshToDomainMesh on this Mesh, and also keeps
+    # the CFD box below when a model config adds it.
+    - _target_: ${dp:SurfaceMeshToDomainMesh}
       interior_points: cell_centroids
+
+# The CFD domain is a box, whose faces the case files do not store. It is the
+# interior's exact bounding box, the same on every case file. A model that
+# reads the whole boundary of the flow domain adds its faces with
+# AddBoxBoundaries in dataset_prepend_transforms, in the files' raw metres
+# (see conf/model/isla_surface_shift_suv.yaml). The other models' samples hold
+# the vehicle alone.
+domain_box:
+  bounds: [[-40.0, 80.0], [-20.0, 20.0], [-0.024, 19.976]]  # m, [min, max] per axis
+  faces:
+    inlet: [x_min]
+    outlet: [x_max]
+    floor: [z_min]
+    side_walls: [y_min, y_max]
+    roof: [z_max]
 
 targets:
   pressure: scalar

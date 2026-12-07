@@ -6,7 +6,190 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.3.0] - 2026-XX-YY
+## [2.4.0] - 2026-XX-YY
+
+### Added
+
+- Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
+  `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
+- `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
+  step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
+  all allow this, such as Muon with fused AdamW. The unified external
+  aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
+  path.
+- `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
+  closest surface point to each query point, and the hit face's normal for a
+  query on the surface. The unified external aerodynamics recipe's
+  `ComputeSDFFromBoundary` calls it. The on-surface band scales with the
+  coordinates of the query and its hit face, so the recipe's normals change
+  for queries closer to the wall than its former fixed band of `1.5e-5` where
+  those coordinates are below one unit.
+- Adds `physicsnemo.utils.logging.NonBlockingLogger`, which logs scalars from
+  the GPU without making the host wait for the GPU, so a training loop can log
+  every step without stalling the next one. It packs each call's scalars into
+  one buffer, can average them across ranks, and copies them to the host in
+  one transfer.
+- Domain-parallel SDPA with replicated queries and sharded keys/values now uses
+  flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
+  sharded FLARE training.
+- `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
+  Newton-Schulz kernels as one CUDA graph, which saves host time and matches
+  the eager step bit for bit, with or without a learning-rate schedule. The
+  unified external aerodynamics recipe exposes it as
+  `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
+- `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
+  as one event instead of one per tag, so a training loop that logs many values
+  per step waits less for the file system. TensorBoard reads back the same tags
+  and values as from `add_scalar`.
+- `NonBlockingLogger(device_time=True)` also passes `log_fn` the time on the
+  CUDA stream since the previous `log` call, as `device_seconds`. It reads the
+  time once that call's copy has landed, so it times each training step on the
+  GPU without a host sync.
+- Unified external aero recipe: step records add `iter_time_s`, each step's
+  time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
+  `peak_memory_gib`, so models' cost can be compared from the logs.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
+  the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
+  samples are unchanged.
+- Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
+  weights over a fixed number of steps (`decay`) or a fixed fraction of the run
+  so far (`relative_std`), that checkpoints as a file of its own next to the
+  model's. The unified external aero recipe uses it for `training.ema_decay` or
+  `training.ema_relative_std`, off by default.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
+- Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
+  a spherical transformer built on torch-harmonics attention. It needs the
+  optional `torch_harmonics>=0.9.3` package, installed separately.
+- Unified external aero recipe: trains Transolver and GeoTransolver on the
+  converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
+  per case, they read the freestream direction and the standardized speed.
+
+### Changed
+
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
+- Unified external aero recipe: training steps no longer wait for the GPU to
+  log their values, so the datapipe's prefetch overlaps compute. The logged
+  `step_time_s` now includes waits for the GPU inside the step and reads
+  higher, so compare speed by epoch wall time per step.
+- `physicsnemo.mesh` now finds connected components with a union-find in Warp
+  that never waits for the GPU, on CPU too. Point merging, repair and
+  validation give the same results, faster on GPU, while dense graphs can run
+  slower on many-core CPUs.
+- Unified external aero recipe: rank 0 writes each training step's TensorBoard
+  scalars as one event with `write_tensorboard_scalars`, so steps wait far less for the
+  file system. Tags and values are unchanged, and a step's tags now share one
+  wall time.
+- Unified external aero recipe: models without their own schedule now train
+  with `warmup_cosine` (torch's `OneCycleLR`, stepped after every optimizer
+  update) in place of StepLR, and each schedule sets how often it steps. Add
+  `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
+  run, and `training.scheduler_update_mode=epoch` to resume an earlier
+  `warmup_cosine` run.
+- Unified external aero recipe: training freezes the garbage collector's
+  survivors once, after the first epoch, so later full collections skip the
+  long-lived objects and no longer stall every DDP rank.
+- Unified external aero recipe: `infer.py` now reads its cases through the
+  datapipes `DataLoader`, which prepares the next case on the GPU while the
+  current one is predicted. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: the `l2` metrics now use the library's
+  `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
+  of all-zero or near-zero targets change, not training.
+
+### Deprecated
+
+### Removed
+
+- The `transformer_models` external aerodynamics example drops its unused
+  `deprecated/` folder and `src/preprocess.py`, which nothing imported.
+  `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
+
+### Fixed
+
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
+- `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
+  pickled, deep-copied, or saved with `torch.save`, as its docstring says.
+  Before, the copy failed at its first step.
+- `Mesh.rotate`, `Mesh.scale`, and `Mesh.transform` now scale the explicit
+  measures of zero-area cells by a similarity's constant factor, in eager and
+  compiled code alike. Such cells raised before, and lost their measure under
+  `torch.compile`, where other maps now give them NaN.
+- On CUDA, `ClusterTree.find_point_interaction_pairs` and
+  `find_dual_interaction_pairs` now give the same plan however many pairs a
+  walk has. Large point walks now stay on Warp instead of falling back to a
+  torch walk that fails to sort them.
+- `ClusterTree` builds, `compute_source_aggregates` and ISLA's forest build now
+  give the same node areas and centroids in every bit, run to run, on CUDA.
+  Their area prefix sums used ATen's CUDA scan, which is not repeatable for 1-D
+  float tensors.
+- `split_nonmanifold_edges` measures each copy of a triangle at the same angle
+  around its edges, so it drops a reversed copy of a face on every platform.
+  On macOS it could split the face's edges instead.
+- `Mesh.cell_normals` and `Mesh.point_normals` compile with `fullgraph=True`
+  on Python 3.11.
+- ISLA's tree read at `tree_read_theta > 0` now passes gradients with respect
+  to the boundary's vertices through its clusters, which shape sensitivities
+  need. Predictions and training are unchanged.
+- `Mesh.transform`, and `rotate` and `scale` through it, keep float32
+  accuracy on CUDA when TF32 matmuls are allowed, which is the default of NGC
+  PyTorch containers. Their float32 matrix products rounded points, cached
+  centroids and normals, and vector and rank-2 tensor fields to about three
+  significant digits. `project` with a `transform_*_data` flag rounded the
+  fields it projects in the same way, and now selects their components
+  exactly. `transform` now raises a `ValueError` for a matrix whose
+  dtype differs from the points' dtype, and for a vector or tensor field of an
+  integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
+  patched function, for example FLARE's learned global queries in
+  `scaled_dot_product_attention` against token-sharded keys and values.
+  Under tracing the plain tensor is a `FakeTensor` and was not promoted to
+  `Replicate`, so compiling FLARE on domain-parallel inputs failed with
+  `'FakeTensor' object has no attribute '_spec'`.
+- On CUDA, `torch.unique(dim=0)` could crash with an illegal memory access
+  while other kernels ran, from a race in CCCL's merge sort. The mesh library,
+  the remesher, ISLA and the point tokenizer now find unique rows with radix
+  sorts, with the same results.
+- `ShardTensor` no longer emits PyTorch's `FutureWarning` for the deprecated
+  `all_gather_tensor` when it gathers shards to `Replicate`, as `full_tensor()`
+  does, or runs attention with replicated queries. Results are unchanged.
+- Unified external aero recipe: `forward_kwargs` paths now resolve a
+  TensorDict key before its attributes, so a boundary or field named like a
+  TensorDict method, such as `floor`, gives its value instead of the method.
+- `save_checkpoint` and `load_checkpoint` accept a single compiled model,
+  where they raised a `TypeError`, and save a model compiled around DDP under
+  the model's class name, so a resume finds it. They also save and load an
+  empty container module, such as an empty `nn.ModuleList`, which they
+  silently skipped.
+- The unified external aero recipe reads a config key set to `null`, such as
+  `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
+
+### Security
+
+### Dependencies
+
+## [2.3.0] - 2026-11-19
 
 ### Added
 
@@ -35,6 +218,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Horvitz-Thompson weights for unbiased sums. The sample is spread over the
   mesh, the same in every pose, bitwise the same from run to run on CPU and
   on CUDA, and compiles to one graph.
+- Indexing a mesh `Adjacency` with indices, a mask, or a slice returns the
+  neighbor lists of those sources, so
+  `mesh.get_point_to_points_adjacency()[points]` gives the neighbors of sampled
+  points. Passing `indices=points` to the `get_*_adjacency` methods gives the
+  same lists without building them for the whole mesh, and Mesh Tutorial 6
+  shows how to sample points with their neighbors.
 - `KNNScorer` and `DensityScorer` provide reusable out-of-distribution (OOD)
   scoring under `experimental.uq.ood`, with optional geometry descriptors.
   The examples keep scoring decisions in the application. Both scorers support
@@ -216,6 +405,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Mesh.remesh` splits long source edges before clustering, so meshes with
+  large faces and slivers come out even, and closes holes and folds in its
+  result where it can. If that changes the input's area or volume by more than
+  5%, or opens a closed input, as on thin plates, it clusters the input's own
+  vertices as before, as `refine=False` always does, and either way winds the
+  result consistently like the source.
 - `repair_mesh` also removes duplicate cells and stitches T-junctions of
   triangle meshes by default, and `split_nonmanifold_edges=True` also drops fins.
   Its default tolerances are now relative to the mesh's size, and an explicit
@@ -575,16 +770,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GLOBE now splits a large set of prediction points into random chunks instead
+  of chunks in input order. At `theta` > 0 each chunk's far-field approximation
+  depends on the points in it, so chunks of neighboring points shifted
+  predictions.
+- `load_checkpoint` keeps a resumed optimizer's step counts on the CPU, where a
+  fresh AdamW keeps them, unless the optimizer is fused or capturable. Step
+  counts on the GPU forced host syncs in every later eager optimizer step and
+  slowed resumed training.
+- At `tree_read_theta > 0`, ISLA's reference boundary read holds each cluster's
+  cell weights fixed in its means, as the fused CUDA kernel does, so both give
+  the same derivatives in the boundary's vertices. They used to disagree there.
 - `from_pyvista` splits again each polygon that VTK splits wrongly, into a fan
   of triangles around one new point at its center, so its output can have more
   points than the input. A closed polygon surface used to convert with holes,
   repeated triangles or stray triangles.
+- ISLA's `query_chunks` works when the cells' measures require gradients,
+  whether they come from the boundary vertices or from a given
+  `_effective_measure`. It used to raise in a later chunk's backward pass or
+  in `QueryChunks.backward`.
+- Distributed `load_checkpoint` restores the optimizer state on every rank when
+  `optimizer_model` is not distributed, such as a small model trained beside an
+  FSDP model. Before, only rank 0 restored it, and the other ranks silently kept
+  a fresh optimizer.
 - `fill_holes` winds each fill like the surrounding surface, fills holes that
   pass through a shared vertex, leaves zero-area slits to
   `stitch_t_junctions`, and fills flat holes without folded triangles.
 - `Mesh.save` and `DomainMesh.save` can write a mesh read from disk to a new
   path. They used to raise unless `copy_existing=True` was passed, because the
   loaded tensors are memory-mapped to the original files.
+- A stack of mesh `Adjacency` objects saved with `memmap` or `TensorDict.save`,
+  alone or inside a stacked `TensorDict`, now loads. Loading used to fail the
+  checks for a single adjacency.
 - The container build compiles NATTEN from source with C++20 when no
   prebuilt NATTEN wheel is supplied, so it builds on PyTorch 2.15 base
   images, whose headers require C++20.
@@ -618,6 +835,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   percentile decisions and isolates scorer initialization from prediction RNGs.
 - Preserve unreduced ShardTensor placement dimensions in `sum` and `mean`
   when `keepdim=True`, including independently sharded simulation and spatial axes.
+- `group_norm` on a `ShardTensor` sharded along the batch dimension raises
+  `MissingShardPatch`, and the message points to DDP and FSDP2 for the batch.
+  On hosts with CUDA, it used to combine the statistics of different samples
+  and return wrong values with no error.
 - `torch.compile` with ShardTensor: neighborhood attention (`na1d`/`na2d`/
   `na3d`) keeps its halo exchange when compiled, `select` handles a negative
   `dim`, dynamic shapes no longer fail in the spec hash, a plain DTensor
@@ -665,6 +886,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took minutes at DrivAerML sizes.
 - The GLOBE examples' requirements no longer downgrade PyVista and Matplotlib
   below the versions PhysicsNeMo requires.
+- `compute_stats.py` in the `diffusion_fwi` example no longer overstates the
+  mean and std of `vx` and `vz` in `stats.json`: their sums were not divided
+  by the number of shots. The corrected statistics normalize those inputs
+  differently, so a model trained with an older `stats.json` must keep using
+  that file.
 - `signed_distance_field`, in `physicsnemo.nn.functional` and
   `physicsnemo.mesh.spatial`, supports backpropagation: the signed distance is
   differentiable with respect to the mesh vertices and the query points.
@@ -795,6 +1021,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finite. Before, their cross products, determinants, and sums of positions
   overflowed float16 to `inf` or `nan`, and `scale` gave finite areas only if
   they were cached before the call.
+- `cell_areas` of n-simplices in n-space with n >= 4, such as 4-simplices in
+  4D, take the determinant of the edge vectors directly. Before, the Gram
+  determinant squared the condition number of the edge vectors, so nearly flat
+  cells lost their float32 volume to cancellation.
 - `sample_random_points_on_cells` with `alpha` other than 1 works on float16
   and bfloat16 meshes on CPU. Before, it raised an error.
 - Anisotropic maps with a small overall scale are no longer taken for
@@ -933,6 +1163,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Small angles from `stable_angle_between_vectors`, volumes of thin
   tetrahedra in 4D or more, and FEM cotangent weights of thin cells keep their
   accuracy in float32. The first two used to come out as 0.
+- Mesh dual volumes of thin triangles, and the DEC operators and curvatures
+  that use them, are accurate in float32. Before, the dual volumes of a mesh of
+  thin triangles could sum to 2.4 times its area.
 - FEM cotangent weights of long, thin but well-shaped cells are accurate in
   any vertex order. A tetrahedron with one edge 5,000 times longer than the
   others used to get the weights of a degenerate cell.

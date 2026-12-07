@@ -27,7 +27,10 @@ import torch.nn as nn
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.models.mlp import FullyConnected
-from test.conftest import requires_module
+from physicsnemo.optim import CombinedOptimizer
+from physicsnemo.testing.pytest_plugin import requires_module
+from physicsnemo.utils import load_checkpoint, save_checkpoint
+from physicsnemo.utils.checkpoint import _extract_mdlus_state_dict
 
 
 @pytest.fixture(params=["./checkpoints", "msc://checkpoint-test/checkpoints"])
@@ -507,3 +510,114 @@ def test_compiled_model_checkpointing(
     new_output = uncompiled_model(sample_input).detach().cpu()
 
     assert torch.allclose(original_output, new_output, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "model_generator",
+    [lambda: FullyConnected(4, 8, 4, num_layers=2), lambda: nn.Linear(4, 4)],
+    ids=["physicsnemo", "pytorch"],
+)
+@pytest.mark.parametrize(
+    "wrap", [lambda m: m, nn.DataParallel], ids=["module", "dataparallel"]
+)
+def test_checkpoint_single_compiled_model(tmp_path, model_generator, wrap):
+    """A compiled model passed on its own saves and loads like the plain model."""
+
+    def saved_state_dicts(path):
+        return {
+            file_name: _extract_mdlus_state_dict(str(path / file_name), "cpu")
+            if file_name.endswith(".mdlus")
+            else torch.load(path / file_name, weights_only=False)
+            for file_name in sorted(os.listdir(path))
+        }
+
+    model = model_generator()
+    compiled = torch.compile(wrap(model), backend="eager")
+    restored = torch.compile(wrap(model_generator()), backend="eager")
+    save_checkpoint(str(tmp_path / "plain"), models=model, epoch=1)
+    save_checkpoint(str(tmp_path / "compiled"), models=compiled, epoch=1)
+
+    plain = saved_state_dicts(tmp_path / "plain")
+    saved = saved_state_dicts(tmp_path / "compiled")
+    assert plain.keys() == saved.keys()
+    for name, state_dict in saved.items():
+        assert state_dict.keys() == plain[name].keys()
+
+    load_checkpoint(str(tmp_path / "compiled"), models=restored, epoch=1)
+    for original_parameter, restored_parameter in zip(
+        model.parameters(), restored.parameters()
+    ):
+        torch.testing.assert_close(original_parameter, restored_parameter)
+
+
+def test_checkpoint_empty_container(tmp_path):
+    """An empty container module is saved and loaded, not skipped."""
+    save_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
+    assert "ModuleList.0.1.pt" in os.listdir(tmp_path)
+    load_checkpoint(str(tmp_path), models=nn.ModuleList(), epoch=1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize(
+    "kwargs, step_device",
+    [({}, "cpu"), ({"fused": True}, "cuda"), ({"capturable": True}, "cuda")],
+    ids=("default", "fused", "capturable"),
+)
+def test_load_checkpoint_keeps_adam_step_on_cpu(tmp_path, kwargs, step_device):
+    """A resumed AdamW keeps its step counts where a fresh one keeps them.
+
+    A default AdamW keeps them on the CPU: on the GPU, every later optimizer step
+    would read each count back with a host sync. The rest of the state is restored
+    bitwise on the parameters' device.
+    """
+    source = nn.Linear(8, 8).cuda()
+    optimizer = torch.optim.AdamW(source.parameters(), **kwargs)
+    source(torch.randn(4, 8, device="cuda")).sum().backward()
+    optimizer.step()
+    save_checkpoint(tmp_path, models=source, optimizer=optimizer, epoch=1)
+
+    fresh = nn.Linear(8, 8).cuda()
+    fresh_optimizer = torch.optim.AdamW(fresh.parameters(), **kwargs)
+    restored_epoch = load_checkpoint(
+        tmp_path, models=fresh, optimizer=fresh_optimizer, device="cuda"
+    )
+    assert restored_epoch == 1
+    for p, q in zip(source.parameters(), fresh.parameters()):
+        saved, restored = optimizer.state[p], fresh_optimizer.state[q]
+        assert restored["step"].device.type == step_device
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert restored[key].device == q.device
+            assert torch.equal(restored[key], saved[key])
+        assert torch.equal(restored["step"].cpu(), saved["step"].cpu())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_load_checkpoint_combined_optimizer_placement(tmp_path):
+    """In a CombinedOptimizer, the default AdamW's step counts stay on the CPU.
+
+    Other tensors still land on ``device``, such as the tensor ``lr`` that a
+    capturable AdamW keeps in its ``param_groups``.
+    """
+
+    def make():
+        model = nn.Linear(8, 8).cuda()
+        lr = torch.tensor(1e-3, device="cuda")
+        optimizer = CombinedOptimizer(
+            [
+                torch.optim.AdamW([model.weight]),
+                torch.optim.AdamW([model.bias], lr=lr, capturable=True),
+            ]
+        )
+        return model, optimizer
+
+    source, optimizer = make()
+    source(torch.randn(4, 8, device="cuda")).sum().backward()
+    optimizer.step()
+    save_checkpoint(tmp_path, models=source, optimizer=optimizer, epoch=1)
+
+    fresh, fresh_optimizer = make()
+    load_checkpoint(tmp_path, models=fresh, optimizer=fresh_optimizer, device="cuda")
+    default, capturable = fresh_optimizer.optimizers
+    assert default.state[fresh.weight]["step"].device.type == "cpu"
+    assert capturable.state[fresh.bias]["step"].device.type == "cuda"
+    assert capturable.param_groups[0]["lr"].device.type == "cuda"

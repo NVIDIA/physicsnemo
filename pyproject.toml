@@ -33,6 +33,7 @@ dependencies = [
     "urllib3>=2.8.0",
     "GitPython>=3.1.62",
     "s3fs>=2026.9.0",
+    "obstore>=0.6.0",
     "packaging>=26.0",
     "timm>=1.0.30",
     "einops>=0.8.2",
@@ -224,6 +225,8 @@ packages = ["physicsnemo"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "/conftest.py",
+    "/physicsnemo-testing",
     "/.github",
     "/docs",
     "/examples",
@@ -380,6 +383,10 @@ sym = [
 # isort (`I`), and performance 'PERF' rules.
 lint.select = ["E", "F", "S", "I", "PERF"]
 lint.fixable = ["I"]
+# physicsnemo.testing lives outside physicsnemo/ (see conftest.py); keep it first-party.
+lint.isort.known-first-party = ["physicsnemo"]
+# Tests import sibling conftest.py files; the root conftest.py must not make them first-party.
+lint.isort.known-third-party = ["conftest"]
 
 # Never enforce `E501` (line length violations),
 # and `S311` (random number generators)
@@ -396,6 +403,7 @@ exclude = ["docs", "physicsnemo/experimental"]
 
 # Ignore `S101` (assertions) in all `test` files.
 "test/*.py" = ["S101"]
+"physicsnemo-testing/**/*.py" = ["S101"]
 "examples/**/test_*.py" = ["S101"]
 
 
