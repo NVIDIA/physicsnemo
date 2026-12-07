@@ -323,8 +323,8 @@ The container image, Python and uv versions, extras and `cache-version`
 live in [.github/physicsnemo-ci.toml](physicsnemo-ci.toml). Every workflow
 reads them through the `read-ci-config` action from
 `NVIDIA/physicsnemo-testing`, which also derives the cache-key prefixes
-(`physicsnemo_ci/ci_config.py`), so a change there reaches the nightly, PR,
-multi-GPU and testmon-refresh workflows together.
+(`physicsnemo_ci/ci_config.py`), so a change there reaches the nightly, PR and
+multi-GPU workflows together.
 
 Set `cache-version` to the new PyTorch minor when the lockfile moves to
 one. uv caches the source-built `torch_scatter`, `torch_sparse`, and
