@@ -101,13 +101,13 @@ jobs:
     - uses: actions/checkout@v5
 
     - name: Bootstrap cuDNN CI container
-      uses: ./.github/actions/bootstrap-cudnn-ci
+      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
-      uses: ./.github/actions/setup-uv-env
+      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -134,7 +134,7 @@ jobs:
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
 
     - name: Download CI test data
-      uses: ./.github/actions/download-ci-data
+      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 
@@ -166,13 +166,13 @@ jobs:
     - uses: actions/checkout@v5
 
     - name: Bootstrap cuDNN CI container
-      uses: ./.github/actions/bootstrap-cudnn-ci
+      uses: NVIDIA/physicsnemo-testing/.github/actions/bootstrap-cudnn-ci@v0.1.0
       with:
         python-version: ${{ env.PYTHON_VERSION }}
         uv-version: ${{ env.UV_VERSION }}
 
     - name: Setup uv environment from cache
-      uses: ./.github/actions/setup-uv-env
+      uses: NVIDIA/physicsnemo-testing/.github/actions/setup-uv-env@v0.1.0
       with:
         uv-cache-key-prefix: ${{ env.UV_CACHE_KEY_PREFIX }}
         uv-cache-key-suffix: "latest"
@@ -217,7 +217,7 @@ jobs:
         key: ${{ env.JIT_CACHE_KEY_PREFIX }}-latest
 
     - name: Download CI test data
-      uses: ./.github/actions/download-ci-data
+      uses: NVIDIA/physicsnemo-testing/.github/actions/download-ci-data@v0.1.0
       with:
         hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
 

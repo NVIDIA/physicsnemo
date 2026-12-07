@@ -1,7 +1,7 @@
 # interrogate_baseline.txt
 # Known undocumented items (grandfathered). Each line: filepath:item_name
 # New code must have docstrings. Remove entries as docstrings are backfilled.
-# Regenerate: uv run python test/ci_tests/check_docstring_coverage.py --generate-baseline
+# Regenerate: physicsnemo-docstring-coverage --baseline test/interrogate_baseline.txt --exclude "^(docs/|physicsnemo/experimental/|test/)" --generate-baseline
 benchmarks/physicsnemo/nn/functional/benchmark_functionals.py:FunctionalBenchmarks.setup
 benchmarks/physicsnemo/nn/functional/benchmark_functionals.py:FunctionalBenchmarks.time_functional
 benchmarks/physicsnemo/nn/functional/plot_functional_benchmarks.py:main
