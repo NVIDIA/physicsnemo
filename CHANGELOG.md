@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
+  trailing output channel removed while preserving batch, spatial, and query axes.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16

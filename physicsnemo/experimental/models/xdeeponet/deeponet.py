@@ -156,11 +156,12 @@ class DeepONet(Module):
     width : int, optional
         Latent width.  Must match the output channel dim of ``branch1``,
         ``branch2`` (if any), and (when present) ``trunk``.
-    out_channels : int, optional
-        Number of output channels.  Default ``1``.  The decoder's final
-        layer maps the latent width to ``out_channels``; the output
-        tensor always carries an explicit trailing channel dim of size
-        ``out_channels``.
+    out_channels : int, optional, default=1
+        Number of output channels. The decoder maps the latent width to this
+        size along the trailing axis.
+    squeeze_unit_channel : bool, optional, default=False
+        Omit the trailing channel axis when predicting a single field. Batch,
+        spatial and query axes retain their dimensions.
     decoder_type : Literal["mlp", "conv", "temporal_projection"], optional
         Decoder choice: ``"mlp"`` queries the trunk at each target
         timestep and applies an MLP decoder; ``"conv"`` uses a
@@ -213,8 +214,9 @@ class DeepONet(Module):
     Forward
     -------
     Six valid call conventions, dispatched by :attr:`auto_pad` and
-    whether :attr:`trunk` is ``None``.  The output tensor's trailing
-    dim is always :attr:`out_channels` (no implicit squeeze).
+    whether :attr:`trunk` is ``None``. The shapes below show the default
+    channel-last layout. With ``squeeze_unit_channel=True`` and one output
+    channel, omit the final ``oc`` axis.
 
     +------------+-----------------+--------+--------------------------+---------------------------------+
     | ``auto_pad``| ``trunk``      | branch | call style               | output shape                    |
@@ -297,6 +299,7 @@ class DeepONet(Module):
         dimension: Literal[2, 3] = 2,
         width: int = 64,
         out_channels: int = 1,
+        squeeze_unit_channel: bool = False,
         decoder_type: _DecoderTypeStr = "mlp",
         decoder_width: int = 128,
         decoder_layers: int = 2,
@@ -319,6 +322,7 @@ class DeepONet(Module):
         if out_channels < 1:
             raise ValueError(f"out_channels must be >= 1, got {out_channels}.")
         self.out_channels = out_channels
+        self.squeeze_unit_channel = squeeze_unit_channel
 
         decoder_type_lc = decoder_type.lower()
         if decoder_type_lc not in _VALID_DECODER_TYPES:
@@ -518,8 +522,8 @@ class DeepONet(Module):
     def set_output_window(self, K: int):
         """Create the temporal-projection head for K output timesteps.
 
-        The head projects to ``K * out_channels`` so the trailing
-        out-channels dim is preserved in the output.  Only effective
+        The head projects to ``K * out_channels`` before applying the
+        requested output layout. Only effective
         when ``decoder_type="temporal_projection"``.
         """
         if self._temporal_projection:
@@ -594,7 +598,20 @@ class DeepONet(Module):
         ``x_branch2`` may be passed positionally (second arg in packed
         mode, third arg in core mode) or by keyword.
         """
-        # Branch on the four (auto_pad, trunk-is-None) combinations.
+        output = self._dispatch_forward(
+            *args, x_branch2=x_branch2, target_times=target_times
+        )
+        if self.squeeze_unit_channel and self.out_channels == 1:
+            return output.squeeze(-1)
+        return output
+
+    def _dispatch_forward(
+        self,
+        *args: Float[Tensor, "..."],
+        x_branch2: Float[Tensor, "..."] | None,
+        target_times: Float[Tensor, "..."] | None,
+    ) -> Float[Tensor, "..."]:
+        """Evaluate the selected input convention with an explicit channel axis."""
         if self.auto_pad:
             if self.trunk is None:
                 # Trunkless packed mode: ``model(x)`` only.
@@ -930,8 +947,7 @@ class DeepONet(Module):
                 )
             if self.has_branch2 and x_branch2 is None:
                 raise ValueError(
-                    "branch2 is configured but x_branch2 was not provided "
-                    "to forward()."
+                    "branch2 is configured but x_branch2 was not provided to forward()."
                 )
 
         b1_out = self.branch1(x_branch1)
