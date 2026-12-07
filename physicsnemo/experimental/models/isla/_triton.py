@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton, the optional dependency of ISLA's CUDA kernels, loaded in one place.
+r"""Triton, the optional dependency of ISLA's CUDA kernels, loaded in one place.
 
 Triton ships with the CUDA wheels of torch and is absent on CPU-only installs. ISLA
 therefore treats it as a locally optional import (``CODING_STANDARDS/EXTERNAL_IMPORTS.md``,
@@ -44,7 +44,7 @@ TRITON_MIN_VERSION = "3.7.1"
 
 
 def triton_available(min_version: str = TRITON_MIN_VERSION) -> bool:
-    """Whether a Triton of at least ``min_version`` is installed: by the version of the
+    r"""Whether a Triton of at least ``min_version`` is installed: by the version of the
     distribution named ``triton`` or, when no distribution of that name is installed
     but the module is (another distribution provides it, such as ``pytorch-triton``),
     by the module's own ``__version__``."""
@@ -59,7 +59,7 @@ def triton_available(min_version: str = TRITON_MIN_VERSION) -> bool:
 
 @functools.cache
 def float32_dot_precision() -> str:
-    """The input precision of ISLA's float32 Triton dots: ``"bf16x6"`` (each operand split
+    r"""The input precision of ISLA's float32 Triton dots: ``"bf16x6"`` (each operand split
     into three bfloat16 terms, six of their nine products on the tensor cores: float32
     accuracy, not IEEE float32's bits) in a process that opts into cuBLAS's float32
     emulation with ``CUBLAS_EMULATE_SINGLE_PRECISION=1``, else ``"ieee"``. The same

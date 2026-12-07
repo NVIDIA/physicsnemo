@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA (Invariant Slice Attention): an E(d)-equivariant soft-slice transformer
+r"""ISLA (Invariant Slice Attention): an E(d)-equivariant soft-slice transformer
 for steady boundary-value PDE surrogates.
 
 ISLA uses the mesh-native API (boundary Meshes in, a point-cloud Mesh out), with

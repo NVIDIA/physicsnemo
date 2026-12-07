@@ -90,7 +90,7 @@ def _usable(t: torch.Tensor) -> bool:
 
 @functools.cache
 def torch_libdevice() -> str | None:
-    """The path of the device math library (libdevice) of the CUDA release that torch
+    r"""The path of the device math library (libdevice) of the CUDA release that torch
     is built for (``torch.version.cuda``, major and minor): the ``nvidia-nvvm``
     distribution's or the CUDA toolkit's at ``CUDA_HOME`` (default
     ``/usr/local/cuda``), where its version is that release; ``None`` where neither
@@ -124,7 +124,7 @@ def torch_libdevice() -> str | None:
 
 
 def _facet_usable(*tensors) -> bool:
-    """Whether the interpolated normals' kernels take ``tensors`` (the float ones; CUDA,
+    r"""Whether the interpolated normals' kernels take ``tensors`` (the float ones; CUDA,
     float64): Triton and torch's libdevice are found, the kernels have not fallen
     back, the call is not traced, and autograd records nothing on them."""
     return (
@@ -138,13 +138,13 @@ def _facet_usable(*tensors) -> bool:
 
 
 def _facet(fast, reference):
-    """``fast()``, or ``reference()`` once the interpolated normals' kernels fall back
+    r"""``fast()``, or ``reference()`` once the interpolated normals' kernels fall back
     (:mod:`._fallback`)."""
     return _fallback.run("fast facet normals", fast, reference)
 
 
 def _search(fast, reference):
-    """``fast()``, or ``reference()`` once the search's kernels fall back (:mod:`._fallback`)."""
+    r"""``fast()``, or ``reference()`` once the search's kernels fall back (:mod:`._fallback`)."""
     return _fallback.run("fast geometry search", fast, reference)
 
 
@@ -494,7 +494,7 @@ if HAS_TRITON:
 
 if HAS_TRITON:
     def _unspecialized(fn):
-        """``triton.jit`` of ``fn`` with none of its arguments specialized: Triton
+        r"""``triton.jit`` of ``fn`` with none of its arguments specialized: Triton
         would compile a variant of an interpolated normals' kernel, a few seconds each,
         for each size that is 1 or a multiple of 16 and each pointer's alignment (the
         pieces' rows are views at an offset), as the cases come."""
@@ -848,7 +848,7 @@ if HAS_TRITON:
 
 
 def run_start(new: torch.Tensor) -> torch.Tensor:
-    """``torch.cummax(torch.where(new, arange, 0), 0).values`` for a boolean ``(N,)``:
+    r"""``torch.cummax(torch.where(new, arange, 0), 0).values`` for a boolean ``(N,)``:
     for each position, the last position at or before it where ``new`` holds."""
     n = new.shape[0]
 
@@ -872,7 +872,7 @@ def _run_start(new: torch.Tensor, n: int) -> torch.Tensor:
 
 
 def canonical_cells(points: torch.Tensor, cells: torch.Tensor, reference):
-    """``reference(points, cells)`` (the reference's
+    r"""``reference(points, cells)`` (the reference's
     :func:`~physicsnemo.experimental.models.isla._geometry._canonical_cells`) by one
     Triton kernel on CUDA, for segments and triangles in two and three dimensions."""
     k, d = cells.shape[1], points.shape[1]
@@ -892,7 +892,7 @@ def _canonical_cells(points, cells, k: int, d: int):
 
 
 def closest_weights(q, simplex, flat, reference, ericson_k, switch_units, orient_errbound):
-    """``reference(q, simplex, flat)`` (the reference's
+    r"""``reference(q, simplex, flat)`` (the reference's
     :func:`~physicsnemo.experimental.models.isla._geometry._closest_weights` of
     triangles: Ericson's weights, the edge points recomputed, the thin-cell guard and
     the accurate point of each guarded pair, the zero-area cells' segments) by two
@@ -927,7 +927,7 @@ def _closest_weights(q, simplex, flat, ericson_k, switch_units, orient_errbound)
 
 
 def interpolated_direction(x, points, cells, idx, weights, tied, on_wall, u, tables, reference):
-    """``reference(x, points, cells, idx, weights, tied, on_wall, u, tables)`` (the
+    r"""``reference(x, points, cells, idx, weights, tied, on_wall, u, tables)`` (the
     reference's :func:`~physicsnemo.experimental.models.isla._facet_normals._interpolated_direction`
     on a triangle surface's facet tables) by one Triton kernel (:func:`_facet_usable`)."""
     cones = tables.cones
@@ -968,7 +968,7 @@ def _interpolated_direction(x, points, cells, idx, weights, tied, on_wall, u, ta
 
 
 def corner_normals(normals, weights, order, first, count, longest: int, reference):
-    """``reference()`` (the reference's
+    r"""``reference()`` (the reference's
     :func:`~physicsnemo.experimental.models.isla._facet_normals._corner_normals` of
     triangles, its corners ``order``ed by vertex with each one's ``first`` slot and
     ``count``) by one Triton kernel (:func:`_facet_usable`): ``(F, 3, 3)``."""
@@ -988,7 +988,7 @@ def _corner_normals(normals, weights, order, first, count, longest: int):
 
 
 def cone_values(corners, e_f, n_f, n_g, c_f, c_g, border, arc, neighbours, ends, third_f, third_g, reference):
-    """``reference()`` (the edge rule's tilts at the side corners ``corners`` ``(E, 2,
+    r"""``reference()`` (the edge rule's tilts at the side corners ``corners`` ``(E, 2,
     3)`` of :func:`~physicsnemo.experimental.models.isla._facet_normals._vertex_cones`,
     ``neighbours[ends]`` the corners' neighbours, ``ends`` ``(2, E)``) by one Triton
     kernel (:func:`_facet_usable`): ``(E, 2, 3)``."""
@@ -1012,7 +1012,7 @@ def _cone_values(corners, e_f, n_f, n_g, c_f, c_g, border, arc, neighbours, ends
 
 
 def orientation_filter(points, at, errbound, reference):
-    """``reference()`` (the reference's
+    r"""``reference()`` (the reference's
     :func:`~physicsnemo.experimental.models.isla._facet_normals._orientation_filter` of
     the rows ``(a, b, c, d)`` of ``points`` ``(V, 3)`` at the indices ``at`` ``(4, n)``,
     ``errbound`` its ``_ORIENT3D_ERRBOUND``) by one Triton kernel, which gathers the

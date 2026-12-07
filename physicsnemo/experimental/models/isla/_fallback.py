@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's accelerated paths and their references: one rule for a torch, Triton or Warp
+r"""ISLA's accelerated paths and their references: one rule for a torch, Triton or Warp
 that cannot build one.
 
 Every accelerated path of ISLA (its Triton kernels, its ``torch.compile`` regions, the
@@ -93,12 +93,12 @@ COMPONENTS = {
 
 
 class ISLAFallbackWarning(RuntimeWarning):
-    """An accelerated path of ISLA cannot be built on the installed torch, Triton or
+    r"""An accelerated path of ISLA cannot be built on the installed torch, Triton or
     Warp, and its reference runs instead."""
 
 
 class ISLAReferencePathWarning(RuntimeWarning):
-    """On CUDA, an accelerated path of ISLA does not take a forward pass or a call (its
+    r"""On CUDA, an accelerated path of ISLA does not take a forward pass or a call (its
     inputs or configuration are outside what it takes), and its reference runs instead.
     Not a build failure: not an :class:`ISLAFallbackWarning`."""
 
@@ -108,7 +108,7 @@ _DISABLED: dict[str, str] = {}
 
 
 def enabled(component: str) -> bool:
-    """Whether ``component`` (one of :data:`COMPONENTS`) still runs its accelerated path."""
+    r"""Whether ``component`` (one of :data:`COMPONENTS`) still runs its accelerated path."""
     return component not in _DISABLED
 
 
@@ -119,7 +119,7 @@ def _versions() -> str:
 
 
 def _summary(error: BaseException) -> str:
-    """The error's type and first line, and its cause's (Dynamo's wrapper of a backend's
+    r"""The error's type and first line, and its cause's (Dynamo's wrapper of a backend's
     error says only that the backend raised)."""
     first = f"{type(error).__name__}: {next(iter(str(error).strip().splitlines()), '')}"
     cause = getattr(error, "inner_exception", None) or error.__cause__
@@ -127,7 +127,7 @@ def _summary(error: BaseException) -> str:
 
 
 def disable(component: str, error: BaseException | str) -> None:
-    """Switch ``component`` to its reference for the rest of the process, with one
+    r"""Switch ``component`` to its reference for the rest of the process, with one
     :class:`ISLAFallbackWarning` (and the same text through ISLA's logger). ``error`` is
     the build error, or its summary."""
     if component not in COMPONENTS:
@@ -147,7 +147,7 @@ def disable(component: str, error: BaseException | str) -> None:
 
 
 def not_taken(message: str) -> None:
-    """One :class:`ISLAReferencePathWarning` with ``message`` (and the same text
+    r"""One :class:`ISLAReferencePathWarning` with ``message`` (and the same text
     through ISLA's logger): on CUDA, a fast path does not take a forward pass or a call,
     for the reason ``message`` gives, and its reference runs. The caller warns once per
     choice or reason."""
@@ -156,7 +156,7 @@ def not_taken(message: str) -> None:
 
 
 def first_order(backward: Callable) -> Callable:
-    """``backward``, a fused kernel's backward pass, raising a ``RuntimeError`` when it
+    r"""``backward``, a fused kernel's backward pass, raising a ``RuntimeError`` when it
     runs with gradient mode on, which in a backward pass means ``create_graph=True``:
     the kernel records no graph of its own gradient, so a second derivative would
     leave out its term without a word. The references are differentiable twice
@@ -188,7 +188,7 @@ def _toolchain(name: str) -> bool:
 
 
 def _out_of_resources_of_the_run(error: BaseException) -> bool:
-    """Whether ``error`` is, or wraps, an out-of-memory or CUDA error (Dynamo and Inductor
+    r"""Whether ``error`` is, or wraps, an out-of-memory or CUDA error (Dynamo and Inductor
     wrap whatever a compile raises, the kernels they run while they tune included)."""
     run_errors = tuple(t for t in (torch.OutOfMemoryError, getattr(torch, "AcceleratorError", None), MemoryError) if t)
     seen = set()
@@ -201,7 +201,7 @@ def _out_of_resources_of_the_run(error: BaseException) -> bool:
 
 
 def build_error(error: BaseException) -> bool:
-    """Whether ``error`` says that the installed torch or Triton cannot build an
+    r"""Whether ``error`` says that the installed torch or Triton cannot build an
     accelerated path, as opposed to an error of the run itself. By capability, with no
     version list. An out-of-memory or CUDA error, or one that wraps it, is never one.
     Otherwise it is one of
@@ -251,7 +251,7 @@ def build_error(error: BaseException) -> bool:
 
 
 def run(component: str, fast: Callable[[], T], reference: Callable[[], T], private: bool = False) -> T:
-    """``fast()``, the accelerated path of ``component``, or ``reference()`` once the
+    r"""``fast()``, the accelerated path of ``component``, or ``reference()`` once the
     component has fallen back: at once if it fell back before, or when ``fast()`` raises
     a :func:`build_error` (with ``private``, for a fast path that is a private torch
     API's call, any error but out of memory or a CUDA error), after which
@@ -283,7 +283,7 @@ def run(component: str, fast: Callable[[], T], reference: Callable[[], T], priva
 
 
 def replay(recorded: Callable[[], None], plain: Callable[[], None]) -> None:
-    """``recorded()``, a Warp launch made from its record or recorded now, or ``plain()``,
+    r"""``recorded()``, a Warp launch made from its record or recorded now, or ``plain()``,
     the same launch by ``wp.launch``, once Warp's launch record cannot be made or
     replayed: an ``AttributeError`` or ``TypeError`` of the record's API, after which
     :func:`disable` switches the "Warp launch replay" for the rest of the process."""
@@ -297,7 +297,7 @@ def replay(recorded: Callable[[], None], plain: Callable[[], None]) -> None:
 
 
 def compiled(component: str, fn: Callable, eager: Callable | None = None, **compile_kwargs) -> Callable:
-    """``fn`` through ``torch.compile(fn, **compile_kwargs)``, with ``eager`` (default
+    r"""``fn`` through ``torch.compile(fn, **compile_kwargs)``, with ``eager`` (default
     ``fn`` itself) as the reference, both of building the compiled function and of every
     call (a function is traced and compiled at its first call and at each recompile).
     Under gradient a call compiles its backward graph with its forward graph (where torch
@@ -315,7 +315,7 @@ def compiled(component: str, fn: Callable, eager: Callable | None = None, **comp
 
 
 def _backward_with_forward():
-    """AOTAutograd's setting that compiles a graph's backward with its forward, or no
+    r"""AOTAutograd's setting that compiles a graph's backward with its forward, or no
     setting where torch has none by that name (the backward then compiles lazily, in
     ``backward()``, as by default)."""
     try:
@@ -334,7 +334,7 @@ def reference_grads(
     grads: Sequence[torch.Tensor | None],
     autocast: tuple[str, bool, torch.dtype] | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
-    """The gradients of ``reference(*inputs)`` in the inputs flagged by ``needs`` (and
+    r"""The gradients of ``reference(*inputs)`` in the inputs flagged by ``needs`` (and
     ``None`` for the others), given the outputs' gradients ``grads`` (``None`` for an
     output without one): the backward of a fused path whose backward kernels cannot be
     built. By autograd, so that a checkpointed reference keeps its memory; inside a
@@ -369,5 +369,5 @@ def reference_grads(
 
 
 def autocast_state(device_type: str) -> tuple[str, bool, torch.dtype]:
-    """The autocast state on ``device_type``, for :func:`reference_grads`."""
+    r"""The autocast state on ``device_type``, for :func:`reference_grads`."""
     return device_type, torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type)

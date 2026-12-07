@@ -106,12 +106,12 @@ _GLUON = "Gluon kernel basis"
 
 
 def _pow2_at_least_16(n: int) -> bool:
-    """Whether ``n`` is a power of two of at least 16."""
+    r"""Whether ``n`` is a power of two of at least 16."""
     return n >= 16 and n & (n - 1) == 0
 
 
 def unsupported_reason(basis: torch.nn.Module, geometry: dict) -> str | None:
-    """Why the fused basis does not apply to ``basis`` (a ``_KernelBasis``) on one case's
+    r"""Why the fused basis does not apply to ``basis`` (a ``_KernelBasis``) on one case's
     ``geometry`` (the keyword arguments of ``tree_pair_invariants``), or ``None`` when
     it does. It needs Triton importable, CUDA float32 geometry and parameters, two or
     three dimensions, power-of-two hidden and basis widths of at least 16, and either no
@@ -140,7 +140,7 @@ def unsupported_reason(basis: torch.nn.Module, geometry: dict) -> str | None:
 
 
 def mlp_weights(basis: torch.nn.Module) -> tuple[torch.Tensor, ...]:
-    """The basis MLP's weights and biases ``(W1, b1, W2, b2, W3, b3)`` as its layers
+    r"""The basis MLP's weights and biases ``(W1, b1, W2, b2, W3, b3)`` as its layers
     read them. Under autocast on their device, each is cast to the autocast dtype once
     per forward pass, as autocast caches one cast of each for every chunk; otherwise they
     are the parameters themselves. A layer without a bias (the last one of
@@ -420,7 +420,7 @@ _GELU_TABLES: dict = {}
 
 
 def _gelu_tables(device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch's GELU at every value of the 16-bit ``dtype``, indexed by bit pattern.
+    r"""PyTorch's GELU at every value of the 16-bit ``dtype``, indexed by bit pattern.
     The forward's table holds ``gelu(x)`` rounded to ``dtype``. The backward's holds that
     value as float32 beside the float32 factor, GELU's gradient at ``x``, in one 64-bit
     entry. Both come from PyTorch's float32 kernels on the upcast values, built once per
@@ -439,7 +439,7 @@ def _gelu_tables(device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor
 
 
 def _sm_count(device: torch.device) -> int:
-    """The multiprocessor count of ``device``, cached per device."""
+    r"""The multiprocessor count of ``device``, cached per device."""
     key = device.index if device.index is not None else torch.cuda.current_device()
     if key not in _SM_COUNT:
         _SM_COUNT[key] = torch.cuda.get_device_properties(key).multi_processor_count
@@ -447,7 +447,7 @@ def _sm_count(device: torch.device) -> int:
 
 
 def _capability(device: torch.device) -> tuple[int, int]:
-    """The compute capability of ``device``, cached per device."""
+    r"""The compute capability of ``device``, cached per device."""
     key = device.index if device.index is not None else torch.cuda.current_device()
     if key not in _CAPABILITY:
         _CAPABILITY[key] = torch.cuda.get_device_capability(key)
@@ -455,7 +455,7 @@ def _capability(device: torch.device) -> tuple[int, int]:
 
 
 def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
-    """The Gluon kernels (the module :mod:`._fused_basis_gluon`) where they apply to the
+    r"""The Gluon kernels (the module :mod:`._fused_basis_gluon`) where they apply to the
     MLP of ``meta`` on ``device``, in its forward or (``backward``) its backward, else
     ``None`` (the Triton kernels run). They apply to a 16-bit MLP with 64 or 128 hidden
     units (the M of a ``tcgen05`` MMA) whose backward fits a multiprocessor's tensor
@@ -494,7 +494,7 @@ def gluon_kernels(device: torch.device, meta: dict, backward: bool = False):
 
 
 def _on_gluon(device: torch.device, meta: dict, gluon, triton_path, backward: bool = False):
-    """``gluon(kernels)`` on the Gluon kernels where they apply (:func:`gluon_kernels`),
+    r"""``gluon(kernels)`` on the Gluon kernels where they apply (:func:`gluon_kernels`),
     falling back to ``triton_path()`` where they cannot be built; else ``triton_path()``."""
     kernels = gluon_kernels(device, meta, backward)
     if kernels is None:
@@ -503,7 +503,7 @@ def _on_gluon(device: torch.device, meta: dict, gluon, triton_path, backward: bo
 
 
 def _meta(qr, gu, pb, w1, w3) -> dict:
-    """The kernels' compile-time sizes (D, K, PB, G, GP, HID, F) of the geometry and the MLP."""
+    r"""The kernels' compile-time sizes (D, K, PB, G, GP, HID, F) of the geometry and the MLP."""
     hid, g = w1.shape
     return dict(
         D=int(qr.shape[1]), K=int(gu.shape[0]), PB=int(pb), G=int(g), GP=max(16, triton.next_power_of_2(int(g))),
@@ -512,7 +512,7 @@ def _meta(qr, gu, pb, w1, w3) -> dict:
 
 
 def _geometry_args(geometry: dict) -> tuple[tuple[torch.Tensor, ...], int]:
-    """The case's geometry tensors in the kernels' order, contiguous and detached, and the
+    r"""The case's geometry tensors in the kernels' order, contiguous and detached, and the
     number of rank-1 inputs per source (``src_vecs`` a placeholder when there are none).
     The rank-1 inputs take no gradient here; in the reference basis they take one only
     through the clusters' weights
@@ -525,7 +525,7 @@ def _geometry_args(geometry: dict) -> tuple[tuple[torch.Tensor, ...], int]:
 
 
 def _with_kernel_options(launch, narrow: bool):
-    """``launch(PTX, F32_DOT)``: a basis kernel whose 16-bit GELU tables (``narrow``) are
+    r"""``launch(PTX, F32_DOT)``: a basis kernel whose 16-bit GELU tables (``narrow``) are
     read by PTX's non-coherent load where the installed Triton builds it, else by
     ``tl.load`` of the same entries (the "PTX table load" falls back; the same bits);
     whose float32 dots (not ``narrow``) are IEEE float32 or, in a process that opts into
@@ -543,7 +543,7 @@ def _with_kernel_options(launch, narrow: bool):
 
 
 def _reference_basis(w1, b1, w2, b2, w3, b3, *, qi, si, q_off: int, s_off: int, eps: float, pb: int, geo):
-    """The basis of the pairs ``qi``, ``si`` by the reference: the pair invariants of
+    r"""The basis of the pairs ``qi``, ``si`` by the reference: the pair invariants of
     the kernels' geometry tensors ``geo`` (:func:`_geometry_args`), then ``_KernelBasis``'s
     MLP with the weights ``w1`` to ``b3`` (:func:`mlp_weights`)."""
     from physicsnemo.experimental.models.isla._tree_read import tree_pair_invariants
@@ -559,7 +559,7 @@ def _reference_basis(w1, b1, w2, b2, w3, b3, *, qi, si, q_off: int, s_off: int, 
 
 
 class _FusedBasis(torch.autograd.Function):
-    """The fused kernel basis (:func:`fused_kernel_basis`): its forward kernel, and its
+    r"""The fused kernel basis (:func:`fused_kernel_basis`): its forward kernel, and its
     backward kernel or the reference's gradients (:mod:`._fallback`)."""
 
     @staticmethod
@@ -603,7 +603,7 @@ class _FusedBasis(torch.autograd.Function):
 
     @staticmethod
     def reference_backward(ctx, dout):
-        """The reference basis MLP's weight gradients (:func:`_reference_basis`)."""
+        r"""The reference basis MLP's weight gradients (:func:`_reference_basis`)."""
         qi, si, *geo = ctx.saved_tensors[:9]
         q_off, s_off, eps, meta, _ = ctx.args
         mlp = functools.partial(_reference_basis, qi=qi, si=si, q_off=q_off, s_off=s_off, eps=eps, pb=meta["PB"], geo=geo)
@@ -656,7 +656,7 @@ class _FusedBasis(torch.autograd.Function):
 def fused_kernel_basis(
     weights: tuple[torch.Tensor, ...], qi: torch.Tensor, si: torch.Tensor, q_off: int, s_off: int, geometry: dict
 ) -> torch.Tensor:
-    """``_KernelBasis`` of ``tree_pair_invariants(qi - q_off, si - s_off, **geometry)``,
+    r"""``_KernelBasis`` of ``tree_pair_invariants(qi - q_off, si - s_off, **geometry)``,
     ``(P, F)`` in the MLP's dtype, with the invariants and the MLP in one kernel.
     ``weights`` come from :func:`mlp_weights`; ``qi`` and ``si`` are the pairs' points and
     sources in the plan's numbering (int32 or int64); ``q_off`` and ``s_off`` are the

@@ -147,7 +147,7 @@ _FALLBACKS_LOGGED: set[str] = set()
 
 
 def _log_fallback(message: str, cuda: bool) -> None:
-    """``message``, once per process: a warning on CUDA (:func:`._fallback.not_taken`),
+    r"""``message``, once per process: a warning on CUDA (:func:`._fallback.not_taken`),
     else at info level."""
     if message in _FALLBACKS_LOGGED:
         return
@@ -186,7 +186,7 @@ _COMPILED: dict = {}
 
 
 def _compiled(fn, component: str):
-    """``fn`` through :func:`torch.compile` with dynamic shapes, built once per function,
+    r"""``fn`` through :func:`torch.compile` with dynamic shapes, built once per function,
     falling back to eager as ``component`` (:mod:`._fallback`). Parameters enter as
     arguments, so one graph serves every block and every point count (sizes 0 and 1
     aside, which torch.compile specializes)."""
@@ -201,7 +201,7 @@ def _compiled(fn, component: str):
 
 @dataclass
 class BoundaryForest:
-    """One case's boundary as a forest of trees, one per group of cells (declared
+    r"""One case's boundary as a forest of trees, one per group of cells (declared
     condition), split by the cells' own moments (:mod:`~._tree_intrinsic`), with the
     trees' nodes in one table (tree by tree) and the cells in one order (tree by tree,
     each tree's cells in its leaf order).
@@ -236,7 +236,7 @@ class BoundaryForest:
 
     @property
     def n_nodes(self) -> int:
-        """The number of nodes ``M`` of the forest."""
+        r"""The number of nodes ``M`` of the forest."""
         return int(self.range_start.shape[0])
 
     @classmethod
@@ -253,7 +253,7 @@ class BoundaryForest:
         groups: torch.Tensor | None = None,
         structure: dict | None = None,
     ) -> "BoundaryForest":
-        """The forest over cells at ``points`` ``(N, d)`` with ``measure`` ``(N,)``,
+        r"""The forest over cells at ``points`` ``(N, d)`` with ``measure`` ``(N,)``,
         unit ``normals`` ``(N, d)`` and rank-1 inputs ``vecs`` ``(N, P, d)`` or
         ``None``.
 
@@ -295,7 +295,7 @@ class BoundaryForest:
         leaf_size: int = TREE_READ_LEAF_SIZE,
         groups: torch.Tensor | None = None,
     ) -> dict:
-        """The first step of :meth:`build`, with its arguments: the forest's trees and
+        r"""The first step of :meth:`build`, with its arguments: the forest's trees and
         its nodes' tables, without the nodes' means. It reads the cells' positions,
         measures and normals and no rank-1 input, so it can be made before they are;
         :meth:`build` takes it as ``structure``."""
@@ -303,7 +303,7 @@ class BoundaryForest:
             return intrinsic_structure(points, measure, normals, theta, leaf_size, groups)
 
     def frame_points(self, points: torch.Tensor) -> torch.Tensor:
-        """The points in the trees' coordinates, as the cells are (:meth:`build`):
+        r"""The points in the trees' coordinates, as the cells are (:meth:`build`):
         about each group's origin in float64, rounded once to the points' dtype,
         outside autocast; ``(Q, d)`` for a forest of one group, ``(G, Q, d)`` for ``G``
         groups, whose trees each read their own group's row."""
@@ -316,7 +316,7 @@ class BoundaryForest:
     def frame_pairs(
         self, points_f: torch.Tensor, count_only: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, int] | torch.Tensor:
-        """Every point's list ``(qi, si, n_node)``, sorted by point, for points already
+        r"""Every point's list ``(qi, si, n_node)``, sorted by point, for points already
         in the trees' coordinates (:meth:`frame_points`). ``si`` below ``n_cells`` names
         a cell and ``n_cells + m`` names node ``m``; ``n_node`` counts the node entries.
         Each tree is walked once per point at the forest's ``theta``, for which its
@@ -332,7 +332,7 @@ class BoundaryForest:
 
 @dataclass
 class TreeReadPairs:
-    """The tree read's pairs of one forward pass, every case flattened: ``plan`` over
+    r"""The tree read's pairs of one forward pass, every case flattened: ``plan`` over
     the ``B * Q`` points and the virtual sources (each case's ``N`` cells followed by
     its forest's nodes), the kernel basis of every pair, every source's log measure,
     the cells' measure fractions, and each case's forest."""
@@ -354,7 +354,7 @@ class TreeReadPairs:
 
 
 def node_means(x: torch.Tensor, forest: BoundaryForest, omega: torch.Tensor) -> torch.Tensor:
-    """The measure-weighted mean ``(M, ...)`` of the cells' rows ``x`` ``(N, ...)`` over
+    r"""The measure-weighted mean ``(M, ...)`` of the cells' rows ``x`` ``(N, ...)`` over
     every node of the forest, differentiable in ``x``. The weights ``omega`` take no
     gradient here, as in
     :func:`~physicsnemo.experimental.models.isla._fused_read.fused_node_means`;
@@ -381,14 +381,14 @@ def node_means(x: torch.Tensor, forest: BoundaryForest, omega: torch.Tensor) -> 
 
 
 def _inverse_measure(forest: BoundaryForest) -> torch.Tensor:
-    """The inverse of the nodes' measures ``(M, 1)`` float64, zero for a node of zero
+    r"""The inverse of the nodes' measures ``(M, 1)`` float64, zero for a node of zero
     measure: its means are zero and take no gradient."""
     w = forest.measure.double()
     return torch.where(w > 0, 1 / w.where(w > 0, 1), 0)[:, None]
 
 
 def _sum_down_tree(acc: torch.Tensor, forest: BoundaryForest) -> torch.Tensor:
-    """Each cell's sum ``(N, D)`` of the rows ``acc`` ``(M, D)`` of the nodes that
+    r"""Each cell's sum ``(N, D)`` of the rows ``acc`` ``(M, D)`` of the nodes that
     hold it: ``acc`` summed down each tree, root to leaf, in place (the transpose of
     :func:`node_means`' sums up the tree), then gathered from each cell's leaf. No
     atomic add and no scan, so its bits repeat on CUDA."""
@@ -426,7 +426,7 @@ class _NodeMeanWeights(torch.autograd.Function):
 
 
 def read_node_means(x: torch.Tensor, forest: BoundaryForest, omega: torch.Tensor, kernel: str) -> torch.Tensor:
-    """The nodes' means of the cells' rows ``x`` ``(N, D)`` as the read takes them:
+    r"""The nodes' means of the cells' rows ``x`` ``(N, D)`` as the read takes them:
     through the fused read's kernels (``kernel`` ``"fused"``,
     :func:`~physicsnemo.experimental.models.isla._fused_read.fused_node_means`) where
     they apply, else :func:`node_means`. At ``theta > 0``, under gradient and when the
@@ -481,7 +481,7 @@ class _ClusterGeometry(torch.autograd.Function):
 
 
 def carried_sources(r: torch.Tensor, n_hat: torch.Tensor, vecs: torch.Tensor | None, walk) -> torch.Tensor:
-    """The fixed vector values that the last block's read carries of every source of
+    r"""The fixed vector values that the last block's read carries of every source of
     ``walk`` (:class:`TreeReadWalk`), ``(sources, (2 + P') d)``:
     a cell's position ``r`` ``(B, N, d)``, its normal ``n_hat`` and its vector channels
     ``vecs`` ``(B, N, P', d)`` (or ``None``); a node's are the measure-weighted means
@@ -554,13 +554,13 @@ def tree_pair_invariants(
 
 
 def kernel_geo_width(n_global_vectors: int, n_boundary_vecs: int) -> int:
-    """Width of :func:`tree_pair_invariants`: r, log r, log(r / |d_q|), rho.n_j, rho.n_q,
+    r"""Width of :func:`tree_pair_invariants`: r, log r, log(r / |d_q|), rho.n_j, rho.n_q,
     n_q.n_j, then rho.g_k and n_j.g_k (2K), rho.u and n_q.u per boundary vector (2P_b)."""
     return 6 + 2 * int(n_global_vectors) + 2 * int(n_boundary_vecs)
 
 
 class _KernelBasis(nn.Module):
-    """The kernel basis ``phi(iota)`` ``(P, KERNEL_READ_BASIS)``: one MLP of the pair
+    r"""The kernel basis ``phi(iota)`` ``(P, KERNEL_READ_BASIS)``: one MLP of the pair
     invariants, evaluated once per forward pass and shared by every block's read (the
     per-pair work of a block is then a small linear map, not an MLP)."""
 
@@ -582,7 +582,7 @@ class _KernelBasis(nn.Module):
 
 
 def geometry_requires_grad(geometry: dict) -> bool:
-    """Whether a gradient is to reach the pair invariants of one case's ``geometry``:
+    r"""Whether a gradient is to reach the pair invariants of one case's ``geometry``:
     under gradient, when its points, directions, wall distances, sources or global
     directions require one (its rank-1 inputs require one only when its sources'
     positions do: :func:`tree_read_walk`)."""
@@ -593,7 +593,7 @@ def geometry_requires_grad(geometry: dict) -> bool:
 def _basis_of_pairs(
     basis: _KernelBasis, qi, si, q_off: int, s_off: int, geometry: dict, geo_grad: bool = False
 ) -> torch.Tensor:
-    """The kernel basis of the pairs ``qi``, ``si`` (the case's numbering after ``q_off``,
+    r"""The kernel basis of the pairs ``qi``, ``si`` (the case's numbering after ``q_off``,
     ``s_off``), the invariants under gradient only with ``geo_grad``."""
     with torch.enable_grad() if geo_grad else torch.no_grad():
         inv = tree_pair_invariants(qi.long() - q_off, si.long() - s_off, **geometry)
@@ -610,7 +610,7 @@ def _chunked_basis_from_plan(
     geometry: dict,
     weights: tuple | None = None,
 ) -> torch.Tensor:
-    """The kernel basis ``(P, KERNEL_READ_BASIS)`` of one case's pairs, the plan's rows
+    r"""The kernel basis ``(P, KERNEL_READ_BASIS)`` of one case's pairs, the plan's rows
     ``a:b``, in chunks of ``TREE_READ_PAIR_CHUNK`` pairs. The pair invariants are
     geometry of the inputs: a gradient reaches them only when the geometry requires one
     (:func:`geometry_requires_grad`). Under gradient each chunk's
@@ -630,7 +630,7 @@ def _chunked_basis_from_plan(
 
 
 def _chunked_basis(basis, plan, a, b, q_off, s_off, geometry, weights):
-    """:func:`_chunked_basis_from_plan` by the fused kernel (``weights``) or the reference (``None``)."""
+    r""":func:`_chunked_basis_from_plan` by the fused kernel (``weights``) or the reference (``None``)."""
     geo_grad = geometry_requires_grad(geometry)
     grad = geo_grad or torch.is_grad_enabled() and any(p.requires_grad for p in basis.parameters())
     ### Without gradient the fused kernel takes every pair in one launch (a pair's basis is its own tile row's,
@@ -654,7 +654,7 @@ def _chunked_basis(basis, plan, a, b, q_off, s_off, geometry, weights):
 
 @dataclass
 class TreeReadWalk:
-    """Every case's forest and point lists (:func:`tree_read_walk`), before the kernel
+    r"""Every case's forest and point lists (:func:`tree_read_walk`), before the kernel
     basis: per case the pairs ``(qi, si, n_node)`` sorted by point, the inputs of their
     invariants (:func:`tree_pair_invariants`) and the sources' log measures.
     :func:`walk_range_pairs` assembles the pairs from it; ``kernel`` is the read's
@@ -810,7 +810,7 @@ def tree_read_structures(
     leaf_size: int = TREE_READ_LEAF_SIZE,
     conditions: torch.Tensor | None = None,
 ) -> list[dict]:
-    """Per case, the structure of :func:`tree_read_walk`'s forest
+    r"""Per case, the structure of :func:`tree_read_walk`'s forest
     (:meth:`BoundaryForest.structure`), from :func:`tree_read_walk`'s arguments of
     these names: the part of the walk's setup that reads neither the points nor the
     cells' rank-1 inputs. :func:`tree_read_walk` takes the list as ``structures``."""
@@ -829,7 +829,7 @@ def tree_read_structures(
 
 
 def walk_range_lists(walk: TreeReadWalk, start: int, stop: int) -> list[tuple[torch.Tensor, torch.Tensor, int]]:
-    """Per case, the pair lists ``(qi, si, n_node)`` of the points ``start`` to ``stop``,
+    r"""Per case, the pair lists ``(qi, si, n_node)`` of the points ``start`` to ``stop``,
     numbered from ``start``, of a walk made without its lists
     (``tree_read_walk(walk_points=False)``): each forest walked for those points
     alone. They read the forests' structures and the points alone, so every walk made
@@ -847,7 +847,7 @@ def walk_points_range(
     query_r: torch.Tensor | None = None,
     lists: list[tuple[torch.Tensor, torch.Tensor, int]] | None = None,
 ) -> TreeReadWalk:
-    """The walk of the points ``start`` to ``stop``, numbered from ``start``, of a walk
+    r"""The walk of the points ``start`` to ``stop``, numbered from ``start``, of a walk
     made without its lists (``tree_read_walk(walk_points=False)``), with those points'
     geometry. Each forest is walked for those points alone, from the same coordinates
     in its frame. Each point's list is thus the one the walk of every point gives it,
@@ -868,7 +868,7 @@ def walk_points_range(
 
 
 def walk_pair_counts(walk: TreeReadWalk) -> torch.Tensor:
-    """The number of pairs of each point of ``walk`` ``(Q,)``, summed over the cases;
+    r"""The number of pairs of each point of ``walk`` ``(Q,)``, summed over the cases;
     for a walk made without its lists, counted by each forest's walk without making
     them."""
     if walk.points_f is None:
@@ -878,7 +878,7 @@ def walk_pair_counts(walk: TreeReadWalk) -> torch.Tensor:
 
 
 def _joined(parts: list[torch.Tensor]) -> torch.Tensor:
-    """``torch.cat(parts)``, without the copy for one part (one case)."""
+    r"""``torch.cat(parts)``, without the copy for one part (one case)."""
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
@@ -961,7 +961,7 @@ def walk_range_pairs(
 
 
 class _TreeKernelRead(nn.Module):
-    """One block's read for the passive prediction points, through the forest.
+    r"""One block's read for the passive prediction points, through the forest.
 
     A softmax over each point's cells and nodes (:class:`TreeReadPairs`) with the
     logits ``K_h(iota_qj) + <q_h, k_jh> / sqrt(c) + log omega_j`` of the module
@@ -998,7 +998,7 @@ class _TreeKernelRead(nn.Module):
         return self.read(self.sources(h_b, pairs, compiled), h_q, pairs, compiled)
 
     def sources(self, h_b, pairs: TreeReadPairs | TreeReadWalk, compiled: bool = False):
-        """The virtual sources' keys and values at this depth, ``(sources, H KC + W)``,
+        r"""The virtual sources' keys and values at this depth, ``(sources, H KC + W)``,
         from the boundary states ``h_b``."""
         if compiled:
             nb = self.norm_b
@@ -1019,7 +1019,7 @@ class _TreeKernelRead(nn.Module):
         return torch.cat(kv_parts)
 
     def read(self, kv_src, h_q, pairs: TreeReadPairs, compiled: bool = False, carried=None):
-        """The points' residual update from the sources' keys and values (:meth:`sources`).
+        r"""The points' residual update from the sources' keys and values (:meth:`sources`).
         With ``carried`` ``(sources, m)`` (:func:`carried_sources`), also every head's
         mean of those fixed values under its own softmax weights, ``(points, H, m)``
         in float32 (float64 if the inputs are): ``(update, means)``."""
@@ -1093,11 +1093,11 @@ class _TreeKernelRead(nn.Module):
 
 
 def _source_states(h_b, ln_w, ln_b, ln_eps: float, w_key, w_value, b_value):
-    """The cells' keys and values ``[k | v]`` from their states (:class:`_TreeKernelRead`)."""
+    r"""The cells' keys and values ``[k | v]`` from their states (:class:`_TreeKernelRead`)."""
     hb = F.layer_norm(h_b, (h_b.shape[-1],), ln_w, ln_b, ln_eps)
     return torch.cat([F.linear(hb, w_key), F.linear(hb, w_value, b_value)], dim=-1)
 
 
 def _query_states(h_q, ln_w, ln_b, ln_eps: float, w_query):
-    """The points' queries from their states (:class:`_TreeKernelRead`)."""
+    r"""The points' queries from their states (:class:`_TreeKernelRead`)."""
     return F.linear(F.layer_norm(h_q, (h_q.shape[-1],), ln_w, ln_b, ln_eps), w_query)

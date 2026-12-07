@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inductor's split-reduction heuristic of torch 2.14 for ISLA's compiles under torch 2.13.
+r"""Inductor's split-reduction heuristic of torch 2.14 for ISLA's compiles under torch 2.13.
 
 On a GPU of compute capability 10.x, torch 2.13's Inductor splits a reduction along its
 reduced dimension only above 524,288 elements per output, so a reduction of a few
@@ -62,26 +62,26 @@ _COMPONENT = "split-reduction threshold"
 
 
 def _fall_back(error: BaseException | str) -> None:
-    """Inductor's own heuristic from now on, with one warning (:func:`._fallback.disable`)."""
+    r"""Inductor's own heuristic from now on, with one warning (:func:`._fallback.disable`)."""
     _fallback.disable(_COMPONENT, error)
 
 
 def _split_reduction_choices():
-    """The ``inductor_choices_class`` factory: Inductor's choices with torch 2.14's
+    r"""The ``inductor_choices_class`` factory: Inductor's choices with torch 2.14's
     threshold for inner split reductions on compute capability 10.x (built where the
     options are made, :func:`_split_reduction_options`)."""
     return _choices_class()()
 
 
 def _divisors(n: int) -> list[int]:
-    """The divisors of ``n`` (``sympy.divisors``, as Inductor's heuristic takes them;
+    r"""The divisors of ``n`` (``sympy.divisors``, as Inductor's heuristic takes them;
     physicsnemo does not import sympy)."""
     small = [d for d in range(1, int(n**0.5) + 1) if n % d == 0]
     return sorted({*small, *(n // d for d in small)})
 
 
 def _reduction_split_args(device, reduction_numel_hint, numel_hint, inner_reduction):
-    """A signature template only (never called): torch 2.13's
+    r"""A signature template only (never called): torch 2.13's
     ``InductorChoices.reduction_split_factor`` arguments, bound in the choices'
     ``reduction_split_factor``."""
 
@@ -89,7 +89,7 @@ def _reduction_split_args(device, reduction_numel_hint, numel_hint, inner_reduct
 def _split_factor_214(
     device, reduction_numel_hint: int, numel_hint: int, own: int
 ) -> int:
-    """Torch 2.14's split count of an inner reduction on ``device``, given Inductor's
+    r"""Torch 2.14's split count of an inner reduction on ``device``, given Inductor's
     own count ``own``: different only on compute capability 10.x, between 2.14's threshold and
     2.13's (524,288), below 2 x num_sm outputs."""
     from torch._inductor.runtime.hints import DeviceProperties
@@ -166,7 +166,7 @@ def _choices_class():
 
 
 def _split_reduction_options(version: tuple[int, int], config) -> dict:
-    """The options for torch ``version`` with Inductor's ``config`` module: none from
+    r"""The options for torch ``version`` with Inductor's ``config`` module: none from
     torch 2.14 on, nor (with the warning) where Inductor has no ``inductor_choices_class``
     or the choices subclass cannot be built or made a thread's first choices."""
     if version >= (2, 14):
@@ -184,7 +184,7 @@ def _split_reduction_options(version: tuple[int, int], config) -> dict:
 
 
 def _first_choices_everywhere() -> None:
-    """Make this module's choices the first choices object of each thread whose first
+    r"""Make this module's choices the first choices object of each thread whose first
     Inductor compile names no choices class, and of this thread if it holds Inductor's
     own (module docstring): they are Inductor's own wherever a compile does not name
     them."""
@@ -213,7 +213,7 @@ def _torch_version() -> tuple[int, int]:
 
 @functools.cache
 def split_reduction_options() -> dict:
-    """The ``torch.compile`` options that give a compile torch 2.14's split-reduction
+    r"""The ``torch.compile`` options that give a compile torch 2.14's split-reduction
     threshold on compute capability 10.x (module docstring), built at the first call:
     empty from torch 2.14 on, and where the installed torch has no such option or the
     choices subclass cannot be built."""

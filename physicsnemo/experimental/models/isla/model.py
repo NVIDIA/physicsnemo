@@ -417,7 +417,7 @@ _BUDGET_CODES: dict = {}
 
 
 def _graph_options() -> dict:
-    """The Inductor options of the slice blocks' CUDA graphs (:meth:`ISLA._compile_block`):
+    r"""The Inductor options of the slice blocks' CUDA graphs (:meth:`ISLA._compile_block`):
     those of ``mode="reduce-overhead"``.
 
     Each block's forward is one call of one compiled function, the same for every block,
@@ -435,7 +435,7 @@ def _graph_options() -> dict:
 
 
 def _hint_token_axis(n, widths) -> None:
-    """Tell torch.compile that ``k * n`` is a multiple of the token count ``n``.
+    r"""Tell torch.compile that ``k * n`` is a multiple of the token count ``n``.
 
     With dynamic shapes a token axis made of several inputs (boundary meshes,
     boundary and query tokens) has a length that is a sum of sizes, ``a + b``,
@@ -460,7 +460,7 @@ def _hint_token_axis(n, widths) -> None:
 
 
 def _pad_tokens(tokens: TensorDict, alignment: int) -> TensorDict:
-    """``tokens`` ``(B, N)`` followed by ``-N mod alignment`` padding tokens: every
+    r"""``tokens`` ``(B, N)`` followed by ``-N mod alignment`` padding tokens: every
     field zero and the log-weight ``-inf``. Like passive tokens they hold no measure
     in any softmax over points, so no other token reads them, and no output is read
     from them: every output and gradient is the unpadded one up to the summation
@@ -483,7 +483,7 @@ def _pad_tokens(tokens: TensorDict, alignment: int) -> TensorDict:
 
 
 def _integer_knob(name: str, value) -> int:
-    """A constructor knob that is a positive integer, as an int (a ValueError naming it otherwise)."""
+    r"""A constructor knob that is a positive integer, as an int (a ValueError naming it otherwise)."""
     if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < 1:
         raise ValueError(f"{name} must be a positive integer; got {value!r}")
     return int(value)
@@ -514,7 +514,7 @@ def _free_bytes(device: torch.device) -> int | None:
 
 
 def _chunk_pairs_knob(name: str, value) -> int | Literal["auto"]:
-    """``query_chunk_pairs``: a positive integer as an int, or ``"auto"`` (a ValueError naming it otherwise)."""
+    r"""``query_chunk_pairs``: a positive integer as an int, or ``"auto"`` (a ValueError naming it otherwise)."""
     if isinstance(value, str) and value == "auto":
         return value
     if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < 1:
@@ -523,7 +523,7 @@ def _chunk_pairs_knob(name: str, value) -> int | Literal["auto"]:
 
 
 def _real_knob(name: str, value, positive: bool) -> float:
-    """A constructor knob that is a finite number at least 0 (above 0 when ``positive``),
+    r"""A constructor knob that is a finite number at least 0 (above 0 when ``positive``),
     as a float (a ValueError naming it otherwise)."""
     if (
         isinstance(value, bool)
@@ -538,7 +538,7 @@ def _real_knob(name: str, value, positive: bool) -> float:
 
 
 def _token_count(name: str, value) -> int:
-    """A positive integer (an integral float included), as an int (a ValueError naming
+    r"""A positive integer (an integral float included), as an int (a ValueError naming
     it otherwise)."""
     try:
         integral = int(value) == value
@@ -550,7 +550,7 @@ def _token_count(name: str, value) -> int:
 
 
 def _checked_knob(name: str, check, doc: str, default, surface: str) -> property:
-    """A knob the forward pass reads, as a property whose every assignment, the
+    r"""A knob the forward pass reads, as a property whose every assignment, the
     constructor's and a later one, is checked by ``check(name, value)``. The knob
     belongs to the interior task, so a surface task refuses any value but
     ``default``, with the message ``surface`` (formatted with ``default`` and
@@ -574,7 +574,7 @@ _READ_KNOB_ON_SURFACE = (
 
 
 def _refuse_other_state_dict_version(module, state_dict, prefix, local_metadata, *args) -> None:
-    """A load_state_dict pre-hook: a state dict whose state-dict version (torch's
+    r"""A load_state_dict pre-hook: a state dict whose state-dict version (torch's
     ``nn.Module._version``, recorded in its metadata) is not ``ISLA._version`` is
     refused on every loading path (``Module.load``, ``load_checkpoint``,
     ``load_state_dict``), not only ``Module.from_checkpoint``, which checks the
@@ -597,7 +597,7 @@ def _refuse_other_state_dict_version(module, state_dict, prefix, local_metadata,
 
 
 def _field_order(module) -> dict[str, list[str]]:
-    """The declared fields' names in the orders the trained weights follow, one list
+    r"""The declared fields' names in the orders the trained weights follow, one list
     per set of columns: the output schema's (the head's), and the global schema's and
     each boundary condition's of each rank (the condition names themselves are sorted)."""
     order = {
@@ -613,13 +613,13 @@ def _field_order(module) -> dict[str, list[str]]:
 
 
 def _record_field_order(module, state_dict, prefix, local_metadata) -> None:
-    """A state_dict post-hook: the declared fields' order (:func:`_field_order`) in the
+    r"""A state_dict post-hook: the declared fields' order (:func:`_field_order`) in the
     state dict's metadata, beside its version, for :func:`_refuse_reordered_fields`."""
     local_metadata["fields"] = _field_order(module)
 
 
 def _refuse_reordered_fields(module, state_dict, prefix, local_metadata, *args) -> None:
-    """A load_state_dict pre-hook: a state dict whose metadata records a field of this
+    r"""A load_state_dict pre-hook: a state dict whose metadata records a field of this
     model at another place in its schema is refused, since its weights would load
     into another field's columns without a shape mismatch. A renamed field, or a
     state dict without the record (an earlier save, or no metadata, as from a plain
@@ -638,7 +638,7 @@ def _refuse_reordered_fields(module, state_dict, prefix, local_metadata, *args) 
 
 
 class _CaseInputs(NamedTuple):
-    """One case's inputs to the network (:meth:`ISLA._case_inputs`): the surface task's
+    r"""One case's inputs to the network (:meth:`ISLA._case_inputs`): the surface task's
     :meth:`ISLA._forward_tokens`, the interior task's :class:`QueryChunks`."""
 
     #: The boundary tokens over ``(1, N)`` (the interior task's drawn ones).
@@ -663,7 +663,7 @@ class _CaseInputs(NamedTuple):
 
 
 class _ChunkShared(NamedTuple):
-    """What a range of one case's prediction points reads that depends on no parameter
+    r"""What a range of one case's prediction points reads that depends on no parameter
     (:meth:`QueryChunks._shared`)."""
 
     #: The points' signed distance ``(Q,)`` and direction ``(Q, d)`` (:meth:`ISLA._points_geometry`).
@@ -1999,7 +1999,7 @@ class ISLA(Module):
         return self._resolved("geometry search", chosen)
 
     def __getstate__(self):
-        """The state without the compiled blocks, which hold this model's blocks: a
+        r"""The state without the compiled blocks, which hold this model's blocks: a
         deep copy or an unpickled model compiles its own at its first forward."""
         state = super().__getstate__()
         state["_block_forwards"] = state["_block_graphs"] = state["_block_reads"] = None
@@ -2027,7 +2027,7 @@ class ISLA(Module):
         return self._block_forwards
 
     def _reads_compiled(self) -> bool:
-        """Whether the boundary reads run their projections compiled, and the head
+        r"""Whether the boundary reads run their projections compiled, and the head
         frame its routing logits (``compile_blocks`` outside a whole-model compile)."""
         return self.compile_blocks and not is_tracing()
 

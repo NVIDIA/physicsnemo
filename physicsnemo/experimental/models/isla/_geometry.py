@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's geometric statistics of the boundary.
+r"""ISLA's geometric statistics of the boundary.
 
 :func:`rms_pairwise_distance` is the model's one length unit, a quadrature over
 the boundary tokens; :func:`_closest_features` and :func:`_signed_geometry` give
@@ -101,7 +101,7 @@ def rms_pairwise_distance(
     measure_weights: torch.Tensor | None,
     second_moments: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Measure-weighted RMS pairwise distance of a sampled boundary, shape (B, 1, 1).
+    r"""Measure-weighted RMS pairwise distance of a sampled boundary, shape (B, 1, 1).
 
     ``L^2 = sum_ij w~_i w~_j |x_i - x_j|^2`` with ``w~ = w / sum(w)`` (uniform
     weights when ``measure_weights`` is ``None``). It is evaluated in O(N) through the
@@ -151,7 +151,7 @@ def _weld(
     points: Float[torch.Tensor, "vertices dim"],
     run_start=None,
 ) -> Int[torch.Tensor, " vertices"]:
-    """For every vertex, the index of one representative of the vertices at
+    r"""For every vertex, the index of one representative of the vertices at
     bitwise the same position (a stable lexicographic sort; static shapes), so
     that a surface split into pieces, or stored as a triangle soup, has the
     connectivity of the surface it describes."""
@@ -171,13 +171,13 @@ def _weld(
 
 
 def _segment_distance2(q, a, b):
-    """Squared distance from points ``q`` to segments ``[a, b]`` (broadcast)."""
+    r"""Squared distance from points ``q`` to segments ``[a, b]`` (broadcast)."""
     r = q - a - _segment_t(q, a, b)[..., None] * (b - a)
     return (r * r).sum(-1)
 
 
 def _segment_t(q, a, b):
-    """The parameter ``t`` in [0, 1] of the point ``a + t (b - a)`` of each
+    r"""The parameter ``t`` in [0, 1] of the point ``a + t (b - a)`` of each
     segment closest to ``q`` (broadcast); exactly 0 or 1 in a vertex's region."""
     ab = b - a
     len2 = (ab * ab).sum(-1)
@@ -186,7 +186,7 @@ def _segment_t(q, a, b):
 
 
 def _canonical_cells(points, cells):
-    """Each cell's vertices in the lexicographic order of their positions ``(F,
+    r"""Each cell's vertices in the lexicographic order of their positions ``(F,
     d)``, and the parity of that permutation ``(F,)`` (+1 or -1). Both are functions
     of the positions alone, the same for every numbering of the vertices and every
     rotation of a cell's vertex list, so the closest points computed on them are too.
@@ -207,7 +207,7 @@ def _canonical_cells(points, cells):
 
 
 def _closest_weights(q, simplex, flat=None, fast=False):
-    """The barycentric weights ``(P, d)`` of the point of each simplex closest to
+    r"""The barycentric weights ``(P, d)`` of the point of each simplex closest to
     its query (Ericson 2005, Sec. 5.1.5), with exact zeros outside the face region.
     Call it in float64: the face-region weights are ratios of Gram determinants that
     cancel on thin cells. An edge-region point of a triangle is recomputed on the
@@ -272,14 +272,14 @@ _ORIENT_ERRBOUND = (3 + 16 * 2.0**-53) * 2.0**-53
 
 
 def _two_sum(a, b):
-    """``a + b`` exactly, as ``x + y`` (Knuth)."""
+    r"""``a + b`` exactly, as ``x + y`` (Knuth)."""
     x = a + b
     bv = x - a
     return x, (a - (x - bv)) + (b - bv)
 
 
 def _two_product(a, b):
-    """``a b`` exactly, as ``x + y`` (Dekker 1971, by splitting; no fused
+    r"""``a b`` exactly, as ``x + y`` (Dekker 1971, by splitting; no fused
     multiply-add)."""
     x = a * b
     ca, cb = 134217729.0 * a, 134217729.0 * b
@@ -289,7 +289,7 @@ def _two_product(a, b):
 
 
 def _sum_signs(terms: torch.Tensor) -> torch.Tensor:
-    """The sign (``(n,)`` int64) of the exact sum of each row of ``terms`` ``(n, m)``
+    r"""The sign (``(n,)`` int64) of the exact sum of each row of ``terms`` ``(n, m)``
     (float64), by Rump, Ogita and Oishi's (2008) error-free extraction: with
     ``sigma = 2^(E + 8)`` above the row's largest magnitude ``2^E`` (``m`` + the
     passes below ``2^8 - 2``), ``q = (sigma + x) - sigma`` and ``x - q`` split every
@@ -323,7 +323,7 @@ def _sum_signs(terms: torch.Tensor) -> torch.Tensor:
 
 
 def _area_proven(tri: torch.Tensor) -> torch.Tensor:
-    """Whether the float64 filter of :func:`_zero_area` proves each triangle ``(F, 3,
+    r"""Whether the float64 filter of :func:`_zero_area` proves each triangle ``(F, 3,
     3)`` (float64) of nonzero area ``(F,)``: some component of its cross product
     beyond Shewchuk's (1997) error bound (:data:`_ORIENT_ERRBOUND`), the three
     components at once."""
@@ -333,7 +333,7 @@ def _area_proven(tri: torch.Tensor) -> torch.Tensor:
 
 
 def _zero_area(simplex: torch.Tensor, cells: torch.Tensor):
-    """Whether each cell ``simplex`` ``(F, d, d)`` (float64, the coordinates as the
+    r"""Whether each cell ``simplex`` ``(F, d, d)`` (float64, the coordinates as the
     search reads them) has exactly zero measure ``(F,)``, and whether any has. A
     segment has zero length when its two vertices coincide (welded, one index). A
     triangle has zero area when its cross product is exactly zero (two or three
@@ -366,7 +366,7 @@ def _zero_area(simplex: torch.Tensor, cells: torch.Tensor):
 
 
 def _cross_terms(v0, v1, v2, i, j):
-    """The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row as twelve
+    r"""The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row as twelve
     float64 terms whose exact sum it is, ``v0 x v1 + v1 x v2 + v2 x v0`` as six exact
     products (:func:`_two_product`), each ``(n,)``; or of several components at once,
     ``i`` and ``j`` lists of axes, each term ``(n, len(i))``."""
@@ -382,7 +382,7 @@ def _cross_terms(v0, v1, v2, i, j):
 
 
 def _cross_expansion(v0, v1, v2, i, j):
-    """The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row, exactly: its
+    r"""The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row, exactly: its
     twelve terms (:func:`_cross_terms`) summed as a nonoverlapping expansion
     (Shewchuk's Grow-Expansion), a list of terms of increasing magnitude (zeros
     anywhere), each ``(n,)``; or of several components at once, ``i`` and ``j`` lists
@@ -560,7 +560,7 @@ _FLOAT64_TINY = wp.constant(wp.float64(torch.finfo(torch.float64).tiny))
 
 
 def _thin_bounds(simplex: torch.Tensor):
-    """Per triangle ``abc`` of ``simplex`` ``(F, 3, 3)`` (float64): ``delta``, a bound
+    r"""Per triangle ``abc`` of ``simplex`` ``(F, 3, 3)`` (float64): ``delta``, a bound
     on the angle between its computed float64 normal and the exact one, ``|E| /
     |X|`` with ``X`` the cross product ``(b - a) x (c - a)`` and ``E`` its components'
     a-priori error bounds, Shewchuk's ``_ORIENT_ERRBOUND (|l| + |r|)`` (as
@@ -583,7 +583,7 @@ def _thin_bounds(simplex: torch.Tensor):
 
 
 def _ericson_error(dist, delta, longest):
-    """The bound on the error of Ericson's distance ``dist`` to a cell whose point
+    r"""The bound on the error of Ericson's distance ``dist`` to a cell whose point
     is misplaced by at most ``delta`` (``kappa l^2``, :func:`_thin_bounds`) along the
     face: ``min(delta, delta^2 / (2 (dist - delta)))``, ``delta`` where ``dist <=
     delta``, and ``inf`` where ``delta`` exceeds the cell's longest edge (the bound's
@@ -603,7 +603,7 @@ def _ericson_error_wp(dist: wp.float64, delta: wp.float64, longest: wp.float64) 
 
 
 def _accurate_weights(q: torch.Tensor, simplex: torch.Tensor):
-    """The barycentric weights ``(P, 3)`` of the point of each triangle ``simplex``
+    r"""The barycentric weights ``(P, 3)`` of the point of each triangle ``simplex``
     ``(P, 3, 3)`` (canonical, nonzero area) closest to its query ``q`` ``(P, 3)``,
     float64, accurate whatever its shape, and that point's distance ``(P,)``: the
     nearest (the first at equal distances) of the three edge points, computed as
@@ -653,7 +653,7 @@ def _accurate_weights(q: torch.Tensor, simplex: torch.Tensor):
 
 
 def _covered(cells: torch.Tensor, flat: torch.Tensor, n_vertices: int) -> torch.Tensor:
-    """Whether each zero-area cell (``flat``, :func:`_zero_area`; canonical, welded
+    r"""Whether each zero-area cell (``flat``, :func:`_zero_area`; canonical, welded
     ``cells``) lies in the cells of nonzero measure, ``(F,)``: a point when it is one
     of their vertices; in three dimensions a segment when its edges between
     consecutive distinct vertices are edges of theirs, or its edge from first to last
@@ -679,7 +679,7 @@ def _covered(cells: torch.Tensor, flat: torch.Tensor, n_vertices: int) -> torch.
 
 
 def _min_norm_points(c: torch.Tensor) -> torch.Tensor:
-    """For each row of ``c`` ``(n, K, d)`` (``K`` distinct unit vectors), the point
+    r"""For each row of ``c`` ``(n, K, d)`` (``K`` distinct unit vectors), the point
     of their convex hull closest to the origin ``(n, d)``. One direction is its own
     point, and a pair's is its midpoint, since the vectors have equal norms: the
     midpoint where it meets the optimality condition ``c_k . x >= |x|^2`` to the
@@ -905,7 +905,7 @@ def _wolfe_kernel(
 
 
 def _wolfe_steps(c: torch.Tensor, valid: torch.Tensor):
-    """:func:`_wolfe_min_norm`'s points ``(n, d)`` and each row's number of steps
+    r""":func:`_wolfe_min_norm`'s points ``(n, d)`` and each row's number of steps
     ``(n,)`` (int32)."""
     n, k, d = c.shape
     if c.dtype != torch.float64 or d not in (2, 3):
@@ -927,7 +927,7 @@ def _wolfe_steps(c: torch.Tensor, valid: torch.Tensor):
 
 
 def _wolfe_min_norm(c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """The least-norm point of the hull of each row's directions ``c`` ``(n, K, d)``
+    r"""The least-norm point of the hull of each row's directions ``c`` ``(n, K, d)``
     (float64, ``d`` 2 or 3) where ``valid`` ``(n, K)`` (padding elsewhere), ``(n,
     d)``, by Wolfe's active-set method (1976), one Warp kernel with a thread per row.
     Each row keeps a corral of at most ``d + 1`` directions and their weights. A
@@ -957,7 +957,7 @@ def _wolfe_min_norm(c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 
 def _grouped_min_norm(group: torch.Tensor, c: torch.Tensor, n_groups: int) -> torch.Tensor:
-    """The least-norm point of the hull of each group's distinct directions
+    r"""The least-norm point of the hull of each group's distinct directions
     (:func:`_min_norm_points`), ``(n_groups, d)``, zero for an empty group; the rows
     ``c`` ``(P, d)`` belong to the groups ``group`` ``(P,)``. The directions are
     de-duplicated and sorted per group, so each result is a function of its set.
@@ -1254,7 +1254,7 @@ def _node_boxes_kernel(
 
 
 def _bottom_up(kernel, levels, arrays, ref: torch.Tensor):
-    """``kernel`` over the inner nodes of each level of a BVH, deepest first, one
+    r"""``kernel`` over the inner nodes of each level of a BVH, deepest first, one
     launch per level (``arrays`` follow the node ids): recorded for the deepest level
     and replayed for the others with their nodes."""
     device, stream = FunctionSpec.warp_launch_context(ref)
@@ -1272,7 +1272,7 @@ def _bottom_up(kernel, levels, arrays, ref: torch.Tensor):
 
 
 def _morton_order(simplex: torch.Tensor) -> torch.Tensor:
-    """The cells ``simplex`` ``(F, 3, 3)`` in the Morton order of their centroids in the
+    r"""The cells ``simplex`` ``(F, 3, 3)`` in the Morton order of their centroids in the
     boundary's canonical frame (:func:`~physicsnemo.mesh.spatial._frame.canonical_frame`),
     stable at equal codes."""
     f = simplex.shape[0]
@@ -1283,7 +1283,7 @@ def _morton_order(simplex: torch.Tensor) -> torch.Tensor:
 
 
 def _tree_boxes(simplex, left, right, levels, leaf_cell):
-    """Each node's box ``(N, 3)`` twice (least and greatest corner): its cell's at a
+    r"""Each node's box ``(N, 3)`` twice (least and greatest corner): its cell's at a
     leaf, its children's above (one launch per level), in float32 rounded outward."""
     ### Each cell's leaf (leaf i holds row i).
     leaf = _leaf_nodes(leaf_cell, simplex.shape[0])
@@ -1348,21 +1348,21 @@ def _preorder_kernel(
 
 
 def _query_order(query: torch.Tensor) -> torch.Tensor:
-    """The order in which the traversals' threads take the queries ``(Q, 3)``, their
+    r"""The order in which the traversals' threads take the queries ``(Q, 3)``, their
     Morton order: neighbours in one warp open the same nodes. It sets only the speed;
     each query's result is its own."""
     return _compute_morton_codes(query).argsort()
 
 
 def _leaf_nodes(leaf_cell: torch.Tensor, f: int) -> torch.Tensor:
-    """The leaves of a tree of :func:`_preorder_cell_tree` over ``f`` cells (the
+    r"""The leaves of a tree of :func:`_preorder_cell_tree` over ``f`` cells (the
     nodes with a cell, ``leaf_cell >= 0``), ascending: it has exactly ``f``, so they
     are found without the host learning how many."""
     return torch.nonzero_static(leaf_cell >= 0, size=f)[:, 0]
 
 
 def _parents(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    """Each node's parent ``(N,)``, -1 at the root, from the nodes' children ``left``
+    r"""Each node's parent ``(N,)``, -1 at the root, from the nodes' children ``left``
     and ``right`` (-1 at a leaf)."""
     n = left.shape[0]
     node = torch.arange(n, device=left.device)
@@ -1375,7 +1375,7 @@ def _parents(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
 
 
 def _inner_per_level(f: int) -> list[int]:
-    """The inner nodes at each depth, root first, of the midpoint-split tree over
+    r"""The inner nodes at each depth, root first, of the midpoint-split tree over
     ``f`` items with one per leaf (``build_lbvh_topology``'s host recurrence)."""
     sizes, counts = {f: 1}, []
     while any(s > 1 for s in sizes):
@@ -1390,7 +1390,7 @@ def _inner_per_level(f: int) -> list[int]:
 
 
 def _preorder_cell_tree(simplex: torch.Tensor, boxes: bool = True):
-    """A BVH over the cells ``simplex`` ``(F, 3, 3)``, one cell per leaf: the
+    r"""A BVH over the cells ``simplex`` ``(F, 3, 3)``, one cell per leaf: the
     midpoint-split LBVH of :class:`physicsnemo.mesh.spatial.BVH`, built by one kernel,
     its nodes in depth-first preorder, so a node's left child is the next node. It
     holds what a stackless traversal needs: each node's two children; its escape
@@ -1427,7 +1427,7 @@ def _preorder_cell_tree(simplex: torch.Tensor, boxes: bool = True):
 
 
 def _ball_cells(simplex: torch.Tensor, flat=None):
-    """The cells' side of :func:`_ball_candidates` (its ``simplex`` and ``flat``), as
+    r"""The cells' side of :func:`_ball_candidates` (its ``simplex`` and ``flat``), as
     its kernel reads them: the corners ``(3 F, 3)`` (NaN on a zero-area cell), each
     cell's Ericson ``kappa`` and longest edge ``(F, 2)`` (:func:`_thin_bounds`), and
     its planes ``(4 F, 4)``, float32 (NaN where the cell is not certified)."""
@@ -1455,7 +1455,7 @@ def _ball_cells(simplex: torch.Tensor, flat=None):
 
 
 def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.Tensor, tree, children, reach, flat=None, rows=None, piece=None, cells=None):
-    """The (query, cell) pairs ``(P,)``, ``(P,)`` of every cell of ``simplex`` ``(F,
+    r"""The (query, cell) pairs ``(P,)``, ``(P,)`` of every cell of ``simplex`` ``(F,
     3, 3)`` within ``radius`` ``(Q,)`` of its query ``(Q, 3)``, all float64. A Warp
     traversal of the BVH ``tree`` over the cells (:func:`_preorder_cell_tree`, its
     nodes' ``children`` from :func:`_child_records`) prunes with its boxes and the
@@ -1667,7 +1667,7 @@ def _node_slab_kernel(
 
 
 def _node_slabs(simplex: torch.Tensor, parity: torch.Tensor, tree):
-    """Per node of ``tree`` (:func:`_preorder_cell_tree`, its leaves holding the rows of
+    r"""Per node of ``tree`` (:func:`_preorder_cell_tree`, its leaves holding the rows of
     ``simplex`` ``(F, 3, 3)`` with orientations ``parity`` ``(F,)``), a slab that holds
     the node's cells: a direction ``(N, 3)`` and the least and the greatest offset of
     their vertices along it ``(N,)`` twice, in float32. The direction is the mean
@@ -1753,7 +1753,7 @@ def _pack_children_kernel(
 
 
 def _child_records(tree, slabs):
-    """One :class:`_NodeChildren` per node of ``tree`` (:func:`_preorder_cell_tree`;
+    r"""One :class:`_NodeChildren` per node of ``tree`` (:func:`_preorder_cell_tree`;
     unset at the leaves) from the nodes' boxes and ``slabs`` (:func:`_node_slabs`), as
     the Warp array the seed and ball traversals read, with the buffer that holds it. A
     traversal takes as long as its slowest query's chain of loads. With both children
@@ -1866,7 +1866,7 @@ def _nearest_cell_kernel(
 
 
 def _nearest_cells(query: torch.Tensor, simplex: torch.Tensor, tree, children, rows=None) -> torch.Tensor:
-    """For each query ``(Q, 3)``, the index of a cell of ``simplex`` ``(F, 3, 3)``
+    r"""For each query ``(Q, 3)``, the index of a cell of ``simplex`` ``(F, 3, 3)``
     nearest to it in float32 ``(Q,)``, up to the rounding of the slab test, by a Warp
     traversal of the BVH ``tree`` over the cells (:func:`_preorder_cell_tree`) on its
     nodes' ``children`` (:func:`_child_records`); which of the cells at equal distances
@@ -2152,7 +2152,7 @@ def _nearest_piece_cells_kernel(
 
 
 def _piece_masks(tree, leaf_piece: torch.Tensor) -> torch.Tensor:
-    """Per node of ``tree`` (:func:`_preorder_cell_tree`), the bit ``piece % 64`` of
+    r"""Per node of ``tree`` (:func:`_preorder_cell_tree`), the bit ``piece % 64`` of
     every piece among its cells (``leaf_piece`` ``(F,)``, in leaf order), so that a
     traversal for one piece skips the nodes without it; at a leaf the kernels read
     ``leaf_piece`` itself."""
@@ -2164,7 +2164,7 @@ def _piece_masks(tree, leaf_piece: torch.Tensor) -> torch.Tensor:
 
 
 def _nearest_piece_cells(query, simplex, tree, children, bits, leaf_piece, n_pieces: int, band: float, rows, reach):
-    """:func:`_nearest_cells` in one kernel with, for each query ``(Q, 3)`` and
+    r""":func:`_nearest_cells` in one kernel with, for each query ``(Q, 3)`` and
     piece, the index of a cell of that piece nearest to it in float32 ``(Q,
     n_pieces)``, or -1 where that piece has no cell within ``(1 + band)`` times the
     nearest cell's distance (:func:`_nearest_piece_cells_kernel`); which of equally
@@ -2224,7 +2224,7 @@ def _nearest_piece_cells(query, simplex, tree, children, bits, leaf_piece, n_pie
 
 
 def _segment_candidates(query: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, margin: torch.Tensor, ends=None):
-    """The (query, segment) pairs whose distance, computed in the queries'
+    r"""The (query, segment) pairs whose distance, computed in the queries'
     precision, is within ``margin`` ``(Q,)`` of the query's least: a brute force
     over the segments, chunked over the queries. With ``ends``, the ends of runs of
     the segments (the pieces, :func:`_closest_candidates_impl`), also each query's
@@ -2291,7 +2291,7 @@ def _node_moments_kernel(
 
 
 def _node_radii(simplex: torch.Tensor, centre: torch.Tensor, tree) -> torch.Tensor:
-    """The radius of each node of ``tree`` about its centre ``centre`` ``(N, 3)``:
+    r"""The radius of each node of ``tree`` about its centre ``centre`` ``(N, 3)``:
     the distance to the farthest vertex of its cells (``simplex``, in leaf order).
     Each cell is measured from its leaf, then from each ancestor in turn, one level a
     step, and each node keeps the greatest distance (a maximum, the same in any order
@@ -2315,7 +2315,7 @@ def _node_radii(simplex: torch.Tensor, centre: torch.Tensor, tree) -> torch.Tens
 
 
 def _winding_moments(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree):
-    """The far-field data of :func:`_packed_winding_sum` per node of ``tree``: the
+    r"""The far-field data of :func:`_packed_winding_sum` per node of ``tree``: the
     centre, the squared far-field radius, the dipole and its spread, then the cells'
     corners and parities, contiguous, as its records and traversal read them."""
     left, right, escape, levels, leaf_cell, _, _ = tree
@@ -2393,7 +2393,7 @@ _BOUND_PAD = wp.constant(2.0**-16)
 
 
 def _winding_kernel(certify: bool):
-    """The winding number's traversal, :func:`_packed_winding_kernel` (``certify``
+    r"""The winding number's traversal, :func:`_packed_winding_kernel` (``certify``
     False) or :func:`_certified_winding_kernel` (True): one code, two kernels."""
 
     @wp.kernel
@@ -2556,7 +2556,7 @@ _certified_winding_kernel.__doc__ = """:func:`_packed_winding_kernel` with each 
 
 
 def _packed_winding_sum(query: torch.Tensor, simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree, rows=None, sigma=None):
-    """The generalized winding number times ``4 pi`` of the oriented triangles
+    r"""The generalized winding number times ``4 pi`` of the oriented triangles
     ``simplex`` ``(F, 3, 3)`` (canonical, orientation ``parity`` ``(F,)``, area vectors
     ``area`` ``(F, 3)``) at each query ``(Q, 3)``, all float64. It follows Barill,
     Dickson, Schmidt, Levin and Jacobson (2018) on the BVH ``tree`` from
@@ -2587,7 +2587,7 @@ def _packed_winding_sum(query: torch.Tensor, simplex: torch.Tensor, parity: torc
 
 
 def _winding_tree(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree):
-    """The boundary side of :func:`_packed_winding_sum` (its arguments as there): the
+    r"""The boundary side of :func:`_packed_winding_sum` (its arguments as there): the
     power of two ``unit`` nearest above the cells' extent, the node records
     (:class:`_WindingNode`, a byte buffer), the float64 centres and the scaled cells'
     corners and parities, which every traversal of queries reads
@@ -2621,7 +2621,7 @@ def _winding_tree(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tenso
 
 
 def _winding_traverse(query: torch.Tensor, built, rows=None, sigma=None):
-    """:func:`_packed_winding_sum` at the queries ``(Q, 3)`` on its boundary side
+    r""":func:`_packed_winding_sum` at the queries ``(Q, 3)`` on its boundary side
     ``built`` (:func:`_winding_tree`): the traversals alone."""
     unit, buffer, centre, corners, par = built
     query = query / unit
@@ -2673,12 +2673,12 @@ def _winding_traverse(query: torch.Tensor, built, rows=None, sigma=None):
 
 
 def _tree_winding_traverse(query, built, sigma, rows):
-    """:func:`_tree_winding_sign` on the far field ``built`` (:func:`_winding_tree`)."""
+    r""":func:`_tree_winding_sign` on the far field ``built`` (:func:`_winding_tree`)."""
     return _winding_sign(sigma, _winding_traverse(query, built, rows, sigma) / (4 * torch.pi))
 
 
 def _tree_winding_sign(query, s_rep, p_rep, area, sigma, rows, built=None):
-    """:func:`_winding_sign` at the queries ``(Q, 3)`` of the winding number of the
+    r""":func:`_winding_sign` at the queries ``(Q, 3)`` of the winding number of the
     distinct cells ``s_rep`` (orientations ``p_rep``, area vectors ``area``) by
     :func:`_packed_winding_sum` on their own tree (threads in the order ``rows``), or on
     ``built``, the search's tree with its leaf order and its cells in leaf order, where
@@ -2707,7 +2707,7 @@ def _segment_winding_kernel(
 
 
 def _segment_winding_numbers(query: torch.Tensor, simplex: torch.Tensor, parity: torch.Tensor):
-    """The winding number of the oriented segments ``simplex`` ``(F, 2, 2)``
+    r"""The winding number of the oriented segments ``simplex`` ``(F, 2, 2)``
     (canonical, orientation ``parity`` ``(F,)``) at each query ``(Q, 2)``, float64:
     the sum of the signed angles they subtend, over ``2 pi``, positive for a query on
     the side opposite to the normals; a brute force over the segments, one Warp
@@ -2732,7 +2732,7 @@ def _segment_winding_numbers(query: torch.Tensor, simplex: torch.Tensor, parity:
 
 
 def _winding_sign(sigma: torch.Tensor, w: torch.Tensor):
-    """The sign of the distance at each query, float64: ``sign(sigma / 2 - w)``.
+    r"""The sign of the distance at each query, float64: ``sign(sigma / 2 - w)``.
     ``w`` ``(Q,)`` is the generalized winding number of the oriented cells at the
     queries (Jacobson, Kavan and Sorkine-Hornung 2013; :func:`_packed_winding_sum` in
     three dimensions, :func:`_segment_winding_numbers` in two). ``sigma`` is the sign
@@ -2748,7 +2748,7 @@ def _winding_sign(sigma: torch.Tensor, w: torch.Tensor):
 
 
 def _oriented_areas(simplex: torch.Tensor, parity: torch.Tensor):
-    """The oriented area vectors ``a_f n_f`` of the cells ``(F, d)`` and the sign
+    r"""The oriented area vectors ``a_f n_f`` of the cells ``(F, d)`` and the sign
     ``sigma`` of the volume they enclose (:func:`_winding_sign`)."""
     e = simplex[:, 1:] - simplex[:, :1]
     if simplex.shape[-1] == 2:
@@ -2762,7 +2762,7 @@ def _oriented_areas(simplex: torch.Tensor, parity: torch.Tensor):
 
 
 def _centroid(simplex: torch.Tensor, flat=None) -> torch.Tensor:
-    """The measure-weighted centroid ``(d,)`` of the cells ``simplex`` ``(F, d, d)``
+    r"""The measure-weighted centroid ``(d,)`` of the cells ``simplex`` ``(F, d, d)``
     (float64; the zero-area ones ``flat`` weigh 0), a function of the set of cells,
     bitwise, whatever their order: each cell's measure and measure-weighted midpoint
     in float64, summed exactly in int64 fixed point (each column scaled so that ``F``
@@ -2782,14 +2782,14 @@ def _centroid(simplex: torch.Tensor, flat=None) -> torch.Tensor:
 
 
 def _pair_count(start: torch.Tensor) -> int:
-    """The number of two-element subsets of each query's pairs (``start[q]`` to
+    r"""The number of two-element subsets of each query's pairs (``start[q]`` to
     ``start[q + 1]``), summed over the queries."""
     held = start[1:] - start[:-1]
     return int((held * (held - 1) // 2).sum())
 
 
 def _certified_tied(start, li, tie, c, tau, fast: bool = False) -> torch.Tensor:
-    """Per query, whether its tie rows (the pairs ``tie`` ``(P,)``; the pairs are
+    r"""Per query, whether its tie rows (the pairs ``tie`` ``(P,)``; the pairs are
     sorted by their queries ``li``, a query's are ``start[q]`` to ``start[q + 1]``)
     hold two directions ``c`` ``(P, d)`` farther apart than the sum of their bounds
     ``tau`` ``(P,)`` (with zero bounds, two that differ): every two pairs of one
@@ -2923,7 +2923,7 @@ def _closest_pair_kernel(
 
 
 def _closest_pair(start, pk, dist, err, points, cells, parity):
-    """Per query: the pair of its closest point (an index into the pairs, cells
+    r"""Per query: the pair of its closest point (an index into the pairs, cells
     ``pk`` with distances ``dist`` and error bounds ``err``; the query's are
     ``start[q]`` to ``start[q + 1]``), the least distance, and the least upper bound
     ``dist + err``. Cells at exactly the least distance (cells sharing the closest
@@ -3063,7 +3063,7 @@ def _shared_feature_kernel(
 
 
 def _feature_tables(cells, flat, n_vertices):
-    """The cells' side of :func:`_feature_reached` (its ``cells``, ``flat`` and
+    r"""The cells' side of :func:`_feature_reached` (its ``cells``, ``flat`` and
     ``n_vertices``): every vertex's valence and the sorted keys of every cell's edges."""
     vertices = cells
     if flat is not None:
@@ -3087,7 +3087,7 @@ def _feature_tables(cells, flat, n_vertices):
 
 
 def _feature_reached(start, li, pk, w, cells, flat, n_vertices, tables=None):
-    """Per pair, whether every cell sharing the feature of its closest point (a vertex
+    r"""Per pair, whether every cell sharing the feature of its closest point (a vertex
     or an edge by the weights ``w``; a cell's interior is reached) is among the
     query's pairs ``li``, ``pk`` (the query's are ``start[q]`` to ``start[q + 1]``): a
     vertex or an edge point is a local minimum of the distance on the surface only
@@ -3130,7 +3130,7 @@ def _feature_reached(start, li, pk, w, cells, flat, n_vertices, tables=None):
 
 
 def _normal_bound(simplex, eta):
-    """Per cell of ``simplex`` ``(F, k, d)`` (float64) whose vertices are each within
+    r"""Per cell of ``simplex`` ``(F, k, d)`` (float64) whose vertices are each within
     ``eta`` ``(F,)`` of the exact ones (their storage rounding): ``s_n``, a bound on
     the sine of the angle between its float64 unit normal and the exact one (``inf``
     where none holds), and Ericson's ``kappa`` (:func:`_thin_bounds`; ``None`` for
@@ -3150,7 +3150,7 @@ def _normal_bound(simplex, eta):
 
 
 def _tie_uncertainty(s_n, kappa, st, q, e_t, d_t, wall, on_cell):
-    """The certified uncertainty ``tau`` of each row's direction as a tie row (every
+    r"""The certified uncertainty ``tau`` of each row's direction as a tie row (every
     pair: the caller keeps the tie rows; cells ``st`` with their normals' bounds
     ``s_n`` and Ericson's ``kappa`` or ``None`` (:func:`_normal_bound`), queries
     ``q``, bands ``e_t``, distances ``d_t``): ``sqrt(2) s`` (2 where ``s >= 1``),
@@ -3297,7 +3297,7 @@ def _pair_direction_kernel(
 
 
 def _pair_distances(x, li, qi, simplex, pk, w, band_terms):
-    """Per pair (cells ``simplex[pk]`` with closest weights ``w``, queries ``x[li]``,
+    r"""Per pair (cells ``simplex[pk]`` with closest weights ``w``, queries ``x[li]``,
     bounds of the queries ``qi``): the difference from its closest point to its query,
     its length and its band (``band_terms``: ``|x|``, ``R``, ``|x'|``, ``R'``, ``u_in``
     and ``share``), by :func:`_pair_distance_kernel`."""
@@ -3328,7 +3328,7 @@ def _pair_distances(x, li, qi, simplex, pk, w, band_terms):
 
 
 def _pair_directions(x, li, simplex, pk, diff, dist, err, upper, on_wall, has_n, reached, n_nonzero, unit_n, wall_n, s_n, kappa):
-    """Per pair: whether it is a tie row, its direction and its certified bound (as
+    r"""Per pair: whether it is a tie row, its direction and its certified bound (as
     resolve's torch code and :func:`_tie_uncertainty`), by :func:`_pair_direction_kernel`."""
     tie = torch.empty(dist.shape, dtype=torch.bool, device=dist.device)
     tc, tau = torch.empty_like(diff), torch.empty_like(dist)
@@ -3357,7 +3357,7 @@ def _pair_directions(x, li, simplex, pk, diff, dist, err, upper, on_wall, has_n,
 
 
 def _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast: bool, piece=None):
-    """The closest-feature search (no gradient); see :func:`_signed_geometry`.
+    r"""The closest-feature search (no gradient); see :func:`_signed_geometry`.
     For every query it gives the cell of its closest point ``(Q,)``; whether several
     features tie for it ``(Q,)``; at a tie, the least-norm point of the hull of their
     directions ``(Q, d)``; the sign of the distance from the winding number of the
@@ -3460,7 +3460,7 @@ def _closest_candidates_impl(query_points, points, cells, parity, face_normals, 
 
 
 def _search_setup(points, cells, parity, face_normals, dtype, piece=None, prepared: bool = False) -> dict:
-    """The boundary side of :func:`_closest_candidates_impl`'s search (its ``points``,
+    r"""The boundary side of :func:`_closest_candidates_impl`'s search (its ``points``,
     ``cells``, ``parity``, ``face_normals`` and ``piece`` as there), for queries of
     ``dtype``: the zero-area filter, the distinct cells and their order, the centred
     frame, the cell tree with its slabs and child records, the piece masks, the
@@ -3578,7 +3578,7 @@ def _search_setup(points, cells, parity, face_normals, dtype, piece=None, prepar
 
 
 def _cell_directions(face_n: torch.Tensor, flat):
-    """The cells' directions the search's resolution reads, from their float64 normals
+    r"""The cells' directions the search's resolution reads, from their float64 normals
     ``face_n`` ``(F, d)`` and zero-area cells ``flat`` (or ``None``): on the surface,
     the normals renormalized in float64 (the least-norm step needs unit vectors),
     with whether a cell has one; off it, the unit normal (the normal as it is where
@@ -3594,7 +3594,7 @@ def _cell_directions(face_n: torch.Tensor, flat):
 
 
 def _search_query(query_points, points, setup: dict, fast: bool, consume: bool = False):
-    """The search of the queries ``query_points`` ``(Q, d)`` on the boundary side
+    r"""The search of the queries ``query_points`` ``(Q, d)`` on the boundary side
     ``setup`` (:func:`_search_setup` of ``points`` and the cells, for queries of their
     dtype): :func:`_closest_candidates_impl`'s outputs, bitwise. ``consume`` lets go
     of each of the setup's arrays as the search finishes with it, as a search that
@@ -3725,7 +3725,7 @@ def _search_query(query_points, points, setup: dict, fast: bool, consume: bool =
     features = setup.get("features")
 
     def resolve(li, pk, x, n_rows, of_row=None):
-        """The closest cell, tie, tie direction, on-surface flag and closest weights of
+        r"""The closest cell, tie, tie direction, on-surface flag and closest weights of
         each row of the queries ``x`` ``(n_rows, d)`` (``of_row``: the query of each row
         for the bounds) from its candidate cells (``li``, ``pk``), and the tie rows of
         the tied rows (row, cell, weights)."""
@@ -3852,7 +3852,7 @@ _SearchOutputs = tuple[
 def _closest_candidates(
     query_points: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor, face_normals: torch.Tensor
 ) -> _SearchOutputs:
-    """The closest-feature search, :func:`_closest_candidates_impl`: the reference,
+    r"""The closest-feature search, :func:`_closest_candidates_impl`: the reference,
     which defines it."""
     return _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast=False)
 
@@ -3861,7 +3861,7 @@ def _closest_candidates(
 def _closest_candidates_fast(
     query_points: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor, face_normals: torch.Tensor
 ) -> _SearchOutputs:
-    """The closest-feature search, :func:`_closest_candidates_impl` with ``fast``: the
+    r"""The closest-feature search, :func:`_closest_candidates_impl` with ``fast``: the
     reference's outputs bitwise, from Triton kernels on CUDA."""
     return _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast=True)
 
@@ -3907,7 +3907,7 @@ _SETUP_ARRAYS = (
 
 
 def _packed_setup(setup: dict, like: torch.Tensor) -> list[torch.Tensor]:
-    """A prepared :func:`_search_setup` record as the list of :data:`_SETUP_ARRAYS`,
+    r"""A prepared :func:`_search_setup` record as the list of :data:`_SETUP_ARRAYS`,
     for the custom ops (``like``: the points). Where no cell was left out, the cells,
     their parities, normals and pieces are the canonical surface's, which follow the
     list (``isla_geometry_setup``), and are empty here."""
@@ -3935,7 +3935,7 @@ def _packed_setup(setup: dict, like: torch.Tensor) -> list[torch.Tensor]:
 
 
 def _unpacked_setup(arrays: list[torch.Tensor]) -> dict:
-    """:func:`_packed_setup`'s record back from a prepared surface's arrays (the list
+    r""":func:`_packed_setup`'s record back from a prepared surface's arrays (the list
     ``isla_geometry_setup`` returns), for :func:`_search_query`."""
     a = dict(zip((name for name, _, _ in _SETUP_ARRAYS), arrays))
     dim, n_pieces, has_kept, has_flat = a["meta"].tolist()
@@ -3971,7 +3971,7 @@ def _unpacked_setup(arrays: list[torch.Tensor]) -> dict:
 
 
 def _fake_setup(points: torch.Tensor) -> list[torch.Tensor]:
-    """Fake arrays of :data:`_SETUP_ARRAYS` for ``points``: every size is the
+    r"""Fake arrays of :data:`_SETUP_ARRAYS` for ``points``: every size is the
     surface's, dynamic (the search reads them in its op alone)."""
     ctx = torch.library.get_ctx()
     out = []
@@ -3985,7 +3985,7 @@ def _fake_setup(points: torch.Tensor) -> list[torch.Tensor]:
 
 
 def _unaliased(outputs: list[torch.Tensor], inputs) -> list[torch.Tensor]:
-    """``outputs`` as a custom op returns them: none shares memory with ``inputs`` or
+    r"""``outputs`` as a custom op returns them: none shares memory with ``inputs`` or
     with another output (a shared one is copied)."""
     out, seen = [], {t.untyped_storage()._cdata for t in inputs}
     for t in outputs:
@@ -3996,7 +3996,7 @@ def _unaliased(outputs: list[torch.Tensor], inputs) -> list[torch.Tensor]:
 
 
 def _search_outputs(found, pairs, query_points: torch.Tensor) -> list[torch.Tensor]:
-    """:func:`_closest_candidates_impl`'s outputs with ``piece`` (``found``, ``pairs``
+    r""":func:`_closest_candidates_impl`'s outputs with ``piece`` (``found``, ``pairs``
     or ``None``) as one list, the pairs empty where there are none."""
     if pairs is None:
         q, dim = query_points, query_points.shape[1]
@@ -4014,7 +4014,7 @@ _N_SETUP = len(_SETUP_ARRAYS)
 
 @torch.library.custom_op("physicsnemo::isla_closest_query", mutates_args=())
 def _closest_query(query_points: torch.Tensor, points: torch.Tensor, setup: list[torch.Tensor], fast: bool) -> list[torch.Tensor]:
-    """The closest-feature search of the queries on a boundary side built once
+    r"""The closest-feature search of the queries on a boundary side built once
     (:func:`_search_query` on a prepared surface's arrays, the list
     ``isla_geometry_setup`` makes): :func:`_closest_candidates_impl`'s outputs for the
     queries, bitwise, and then its (query, piece) pairs' (empty without them), as one
@@ -4043,7 +4043,7 @@ def _(query_points, points, setup, fast):
 
 
 class _StraightThrough(torch.autograd.Function):
-    """``value`` in the forward pass, bitwise; the backward pass sends the whole
+    r"""``value`` in the forward pass, bitwise; the backward pass sends the whole
     gradient to ``surrogate``, and none to ``value``."""
 
     @staticmethod
@@ -4056,7 +4056,7 @@ class _StraightThrough(torch.autograd.Function):
 
 
 def _canonical_surface(points: torch.Tensor, cells: torch.Tensor, kernel: str):
-    """The welded cells (:func:`_weld`), the canonical cells and their parities
+    r"""The welded cells (:func:`_weld`), the canonical cells and their parities
     (:func:`_canonical_cells`), by ``kernel``'s implementation (:func:`_closest_features`)."""
     if kernel == "fast":
         welded = _weld(points, geometry_fast.run_start)[cells]
@@ -4066,7 +4066,7 @@ def _canonical_surface(points: torch.Tensor, cells: torch.Tensor, kernel: str):
 
 
 def _surface_normals(points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor) -> torch.Tensor:
-    """The float64 unit normals ``(F, d)`` of the canonical ``cells`` with their
+    r"""The float64 unit normals ``(F, d)`` of the canonical ``cells`` with their
     ``parity``, from the coordinates as given: the on-wall rule and the tie directions
     read them, and the least-norm point of near-duplicate normals amplifies their
     rounding, so they must not depend on the queries' precision."""
@@ -4081,7 +4081,7 @@ def _closest_features(
     kernel: str = "reference",
     prepared: list[torch.Tensor] | None = None,
 ):
-    """The closest surface point of each query and its feature, and those of each of
+    r"""The closest surface point of each query and its feature, and those of each of
     the surface's connected pieces near it, within the support of the smooth
     direction's weights (:func:`_blend_pieces`); see :func:`_signed_geometry`. Returns, in
     order, first the features of the queries: the offset ``x - p`` from the
@@ -4164,7 +4164,7 @@ def _closest_features(
 
 
 def _rebuilt_features(query_points, points, cells, parity, n64, idx, tied, tie_u, sign, on_wall, weights):
-    """:func:`_closest_features`' outputs from the search's ``idx``, ``tied``,
+    r""":func:`_closest_features`' outputs from the search's ``idx``, ``tied``,
     ``tie_u``, ``sign``, ``on_wall`` and ``weights`` on the canonical ``cells``
     with their ``parity`` and float64 normals ``n64``: the offsets rebuilt from the
     queries and the vertices, differentiable in both."""
@@ -4337,7 +4337,7 @@ _BALL_SHARE_BAND = 2.0
 
 
 def _welded_pieces(welded: torch.Tensor, n_vertices: int) -> torch.Tensor:
-    """The connected piece of each cell of the welded cells ``welded`` ``(F, d)``
+    r"""The connected piece of each cell of the welded cells ``welded`` ``(F, d)``
     (vertex indices after :func:`_weld`), numbered from 0 in the order of their least
     welded vertex."""
     with torch.no_grad():
@@ -4347,7 +4347,7 @@ def _welded_pieces(welded: torch.Tensor, n_vertices: int) -> torch.Tensor:
 
 
 def _ball_cap(t: torch.Tensor, n: int) -> torch.Tensor:
-    """The share of the unit ball in ``n`` (2 or 3) dimensions beyond a plane at
+    r"""The share of the unit ball in ``n`` (2 or 3) dimensions beyond a plane at
     distance ``t`` from its centre, for ``|t| < 1``."""
     if n == 3:
         x = (1 - t) / 2

@@ -655,7 +655,7 @@ if HAS_TRITON:
 
 
 def _check(r, n_hat, d_hat, z_pos, m_s, logits_pre, weight, bias, n_global):
-    """The fused kernels' preconditions on shapes, strides, device and dtype; raises ValueError."""
+    r"""The fused kernels' preconditions on shapes, strides, device and dtype; raises ValueError."""
     b, n, _ = r.shape
     s = z_pos.shape[1]
     if not (r.is_cuda and r.dtype in (torch.float32, torch.float64)):
@@ -731,7 +731,7 @@ def _blackwell() -> bool:
 
 
 def _fwd_block(s, k=1):
-    """Points per forward program; halved for K > 1, whose unrolled tiles hold K
+    r"""Points per forward program; halved for K > 1, whose unrolled tiles hold K
     extra (BLOCK_N, S) invariants (the K = 1 defaults spill registers there)."""
     if _one_warp(s):
         return 1
@@ -743,7 +743,7 @@ def _fwd_block(s, k=1):
 
 
 def _bwd_block(s, k=1):
-    """Points per backward tile: one on compute capability 10 and above (the
+    r"""Points per backward tile: one on compute capability 10 and above (the
     :data:`NUM_WARPS` comment), else as the forward's base; halved for K > 1."""
     if _blackwell():
         return 1
@@ -752,7 +752,7 @@ def _bwd_block(s, k=1):
 
 
 def _one_warp(s) -> bool:
-    """Whether a program runs on one warp: on Blackwell at up to 128 slices, where one
+    r"""Whether a program runs on one warp: on Blackwell at up to 128 slices, where one
     warp holds a point's slices at most four per lane."""
     return _blackwell() and s <= 128
 
@@ -842,7 +842,7 @@ def _geo_region_fwd_fused(
 
 
 def _region_reference(logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, eps, lin_bf16, n_global, spread=None):
-    """The fused region's reference: the eager region (``_blocks._geo_region``) on the
+    r"""The fused region's reference: the eager region (``_blocks._geo_region``) on the
     custom operator's inputs, under the autocast that ``lin_bf16`` names, in the
     operator's output dtypes."""
     out_dt = torch.bfloat16 if lin_bf16 else r.dtype
@@ -869,7 +869,7 @@ def _geo_region_fwd(
     n_global: int,
     spread: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The fused region's forward, or its reference once it falls back (:mod:`._fallback`):
+    r"""The fused region's forward, or its reference once it falls back (:mod:`._fallback`):
     a custom operator's implementation runs at run time even inside a compiled graph."""
     args = (logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, eps, lin_bf16, n_global, spread)
     return _fallback.run("fused geometry region", lambda: _geo_region_fwd_fused(*args), lambda: _region_reference(*args))
@@ -887,14 +887,14 @@ def _(logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, eps, lin_bf16, n_gl
 
 
 def _bwd_maxnreg(device: torch.device) -> int:
-    """The backward's registers per thread: the multiprocessor's register file split
+    r"""The backward's registers per thread: the multiprocessor's register file split
     evenly among :data:`BWD_RESIDENT_WARPS` warps (128 on Blackwell and Hopper)."""
     props = torch.cuda.get_device_properties(device)
     return props.regs_per_multiprocessor // (props.warp_size * BWD_RESIDENT_WARPS)
 
 
 def _program_groups(n: int) -> tuple[int, int]:
-    """The two-level split of ``n`` per-program partials for :func:`_tile_sum`:
+    r"""The two-level split of ``n`` per-program partials for :func:`_tile_sum`:
     ``(groups, programs per group)``, with ``floor(sqrt(n))`` programs per group and as
     many whole groups as ``n`` holds, so that both levels sum about ``sqrt(n)`` terms
     (the sum of the two lengths is least there, and so is the rounding error's bound,
@@ -906,7 +906,7 @@ def _program_groups(n: int) -> tuple[int, int]:
 
 
 def _bwd_programs(n_tiles: int, b: int, warps: int, device: torch.device) -> tuple[int, int]:
-    """The backward's programs per case, split by :func:`_program_groups`. Program
+    r"""The backward's programs per case, split by :func:`_program_groups`. Program
     ``pid`` sums the tiles ``pid, pid + programs, ...`` and writes one partial, so the
     partials scale with the GPU, not with the points. The programs are as many as
     the GPU's thread slots hold (its multiprocessors times the programs of ``warps``
@@ -918,7 +918,7 @@ def _bwd_programs(n_tiles: int, b: int, warps: int, device: torch.device) -> tup
 
 
 def _tile_sum(part: torch.Tensor, groups: int, per_group: int) -> torch.Tensor:
-    """The sum over programs (dim 1) of per-program partials ``(B, groups * per_group,
+    r"""The sum over programs (dim 1) of per-program partials ``(B, groups * per_group,
     ...)``: each group's partials first, then the groups. Torch's reduction over one
     long strided axis is slow; two of about ``sqrt(groups * per_group)`` terms each are
     not."""
@@ -1066,7 +1066,7 @@ def _region_reference_grads(
     logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, grad_bias, grad_mix, grad_pooled, eps, lin_bf16, n_global,
     need_r=True, need_n=True, need_d=True, spread=None,
 ):  # fmt: skip
-    """The fused region's backward by its reference (:func:`_region_reference`), in the
+    r"""The fused region's backward by its reference (:func:`_region_reference`), in the
     backward operator's output shapes: a gradient not asked for comes back with no points."""
     inputs = (logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, spread)
     needs = (True, need_r, need_n, need_d, True, True, True, True, spread is not None)
@@ -1114,7 +1114,7 @@ def _geo_region_bwd(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """The fused region's backward, or its reference's once it falls back."""
+    r"""The fused region's backward, or its reference's once it falls back."""
     args = (
         logits_pre, r, n_hat, d_hat, z_pos, m_s, weight, bias, grad_bias, grad_mix, grad_pooled, eps, lin_bf16, n_global,
         need_r, need_n, need_d, spread,
@@ -1225,7 +1225,7 @@ def fused_geo_region(
     n_global: int | None = None,
     spread=None,
 ):
-    """Drop-in for ``_blocks._geo_region``: (bias (B,N,S), mix (B,N,S), pooled
+    r"""Drop-in for ``_blocks._geo_region``: (bias (B,N,S), mix (B,N,S), pooled
     (B,N,geo)) from one fused kernel.
 
     ``lin`` is the routing-bias head, ``nn.Linear(n_geo, 1)``; a missing bias enters

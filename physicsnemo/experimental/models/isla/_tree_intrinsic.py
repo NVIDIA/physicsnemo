@@ -682,7 +682,7 @@ def _scatter(
 
 
 class _Buffers:
-    """Device buffers that only grow (to at least twice their size), each with its
+    r"""Device buffers that only grow (to at least twice their size), each with its
     Warp view, made again only when it grows: so a level makes no new view and
     replays its recorded launches. A buffer starts at its ``reserve``, so it seldom
     grows."""
@@ -692,7 +692,7 @@ class _Buffers:
         self.t, self.w = {}, {}
 
     def __call__(self, name, size, shape, dtype, wtype, zero=False, keep=False, reserve=0):
-        """Buffer ``name`` of ``shape`` with ``-1`` for an extent of at least ``size``;
+        r"""Buffer ``name`` of ``shape`` with ``-1`` for an extent of at least ``size``;
         ``zero`` fills a new buffer with zeros, ``keep`` copies the old one in."""
         old = self.t.get(name)
         axis = shape.index(-1)
@@ -707,13 +707,13 @@ class _Buffers:
 
 
 def _offsets(counts: torch.Tensor, out: torch.Tensor) -> None:
-    """The exclusive prefix sums of int32 ``counts`` ``(S,)`` into ``out[: S + 1]``,
+    r"""The exclusive prefix sums of int32 ``counts`` ``(S,)`` into ``out[: S + 1]``,
     whose first entry is zero."""
     torch.cumsum(counts, 0, dtype=counts.dtype, out=out[1 : counts.shape[0] + 1])
 
 
 def _build(x, n, w, cell, seg, bounds, leaf_size):
-    """:func:`_build_warp`, or :func:`_build_reference` where Warp cannot build it
+    r""":func:`_build_warp`, or :func:`_build_reference` where Warp cannot build it
     (:mod:`._fallback`)."""
     return _fallback.run(
         "intrinsic tree build",
@@ -723,7 +723,7 @@ def _build(x, n, w, cell, seg, bounds, leaf_size):
 
 
 def _build_warp(x, n, w, cell, seg, bounds, leaf_size):
-    """The level-synchronous build over the working cells ``x``, ``n`` ``(N, 3)``,
+    r"""The level-synchronous build over the working cells ``x``, ``n`` ``(N, 3)``,
     ``w`` ``(N,)`` float64, ``cell`` ``(N,)`` int32 (each cell's index) and ``seg``
     ``(N,)`` int32 (each cell's group), the groups laid end to end at the host offsets
     ``bounds``. Returns the cells in forest order and the nodes, level by level (each
@@ -765,7 +765,7 @@ def _build_warp(x, n, w, cell, seg, bounds, leaf_size):
         wp.init()
 
         def launch(kernel, dim, *inputs):
-            """``kernel`` over ``dim`` threads, from its launch recorded with these
+            r"""``kernel`` over ``dim`` threads, from its launch recorded with these
             arrays, its scalars set again where they changed; a plain launch where
             Warp's launch record cannot be made or replayed (:mod:`._fallback`)."""
             if not dim:
@@ -865,7 +865,7 @@ def _build_warp(x, n, w, cell, seg, bounds, leaf_size):
 
 
 def _build_reference(x, n, w, cell, seg, bounds, leaf_size):
-    """:func:`_build_warp`'s rule and outputs in torch, a level at a time: each node's
+    r""":func:`_build_warp`'s rule and outputs in torch, a level at a time: each node's
     moments by scatter sums, its axis the top eigenvector of :math:`C_{yy}` by
     :func:`torch.linalg.eigh`, its frame by two Gram-Schmidt passes, the sides, the
     children and the cells' places as there; the eigensolves on the host. The same tree up to the rounding of the sums and the eigensolve
@@ -942,7 +942,7 @@ def _build_reference(x, n, w, cell, seg, bounds, leaf_size):
 
 
 def _round_up(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """``t`` in ``dtype``, rounded toward ``+inf``."""
+    r"""``t`` in ``dtype``, rounded toward ``+inf``."""
     r = t.to(dtype)
     return torch.where(r.double() < t, torch.nextafter(r, r.new_full((), float("inf"))), r)
 
@@ -1217,7 +1217,7 @@ def _box_fill(
 
 
 def box_pairs(walk: dict, points_f: torch.Tensor, theta: float, count_only: bool, n_cells: int):
-    """:func:`_box_pairs_warp`, or :func:`_box_pairs_reference` where Warp cannot build
+    r""":func:`_box_pairs_warp`, or :func:`_box_pairs_reference` where Warp cannot build
     it (:mod:`._fallback`)."""
     return _fallback.run(
         "intrinsic box walk",
@@ -1227,14 +1227,14 @@ def box_pairs(walk: dict, points_f: torch.Tensor, theta: float, count_only: bool
 
 
 def _axis_sum(a: torch.Tensor) -> torch.Tensor:
-    """``a``'s three entries along its last axis summed ``(a0 + a1) + a2``, as the Warp
+    r"""``a``'s three entries along its last axis summed ``(a0 + a1) + a2``, as the Warp
     walk sums them: a torch reduction's order of the axes changes with the number of
     entries on CUDA, and a tie rounded the other way changes the lists."""
     return (a[..., 0] + a[..., 1]) + a[..., 2]
 
 
 def _box_far_t(p: torch.Tensor, nb: torch.Tensor, theta: float) -> torch.Tensor:
-    """:func:`_box_far` of the float32 points ``p`` ``(K, 3)`` and their nodes' table
+    r""":func:`_box_far` of the float32 points ``p`` ``(K, 3)`` and their nodes' table
     rows ``nb`` ``(K, 20)``, in torch's float32 arithmetic (products and sums, not a
     matrix product, which TF32 could round to 10 bits), each sum over the three axes
     in the Warp walk's order (:func:`_axis_sum`)."""
@@ -1250,7 +1250,7 @@ def _box_far_t(p: torch.Tensor, nb: torch.Tensor, theta: float) -> torch.Tensor:
 
 
 def _box_pairs_reference(walk: dict, points_f: torch.Tensor, theta: float, count_only: bool, n_cells: int):
-    """:func:`_box_pairs_warp` in torch: every (point, tree) walked a level at a time,
+    r""":func:`_box_pairs_warp` in torch: every (point, tree) walked a level at a time,
     each level's nodes in the order the Warp walk takes them (its even places, then its
     odd ones), the opened nodes' children next; the same test (:func:`_box_far_t`), so
     the same lists in the same order, up to how the two round the test's float32 sums."""
@@ -1327,7 +1327,7 @@ def _box_pairs_reference(walk: dict, points_f: torch.Tensor, theta: float, count
 
 
 def _box_nodes(walk: dict):
-    """The walk's node records (:class:`_BoxNode`) from its ``table``, ``left`` and
+    r"""The walk's node records (:class:`_BoxNode`) from its ``table``, ``left`` and
     ``right``, as a Warp array, with the buffer that holds it."""
     table = walk["table"]
     device, stream = FunctionSpec.warp_launch_context(table)
@@ -1365,7 +1365,7 @@ def _box_pairs_warp(walk: dict, points_f: torch.Tensor, theta: float, count_only
     L = lambda t: wp.from_torch(t.contiguous(), dtype=wp.int64)  # noqa: E731
 
     def args(p):
-        """The walks' first inputs, for the points ``p``."""
+        r"""The walks' first inputs, for the points ``p``."""
         return [
             wp.from_torch(p.contiguous().reshape(-1), dtype=wp.float32), nodes, L(walk["leaf_count"]), L(roots), L(rows),
             float(theta), p.shape[-2], n_t,
@@ -1425,7 +1425,7 @@ def _box_pairs_warp(walk: dict, points_f: torch.Tensor, theta: float, count_only
 def merge_by_point(
     near_t: torch.Tensor, near_v: torch.Tensor, far_t: torch.Tensor, far_v: torch.Tensor, n_points: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two lists grouped by point, their points ``near_t`` and ``far_t`` ascending
+    r"""Two lists grouped by point, their points ``near_t`` and ``far_t`` ascending
     and their values ``near_v`` and ``far_v``, as one list ``(qi, v)`` over
     ``n_points`` points (every point in ``[0, n_points)``): each point's near
     entries, then its far ones, each in its list's order. No index is written (each
@@ -1443,7 +1443,7 @@ def merge_by_point(
 def forest_means(
     structure: dict, points: torch.Tensor, measure: torch.Tensor, normals: torch.Tensor, vecs: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """The nodes' measure-weighted centroid ``(M, d)`` and mean normal ``(M, d)`` (the
+    r"""The nodes' measure-weighted centroid ``(M, d)`` and mean normal ``(M, d)`` (the
     build's, as summed, not renormalized) and mean rank-1 inputs ``(M, P, d)``
     (``None`` without ``vecs``) of an :func:`intrinsic_structure` ``structure`` over
     the cells at ``points`` ``(N, d)`` with ``measure``, ``normals`` and rank-1 inputs

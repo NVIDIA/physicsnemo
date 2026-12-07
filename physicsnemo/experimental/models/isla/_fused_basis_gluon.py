@@ -77,7 +77,7 @@ TMEM_COLUMNS = 512
 
 
 def tmem_columns(meta: dict, backward: bool) -> int:
-    """The tensor-memory columns of one program of the forward or backward kernel: its
+    r"""The tensor-memory columns of one program of the forward or backward kernel: its
     accumulators below, rounded up to a power of two as the allocator rounds them (more
     than :data:`TMEM_COLUMNS` does not fit a multiprocessor)."""
     hid, f, gp = meta["HID"], meta["F"], meta["GP"]
@@ -86,13 +86,13 @@ def tmem_columns(meta: dict, backward: bool) -> int:
 
 
 def programs(meta: dict, backward: bool, n_tiles: int, sm_count: int) -> int:
-    """Programs to launch: as many per multiprocessor as its tensor memory holds, times
+    r"""Programs to launch: as many per multiprocessor as its tensor memory holds, times
     the multiprocessors, at most one per tile; each takes every ``programs``-th tile."""
     return _grid(TMEM_COLUMNS // tmem_columns(meta, backward), n_tiles, sm_count)
 
 
 def _grid(per_sm: int, n_tiles: int, sm_count: int) -> int:
-    """``per_sm`` programs on each of ``sm_count`` multiprocessors, at most one per tile."""
+    r"""``per_sm`` programs on each of ``sm_count`` multiprocessors, at most one per tile."""
     return max(1, min(n_tiles, per_sm * sm_count))
 
 
@@ -542,14 +542,14 @@ def _basis_bwd_kernel(
 
 
 def float32_shared_bytes(meta: dict) -> int:
-    """The shared memory of one program of the float32 forward: the three transposed
+    r"""The shared memory of one program of the float32 forward: the three transposed
     weights and the tile's transposed layer inputs, float32."""
     hid, f, gp = meta["HID"], meta["F"], meta["GP"]
     return 4 * (gp * hid + hid * hid + hid * f + max(gp, hid) * BLOCK)
 
 
 def float32_occupancy(meta: dict, device: torch.device) -> tuple[int, int]:
-    """The float32 forward's programs per multiprocessor and registers per thread: as many
+    r"""The float32 forward's programs per multiprocessor and registers per thread: as many
     programs as the multiprocessor's shared memory holds (each with the per-block share
     the driver reserves) and its threads allow, and its register file split evenly among
     their threads (in the allocation unit of 8 registers, at most 255). At 64 hidden
@@ -569,7 +569,7 @@ def float32_occupancy(meta: dict, device: torch.device) -> tuple[int, int]:
 
 
 def forward(qi, si, n, q_off, s_off, geo, weights, ftab, out, eps, meta, sm_count) -> None:
-    """The basis of ``n`` pairs into ``out`` (the Triton forward's arguments)."""
+    r"""The basis of ``n`` pairs into ``out`` (the Triton forward's arguments)."""
     n_tiles = -(-n // BLOCK)
     if meta["NARROW"]:
         _basis_fwd_kernel[(programs(meta, False, n_tiles, sm_count),)](
@@ -585,7 +585,7 @@ def forward(qi, si, n, q_off, s_off, geo, weights, ftab, out, eps, meta, sm_coun
 
 
 def backward_parts(qi, si, n, q_off, s_off, geo, weights, fgtab, dout, eps, meta, sm_count) -> torch.Tensor:
-    """The per-program float32 sums of the weight and bias gradients ``(programs, ...)``
+    r"""The per-program float32 sums of the weight and bias gradients ``(programs, ...)``
     (the Triton backward's ``parts``)."""
     hid, gp, f = meta["HID"], meta["GP"], meta["F"]
     n_tiles = -(-n // BLOCK)

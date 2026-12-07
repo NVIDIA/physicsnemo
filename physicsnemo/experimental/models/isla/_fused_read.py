@@ -123,7 +123,7 @@ WEIGHT_GRAD_ROWS = 1024
 
 
 def _slots(h: int) -> int:
-    """The slots of a tile: a warp's lanes per head."""
+    r"""The slots of a tile: a warp's lanes per head."""
     return max(1, 32 // h)
 
 
@@ -134,7 +134,7 @@ def _pow2(n: int) -> bool:
 def supported(
     basis: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, carried: torch.Tensor | None = None
 ) -> bool:
-    """Whether the fused read applies (:func:`unsupported_reason` finds no reason
+    r"""Whether the fused read applies (:func:`unsupported_reason` finds no reason
     against it) and its kernels have not fallen back (:mod:`._fallback`)."""
     return _fallback.enabled("fused tree read") and unsupported_reason(basis, q, k, v, carried) is None
 
@@ -142,7 +142,7 @@ def supported(
 def unsupported_reason(
     basis: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, carried: torch.Tensor | None = None
 ) -> str | None:
-    """Why the fused read does not apply, ``None`` when it does. It needs CUDA tensors,
+    r"""Why the fused read does not apply, ``None`` when it does. It needs CUDA tensors,
     Triton importable, no float64 (the reference read runs float64 eagerly),
     power-of-two widths of at least two channels per head (the kernels read channels in
     even and odd halves), a tile of at least 16 pairs (the kernel term's ``tl.dot`` sums
@@ -620,7 +620,7 @@ NODE_BLOCK = 8
 
 
 class _NodeMeans(torch.autograd.Function):
-    """The fused node means (:func:`fused_node_means`): a leaf kernel and one launch per
+    r"""The fused node means (:func:`fused_node_means`): a leaf kernel and one launch per
     depth up; the backward one launch per depth down, then the cells (or the reference's
     gradient, :mod:`._fallback`)."""
 
@@ -653,7 +653,7 @@ class _NodeMeans(torch.autograd.Function):
 
     @staticmethod
     def reference_backward(ctx, g):
-        """The reference node means' gradient. They are linear in ``x``, so it does not
+        r"""The reference node means' gradient. They are linear in ``x``, so it does not
         depend on ``x``, which the forward does not keep: zeros stand in for it."""
         from physicsnemo.experimental.models.isla._tree_read import node_means
 
@@ -682,13 +682,13 @@ class _NodeMeans(torch.autograd.Function):
 
 
 def node_means_supported(x: torch.Tensor) -> bool:
-    """The fused node means apply: a CUDA tensor, Triton importable, not float64, and
+    r"""The fused node means apply: a CUDA tensor, Triton importable, not float64, and
     their kernels not fallen back (:mod:`._fallback`)."""
     return HAS_TRITON and _fallback.enabled("fused node means") and x.is_cuda and x.dtype != torch.float64
 
 
 def fused_node_means(x: torch.Tensor, forest, omega: torch.Tensor) -> torch.Tensor:
-    """:func:`~physicsnemo.experimental.models.isla._tree_read.node_means` of ``x``
+    r""":func:`~physicsnemo.experimental.models.isla._tree_read.node_means` of ``x``
     ``(N, D)`` in a few kernels. ``forest`` is the case's
     :class:`~physicsnemo.experimental.models.isla._tree_read.BoundaryForest` and
     ``omega`` ``(N,)`` the cells' measure fractions; requires
@@ -704,13 +704,13 @@ def fused_node_means(x: torch.Tensor, forest, omega: torch.Tensor) -> torch.Tens
 
 
 class _BasisGrad:
-    """The running sum of the blocks' basis gradients of one forward pass."""
+    r"""The running sum of the blocks' basis gradients of one forward pass."""
 
     acc: torch.Tensor | None = None
 
 
 class _BasisSink(torch.autograd.Function):
-    """The basis's only consumer in the autograd graph: every fused read takes its empty
+    r"""The basis's only consumer in the autograd graph: every fused read takes its empty
     token, so its backward runs after every read's and passes the summed gradient to the
     basis."""
 
@@ -728,7 +728,7 @@ class _BasisSink(torch.autograd.Function):
 
 
 def basis_sink(basis: torch.Tensor) -> tuple[torch.Tensor, _BasisGrad] | None:
-    """The token and running sum through which every fused read of one forward pass
+    r"""The token and running sum through which every fused read of one forward pass
     passes its gradient to ``basis``, or ``None`` when ``basis`` needs no gradient.
     Give it to each :func:`fused_kernel_read` of that basis. ``None`` too where torch
     lacks the internal :func:`torch._C._will_engine_execute_node` that the sum needs
@@ -744,7 +744,7 @@ def basis_sink(basis: torch.Tensor) -> tuple[torch.Tensor, _BasisGrad] | None:
 
 
 def _basis_grad_target(ctx, basis: torch.Tensor, zeroed: bool = True) -> torch.Tensor | None:
-    """The running sum that a read's backward adds its basis gradient to. ``None`` when
+    r"""The running sum that a read's backward adds its basis gradient to. ``None`` when
     this backward pass will not run the basis's sink (a pass of other inputs only): the
     read's part would otherwise stay in the sum and be added to a later pass's.
     ``ctx.grad`` and ``ctx.sink_node`` are the read's sink, set in its forward. A new
@@ -758,13 +758,13 @@ def _basis_grad_target(ctx, basis: torch.Tensor, zeroed: bool = True) -> torch.T
 
 
 def _bf16(*ts: torch.Tensor) -> bool:
-    """Bfloat16 tables that the kernels may read as 32-bit words: 4-byte aligned, even
+    r"""Bfloat16 tables that the kernels may read as 32-bit words: 4-byte aligned, even
     row strides."""
     return all(t.dtype == torch.bfloat16 and t.data_ptr() % 4 == 0 and t.stride(0) % 2 == 0 for t in ts)
 
 
 def _by_rows(t: torch.Tensor) -> torch.Tensor:
-    """``t`` ``(n, H, W)`` with contiguous rows (any row stride, as the model's views of
+    r"""``t`` ``(n, H, W)`` with contiguous rows (any row stride, as the model's views of
     one keys-and-values table have), copied only if a row is not contiguous."""
     return t if t.stride(2) == 1 and t.stride(1) == t.shape[2] else t.contiguous()
 
@@ -774,7 +774,7 @@ def _narrow(basis: torch.Tensor) -> bool:
 
 
 def _plan_source_items(plan: PairPlan):
-    """The by-source work items of ``plan`` (source and chunk index: a chunk of
+    r"""The by-source work items of ``plan`` (source and chunk index: a chunk of
     SOURCE_CHUNK of the source's pairs), each source's first item, and each pair's
     position in the by-source order. Built once and kept on the plan for every block's
     backward, with no host sync: there are as many items as the host's bound
@@ -798,7 +798,7 @@ def _plan_source_items(plan: PairPlan):
 
 
 def _with_f32_dot(launch, narrow: bool):
-    """``launch(F32_DOT)``: a read kernel whose float32 kernel terms (not ``narrow``) are
+    r"""``launch(F32_DOT)``: a read kernel whose float32 kernel terms (not ``narrow``) are
     IEEE float32 broadcast sums, or, in a process that opts into float32 emulation
     (:func:`~._triton.float32_dot_precision`), a bf16x6 dot where the installed Triton
     builds it (else the "float32 kernel terms by bfloat16 products" component falls
@@ -811,7 +811,7 @@ def _with_f32_dot(launch, narrow: bool):
 
 
 class _FusedKernelRead(torch.autograd.Function):
-    """The fused read (:func:`fused_kernel_read`): the forward kernel; the by-point,
+    r"""The fused read (:func:`fused_kernel_read`): the forward kernel; the by-point,
     by-source and sum kernels in backward, or the reference's gradients
     (:mod:`._fallback`)."""
 
@@ -868,7 +868,7 @@ class _FusedKernelRead(torch.autograd.Function):
 
     @staticmethod
     def reference_backward(ctx, dout, dmeans, acc, first, own):
-        """The reference read's gradients (:func:`_reference_read`), the basis's into
+        r"""The reference read's gradients (:func:`_reference_read`), the basis's into
         ``acc`` as the fused backward's, unless its by-point kernel ran before the build
         error and put it there already."""
         basis, w, logm, q, k, v, carried, *_ = ctx.saved_tensors
@@ -970,7 +970,7 @@ def fused_kernel_read(
     out_dtype: torch.dtype = torch.float32,
     carried: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """``segment_softmax_read(basis @ w.T, logm[plan.bj], q, k, v, plan, scale)`` with the
+    r"""``segment_softmax_read(basis @ w.T, logm[plan.bj], q, k, v, plan, scale)`` with the
     kernel term computed inside the read. ``basis`` ``(P, F)`` is the pairs' kernel basis,
     ``w`` ``(H, F)`` the block's kernel weights in the basis's dtype, and ``logm``
     ``(n_b,)`` the sources' log measures (per source, not per pair); the rest are as in
@@ -1004,7 +1004,7 @@ def fused_kernel_read(
 
 
 def _reference_read(basis, w, logm, q, k, v, carried, plan: PairPlan, scale: float, out_dtype: torch.dtype):
-    """:func:`fused_kernel_read`'s outputs by the reference read, as
+    r""":func:`fused_kernel_read`'s outputs by the reference read, as
     :class:`~physicsnemo.experimental.models.isla._tree_read._TreeKernelRead` computes it:
     the kernel term a matmul, the carried values further value channels of every head."""
     h, c = v.shape[1], v.shape[2]

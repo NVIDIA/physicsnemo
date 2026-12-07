@@ -356,7 +356,7 @@ _ORIENT3D_ERRBOUND = (7 + 56 * 2.0**-53) * 2.0**-53
 
 
 class _VertexCones(NamedTuple):
-    """The cones of the vertices the vertex rows of a call land on
+    r"""The cones of the vertices the vertex rows of a call land on
     (:func:`_vertex_cones`), each vertex's edges padded to the most edges at one of
     them: the edge from vertex ``vertices[r]`` in slot ``k`` is ``edges[r, k]``."""
 
@@ -375,7 +375,7 @@ class _VertexCones(NamedTuple):
 
 
 class _FacetTables(NamedTuple):
-    """The per-cell and per-edge tables of the interpolated normals of a triangle
+    r"""The per-cell and per-edge tables of the interpolated normals of a triangle
     surface, and the cones of the call's vertex rows (:func:`_facet_tables`).
     Half-edge ``3 f + k`` is cell ``f``'s edge opposite its corner ``k``."""
 
@@ -390,7 +390,7 @@ class _FacetTables(NamedTuple):
 
 
 class _SegmentTables(NamedTuple):
-    """The tables of the interpolated normals of a polyline (:func:`_segment_tables`).
+    r"""The tables of the interpolated normals of a polyline (:func:`_segment_tables`).
     Corner ``2 f + j`` is segment ``f``'s end ``j``."""
 
     normals: torch.Tensor  # (F, 2) unit normals (zero on a segment without one)
@@ -402,7 +402,7 @@ class _SegmentTables(NamedTuple):
 
 
 def _corner_angles(tri: torch.Tensor) -> torch.Tensor:
-    """The interior angle of each triangle ``(F, 3, 3)`` at each corner ``(F, 3)``, one
+    r"""The interior angle of each triangle ``(F, 3, 3)`` at each corner ``(F, 3)``, one
     corner column at a time (on CPU ``atan2``'s vectorized blocks and scalar tail can
     differ by an ulp, so its input's layout is part of its bits)."""
     out = []
@@ -415,7 +415,7 @@ def _corner_angles(tri: torch.Tensor) -> torch.Tensor:
 def _corner_normals(
     normals: torch.Tensor, weights: torch.Tensor, cells: torch.Tensor, longest: int, kernel: str = "reference"
 ) -> torch.Tensor:
-    """The corner normals ``(F, k, d)`` (module docstring) of the cells ``cells``
+    r"""The corner normals ``(F, k, d)`` (module docstring) of the cells ``cells``
     ``(F, k)`` with unit ``normals`` ``(F, d)`` and corner weights ``weights``
     ``(F, k)`` (zero on a cell without a normal): each corner's sum over the corners
     at its vertex, one slot offset per round, in the stable order of the corners by
@@ -461,7 +461,7 @@ def _facet_tables(
     vertices: torch.Tensor | None = None,
     kernel: str = "reference",
 ) -> _FacetTables:
-    """The tables of the interpolated normals of the surface ``points`` ``(V, 3)``
+    r"""The tables of the interpolated normals of the surface ``points`` ``(V, 3)``
     (float64), ``cells`` ``(F, 3)`` (welded, canonical) with their unit ``normals``
     ``(F, 3)`` (float64, oriented), and the cones of ``vertices`` ``(U,)`` (sorted,
     distinct; none by default). Differentiable in ``points`` and ``normals``.
@@ -505,7 +505,7 @@ def _facet_tables(
 
 
 def _orientation_filter(quad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The float64 sign (-1, 0 or +1, ``(n,)`` int64) of ``det(a - d, b - d, c - d)`` for
+    r"""The float64 sign (-1, 0 or +1, ``(n,)`` int64) of ``det(a - d, b - d, c - d)`` for
     each row ``(a, b, c, d)`` of ``quad`` ``(n, 4, 3)`` (float64, the coordinates as
     the search reads them), as Shewchuk's (1997) ``orient3d`` evaluates it, and where
     it is proven exact ``(n,)``: by his error bound (:data:`_ORIENT3D_ERRBOUND`), which
@@ -529,13 +529,13 @@ def _orientation_filter(quad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
 
 
 def _quads(pts: torch.Tensor, at: torch.Tensor) -> torch.Tensor:
-    """The rows ``(a, b, c, d)`` ``(n, 4, 3)`` of the points ``pts`` at the indices
+    r"""The rows ``(a, b, c, d)`` ``(n, 4, 3)`` of the points ``pts`` at the indices
     ``at`` ``(4, n)``."""
     return torch.stack([pts[i] for i in at], 1)
 
 
 def _filtered(pts: torch.Tensor, at: torch.Tensor, kernel: str = "reference") -> tuple[torch.Tensor, torch.Tensor]:
-    """:func:`_orientation_filter` of the rows :func:`_quads` ``(pts, at)``;
+    r""":func:`_orientation_filter` of the rows :func:`_quads` ``(pts, at)``;
     ``kernel="fast"`` gathers and filters them by one Triton kernel on CUDA, bitwise
     the same (:func:`~physicsnemo.experimental.models.isla._geometry_fast.orientation_filter`)."""
     if kernel == "fast":
@@ -544,7 +544,7 @@ def _filtered(pts: torch.Tensor, at: torch.Tensor, kernel: str = "reference") ->
 
 
 def _settle(pts: torch.Tensor, at: torch.Tensor, sign: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-    """``sign`` ``(n,)`` of the rows :func:`_quads` ``(pts, at)`` with its rows ``rows``
+    r"""``sign`` ``(n,)`` of the rows :func:`_quads` ``(pts, at)`` with its rows ``rows``
     ``(r,)`` evaluated exactly (:func:`_exact_orientations`), in chunks within the
     search's block (``_geometry._SEARCH_PAIRS`` terms of 96-term rows), none without
     rows."""
@@ -556,7 +556,7 @@ def _settle(pts: torch.Tensor, at: torch.Tensor, sign: torch.Tensor, rows: torch
 def _orientations(
     pts: torch.Tensor, at: torch.Tensor, skip: torch.Tensor | None = None, kernel: str = "reference"
 ) -> torch.Tensor:
-    """The sign (-1, 0 or +1, ``(n,)`` int64) of ``det(a - d, b - d, c - d)`` for each
+    r"""The sign (-1, 0 or +1, ``(n,)`` int64) of ``det(a - d, b - d, c - d)`` for each
     row ``(a, b, c, d)`` of the points ``pts`` ``(V, 3)`` (float64, the coordinates as
     the search reads them) at the indices ``at`` ``(4, n)``, exactly: the float64 sign
     where :func:`_orientation_filter` proves it (:func:`_filtered`, by ``kernel``), the
@@ -585,7 +585,7 @@ _ORIENT3D_MONOMIALS = tuple(
 
 
 def _exact_orientations(quad: torch.Tensor) -> torch.Tensor:
-    """:func:`_orientations` of every row exactly: the determinant's 24 monomials, each
+    r""":func:`_orientations` of every row exactly: the determinant's 24 monomials, each
     a product of three coordinates, as 96 exact terms (:func:`_two_product`, twice),
     whose sum's sign is :func:`_sum_signs`'."""
     pick = torch.tensor([m[0] for m in _ORIENT3D_MONOMIALS], device=quad.device).T
@@ -597,7 +597,7 @@ def _exact_orientations(quad: torch.Tensor) -> torch.Tensor:
 
 
 def _exact_cross(pts, v, a, b, need):
-    """For each row ``(v, a, b)`` ``(n,)``, the components of the cross product of the
+    r"""For each row ``(v, a, b)`` ``(n,)``, the components of the cross product of the
     edges from vertex ``v`` to ``a`` and ``b`` (on the coordinates ``pts`` as the
     search reads them) whose float64 sign Shewchuk's (1997) bound
     (:data:`_ORIENT_ERRBOUND`) cannot prove, as rows ``(r,)`` and a mask ``(n, 3)``,
@@ -633,7 +633,7 @@ def _exact_cross(pts, v, a, b, need):
 
 
 def _edge_cross(off_a, off_b, fallback, first=0):
-    """``off_a x off_b`` ``(n, 3)``, the cross product of two edges' offsets from a
+    r"""``off_a x off_b`` ``(n, 3)``, the cross product of two edges' offsets from a
     vertex (which carry the derivative), with every component's sign exact where a
     side reads it: a component whose float64 sign is not proven takes its exact value
     where :func:`_exact_cross`'s ``fallback`` knows it (its rows ``first`` to ``first +
@@ -654,7 +654,7 @@ def _edge_cross(off_a, off_b, fallback, first=0):
 def _vertex_cones(
     points: torch.Tensor, cells: torch.Tensor, t: _FacetTables, vertices: torch.Tensor, kernel: str = "reference"
 ) -> _VertexCones:
-    """The cones ``K = {w : w . e <= 0}`` of ``vertices`` ``(U,)`` (sorted, distinct)
+    r"""The cones ``K = {w : w . e <= 0}`` of ``vertices`` ``(U,)`` (sorted, distinct)
     over their edges ``e`` (module docstring, the vertex rule), from the cells at them:
     for each edge its rule and, where its plane holds a side of ``K``, that side's two
     corners and the rule's tilts there. ``K``'s combinatorics (which corners, which
@@ -827,7 +827,7 @@ def _vertex_cones(
 
 
 def _segment_tables(points: torch.Tensor, cells: torch.Tensor, normals: torch.Tensor) -> _SegmentTables:
-    """The tables of the interpolated normals of the polyline ``points`` ``(V, 2)``
+    r"""The tables of the interpolated normals of the polyline ``points`` ``(V, 2)``
     (float64), ``cells`` ``(F, 2)`` (welded, canonical) with their unit ``normals``
     ``(F, 2)`` (float64, oriented). Differentiable in ``normals``."""
     nf, nv, dev = cells.shape[0], points.shape[0], cells.device
@@ -849,20 +849,20 @@ def _segment_tables(points: torch.Tensor, cells: torch.Tensor, normals: torch.Te
 
 
 def _safe_div(num: torch.Tensor, den: torch.Tensor, ok: torch.Tensor) -> torch.Tensor:
-    """``num / den`` where ``ok``, ``num`` elsewhere: no division by a zero, so the
+    r"""``num / den`` where ``ok``, ``num`` elsewhere: no division by a zero, so the
     rows ``torch.where`` drops keep a finite gradient."""
     return num / torch.where(ok, den, 1.0)
 
 
 def _unit(v: torch.Tensor):
-    """``v / |v|`` ``(..., d)`` and whether ``|v|`` is nonzero."""
+    r"""``v / |v|`` ``(..., d)`` and whether ``|v|`` is nonzero."""
     n = v.norm(dim=-1, keepdim=True)
     ok = n > 0
     return _safe_div(v, n, ok), ok[..., 0]
 
 
 def _direction(off: torch.Tensor) -> torch.Tensor:
-    """The unit vector of the offsets ``off`` ``(..., d)`` from the closest point to
+    r"""The unit vector of the offsets ``off`` ``(..., d)`` from the closest point to
     the query, at any length above zero (zero stays zero: the wall's rows, which take
     the closest-point direction)."""
     r = off.norm(dim=-1, keepdim=True)
@@ -870,7 +870,7 @@ def _direction(off: torch.Tensor) -> torch.Tensor:
 
 
 def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a x b`` ``(..., 3)`` in three dimensions, ``(..., 1)`` (its one component) in
+    r"""``a x b`` ``(..., 3)`` in three dimensions, ``(..., 1)`` (its one component) in
     two."""
     if a.shape[-1] == 2:
         return (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])[..., None]
@@ -878,7 +878,7 @@ def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _winding(tri: torch.Tensor, normals: torch.Tensor) -> torch.Tensor:
-    """+1 where the triangles ``(R, 3, 3)`` wind counterclockwise about their unit
+    r"""+1 where the triangles ``(R, 3, 3)`` wind counterclockwise about their unit
     ``normals`` ``(R, 3)`` (each corner's next one is its cell's next corner, so each
     directed edge ``c_k -> c_(k+1)`` has the cell's interior on its left), -1 where
     they wind clockwise: exact for a cell with a normal, which is its vertices' cross
@@ -888,7 +888,7 @@ def _winding(tri: torch.Tensor, normals: torch.Tensor) -> torch.Tensor:
 
 
 def _norm(v: torch.Tensor):
-    """``|v|`` ``(..., 1)`` and whether it is nonzero, with a finite gradient at
+    r"""``|v|`` ``(..., 1)`` and whether it is nonzero, with a finite gradient at
     ``v = 0`` (where it is 1)."""
     s2 = (v * v).sum(-1, keepdim=True)
     nz = s2 > 0
@@ -896,7 +896,7 @@ def _norm(v: torch.Tensor):
 
 
 def _log(p: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """The tilt from the unit ``p`` to ``v`` ``(..., 3)`` (``p . v > 0``): the tangent
+    r"""The tilt from the unit ``p`` to ``v`` ``(..., 3)`` (``p . v > 0``): the tangent
     vector at ``p`` toward ``v``, of length their angle."""
     c = (p * v).sum(-1, keepdim=True)
     w = v - c * p
@@ -905,14 +905,14 @@ def _log(p: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 
 
 def _exp(w: torch.Tensor, tilt: torch.Tensor) -> torch.Tensor:
-    """The unit direction ``(..., 3)`` the tilt ``tilt`` (tangent at the unit ``w``)
+    r"""The unit direction ``(..., 3)`` the tilt ``tilt`` (tangent at the unit ``w``)
     turns ``w`` to: along the tilt, by its length."""
     a, nz = _norm(tilt)
     return torch.where(nz, torch.cos(a), 1.0) * w + torch.where(nz, torch.sin(a) / a, 1.0) * tilt
 
 
 def _transport(tilt: torch.Tensor, c: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """The tilt ``tilt`` ``(..., 3)`` at the unit ``c`` carried to the unit ``w`` by
+    r"""The tilt ``tilt`` ``(..., 3)`` at the unit ``c`` carried to the unit ``w`` by
     parallel transport along their geodesic: it keeps its length and its angle with
     the geodesic. Between antipodes (``c = -w``, where no geodesic is unique; only on
     rows the rules discard) the division is guarded (:func:`_safe_div`)."""
@@ -921,7 +921,7 @@ def _transport(tilt: torch.Tensor, c: torch.Tensor, w: torch.Tensor) -> torch.Te
 
 
 def _edge_tilt(w, e, n_f, n_g, v_f, v_g, border):
-    """The edge rule (module docstring) at the unit directions ``w`` ``(R, 3)`` of an
+    r"""The edge rule (module docstring) at the unit directions ``w`` ``(R, 3)`` of an
     edge of cells ``f, g`` with unit normals ``n_f, n_g``, corner values ``v_f, v_g``
     and ``f``'s directed edge ``e`` ``(R, 3)`` (a ``border`` ``(R,)`` edge: ``g`` is
     ``f``'s back): the direction ``read`` where ``w`` is read on the edge's arc, and
@@ -953,13 +953,13 @@ def _edge_tilt(w, e, n_f, n_g, v_f, v_g, border):
 
 
 def _turn(v: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
-    """The 2-D vectors ``v`` ``(R, 2)`` turned counterclockwise by ``angle`` ``(R,)``."""
+    r"""The 2-D vectors ``v`` ``(R, 2)`` turned counterclockwise by ``angle`` ``(R,)``."""
     c, s = torch.cos(angle)[:, None], torch.sin(angle)[:, None]
     return torch.cat([c * v[:, :1] - s * v[:, 1:], s * v[:, :1] + c * v[:, 1:]], -1)
 
 
 def _vertex_turn(w, n_f, n_g, v_f, v_g, phi):
-    """The edge rule in two dimensions (module docstring) at the unit directions ``w``
+    r"""The edge rule in two dimensions (module docstring) at the unit directions ``w``
     ``(R, 2)`` of a vertex of segments ``f, g`` with unit normals ``n_f, n_g`` and end
     normals ``v_f, v_g`` there, ``phi`` ``(R,)`` the signed angle from ``n_f`` to
     ``n_g``: ``w`` (off the arc, the arc's nearer end) turned by the ends' tilt
@@ -978,7 +978,7 @@ def _vertex_turn(w, n_f, n_g, v_f, v_g, phi):
 
 
 def _cone_direction(omega: torch.Tensor, cone: torch.Tensor, c: _VertexCones) -> torch.Tensor:
-    """The vertex rule (module docstring, the vertex rule) at unit directions ``omega``
+    r"""The vertex rule (module docstring, the vertex rule) at unit directions ``omega``
     ``(R, 3)`` from the vertices of rows ``cone`` ``(R,)`` of ``c``: the unit
     direction."""
     e, side = c.edges[cone], c.side[cone]
@@ -1061,7 +1061,7 @@ def _cone_direction(omega: torch.Tensor, cone: torch.Tensor, c: _VertexCones) ->
 
 
 def _interpolated_direction(x, points, cells, idx, weights, tied, on_wall, u, t: _FacetTables):
-    """The direction :math:`N` ``(Q, 3)`` (float64) of the queries ``x`` (float64) from
+    r"""The direction :math:`N` ``(Q, 3)`` (float64) of the queries ``x`` (float64) from
     the search's closest cell ``idx`` and weights, the closest-point direction ``u``
     (float64) where it stands in (module docstring)."""
     corners = cells[idx]
@@ -1118,7 +1118,7 @@ def _interpolated_direction(x, points, cells, idx, weights, tied, on_wall, u, t:
 
 
 def _segment_direction(x, points, cells, idx, weights, tied, on_wall, u, t: _SegmentTables):
-    """The direction :math:`N` ``(Q, 2)`` (float64) of the queries ``x`` (float64) from
+    r"""The direction :math:`N` ``(Q, 2)`` (float64) of the queries ``x`` (float64) from
     the search's closest segment ``idx`` and weights, the closest-point direction
     ``u`` (float64) where it stands in (module docstring)."""
     corners = cells[idx]
@@ -1160,7 +1160,7 @@ def _segment_direction(x, points, cells, idx, weights, tied, on_wall, u, t: _Seg
 
 
 def _first_copies(cells: torch.Tensor, parity: torch.Tensor, normals: torch.Tensor, idx: torch.Tensor):
-    """Coincident copies of an oriented cell (equal canonical vertices and parity) as
+    r"""Coincident copies of an oriented cell (equal canonical vertices and parity) as
     one: the union surface holds the cell once. Each later copy loses its normal, so
     it takes no part in the tables (a key of its own), and the queries whose closest
     cell is a copy read the first. Copies of opposite parity (the two sides of a
@@ -1174,7 +1174,7 @@ def _first_copies(cells: torch.Tensor, parity: torch.Tensor, normals: torch.Tens
 
 
 def _vertex_of(cells: torch.Tensor, idx: torch.Tensor, weights: torch.Tensor, tied: torch.Tensor) -> torch.Tensor:
-    """The vertex ``(Q,)`` of each untied query whose closest point is a vertex of its
+    r"""The vertex ``(Q,)`` of each untied query whose closest point is a vertex of its
     closest cell ``idx`` (one nonzero weight), ``-1`` elsewhere."""
     pos = weights > 0
     v = cells[idx].gather(1, pos.to(torch.int8).argmax(-1, keepdim=True))[:, 0]
@@ -1182,7 +1182,7 @@ def _vertex_of(cells: torch.Tensor, idx: torch.Tensor, weights: torch.Tensor, ti
 
 
 def _reached_cells(cells: torch.Tensor, idx: torch.Tensor, n_vertices: int) -> torch.Tensor:
-    """The cells ``(R,)``, in increasing order, that share a vertex with a cell of
+    r"""The cells ``(R,)``, in increasing order, that share a vertex with a cell of
     ``idx`` ``(Q,)`` among ``cells`` ``(F, d)`` on ``n_vertices`` vertices: every cell
     whose table entries the direction at those cells reads, or that those entries
     depend on (module docstring, *Cost*)."""
@@ -1193,7 +1193,7 @@ def _reached_cells(cells: torch.Tensor, idx: torch.Tensor, n_vertices: int) -> t
 
 @torch.library.custom_op("physicsnemo::isla_geometry_setup", mutates_args=())
 def _geometry_setup(points: torch.Tensor, cells: torch.Tensor, fast: bool) -> list[torch.Tensor]:
-    """Every step of :func:`interpolated_normal_geometry` that depends on the surface
+    r"""Every step of :func:`interpolated_normal_geometry` that depends on the surface
     ``points``, ``cells`` alone, made once for the calls of its queries (points of the
     dtype the search runs in): the weld, the canonical cells and their parities, the
     float64 normals and the connected pieces; the search's boundary side
@@ -1244,7 +1244,7 @@ def _(points, cells, fast):
 
 
 def prepared_bytes(n_cells: int, n_vertices: int, dim: int) -> int:
-    """An upper bound on the device memory a prepared surface of ``n_cells`` cells on
+    r"""An upper bound on the device memory a prepared surface of ``n_cells`` cells on
     ``n_vertices`` vertices in ``dim`` dimensions holds (:func:`prepared_surface`), from
     its arrays' dtypes and sizes, each at its largest: zero-area cells kept, cells
     left out, repeated cells, two or more pieces. Bytes; the build's own temporaries
@@ -1272,7 +1272,7 @@ def prepared_surface(
     dtype: torch.dtype,
     kernel: str = "reference",
 ) -> list[torch.Tensor]:
-    """The surface's side of :func:`interpolated_normal_geometry` for queries of
+    r"""The surface's side of :func:`interpolated_normal_geometry` for queries of
     ``dtype`` by ``kernel``'s implementation (``isla_geometry_setup``), made once for
     any number of its calls on these ``points`` and ``cells`` (its ``prepared``). It
     takes no gradient: a call whose vertices require one remakes what is

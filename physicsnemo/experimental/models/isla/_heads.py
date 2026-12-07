@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's output side: the rank-r equivariant expansion.
+r"""ISLA's output side: the rank-r equivariant expansion.
 
 :class:`_OutputLayout` does the coefficient bookkeeping of one declared output field,
 and :func:`_assemble_output` contracts those coefficients with tensor products of the
@@ -32,7 +32,7 @@ from physicsnemo.nn.functional.equivariant_ops import vector_project
 
 
 def _levi_civita(dim: int) -> torch.Tensor:
-    """The Levi-Civita symbol of ``dim`` dimensions, shape ``(dim,)*dim``: the sign
+    r"""The Levi-Civita symbol of ``dim`` dimensions, shape ``(dim,)*dim``: the sign
     of the permutation at each permuted multi-index, zero elsewhere. It is an
     isotropic pseudotensor of rank ``dim`` in every dimension (``J`` at ``dim = 2``,
     the usual rank-3 symbol at ``dim = 3``)."""
@@ -44,7 +44,7 @@ def _levi_civita(dim: int) -> torch.Tensor:
 
 
 def _isotropic_tensors(rank: int, symmetric: bool, parity: str, dim: int) -> list[torch.Tensor]:
-    """The constant (isotropic) tensors of a rank and parity in ``dim`` spatial
+    r"""The constant (isotropic) tensors of a rank and parity in ``dim`` spatial
     dimensions, each of shape ``(dim,)*rank``.
 
     Even parity: the identity at rank 2; at rank 4 the three products of
@@ -74,7 +74,7 @@ def _isotropic_tensors(rank: int, symmetric: bool, parity: str, dim: int) -> lis
 
 @dataclass(frozen=True, eq=False)
 class _OutputLayout:
-    """Coefficient bookkeeping of one output field.
+    r"""Coefficient bookkeeping of one output field.
 
     With ``m`` true and ``p`` pseudo basis vectors per token, a rank-``r``
     output of even parity is expanded in tensor products of ``r`` true vectors
@@ -134,7 +134,7 @@ class _OutputLayout:
 
 
 def _contract(x, u, *, overwrite_u: bool = False):
-    """``sum_j x[b, n, j, R] u[b, n, j, a]``, ``(B, N, R, a)``: a small product of its own at
+    r"""``sum_j x[b, n, j, R] u[b, n, j, a]``, ``(B, N, R, a)``: a small product of its own at
     every point. With gradients, under autocast or for ``R > 1`` it is the einsum. For
     ``R = 1`` (a vector's coefficients with its basis vectors) in prediction outside autocast
     (the head's parameter precision) it is the broadcast product's sum, the same contraction
@@ -148,7 +148,7 @@ def _contract(x, u, *, overwrite_u: bool = False):
 
 
 def _assemble_output(coeffs, layout: _OutputLayout, true_vecs, pseudo_vecs, index):
-    """Contract one output's coefficients ``(B, N, n_coeffs)`` with the token basis
+    r"""Contract one output's coefficients ``(B, N, n_coeffs)`` with the token basis
     (rank 1 and above; a rank-0 output is its one coefficient).
 
     ``true_vecs`` is ``(B, N, m, d)``, ``pseudo_vecs`` ``(B, N, p, d)``; ``index``
@@ -184,7 +184,7 @@ def _assemble_output(coeffs, layout: _OutputLayout, true_vecs, pseudo_vecs, inde
 
 
 def _polar_complement(r_hat: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """The component of ``v`` orthogonal to the unit vector ``r_hat``, with the
+    r"""The component of ``v`` orthogonal to the unit vector ``r_hat``, with the
     sign convention of the polar basis vector ``e_theta`` of
     :func:`physicsnemo.nn.functional.equivariant_ops.spherical_basis` (``-v``
     projected off ``r_hat``; zero where ``r_hat`` is zero), in any dimension.
@@ -196,7 +196,7 @@ def _polar_complement(r_hat: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 
 
 def _pseudovectors(primaries: list[torch.Tensor], dim: int) -> list[torch.Tensor]:
-    """The pseudovector basis from a list of true vectors ``(..., dim)`` by the
+    r"""The pseudovector basis from a list of true vectors ``(..., dim)`` by the
     Levi-Civita construction: in three dimensions the pairwise cross products
     (in list order, ``i < j``), in two the perpendiculars ``J v = (-v_y, v_x)`` of
     each vector. A pseudovector in ``dim`` dimensions is the contraction of the
