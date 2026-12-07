@@ -388,6 +388,7 @@ def test_fused_geo_kernel_model_exact_in_float64(name):
 
 
 # --------------------------------------------------------------------------- torch.compile
+@pytest.mark.slow  # 21 s on H100, 9 s with warm caches: a whole-model compile
 @pytest.mark.cuda
 @requires_cuda
 @pytest.mark.parametrize(
@@ -465,6 +466,7 @@ def test_a_copy_of_a_model_with_compiled_blocks_runs_its_own_blocks():
         assert all(torch.equal(got[k], expect[k]) for k in expect)
 
 
+@pytest.mark.slow  # 23 s on H100, 5 s with warm caches: compiled blocks
 @pytest.mark.cuda
 @requires_cuda
 def test_block_activation_budget_keeps_a_recompile_limit_per_block_function(caplog):
@@ -509,6 +511,7 @@ def test_block_activation_budget_keeps_a_recompile_limit_per_block_function(capl
     assert len(said()) == 1 and "block_activation_budget" in said()[0].getMessage()
 
 
+@pytest.mark.slow  # 20 s on H100, 4 s with warm caches: compiled blocks
 @pytest.mark.cuda
 @requires_cuda_triton
 def test_interior_fused_and_compiled_blocks_match_eager():
@@ -563,6 +566,8 @@ def test_interior_fused_and_compiled_blocks_match_eager():
 ### the token axis to a multiple of _TOKEN_ALIGNMENT (32), so the compiled blocks of a
 ### default forward never see such a count; the padding is not the fix, and the tests
 ### turn it off (an alignment of 1) so that the compiled blocks see the input's count.
+### They are slow: their positive controls compile with Inductor's caches off, and skip
+### where mix-order reduction does not fire (H100 among them).
 MIX = {**REF, "n_layers": 1, "n_slices": 512}
 
 
@@ -646,6 +651,7 @@ def _forced_on_error(run, **kw):
     return err
 
 
+@pytest.mark.slow  # 16 s on H100, 10 s with warm caches: compiled blocks
 @pytest.mark.cuda
 @requires_cuda
 @pytest.mark.parametrize("n", [12000, 12001, 12002, 12003])
@@ -678,6 +684,7 @@ def test_compile_blocks_float32_matches_eager_at_every_token_count(
         assert err > 5e-6, err  # forced on, the bug shows at this size
 
 
+@pytest.mark.slow  # 53 s on H100, 50 s with warm caches: two whole-model compiles
 @pytest.mark.cuda
 @requires_cuda
 def test_the_model_s_compile_matches_eager_in_the_eager_region(
@@ -724,6 +731,7 @@ def test_the_model_s_compile_matches_eager_in_the_eager_region(
         assert err > 5e-6, err
 
 
+@pytest.mark.slow  # 14 s on H100, 8 s with warm caches: compiled blocks
 @pytest.mark.cuda
 @requires_cuda
 @pytest.mark.parametrize("n", [12001, 12002])
