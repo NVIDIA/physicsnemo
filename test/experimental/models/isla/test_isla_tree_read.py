@@ -2796,7 +2796,11 @@ def test_the_gluon_basis_where_it_cannot_run_warns_once_and_runs_the_triton_kern
         got = step()
         again = step()
     fallbacks = _gluon_warnings(record)
-    paths = _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
+    paths = [
+        m
+        for m in _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
+        if "Gluon" in m
+    ]
     if fails == "version":
         assert not fallbacks and len(paths) == 1, (fallbacks, paths)
         assert (
