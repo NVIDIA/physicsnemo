@@ -366,3 +366,37 @@ def test_fused_kernel_does_not_touch_the_heads():
         )
     for k in outs[0]:
         assert torch.allclose(outs[0][k], outs[1][k], atol=1e-10), k
+
+
+@pytest.mark.parametrize("rest", [1, 7])
+def test_the_per_point_contraction_is_the_einsum(rest):
+    """``_heads._contract`` (each point's own small product) is the einsum with gradients,
+    under autocast and for ``R > 1``, bit for bit; for ``R = 1`` in prediction outside
+    autocast it is the broadcast product's sum, equal to the einsum up to float32
+    summation order, and with ``overwrite_u`` the same values formed in ``u``'s storage."""
+    from physicsnemo.experimental.models.isla._heads import _contract
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(2, 500, 9, rest, generator=g)
+    u = torch.randn(2, 500, 9, 3, generator=g)
+    want = torch.einsum("bnjR,bnja->bnRa", x, u)
+    assert torch.equal(_contract(x, u), want)
+    with torch.no_grad():
+        got = _contract(x, u)
+        assert got.shape == want.shape and got.dtype == want.dtype
+        if rest > 1:
+            assert torch.equal(got, want)
+        exact = torch.einsum("bnjR,bnja->bnRa", x.double(), u.double())
+        scale = exact.abs().max()
+        assert (got.double() - exact).abs().max() <= 8 * torch.finfo(
+            torch.float32
+        ).eps * scale
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            assert torch.equal(_contract(x, u), torch.einsum("bnjR,bnja->bnRa", x, u))
+        if rest == 1:
+            owned = u.clone()
+            assert torch.equal(_contract(x, owned, overwrite_u=True), got)
+            assert torch.equal(owned, x * u)
+    owned = u.clone()
+    assert torch.equal(_contract(x, owned, overwrite_u=True), want)
+    assert torch.equal(owned, u)

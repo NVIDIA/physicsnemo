@@ -1,0 +1,32 @@
+# nvidia-physicsnemo-core: physicsnemo.core, physicsnemo.distributed, physicsnemo.utils.
+# Core owns the namespace anchor, physicsnemo/__init__.py.
+library = "core"
+owns_namespace_init = true
+
+[[map]]
+from = "physicsnemo/__init__.py"
+to = "src/physicsnemo/__init__.py"
+
+[[map]]
+from = "physicsnemo/core/"
+to = "src/physicsnemo/core/"
+
+[[map]]
+from = "physicsnemo/distributed/"
+to = "src/physicsnemo/distributed/"
+
+[[map]]
+from = "physicsnemo/utils/"
+to = "src/physicsnemo/utils/"
+
+[[map]]
+from = "test/core/"
+to = "test/core/"
+
+[[map]]
+from = "test/distributed/"
+to = "test/distributed/"
+
+[[map]]
+from = "test/utils/"
+to = "test/utils/"
