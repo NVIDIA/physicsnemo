@@ -36,7 +36,13 @@ from physicsnemo.experimental.models.isla import _tree_read as tree_read
 from physicsnemo.experimental.models.isla._tree_read import BoundaryForest
 from physicsnemo.mesh.calculus.measure import cell_measures
 from test.experimental.models.isla._marks import requires_cuda, requires_cuda_triton
-from test.experimental.models.isla._meshes import outputs, points_mesh, same, soup
+from test.experimental.models.isla._meshes import (
+    outputs,
+    points_mesh,
+    rescale_measures,
+    same,
+    soup,
+)
 
 F = torch.float32
 D = torch.float64
@@ -136,13 +142,15 @@ def _kept(m, meshes, monkeypatch):
 
 
 def test_the_shares_are_zeros_after_every_other_parameter_and_one_condition_has_none():
-    """beta starts at zero and comes last in parameters(), so a loop over the
-    parameters (a seeded fill, an optimizer's groups) sees every other parameter in
-    its order; a model of one declared condition has no shares, its parameters those
-    of the same model before the shares were added."""
+    """beta starts at zero and comes after every other parameter in parameters() but
+    the carried vectors' and the gain's matrices, which are built last, so a loop over
+    the parameters (a seeded fill, an optimizer's groups) sees every other parameter
+    in its order; a model of one declared condition has no shares, its parameters
+    those of the same model before the shares were added."""
     names = [n for n, _ in _model().named_parameters()]
-    assert names[-1] == "condition_log_shares.beta"
     assert names.count("condition_log_shares.beta") == 1
+    after = names[names.index("condition_log_shares.beta") + 1 :]
+    assert after == ["head_read_carried.weight", "head_log_gain.weight"]
     torch.manual_seed(0)
     m = ISLA(
         output_schema={"p": {"rank": 0}},
@@ -185,6 +193,41 @@ def test_each_condition_s_total_weight_is_its_share(budget, split, monkeypatch):
             torch.testing.assert_close(
                 total, torch.tensor(math.exp(beta[k]), dtype=D), rtol=2e-6, atol=0
             )
+
+
+@pytest.mark.parametrize("factor", [1.0, 1e-15], ids=["as_given", "airfoil_1e-15"])
+def test_a_condition_of_small_measure_keeps_its_share_and_its_cells_weights(factor):
+    """The airfoil's measures times 1e-15, every cell kept: each of its cells is then
+    under 1e-12 of the case's total measure. Its tokens' total weight is still its
+    share e^{beta_k} and their log weights differ as their measures do, because a
+    cell is floored at 1e-12 of its own condition's total. (A floor at that fraction
+    of the case's total gave each of the 80 cells the floor's weight and the
+    condition 80e-12 A / A_k times its share, A the case's total: e^{15.8} here.)"""
+    beta = torch.tensor([0.7, -1.3])
+    m = _model(n_boundary_tokens=1000)
+    with torch.no_grad():
+        m.condition_log_shares.beta.copy_(beta)
+    meshes = _meshes()
+    meshes["airfoil"] = rescale_measures(meshes["airfoil"], factor)
+    seen, _ = _first_block_log_w(m)
+    with torch.no_grad():
+        m(boundary_meshes=meshes, prediction_points=_queries(), global_data=GD)
+    total = sum(cell_measures(mesh).double().sum() for mesh in meshes.values())
+    start = 0
+    for k, name in enumerate(m.boundary_names):
+        a = cell_measures(meshes[name]).double()
+        log_w = seen["log_w"][0, start : start + len(a), 0].double()
+        start += len(a)
+        assert (a < 1e-12 * total).all() == (name == "airfoil" and factor < 1)
+        torch.testing.assert_close(
+            log_w.exp().sum(),
+            torch.tensor(math.exp(beta[k]), dtype=D),
+            rtol=2e-6,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            log_w - log_w[0], torch.log(a / a[0]), rtol=0, atol=1e-5
+        )
 
 
 def test_a_uniform_rescale_leaves_every_log_weight_unchanged():
@@ -319,15 +362,10 @@ def test_the_forest_is_the_unshifted_path_s_bitwise(monkeypatch):
         conds.append(cond[draw["kept"]])
     assert torch.equal(conds[0], conds[1])
     a, b = seen
-    ### ``per_tree`` makes ``trees`` and ``tree_cells``, compared in its place.
-    names = [k for k in a.__dataclass_fields__ if k != "per_tree"]
-    for k in [*names, "trees", "tree_cells"]:
+    for k in a.__dataclass_fields__:
         x, y = getattr(a, k), getattr(b, k)
-        if k == "trees":
-            assert all(
-                xa.keys() == ya.keys() and all(torch.equal(xa[j], ya[j]) for j in xa)
-                for xa, ya in zip((t.to_dict() for t in x), (t.to_dict() for t in y))
-            )
+        if k == "box_walk":
+            assert x.keys() == y.keys() and all(torch.equal(x[j], y[j]) for j in x)
         elif isinstance(x, torch.Tensor):
             assert torch.equal(x, y), k
         elif isinstance(x, list) and x and isinstance(x[0], torch.Tensor):
@@ -341,7 +379,6 @@ def test_the_forest_is_the_unshifted_path_s_bitwise(monkeypatch):
     forest, n, cond = pa.forests[0], pa.n_cells, conds[0]
     shift, cshift = shift[0], cshift[0]
     assert torch.equal(pa.src_log_m[:n], pb.src_log_m[:n] + shift)
-    assert torch.equal(pa.log_m, pa.src_log_m[pa.plan.bj.long()])
     assert forest.group_origin.shape[0] == 2
     for node in range(forest.n_nodes):
         a_, c_ = int(forest.range_start[node]), int(forest.range_count[node])
@@ -505,7 +542,4 @@ def test_the_fused_read_carries_the_shares_gradient_as_the_reference_read():
 
     fused, ref = grad("auto"), grad("reference")
     rel = float(((fused - ref).abs() / ref.abs()).max())
-    print(
-        f"beta grad fused {fused.tolist()} reference {ref.tolist()} max rel {rel:.2e}"
-    )
-    assert rel < 1e-4
+    assert rel < 1e-4, (rel, fused.tolist(), ref.tolist())

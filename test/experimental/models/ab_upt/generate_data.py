@@ -19,7 +19,7 @@
 import torch
 
 from physicsnemo.experimental.models.ab_upt import ABUPT
-from test.common.fwdaccuracy import save_output
+from physicsnemo.testing.common.fwdaccuracy import save_output
 from test.experimental.models.ab_upt.test_ab_upt import CONFIGS, DATA, inputs
 
 

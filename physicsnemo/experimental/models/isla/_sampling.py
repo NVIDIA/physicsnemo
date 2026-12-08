@@ -89,7 +89,7 @@ from physicsnemo.utils._tracing import is_tracing
 def water_fill(
     counts: Float[torch.Tensor, " conditions"], budget: int
 ) -> Float[torch.Tensor, " conditions"]:
-    """The budget's share of each condition, ``min(counts, level)``.
+    r"""The budget's share of each condition, ``min(counts, level)``.
 
     ``level`` is the water level of the budget over the conditions: equal shares,
     a condition with at most its share of cells kept whole and its unused share
@@ -111,7 +111,7 @@ def water_fill(
 
 
 def _water_fill_host(counts: list[int], budget: int) -> list[float]:
-    """:func:`water_fill` of Python counts on the host, bit for bit: the counts and
+    r""":func:`water_fill` of Python counts on the host, bit for bit: the counts and
     their sums are integers below 2**53, so each level is the same correctly rounded
     float64 quotient of the same two integers."""
     n = len(counts)

@@ -1,0 +1,82 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ---------------------------------------------------------------------------
+# ISLA (Invariant Slice Attention) -- surface task on SHIFT-SUV.
+# ---------------------------------------------------------------------------
+# Pair with `dataset=shift_suv_estate_surface` or
+# `dataset=shift_suv_fastback_surface`. isla_surface.yaml is the same model
+# on DrivAerML.
+#
+# The model reads the whole boundary of the flow domain: the vehicle and the
+# faces of the CFD box, which the case files do not store. The first transform
+# builds the box from the dataset file's `domain_box` constants, in the files'
+# raw metres, so the dataset's transforms move it with the vehicle and its
+# terminal SurfaceMeshToDomainMesh keeps it beside `boundaries.vehicle`.
+# The model predicts at the vehicle's cells only. The other models read the
+# dataset as before.
+defaults:
+  - override /scheduler@training.scheduler: warmup_cosine
+
+input_type: mesh
+output_type: mesh
+
+# `oc.select` reads `domain_box` from the dataset file once this block joins
+# it (and gives null in the recipe config, which holds no `domain_box`).
+dataset_prepend_transforms:
+  - _target_: ${dp:AddBoxBoundaries}
+    bounds: ${oc.select:domain_box.bounds}
+    faces: ${oc.select:domain_box.faces}
+# The stored vehicle's normals point out of the body, into the fluid, as
+# ISLA needs and as the box is built, so nothing is flipped.
+
+training:
+  optimizer:
+    lr: 3.75e-4   # ISLA trains at a lower rate than the recipe's 3e-3
+
+# The model compiles its own blocks (model.compile_blocks below).
+compile: false
+
+forward_kwargs:
+  boundary_meshes:                    # Mesh[2, 3] each
+    vehicle: boundaries.vehicle       # the subsampled vehicle surface
+    inlet: boundaries.inlet           # the CFD box's faces
+    outlet: boundaries.outlet
+    floor: boundaries.floor
+    side_walls: boundaries.side_walls
+    roof: boundaries.roof
+  prediction_boundaries: {literal: [vehicle]}   # names, passed as they are
+  global_data: global_data            # the model selects the leaves it declares
+
+model:
+  _target_: physicsnemo.experimental.models.isla.ISLA
+  output_schema:                 # the dataset's targets, by name and tensor rank
+    pressure: {rank: 0}
+    wss: {rank: 1}
+  boundary_schemas:              # the boundary conditions by name; none carries per-cell inputs
+    vehicle: {}
+    inlet: {}
+    outlet: {}
+    floor: {}
+    side_walls: {}
+    roof: {}
+  global_schema:
+    U_inf: {rank: 1}             # the freestream velocity; the model reads its direction
+  hidden: 512
+  n_layers: 12
+  n_slices: 128
+  compile_blocks: true

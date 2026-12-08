@@ -21,12 +21,13 @@ Here, you're able to train (and run inference with) the following models:
 - [AB-UPT](https://arxiv.org/abs/2502.09692v4) (experimental; surface, volume, or joint)
 
 We currently support the following datasets:
+- [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
+  `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
 - DrivaerML
-
-Support for these datasets is coming imminently, with pre-processing support from
-PhysicsNeMo-Curator:
 - ShiftSUV Estate
 - ShiftSUV Fastback
+
+Support for these datasets is coming imminently:
 - ShiftWING
 - HiftliftAeroML
 
@@ -306,7 +307,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -366,6 +367,8 @@ targets, such as the volume interior and a surface point set. The keys:
   of another form (such as a `cell_data` one) is an error at startup.
 - `dataset_append_transforms: [...]` (model YAML) appends transforms to every
   chosen dataset's `pipeline.transforms`, for training and validation.
+  `dataset_prepend_transforms: [...]` puts them first instead, so they see
+  each sample as read, before every augmentation.
 - `extra_task: {transforms, targets, target_sources, field_weights}` (model
   YAML) adds a prediction set to every chosen dataset: its transforms run
   last, and its targets, sources and loss weights join the dataset's. In its
@@ -436,6 +439,17 @@ supports checkpointing (auto-resume), TensorBoard + JSONL logging,
 mixed precision (float16/bfloat16), `torch.compile`, and NVIDIA
 profiling.
 
+`training.ema_decay` (default `null`, off) keeps an exponential moving
+average of the weights with `physicsnemo.optim.ExponentialMovingAverage`,
+for example `training.ema_decay=0.9999`. Validation runs on the averages.
+Each checkpoint saves them in a file of their own, next to the model's
+file, which keeps the trained weights. A resume continues both, and
+`infer.py` scores the averages with `training.ema_decay` set.
+`training.ema_relative_std` (for example `0.05`) keeps a power-function
+average instead, whose width is a fixed fraction of the steps so far, so it
+needs no tuning to the run's length. `infer.py` scores the averages with
+either key set.
+
 ### Infer
 
 ```bash
@@ -469,8 +483,9 @@ ${output_dir}/${run_id}/
 - **Physical units**: written fields are re-dimensionalized
   (`redimensionalize=true`, default) by inverting normalization then
   non-dimensionalization; `rescale_geometry=true` additionally restores
-  physical-scale coordinates (the lost `CenterMesh` offset leaves them
-  centered at the origin).
+  physical scale and position, adding back the `CenterMesh` center that
+  the dataset stores in `global_data.center` (a dataset that does not
+  store it stays centered at the origin).
 - **Force / moment coefficients** (surface cases): integrates the
   predicted and reference surface traction over
   the `vehicle` boundary into `CD`/`CL`/`CS` (drag/lift/side) and
@@ -548,7 +563,7 @@ unified_external_aero_recipe/
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
-      isla_{surface,volume,volume_joint}.yaml
+      isla_{surface,surface_shift_suv,volume,volume_joint}.yaml
       domino_{surface,volume}.yaml
   datasets/                    # one file per dataset (loaded at runtime
                                #  by load_dataset_config, NOT by Hydra)
@@ -792,8 +807,15 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume \
     compile=false training.num_epochs=200 sampling_resolution=100000
 
+# AirfRANS (convert the download first; see the AirfRANS section below)
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
+python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
@@ -893,15 +915,63 @@ the dataset files and the other models' samples stay as they are.
   `sampling_resolution=200000 model.n_boundary_tokens=200000`, needs about
   234 GiB. Inference reports no integrated forces for this config, since
   the force code integrates only at the vehicle's cell centroids.
+- `isla_surface_shift_suv` is `isla_surface` on SHIFT-SUV. Its case files
+  store the vehicle alone, while the CFD domain is a box. The dataset files
+  hold the box as `domain_box` constants, and the config's
+  `dataset_prepend_transforms: [AddBoxBoundaries]` builds its `inlet`,
+  `outlet`, `floor`, `side_walls` and `roof` in the files' raw metres,
+  before any augmentation, so every transform moves the box with the
+  vehicle.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
-files wind the vehicle with its normals into the body, so all three configs
-append `FlipBoundaryOrientation` for the vehicle. They then declare
-`dataset_overrides: {surface_normals_point: outward}`, so the force
-coefficients keep their sign. All three use the `warmup_cosine` schedule,
+DrivAerML files wind the vehicle with its normals into the body, so the
+three DrivAerML configs append `FlipBoundaryOrientation` for the vehicle.
+They then declare `dataset_overrides: {surface_normals_point: outward}`, so
+the force coefficients keep their sign. The SHIFT-SUV files wind the vehicle
+into the fluid already. All ISLA configs use the `warmup_cosine` schedule,
 a learning rate of 3.75e-4, and `compile: false` with the model's own
 per-block compile (`model.compile_blocks: true`). Its fast paths on CUDA
 need Triton.
+
+### AirfRANS
+
+[AirfRANS](https://airfrans.readthedocs.io) (Bonnet et al., 2022) holds
+1,000 two-dimensional incompressible RANS solutions around NACA airfoils,
+under the Open Database License. Download it with the `airfrans` package or
+from its documentation. The recipe ships no AirfRANS data, and needs no outside
+pre-processing: `tools/convert_airfrans.py` turns your download's `Dataset`
+folder into the recipe's case files.
+
+```bash
+python tools/convert_airfrans.py <download>/Dataset <out_dir>
+```
+
+Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh` in the
+plane `z = 0`: the solution points with `velocity`, `pressure`, `nut`, `sdf`
+and `sdf_normals`, the `airfoil` and `freestream` curves, and the case's
+freestream values in `global_data`. The converter writes `manifest.json`
+beside the cases, listing only the cases it converted. Set
+`airfrans: <out_dir>` in `datasets/dataset_paths.yaml`
+and train with a model's AirfRANS config:
+
+```bash
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+```
+
+The manifest has train and test splits only (`full_*`, `scarce_train`,
+`reynolds_*` and `aoa_*`), so `val_split` names a test split. The speed
+varies per case, so `geotransolver_volume_airfrans` and
+`transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
+and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
+speed in place. Inference writes this standardized `U_inf_mag` with its
+predictions, and `U_inf` keeps the physical speed. To score a run on the test
+split:
+
+```bash
+python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    run_id=<run_id> train_split=full_train infer_split=full_test
+```
 
 ### Dataset config anatomy
 
@@ -1084,14 +1154,17 @@ No Python code changes are needed.
 Training and validation metrics are logged in two places per run:
 
 - **TensorBoard** under `${output_dir}/${run_id}/tb/{train,val}/`. Per-step
-  loss / per-field loss / per-field metrics / learning rate / step time /
-  GPU memory go in the `train/` writer; per-epoch summaries (loss + metrics)
-  go in both writers.
+  loss / per-field loss / per-field metrics / learning rate / step and
+  iteration times / GPU memory go in the `train/` writer; per-epoch summaries
+  (loss + metrics) go in both writers.
 - **JSONL** at `${output_dir}/${run_id}/metrics.jsonl`. One record per
   line, tagged by a `phase` field: `config` (resolved run config),
   `dataset` (split sizes + targets), `train_step` / `val_step` (per-step
-  loss + metrics), and `train_summary` / `val_summary` (per-epoch loss +
-  metrics). Easy to grep, easy to ship to an external store.
+  loss + metrics; `train_step` adds the learning rate `lr`), and
+  `train_summary` / `val_summary` (per-epoch loss + metrics, `lr` on
+  `train_summary`, `epoch_seconds`, and on GPU `peak_memory_gib`, the epoch's
+  peak allocated memory, maximum over ranks). Easy to grep, easy to ship to an
+  external store.
 
 Under multi-GPU (DDP), all logged loss and metric values -- per-step and
 per-epoch alike -- are global all-rank means (reduced across ranks with a
@@ -1100,9 +1173,13 @@ TensorBoard / JSONL files; no external tracker required.
 
 The training loop does not wait for the GPU to read back each step's values:
 a step's console line, TensorBoard scalars and JSONL record are written once
-its values reach the host, usually about one step later. `step_time_s` is the
-host's time for the step, including any wait for the GPU inside it, so compare
-speed by the epoch's wall time per step.
+its values reach the host, usually about one step later. Each step logs two
+times (console `Step:` and `Iter:`). `step_time_s` is the host's time for the
+step, including any wait for the GPU inside it, but not the device work still
+queued. `iter_time_s` is the time per iteration on the GPU's stream, between
+consecutive steps' logs, and is read once the step's values have landed, so it
+adds no host sync. Off GPU it equals `step_time_s`. Compare speed by
+`iter_time_s` or by the epoch's wall time per step.
 
 ## Source modules
 

@@ -19,8 +19,8 @@
 `infer.py` is tensorboard-free (it imports nothing from `train.py`), so it
 imports directly with no skip guard. These pin the pure helpers -- field-type
 resolution, re-dimensionalization, point-wise squeezing, sample-id derivation,
-checkpoint-path resolution, aggregation, and the DomainMesh write/round-trip
--- none of which need a model, checkpoint, or on-disk dataset.
+checkpoint-path resolution, weight loading, aggregation, and the DomainMesh
+write/round-trip. Only the case loader test writes a tiny on-disk dataset.
 """
 
 from __future__ import annotations
@@ -28,16 +28,22 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import hydra
 import infer
 import pytest
 import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
+from datasets import _maybe_inject_targets, _resolve_transform_paths
 from nondim import NonDimensionalizeByMetadata, freestream_scales
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
-from physicsnemo.mesh import DomainMesh
+from physicsnemo.datapipes import DataLoader, MeshDataset, MultiDataset
+from physicsnemo.datapipes.readers import DomainMeshReader
+from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+from physicsnemo.utils import save_checkpoint
 
 _RECIPE = Path(__file__).resolve().parent.parent
 _DATASETS = _RECIPE / "datasets"
@@ -73,6 +79,87 @@ def test_build_redim_field_types_surface():
         "pressure": "pressure",
         "wss": "stress",
     }
+
+
+def _off_origin_raw_case(ds_yaml) -> tuple[Mesh | DomainMesh, torch.Tensor]:
+    """A raw case for *ds_yaml*'s transforms, away from the origin.
+
+    Returns the case and its vehicle points in metres.
+    """
+    nondim = next(
+        t
+        for t in ds_yaml.pipeline.transforms
+        if str(t._target_).endswith(".NonDimensionalizeByMetadata")
+    )
+    sphere = sphere_icosahedral.load(subdivisions=2)
+    vehicle_points = sphere.points * 2.0 + torch.tensor([1.5, -0.3, 0.7])
+    n = sphere.n_cells if nondim.association == "cell_data" else sphere.n_points
+    fields = {
+        name: torch.randn(n, 3) if ftype in ("stress", "velocity") else torch.randn(n)
+        for name, ftype in nondim.fields.items()
+    }
+    global_data = {
+        "U_inf": torch.tensor([38.89, 0.0, 0.0]),
+        "rho_inf": torch.tensor(1.205),
+        "p_inf": torch.tensor(0.0),
+        "T_inf": torch.tensor(288.0),
+        "nu": torch.tensor(1.5e-5),
+        "L_ref": torch.tensor(5.0),
+        "TimeValue": torch.tensor(0.0),
+    }
+    if nondim.association == "cell_data":
+        mesh = Mesh(
+            points=vehicle_points,
+            cells=sphere.cells,
+            cell_data=fields,
+            global_data=global_data,
+        )
+        return mesh, vehicle_points
+    vehicle = Mesh(points=vehicle_points, cells=sphere.cells)
+    domain = DomainMesh(
+        interior=Mesh(points=vehicle_points * 1.5, point_data=fields),
+        boundaries={"vehicle": vehicle, "stl_geometry": vehicle},
+        global_data=global_data,
+    )
+    return domain, vehicle_points
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        "drivaer_ml_surface",
+        "drivaer_ml_volume",
+        "highlift_surface",
+        "shift_suv_estate_surface",
+        "shift_suv_fastback_surface",
+    ],
+)
+def test_rescale_geometry_restores_the_input_position(tmp_path, dataset):
+    """A case run through its dataset's transforms saves at its input position."""
+    ds_yaml = infer.load_dataset_config(_DATASETS / f"{dataset}.yaml")
+    targets = OmegaConf.to_container(ds_yaml.targets)
+    transforms = [
+        hydra.utils.instantiate(
+            _maybe_inject_targets(_resolve_transform_paths(t, _RECIPE), list(targets))
+        )
+        for t in OmegaConf.merge(
+            ds_yaml, {"sampling_resolution": 10**8}
+        ).pipeline.transforms
+    ]
+    torch.manual_seed(0)
+    sample, vehicle_points = _off_origin_raw_case(ds_yaml)
+    for transform in transforms:  # as MeshDataset applies them
+        if isinstance(sample, DomainMesh):
+            sample = transform.apply_to_domain(sample)
+        else:
+            sample = transform(sample)
+    phys = sample.interior.point_data.select(*targets)
+    out_path = tmp_path / "sample.pdmsh"
+
+    infer.attach_and_save(sample, phys, phys, targets, out_path, rescale_geometry=True)
+
+    saved = DomainMesh.load(str(out_path)).boundaries["vehicle"].points
+    torch.testing.assert_close(saved, vehicle_points, atol=1e-5, rtol=0.0)
 
 
 def test_build_redim_field_types_volume():
@@ -249,6 +336,80 @@ def test_resolve_checkpoint_path_from_run_id():
     )
 
 
+@pytest.mark.parametrize("key", ["ema_decay", "ema_relative_std"])
+def test_load_weights_reads_the_averages_with_either_ema_key(tmp_path, key):
+    """From a run saved with an EMA of the weights, ``load_weights`` loads the
+    averages with ``ema_decay`` or ``ema_relative_std`` set and the trained
+    weights with neither."""
+    value = {"ema_decay": 0.5, "ema_relative_std": 0.1}[key]
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1)
+    ema = infer.ExponentialMovingAverage(model, **{key.removeprefix("ema_"): value})
+    ema.update()
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    ema.update()
+    weights = [p.detach().clone() for p in model.parameters()]
+    averages = [a.clone() for a in ema.buffers()]
+    assert not torch.equal(weights[0], averages[0])
+    save_checkpoint(tmp_path, models=[model, ema], epoch=3)
+    for kwargs, want in (({key: value}, averages), ({}, weights)):
+        fresh = torch.nn.Linear(2, 1)
+        ema_decay = kwargs.pop("ema_decay", None)
+        assert infer.load_weights(fresh, str(tmp_path), ema_decay, "cpu", **kwargs) == 3
+        assert all(torch.equal(p, w) for p, w in zip(fresh.parameters(), want))
+
+
+### ---------------------------------------------------------------------------
+### _inference_cases
+### ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("multi", [False, True], ids=["MeshDataset", "MultiDataset"])
+def test_inference_cases_match_plain_reads(tmp_path, multi):
+    """Cases follow the sampler, match plain reads, and leave no read in flight."""
+    for k in range(3):
+        torch.manual_seed(k)
+        make_surface_domain_mesh({"pressure": "scalar"}).save(
+            str(tmp_path / f"case{k}.pdmsh")
+        )
+
+    def build():
+        parts = [MeshDataset(DomainMeshReader(tmp_path), num_workers=2)]
+        if multi:
+            parts.append(MeshDataset(DomainMeshReader(tmp_path), num_workers=2))
+            return MultiDataset(*parts, output_strict=False), parts
+        return parts[0], parts
+
+    dataset, parts = build()
+    plain, _ = build()
+    ### A repeated index, as a DistributedSampler pads a shard.
+    indices = [2, 0, 1, 0] + ([5, 3] if multi else [])
+    val_loader = DataLoader(
+        dataset,
+        sampler=indices,
+        collate_fn=lambda samples: [metadata for _, metadata in samples],
+    )
+
+    cases = list(infer._inference_cases(val_loader))
+
+    assert [idx for idx, _, _ in cases] == indices
+    for idx, batch, (domain, metadata) in cases:
+        expected_domain, expected_metadata = plain[idx]
+        assert batch == [metadata]
+        assert metadata == expected_metadata
+        torch.testing.assert_close(
+            domain.interior.points, expected_domain.interior.points
+        )
+        torch.testing.assert_close(
+            domain.interior.point_data["pressure"],
+            expected_domain.interior.point_data["pressure"],
+        )
+    assert not any(part._inflight for part in parts)
+    ### An empty shard (world size above the split size) yields nothing.
+    assert list(infer._inference_cases(DataLoader(dataset, sampler=[]))) == []
+
+
 ### ---------------------------------------------------------------------------
 ### _allreduce_sums
 ### ---------------------------------------------------------------------------
@@ -312,6 +473,39 @@ def test_attach_and_save_rescale_geometry_scales_points(tmp_path):
 
     reloaded = DomainMesh.load(str(out_path))
     assert torch.allclose(reloaded.interior.points, orig_points * l_ref, atol=1e-4)
+
+
+def test_attach_and_save_restores_center_after_geometry_scale(tmp_path):
+    """Invert x*=(x-center)/L_ref without multiplying the physical center."""
+    targets = {"pressure": "scalar", "wss": "vector"}
+    domain = make_surface_domain_mesh(targets, n_cells=16)
+    center = torch.tensor([10.0, -4.0, 2.0])
+    domain.global_data["center"] = center
+    l_ref = float(domain.global_data["L_ref"])
+    interior_points = domain.interior.points.clone()
+    vehicle_points = domain.boundaries["vehicle"].points.clone()
+    phys = domain.interior.point_data.select("pressure", "wss")
+    out_path = tmp_path / "translated.pdmsh"
+
+    infer.attach_and_save(
+        domain,
+        phys,
+        phys,
+        targets,
+        out_path,
+        rescale_geometry=True,
+    )
+
+    reloaded = DomainMesh.load(str(out_path))
+    torch.testing.assert_close(
+        reloaded.interior.points,
+        interior_points * l_ref + center,
+    )
+    torch.testing.assert_close(
+        reloaded.boundaries["vehicle"].points,
+        vehicle_points * l_ref + center,
+    )
+    torch.testing.assert_close(reloaded.global_data["center"], center)
 
 
 @pytest.mark.parametrize("rescale_geometry", [False, True])

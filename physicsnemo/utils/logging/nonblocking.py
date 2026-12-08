@@ -34,6 +34,7 @@ class _Record(NamedTuple):
     packed: list[tuple[str, ...]]  # the scalars' keys, in their order in ``host``
     host: torch.Tensor  # the packed scalars, valid once ``landed`` completes
     landed: torch.cuda.Event | None  # None: the copy was synchronous
+    start: torch.cuda.Event | None  # with device_time, the previous timing event
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
@@ -81,6 +82,16 @@ class NonBlockingLogger:
     group : torch.distributed.ProcessGroup | None, optional
         The process group for ``reduce_op``. By default ``None``, the default
         process group.
+    device_time : bool, optional
+        If ``True``, ``log_fn`` also gets ``device_seconds=``, the time on the
+        current CUDA stream since the previous :meth:`log` call with a CUDA
+        copy (or since entering the ``with`` block), idle gaps included, such
+        as a training step's time. It is read once the call's copy has landed,
+        so it adds no wait. It is ``None`` for a call without a CUDA copy, for
+        the first call outside a ``with`` block, and for a call on another
+        stream than the previous one, since times on two streams are not
+        ordered. On a machine with CUDA, entering the block creates a CUDA
+        context. By default ``False``, which passes no ``device_seconds``.
 
     Notes
     -----
@@ -112,13 +123,21 @@ class NonBlockingLogger:
         *,
         reduce_op: dist.ReduceOp | None = None,
         group: dist.ProcessGroup | None = None,
+        device_time: bool = False,
     ) -> None:
         self.log_fn = log_fn
         self.reduce_op = reduce_op
         self.group = group
+        self.device_time = device_time
         self._pending: deque[_Record] = deque()
+        self._mark: torch.cuda.Event | None = None  # the latest timing event
+        self._stream: torch.cuda.Stream | None = None  # the stream it is on
 
     def __enter__(self) -> "NonBlockingLogger":
+        if self.device_time and torch.cuda.is_available():
+            self._stream = torch.cuda.current_stream()
+            self._mark = torch.cuda.Event(enable_timing=True)
+            self._mark.record(self._stream)
         return self
 
     def __exit__(
@@ -158,8 +177,15 @@ class NonBlockingLogger:
             Positional arguments passed on to ``log_fn`` as they are, such as
             the step number.
         **kwargs : Any
-            Keyword arguments passed on to ``log_fn`` as they are.
+            Keyword arguments passed on to ``log_fn`` as they are. With
+            ``device_time``, ``device_seconds`` is taken, and passing it
+            raises a ``ValueError``.
         """
+        if self.device_time and "device_seconds" in kwargs:
+            raise ValueError(
+                "With device_time=True, NonBlockingLogger passes log_fn its own "
+                "device_seconds, so log() cannot take one."
+            )
         keys, scalar_keys, scalars = [], [], []
         for key, value in _leaves(values):
             keys.append(key)
@@ -176,7 +202,7 @@ class NonBlockingLogger:
             scalars.append(scalar.reshape(()))
         ### Pack in key order, so every rank lays out the buffer identically.
         order = sorted(range(len(scalars)), key=scalar_keys.__getitem__)
-        host, landed = torch.empty(0), None
+        host, landed, start = torch.empty(0), None, None
         if scalars:
             ### fused_all_reduce's dtype rule. Integers opt in to float64, where
             ### they stay exact up to 2**53, since log_fn gets floats anyway.
@@ -188,12 +214,22 @@ class NonBlockingLogger:
                 dist.all_reduce(buffer, op=self.reduce_op, group=self.group)
             if buffer.is_cuda:
                 ### A non-blocking copy to the host lands in pinned memory.
-                host, landed = buffer.to("cpu", non_blocking=True), torch.cuda.Event()
-                landed.record(torch.cuda.current_stream(buffer.device))
+                stream = torch.cuda.current_stream(buffer.device)
+                host = buffer.to("cpu", non_blocking=True)
+                landed = torch.cuda.Event(enable_timing=self.device_time)
+                landed.record(stream)
+                if self.device_time:
+                    ### A stream change starts a new interval, so the start
+                    ### event is on the copy's stream and lands before it.
+                    if stream == self._stream:
+                        start = self._mark
+                    self._mark, self._stream = landed, stream
             else:
                 host = buffer.cpu()
         self._pending.append(
-            _Record(keys, [scalar_keys[i] for i in order], host, landed, args, kwargs)
+            _Record(
+                keys, [scalar_keys[i] for i in order], host, landed, start, args, kwargs
+            )
         )
         self.flush(wait=False)
 
@@ -220,4 +256,10 @@ class NonBlockingLogger:
                 for part in key[:-1]:
                     node = node.setdefault(part, {})
                 node[key[-1]] = numbers[key] if key in numbers else {}
-            self.log_fn(values, *record.args, **record.kwargs)
+            kwargs = record.kwargs
+            if self.device_time:
+                seconds = None
+                if record.start is not None:
+                    seconds = record.start.elapsed_time(record.landed) / 1e3
+                kwargs = {**kwargs, "device_seconds": seconds}
+            self.log_fn(values, *record.args, **kwargs)

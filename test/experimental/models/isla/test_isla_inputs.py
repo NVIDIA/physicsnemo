@@ -244,14 +244,14 @@ def test_geometry_width_and_seed_width():
         )
         F = 1 + K
         assert m.blocks[0].n_geo == 5 + K + (1 + F) + 1
-        assert m._n_block_vecs == 1 + F and m._n_block_tens == 1
+        assert m._n_boundary_vecs == 1 + F and m._n_boundary_tens == 1
         wall = m.boundary_conditions["wall"]
         assert wall.inputs.n_features == (F + 1) + (F * (F + 1) // 2 + 2)
         assert wall.seed.in_features == 1 + K + wall.inputs.n_features
     ### a non-symmetric rank-2 input contracts both T a and T^T a and all F^2 pairs
     m = _model(boundary_schemas={"wall": {"A": {"rank": 2}}})
     assert (
-        m._n_block_vecs == 2 * 2
+        m._n_boundary_vecs == 2 * 2
         and m.boundary_conditions["wall"].inputs.n_features == 4 + 2
     )
 
