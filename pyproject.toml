@@ -226,7 +226,6 @@ packages = ["physicsnemo"]
 [tool.hatch.build.targets.sdist]
 exclude = [
     "/conftest.py",
-    "/physicsnemo-testing",
     "/.github",
     "/docs",
     "/examples",
@@ -255,6 +254,7 @@ dev = [
     "pytest-testmon>=2.2.0",
     "ipykernel>=7.4.0",
     "import-linter>=2.15",
+    "nvidia-physicsnemo-testing[ci] @ git+https://github.com/NVIDIA/physicsnemo-testing@v0.1.0",
 ]
 
 #####################################################################
@@ -403,7 +403,6 @@ exclude = ["docs", "physicsnemo/experimental"]
 
 # Ignore `S101` (assertions) in all `test` files.
 "test/*.py" = ["S101"]
-"physicsnemo-testing/**/*.py" = ["S101"]
 "examples/**/test_*.py" = ["S101"]
 
 

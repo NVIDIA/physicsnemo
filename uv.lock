@@ -7366,6 +7366,7 @@ dev = [
     { name = "import-linter" },
     { name = "interrogate" },
     { name = "ipykernel" },
+    { name = "nvidia-physicsnemo-testing", extra = ["ci"] },
     { name = "onnx" },
     { name = "onnxscript" },
     { name = "pre-commit" },
@@ -7474,6 +7475,7 @@ dev = [
     { name = "import-linter", specifier = ">=2.15" },
     { name = "interrogate", specifier = ">=1.7.0" },
     { name = "ipykernel", specifier = ">=7.4.0" },
+    { name = "nvidia-physicsnemo-testing", extras = ["ci"], git = "https://github.com/NVIDIA/physicsnemo-testing?rev=v0.1.0" },
     { name = "onnx", specifier = ">=1.23.1" },
     { name = "onnxscript", specifier = ">=0.7.2" },
     { name = "pre-commit", specifier = ">=4.6.2" },
@@ -7482,6 +7484,22 @@ dev = [
     { name = "pytest-testmon", specifier = ">=2.2.0" },
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "ruff", specifier = ">=0.14.8" },
+]
+
+[[package]]
+name = "nvidia-physicsnemo-testing"
+version = "0.1.0"
+source = { git = "https://github.com/NVIDIA/physicsnemo-testing?rev=v0.1.0#36d956a9ff5098152c0dbd25f2592e98546f8e32" }
+dependencies = [
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "pytest" },
+]
+
+[package.optional-dependencies]
+ci = [
+    { name = "import-linter" },
+    { name = "interrogate" },
 ]
 
 [[package]]
