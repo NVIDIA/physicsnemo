@@ -56,6 +56,8 @@ from jaxtyping import Float
 
 from physicsnemo.core.version_check import check_version_spec
 
+from .training import _keep_float64
+
 _GPYTORCH_AVAILABLE = check_version_spec("gpytorch", hard_fail=False)
 
 if _GPYTORCH_AVAILABLE:
@@ -326,6 +328,43 @@ class VariationalGPHead(nn.Module):
         return gpytorch.settings.cholesky_jitter(
             float_value=self._jitter[0], double_value=self._jitter[1]
         )
+
+    def set_num_data(self, n: int) -> None:
+        r"""Set the dataset size :math:`N` that normalizes the ELBO.
+
+        Update it when the training set grows (e.g. active learning) instead
+        of rebuilding the head; a larger ``n`` weakens the KL term.
+
+        Parameters
+        ----------
+        n : int
+            Number of training samples (one per pooled embedding). Values
+            below 1 are clamped to 1.
+
+        Returns
+        -------
+        None
+            The ELBO's ``num_data`` is updated in place.
+        """
+        self.mll.num_data = max(int(n), 1)
+
+    def _apply(self, fn, recurse=True):
+        r"""Keep the GP internals in float64 through ``.to()``, ``.float()``, etc.
+
+        A blanket dtype cast of the parent model would otherwise downcast the
+        GP layer while :meth:`_apply_fe` still upcasts embeddings to float64.
+        The GP internals only follow device moves, so a cast never rounds
+        them; the feature extractor follows ``fn`` and stays in the backbone's
+        precision.
+        """
+        if not self._use_double:
+            return super()._apply(fn, recurse)
+        keep = _keep_float64(fn)
+        gp_ids = {id(self.gp_layer), id(self.likelihood), id(self.mll)}
+        if recurse:
+            for child in self.children():
+                child._apply(keep if id(child) in gp_ids else fn)
+        return super()._apply(keep, recurse=False)
 
     def _apply_fe(
         self, embedding: Float[torch.Tensor, "batch dim"]

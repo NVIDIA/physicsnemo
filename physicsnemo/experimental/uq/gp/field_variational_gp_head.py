@@ -145,6 +145,8 @@ from jaxtyping import Float
 
 from physicsnemo.core.version_check import check_version_spec
 
+from .training import _keep_float64, kmeans_medoids
+
 _GPYTORCH_AVAILABLE = check_version_spec("gpytorch", hard_fail=False)
 
 if _GPYTORCH_AVAILABLE:
@@ -458,6 +460,7 @@ class FieldVariationalGPHead(nn.Module):
             )
 
         self.num_tasks = num_tasks
+        self.input_dim = input_dim
         self._use_double = use_double
         self._jitter = jitter
         self._confidence_z = confidence_z
@@ -786,6 +789,192 @@ class FieldVariationalGPHead(nn.Module):
         vd.chol_variational_covar.data.copy_(
             (eye * 0.01).expand_as(vd.chol_variational_covar)
         )
+
+    @torch.no_grad()
+    def seed_inducing_points(
+        self,
+        features: Float[torch.Tensor, "... dim"],
+        method: Literal["kmeans", "random"] = "kmeans",
+        generator: torch.Generator | None = None,
+    ) -> None:
+        r"""Place the inducing points on representative raw features.
+
+        Unlike :meth:`set_inducing_points`, which takes the locations as given,
+        this picks them from a pool of candidate features (e.g. a few thousand
+        points from each of several training samples):
+
+        1. With ``feature_norm="l2_radial"``, the radial BatchNorm's running
+           statistics are re-estimated on the candidates, so the kernel space
+           is standardized against what the backbone produces *now* (its
+           running stats otherwise lag a backbone that is still training).
+        2. The candidates are mapped to kernel space with the head in eval
+           mode.
+        3. ``method="kmeans"`` picks the k-means++ medoids there
+           (:func:`~physicsnemo.experimental.uq.gp.training.kmeans_medoids`);
+           ``"random"`` draws uniformly. A uniform draw over mesh points lands
+           almost entirely in the dominant region (e.g. the far field), while
+           k-means also covers small, distinct regions (shocks, wakes,
+           boundary layers).
+        4. :meth:`set_inducing_points` installs the chosen *raw* features and
+           resets the variational distribution.
+
+        Because the variational distribution is reset, call this when the
+        run starts or when the training data changes (e.g. after an
+        active-learning step), then restart any KL / ELBO warm-up and clear
+        the optimizer state of the GP parameters.
+
+        Parameters
+        ----------
+        features : torch.Tensor
+            Candidate raw features of shape :math:`(..., D)` with
+            :math:`D` = ``input_dim``, the same space :meth:`forward` takes;
+            leading dims are flattened.
+        method : {"kmeans", "random"}, optional, default="kmeans"
+            Selection rule.
+        generator : torch.Generator | None, optional, default=None
+            CPU generator for reproducible selection (``None`` uses torch's
+            global RNG).
+
+        Returns
+        -------
+        None
+            The inducing points and variational distribution are updated in
+            place.
+
+        Raises
+        ------
+        ValueError
+            If ``features`` is not at least 2-D with last dim ``input_dim``,
+            ``method`` is unknown, or there are fewer candidates than inducing
+            points.
+        """
+        if not torch.compiler.is_compiling():
+            if features.ndim < 2 or features.shape[-1] != self.input_dim:
+                raise ValueError(
+                    f"Expected features of shape (..., {self.input_dim}) with at "
+                    f"least 2 dims, got tensor of shape {tuple(features.shape)}"
+                )
+        if method not in ("kmeans", "random"):
+            raise ValueError(f"method must be 'kmeans' or 'random', got {method!r}")
+        raw, _ = self._flatten_points(features)
+        base = self.gp_layer.variational_strategy.base_variational_strategy
+        n_inducing = base.inducing_points.shape[-2]
+        if raw.shape[0] < n_inducing:
+            raise ValueError(
+                f"need at least {n_inducing} candidate points, got {raw.shape[0]}"
+            )
+        if self.feature_extractor is not None:
+            raw = raw.to(next(self.feature_extractor.parameters()).device)
+
+        was_training = self.training
+        try:
+            if self._radial_bn is not None:
+                h = (
+                    self.feature_extractor(raw)
+                    if self.feature_extractor is not None
+                    else raw
+                )
+                bn = self._radial_bn
+                bn.reset_running_stats()
+                momentum, bn.momentum = bn.momentum, None  # cumulative average
+                bn.train()
+                bn(h.norm(dim=-1, keepdim=True))
+                bn.momentum = momentum
+            self.eval()
+            if method == "kmeans":
+                idx = kmeans_medoids(
+                    self._transform_features(raw), n_inducing, generator=generator
+                )
+            else:
+                idx = torch.randperm(raw.shape[0], generator=generator)[:n_inducing]
+            self.set_inducing_points(raw[idx.to(raw.device)])
+        finally:
+            self.train(was_training)
+
+    def set_num_data(self, n: int) -> None:
+        r"""Set the dataset size :math:`N` that normalizes the ELBO.
+
+        The negative ELBO averages the expected log-likelihood over the points
+        in the batch and divides the KL term by ``num_data / beta``. When the
+        training set grows (active learning) or when strongly correlated
+        points should count as fewer independent observations, update it
+        here rather than rebuilding the head. A larger ``n`` weakens the KL
+        term and narrows the posterior.
+
+        Parameters
+        ----------
+        n : int
+            Number of training observations (points, for this head). Values
+            below 1 are clamped to 1.
+
+        Returns
+        -------
+        None
+            The ELBO's ``num_data`` is updated in place.
+        """
+        n = max(int(n), 1)
+        self.mll.num_data = n
+        self._num_data = n
+
+    def param_groups(self, gp_lr: float = 1e-2, nn_lr: float = 1e-3) -> list[dict]:
+        r"""Optimizer parameter groups following the reference recipe.
+
+        GP state (variational distribution, inducing locations, kernel and
+        likelihood hyperparameters, ``log_base_noise``) trains at ``gp_lr``;
+        the neural networks (DKL ``feature_extractor``, ``noise_head``) at
+        ``nn_lr``. Each group carries a ``"name"`` (``"gp"`` / ``"gp_nn"``).
+
+        Parameters
+        ----------
+        gp_lr : float, optional, default=1e-2
+            Learning rate for GP state.
+        nn_lr : float, optional, default=1e-3
+            Learning rate for the networks.
+
+        Returns
+        -------
+        list[dict]
+            Groups for a ``torch.optim`` optimizer; every parameter of the head
+            appears exactly once. The ``"gp_nn"`` group is omitted when the head
+            has no networks.
+
+        Examples
+        --------
+        >>> # opt = torch.optim.AdamW(head.param_groups(), weight_decay=1e-4)
+        """
+        nets = [m for m in (self.feature_extractor, self.noise_head) if m is not None]
+        nn_params = [p for m in nets for p in m.parameters()]
+        nn_ids = {id(p) for p in nn_params}
+        gp_params = [p for p in self.parameters() if id(p) not in nn_ids]
+        groups = [{"params": gp_params, "lr": gp_lr, "name": "gp"}]
+        if nn_params:
+            groups.append({"params": nn_params, "lr": nn_lr, "name": "gp_nn"})
+        return groups
+
+    def _apply(self, fn, recurse=True):
+        r"""Keep the GP internals in float64 through ``.to()``, ``.float()``, etc.
+
+        A blanket dtype cast of the parent model (e.g. ``model.to(device,
+        torch.float32)``) would otherwise downcast the GP layer while
+        :meth:`_apply_fe` still upcasts features to float64, and gpytorch then
+        fails on mixed dtypes. The GP internals (including ``log_base_noise``
+        and the noise MLP) only follow device moves, so a cast never rounds
+        them; the DKL extractor and radial BatchNorm follow ``fn`` and stay in
+        the backbone's precision.
+        """
+        if not self._use_double:
+            return super()._apply(fn, recurse)
+        keep = _keep_float64(fn)
+        gp_ids = {
+            id(m)
+            for m in (self.gp_layer, self.likelihood, self.mll, self.noise_head)
+            if m is not None
+        }
+        if recurse:
+            for child in self.children():
+                child._apply(keep if id(child) in gp_ids else fn)
+        # The head's own tensors (``log_base_noise``) are GP state.
+        return super()._apply(keep, recurse=False)
 
     def forward(
         self, features: Float[torch.Tensor, "... dim"]
