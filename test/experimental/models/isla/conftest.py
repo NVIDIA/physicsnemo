@@ -16,11 +16,13 @@
 
 """pytest configuration of the ISLA tests.
 
-The tests marked ``slow`` (mostly ``torch.compile`` runs, tens of seconds each on a
-CPU) are skipped unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the run selects them with
-``-m slow``. Elsewhere in the repository a ``slow`` test runs unless it is
-deselected; here it is the other way round, because the repository's CI runs every
-test it collects and these take about as long as the rest of the directory together.
+The tests marked ``slow`` are skipped unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the
+run selects them with ``-m slow``. They are every test that compiles with Inductor
+(``torch.compile`` of the model, its blocks or its draw, on CPU or CUDA) and the
+longest checks, tens of seconds each. Elsewhere in the repository a ``slow`` test runs
+unless it is deselected; here it is the other way round, because the repository's CI
+runs every test it collects and these take longer than the rest of the directory
+together.
 Run every ISLA test with::
 
     ISLA_RUN_SLOW_TESTS=1 pytest test/experimental/models/isla
