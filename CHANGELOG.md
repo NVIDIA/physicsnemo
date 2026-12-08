@@ -141,8 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ShardTensor`: its encode and decode passes split the points into chunks
   that run as extra heads, which keeps the GPU busy when there are few latent
   queries. Domain-parallel SDPA with replicated queries and sharded
-  keys/values uses the same chunked encode, on the fused kernel PyTorch picks
-  for plain SDPA (cuDNN, flash or memory-efficient attention).
+  keys/values uses the same chunked encode, on cuDNN or flash attention when
+  PyTorch picks them for plain SDPA, and on memory-efficient attention
+  otherwise (even where PyTorch would pick the math backend).
 - Unified external aero recipe: training freezes the garbage collector's
   survivors once, after the first epoch, so later full collections skip the
   long-lived objects and no longer stall every DDP rank.

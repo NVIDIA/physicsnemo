@@ -920,12 +920,13 @@ def _replicated_q_sdpa_backend(
 ) -> str:
     r"""Choose the local kernel for :class:`ReplicatedQSDPA`.
 
-    The backend is the one PyTorch would run for plain SDPA on these inputs
-    (``_select_encode_backend``), so it follows PyTorch's backend priority
-    order, its cuDNN and flash-attention checks for this device, deterministic
-    mode, and an enclosing ``sdpa_kernel`` context. The direct cuDNN and flash
-    kernels need CUDA fp16/bf16 inputs with equal head dims (<= 256, a
-    multiple of 8); anything else uses the memory-efficient kernel.
+    cuDNN or flash attention is used when PyTorch would pick it for plain SDPA
+    on these inputs (``_select_encode_backend``), following PyTorch's backend
+    priority order, its cuDNN and flash-attention checks for this device,
+    deterministic mode, and an enclosing ``sdpa_kernel`` context. The direct
+    cuDNN and flash kernels need CUDA fp16/bf16 inputs with equal head dims
+    (<= 256, a multiple of 8). In every other case, including where PyTorch
+    would pick the math backend, the memory-efficient kernel is used.
 
     The decision uses tensor metadata only and is cached per configuration;
     under ``torch.compile`` it is a trace-time constant (no graph break).
