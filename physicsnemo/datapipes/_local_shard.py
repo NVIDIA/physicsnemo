@@ -86,6 +86,10 @@ class LocalShardInfo:
     n_points : int
         Point count of the unsharded sample (the window's referenced vertices
         under cell subsampling, else every point of the source).
+    interior_axis : {"cells", "points"} or None, default None
+        Explicit sharding axis for a point-cloud ``DomainMesh.interior``
+        produced by :class:`~physicsnemo.datapipes.transforms.mesh.MeshToDomainMesh`
+        (``"cells"`` for ``cell_centroids``, ``"points"`` for ``vertices``).
     """
 
     device_mesh: DeviceMesh
@@ -93,6 +97,7 @@ class LocalShardInfo:
     cell_sizes: tuple[int, ...]
     point_sizes: tuple[int, ...]
     n_points: int
+    interior_axis: Axis | None = None
 
     @property
     def n_cells(self) -> int:
@@ -196,42 +201,25 @@ def _sizes(axis: Axis, info: LocalShardInfo) -> tuple[int, ...]:
     return info.cell_sizes if axis == "cells" else info.point_sizes
 
 
-def _axis_of_length(n: int, info: LocalShardInfo, what: str) -> Axis | None:
-    """The axis a dim-0 length belongs to on this rank, ``None`` for neither."""
-    is_cells = n == info.cell_sizes[info.rank]
-    is_points = n == info.point_sizes[info.rank]
-    if is_cells and is_points:
-        raise ValueError(
-            f"local mesh layout: cannot tell whether {what} (length {n}) is per "
-            f"cell or per point: rank {info.rank} holds {n} cells and {n} points. "
-            'Use domain_parallel={"mesh_layout": "global"} for this dataset.'
-        )
-    if is_cells:
-        return "cells"
-    if is_points:
-        return "points"
-    return None
-
-
-def _wrap_tree(td: TensorDict, axis: Axis | None, info: LocalShardInfo) -> TensorDict:
-    """Wrap every leaf on *axis*; ``None`` classifies each leaf by its length."""
+def _wrap_tree(td: TensorDict, axis: Axis, info: LocalShardInfo) -> TensorDict:
+    """Wrap every leaf on *axis*."""
+    sizes = _sizes(axis, info)
     out: dict[str, Any] = {}
     for key, value in td.items():
         if isinstance(value, TensorDict):
             out[key] = _wrap_tree(value, axis, info)
-            continue
-        leaf_axis = axis
-        if leaf_axis is None and value.ndim > 0:
-            leaf_axis = _axis_of_length(value.shape[0], info, repr(key))
-        out[key] = (
-            value if leaf_axis is None else _shard(value, _sizes(leaf_axis, info), info)
-        )
+        else:
+            out[key] = _shard(value, sizes, info)
     return TensorDict(out, batch_size=[], device=td.device)
 
 
 def _mesh_axes(
-    n_points: int, n_cells: int, info: LocalShardInfo, what: str
-) -> tuple[Axis | None, bool]:
+    n_points: int,
+    n_cells: int,
+    info: LocalShardInfo,
+    what: str,
+    point_cloud_axis: Axis | None = None,
+) -> tuple[Axis, bool]:
     """``(points_axis, cells_sharded)`` of a (sub-)mesh of the transformed sample."""
     if n_cells > 0:
         cells, points = info.cell_sizes[info.rank], info.point_sizes[info.rank]
@@ -244,20 +232,42 @@ def _mesh_axes(
                 '"global"} for this transform chain.'
             )
         return "points", True
-    # Point cloud: cell centroids (cell axis), vertices (point axis) or
-    # anything else (replicated).
-    return _axis_of_length(n_points, info, f"{what} points"), False
+    # Point cloud (e.g. DomainMesh.interior from MeshToDomainMesh): axis must
+    # be tagged explicitly rather than guessed from dim-0 length.
+    if point_cloud_axis is None:
+        raise ValueError(
+            f"local mesh layout: cannot determine sharding axis for point-cloud "
+            f'{what}; use domain_parallel={{"mesh_layout": "global"}} for this '
+            "transform chain."
+        )
+    expected = _sizes(point_cloud_axis, info)[info.rank]
+    if n_points != expected:
+        raise ValueError(
+            f"local mesh layout: {what} has {n_points} points, expected "
+            f"{expected} for axis {point_cloud_axis!r}; use "
+            'domain_parallel={"mesh_layout": "global"} for this transform chain.'
+        )
+    return point_cloud_axis, False
 
 
-def _wrap_parts(points, cells, point_data, cell_data, info, what):
+def _wrap_parts(
+    points,
+    cells,
+    point_data,
+    cell_data,
+    info: LocalShardInfo,
+    what: str,
+    point_cloud_axis: Axis | None = None,
+):
     """Wrap the points / cells / point_data / cell_data of a (sub-)mesh."""
     n_cells = 0 if cells is None else cells.shape[0]
-    points_axis, cells_sharded = _mesh_axes(points.shape[0], n_cells, info, what)
+    points_axis, cells_sharded = _mesh_axes(
+        points.shape[0], n_cells, info, what, point_cloud_axis=point_cloud_axis
+    )
     point_offset = sum(info.point_sizes[: info.rank])
-    if points_axis is not None:
-        points = _shard(points, _sizes(points_axis, info), info)
-        if point_data is not None:
-            point_data = _wrap_tree(point_data, points_axis, info)
+    points = _shard(points, _sizes(points_axis, info), info)
+    if point_data is not None:
+        point_data = _wrap_tree(point_data, points_axis, info)
     if cells_sharded:
         # Offset into the concatenated point axis.
         cells = _shard(cells + point_offset, info.cell_sizes, info)
@@ -266,9 +276,20 @@ def _wrap_parts(points, cells, point_data, cell_data, info, what):
     return points, cells, point_data, cell_data
 
 
-def _wrap_mesh(mesh: Mesh, info: LocalShardInfo, what: str) -> Mesh:
+def _wrap_mesh(
+    mesh: Mesh,
+    info: LocalShardInfo,
+    what: str,
+    point_cloud_axis: Axis | None = None,
+) -> Mesh:
     points, cells, point_data, cell_data = _wrap_parts(
-        mesh.points, mesh.cells, mesh.point_data, mesh.cell_data, info, what
+        mesh.points,
+        mesh.cells,
+        mesh.point_data,
+        mesh.cell_data,
+        info,
+        what,
+        point_cloud_axis=point_cloud_axis,
     )
     return Mesh(
         points=points,
@@ -279,84 +300,58 @@ def _wrap_mesh(mesh: Mesh, info: LocalShardInfo, what: str) -> Mesh:
     )
 
 
-def _wrap_tensordict(td: TensorDict, info: LocalShardInfo) -> TensorDict:
-    """A ``MeshToTensorDict``-style layout is wrapped like a mesh; other leaves by length."""
-    out: dict[str, Any] = {}
-    if "points" in td.keys() and not isinstance(td["points"], TensorDict):
-        pd, cd = td.get("point_data", None), td.get("cell_data", None)
-        pd = pd if isinstance(pd, TensorDict) else None
-        cd = cd if isinstance(cd, TensorDict) else None
-        points, cells, pd, cd = _wrap_parts(
-            td["points"], td.get("cells", None), pd, cd, info, "tensordict"
-        )
-        wrapped = {"points": points, "cells": cells, "point_data": pd, "cell_data": cd}
-        out = {k: v for k, v in wrapped.items() if v is not None}
-    for key, value in td.items():
-        if key in out:
-            continue
-        if key == "global_data":
-            out[key] = value
-        elif isinstance(value, TensorDict):
-            out[key] = _wrap_tensordict(value, info)
-        else:
-            out[key] = _wrap_tree(TensorDict({key: value}), None, info)[key]
-    return TensorDict(out, batch_size=[], device=td.device)
-
-
 def wrap_local_sample(sample: Any, info: LocalShardInfo) -> Any:
-    r"""Wrap a transformed local sample into ``Shard(0)`` ShardTensors.
+    r"""Wrap a transformed local ``Mesh`` or ``DomainMesh`` into ``Shard(0)`` ShardTensors.
 
-    Communication-free. A mesh with cells must be this rank's shard; point
-    clouds and free-standing leaves go on the axis matching their local
-    length, else stay plain. ``global_data`` stays plain.
+    Communication-free. Every axis placement is determined structurally
+    (never guessed from tensor dim-0 length): a mesh with cells must match
+    this rank's shard, a point-cloud ``DomainMesh.interior`` uses
+    ``info.interior_axis``, and ``global_data`` stays plain.
 
     Parameters
     ----------
-    sample : Mesh or DomainMesh or TensorDict
-        Output of the transform chain on the local mesh.
+    sample : Mesh or DomainMesh
+        Output of the mesh transform chain on the local shard.
     info : LocalShardInfo
-        The read's global sizes.
+        The read's global sizes and optional ``interior_axis``.
 
     Returns
     -------
-    Mesh or DomainMesh or TensorDict
+    Mesh or DomainMesh
         The same structure with sharded leaves wrapped.
 
     Raises
     ------
     ValueError
         If a mesh with cells is not this rank's shard (a transform changed
-        the cells), or a length is ambiguous (a rank holds as many points as
-        cells).
+        the cells), or a point-cloud sub-mesh has no tagged axis.
     TypeError
         For any other sample type.
     """
-    if isinstance(sample, (Mesh, DomainMesh, TensorDict)):
+    if isinstance(sample, (Mesh, DomainMesh)):
         # Sharded leaves land on the device mesh's device type (as
         # ``ShardTensor.from_local`` moves them); keep the plain ones beside them.
         device_type = info.device_mesh.device_type
-        if isinstance(sample, Mesh):
-            leaf = sample.points
-        elif isinstance(sample, DomainMesh):
-            leaf = sample.interior.points
-        else:
-            leaf = next(iter(sample.values(True, True)), None)
+        leaf = sample.points if isinstance(sample, Mesh) else sample.interior.points
         if leaf is not None and leaf.device.type != device_type:
             sample = sample.to(device_type)
     if isinstance(sample, Mesh):
         return _wrap_mesh(sample, info, "the mesh")
     if isinstance(sample, DomainMesh):
         return DomainMesh(
-            interior=_wrap_mesh(sample.interior, info, "the interior"),
+            interior=_wrap_mesh(
+                sample.interior,
+                info,
+                "the interior",
+                point_cloud_axis=info.interior_axis,
+            ),
             boundaries={
                 name: _wrap_mesh(sample.boundaries[name], info, f"boundary {name!r}")
                 for name in sample.boundary_names
             },
             global_data=sample.global_data,
         )
-    if isinstance(sample, TensorDict):
-        return _wrap_tensordict(sample, info)
     raise TypeError(
-        "local mesh layout: the transform chain must return a Mesh, DomainMesh "
-        f"or TensorDict to be wrapped into ShardTensors, got {type(sample).__name__}"
+        "local mesh layout: expected a Mesh or DomainMesh to wrap into "
+        f"ShardTensors, got {type(sample).__name__}"
     )

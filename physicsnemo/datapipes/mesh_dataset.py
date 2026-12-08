@@ -24,6 +24,7 @@ Supports CUDA stream-aware prefetching for overlapped IO and computation.
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Any, Optional, Sequence, Union
 
 import torch
@@ -44,6 +45,7 @@ from physicsnemo.datapipes.protocols import (
 from physicsnemo.datapipes.readers.mesh import DomainMeshReader, MeshReader
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
+from physicsnemo.datapipes.transforms.mesh.transforms import MeshToTensorDict
 from physicsnemo.mesh import DomainMesh, Mesh
 
 
@@ -241,14 +243,29 @@ class MeshDataset(DatasetBase):
     def _apply_local_shard(self, shard: LocalMeshShard) -> Any:
         """Run the transforms on a ``"local"``-layout share, then wrap it.
 
-        Partial statistics are all-reduced first; transforms run on the plain
-        local sample, and the result is wrapped into ShardTensors.
+        Partial statistics are all-reduced first; mesh transforms run on the
+        plain local sample; and the sample is wrapped into ShardTensors right
+        before :class:`MeshToTensorDict` (or at the end of the chain if there
+        is none), so downstream TensorDict transforms operate directly on the
+        wrapped leaves with exact placements.
         """
         with torch.profiler.record_function("MeshDataset: reduce shard stats"):
             shard = reduce_shard_stats(shard)
         data: Any = shard.mesh
         geometry_moved = None
-        for t in self.transforms:
+        for i, t in enumerate(self.transforms):
+            if isinstance(t, MeshToTensorDict):
+                with torch.profiler.record_function("MeshDataset: wrap local shard"):
+                    data = wrap_local_sample(data, shard.info)
+                for post_t in self.transforms[i:]:
+                    with torch.profiler.record_function(
+                        f"MeshDataset: transform {type(post_t).__name__}"
+                    ):
+                        if isinstance(data, DomainMesh):
+                            data = post_t.apply_to_domain(data)
+                        else:
+                            data = post_t(data)
+                return data
             with torch.profiler.record_function(
                 f"MeshDataset: local-shard transform {type(t).__name__}"
             ):
@@ -276,6 +293,18 @@ class MeshDataset(DatasetBase):
                         "not define apply_local_shard; set local_shard_safe = True "
                         "if it has no whole-mesh reductions, or use "
                         'domain_parallel={"mesh_layout": "global"}'
+                    )
+                if (
+                    not isinstance(data, DomainMesh)
+                    and isinstance(out, DomainMesh)
+                    and hasattr(t, "local_shard_interior_axis")
+                ):
+                    shard = LocalMeshShard(
+                        mesh=shard.mesh,
+                        info=replace(
+                            shard.info, interior_axis=t.local_shard_interior_axis
+                        ),
+                        stats=shard.stats,
                     )
                 if (
                     geometry_moved is None

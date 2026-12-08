@@ -44,6 +44,7 @@ from physicsnemo.datapipes.readers.mesh import MeshReader
 from physicsnemo.datapipes.transforms.mesh import (
     CenterMesh,
     ComputeSurfaceNormals,
+    MeshToDomainMesh,
     MeshToTensorDict,
     MeshTransform,
     RandomTranslateMesh,
@@ -53,7 +54,7 @@ from physicsnemo.datapipes.transforms.mesh import (
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.distributed.utils import compute_split_shapes
 from physicsnemo.domain_parallel import ShardTensor
-from physicsnemo.mesh import DomainMesh
+from physicsnemo.mesh import DomainMesh, Mesh
 from test.datapipes._local_shard_utils import (
     WINDOW,
     grid_mesh,
@@ -315,24 +316,6 @@ def test_local_layout_rejects_unsupported_chains(root_and_fmt, distributed_mesh)
             ValueError,
             "RandomTranslateMesh ran before it",
         ),
-        (
-            [
-                MeshToTensorDict(),
-                RestructureTensorDict(
-                    {"input": {"vertices": "points", "connectivity": "cells"}}
-                ),
-            ],
-            NotImplementedError,
-            "cannot move 'cells'",
-        ),
-        (
-            [
-                MeshToTensorDict(),
-                RestructureTensorDict({"input": {"conn": "boundaries.vehicle.cells"}}),
-            ],
-            NotImplementedError,
-            "cannot move 'cells'",
-        ),
     ]:
         dataset = _dataset(
             root_and_fmt, dm.device, chain=chain, device_mesh=distributed_mesh
@@ -411,6 +394,125 @@ def test_local_shard_safe_enforcement(root_and_fmt, distributed_mesh):
         try:
             sample, _ = dataset[0]
             assert isinstance(sample.points, ShardTensor)
+        finally:
+            dataset.close()
+
+
+def test_restructure_preserves_placements_and_moves_cells(
+    tmp_path_factory, distributed_mesh
+):
+    r"""Wrapping at ``MeshToTensorDict`` keeps replicated ``global_data`` leaves
+    plain even when their length matches this rank's cell count (3 cells per
+    rank vs a length-3 ``U_inf`` vector), and allows moving ``cells``."""
+    dm = DistributedManager()
+    world = distributed_mesh.size(0)
+    # 3 cells per rank (6 cells on 2 ranks) so local cell count == len(U_inf) == 3.
+    n_cells = 3 * world
+    g = torch.Generator().manual_seed(11)
+    pts = torch.randn(n_cells + 2, 3, generator=g)
+    cells = torch.stack(
+        [
+            torch.arange(n_cells),
+            torch.arange(n_cells) + 1,
+            torch.arange(n_cells) + 2,
+        ],
+        dim=1,
+    )
+    u_inf = torch.tensor([30.0, 0.0, 0.0])
+    mesh = Mesh(points=pts, cells=cells, global_data={"U_inf": u_inf})
+
+    if dm.rank == 0:
+        root = tmp_path_factory.mktemp("restructure_placements")
+        write_sample(mesh, root, "s", "pmsh")
+        holder = [str(root)]
+    else:
+        holder = [None]
+    dist.broadcast_object_list(holder, src=0)
+
+    reader = MeshReader(
+        holder[0],
+        pattern="**/*.pmsh",
+        domain_parallel={"auto_shard_size": 2, "mesh_layout": "local"},
+        device_mesh=distributed_mesh,
+    )
+    chain = [
+        MeshToTensorDict(),
+        RestructureTensorDict(
+            {"input": {"U": "global_data.U_inf", "x": "points", "conn": "cells"}}
+        ),
+    ]
+    dataset = MeshDataset(reader, transforms=chain, device=dm.device)
+    try:
+        out, _ = dataset[0]
+        assert not isinstance(out["input", "U"], ShardTensor)
+        assert out["input", "U"].shape == (3,)
+        torch.testing.assert_close(out["input", "U"], u_inf.to(dm.device))
+        assert isinstance(out["input", "x"], ShardTensor)
+        assert isinstance(out["input", "conn"], ShardTensor)
+        torch.testing.assert_close(
+            out["input", "x"].full_tensor()[out["input", "conn"].full_tensor()],
+            pts.to(dm.device)[cells.to(dm.device)],
+        )
+    finally:
+        dataset.close()
+
+
+def test_equal_points_and_cells_per_rank_wraps_cleanly(
+    tmp_path_factory, distributed_mesh
+):
+    r"""A mesh where a rank holds as many points as cells wraps without
+    ambiguity (no dim-0 length guessing)."""
+    dm = DistributedManager()
+    world = distributed_mesh.size(0)
+    # One tetrahedron per rank: 4 vertices and 4 triangular faces per rank.
+    base_pts = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    )
+    base_cells = torch.tensor([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+    pts = torch.cat([base_pts + 10.0 * r for r in range(world)], dim=0)
+    cells = torch.cat([base_cells + 4 * r for r in range(world)], dim=0)
+    mesh = Mesh(
+        points=pts,
+        cells=cells,
+        point_data={"p": torch.arange(pts.shape[0], dtype=torch.float32)},
+        cell_data={"c": torch.arange(cells.shape[0], dtype=torch.float32)},
+    )
+
+    if dm.rank == 0:
+        root = tmp_path_factory.mktemp("equal_pts_cells")
+        write_sample(mesh, root, "s", "pmsh")
+        holder = [str(root)]
+    else:
+        holder = [None]
+    dist.broadcast_object_list(holder, src=0)
+
+    for chain in (
+        [],
+        [MeshToDomainMesh(cell_data_targets=["c"], interior_points="cell_centroids")],
+        [MeshToDomainMesh(point_data_targets=["p"], interior_points="vertices")],
+        [
+            MeshToDomainMesh(cell_data_targets=["c"], interior_points="cell_centroids"),
+            MeshToTensorDict(),
+            RestructureTensorDict(
+                {
+                    "input": {
+                        "x": "interior.points",
+                        "conn": "boundaries.vehicle.cells",
+                    }
+                }
+            ),
+        ],
+    ):
+        reader = MeshReader(
+            holder[0],
+            pattern="**/*.pmsh",
+            domain_parallel={"auto_shard_size": 2, "mesh_layout": "local"},
+            device_mesh=distributed_mesh,
+        )
+        dataset = MeshDataset(reader, transforms=chain, device=dm.device)
+        try:
+            sample, _ = dataset[0]
+            assert sample is not None
         finally:
             dataset.close()
 

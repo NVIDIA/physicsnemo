@@ -1337,8 +1337,6 @@ class MeshToTensorDict(MeshTransform):
         })
     """
 
-    local_shard_safe = True
-
     def __call__(self, mesh: Mesh) -> TensorDict:  # type: ignore[override]
         return _mesh_to_tensordict(mesh)
 
@@ -1421,16 +1419,6 @@ class RestructureTensorDict(MeshTransform):
     def __init__(self, groups: dict[str, dict[str, str]]) -> None:
         super().__init__()
         self._groups = groups
-
-    def apply_local_shard(self, data: TensorDict, shard: LocalMeshShard) -> TensorDict:
-        """Refuse to move any ``cells``: its per-rank point offset is keyed on that name."""
-        keys = [as_nested_key(s) for g in self._groups.values() for s in g.values()]
-        if any((k if isinstance(k, str) else k[-1]) == "cells" for k in keys):
-            raise NotImplementedError(
-                "RestructureTensorDict cannot move 'cells' under the local layout "
-                '(rank-local vertex ids need the point offset); use mesh_layout "global"'
-            )
-        return self(data)
 
     def __call__(self, td: TensorDict) -> TensorDict:  # type: ignore[override]
         out = TensorDict({}, batch_size=[])
@@ -1581,6 +1569,11 @@ class MeshToDomainMesh(MeshTransform):
             )
         self._interior_points = interior_points
         self._boundary_name = boundary_name
+
+    @property
+    def local_shard_interior_axis(self) -> Literal["cells", "points"]:
+        """Sharding axis of the point-cloud ``interior`` under ``mesh_layout="local"``."""
+        return "cells" if self._interior_points == "cell_centroids" else "points"
 
     def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
         ### v1 supports two diagonal corners:
