@@ -799,10 +799,14 @@ def _chunked_decode_local(
     tail_dtype = (
         torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
     )
-    q_tail = q[:, :, main_len:, :].to(tail_dtype)
-    attn_weights = torch.matmul(q_tail, k.to(tail_dtype).transpose(-2, -1)) * eff_scale
-    attn_weights = torch.softmax(attn_weights, dim=-1)
-    y_tail = torch.matmul(attn_weights, v.to(tail_dtype)).to(y_main.dtype)
+    # Autocast would cast the matmul inputs back to fp16/bf16.
+    with torch.autocast(q.device.type, enabled=False):
+        q_tail = q[:, :, main_len:, :].to(tail_dtype)
+        attn_weights = (
+            torch.matmul(q_tail, k.to(tail_dtype).transpose(-2, -1)) * eff_scale
+        )
+        attn_weights = torch.softmax(attn_weights, dim=-1)
+        y_tail = torch.matmul(attn_weights, v.to(tail_dtype)).to(y_main.dtype)
     return torch.cat([y_main, y_tail], dim=2)
 
 
