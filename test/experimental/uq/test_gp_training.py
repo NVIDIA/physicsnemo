@@ -168,6 +168,10 @@ def test_seed_inducing_points_errors():
         head.seed_inducing_points(torch.randn(50, 16), method="bogus")
     with pytest.raises(ValueError, match="at least 8"):
         head.seed_inducing_points(torch.randn(5, 16))
+    with pytest.raises(ValueError, match="shape"):
+        head.seed_inducing_points(torch.randn(50, 15))
+    with pytest.raises(ValueError, match="shape"):
+        head.seed_inducing_points(torch.randn(16))
 
 
 def test_set_num_data_scales_kl():
@@ -219,6 +223,24 @@ def test_dtype_cast_keeps_gp_double():
     assert all(p.dtype == torch.float32 for p in head.feature_extractor.parameters())
     mean, loss = head.forward_and_loss(torch.randn(32, 16), torch.randn(32, 2))
     assert torch.isfinite(loss) and mean.dtype == torch.float32
+
+
+@pytest.mark.parametrize("cast", [torch.float32, torch.float16])
+def test_dtype_cast_keeps_gp_values_exact(cast):
+    """A downcast of the parent leaves the float64 GP values bit-identical."""
+    torch.manual_seed(0)
+    head = _field_head()
+    gp_before = {
+        k: v.clone() for k, v in head.state_dict().items() if v.dtype == torch.float64
+    }
+    parent = nn.Module()
+    parent.head = head
+    parent.to(cast)
+    after = head.state_dict()
+    for k, v in gp_before.items():
+        assert after[k].dtype == torch.float64, k
+        assert torch.equal(after[k], v), k
+    assert all(p.dtype == cast for p in head.feature_extractor.parameters())
 
 
 def test_scalar_head_dtype_and_num_data():

@@ -178,6 +178,24 @@ def latent_distance_penalty(
     return torch.relu(margin * d_tgt - d_lat).mean(dim=1).sum() / max(b, 1)
 
 
+def _keep_float64(fn):
+    r"""Wrap a ``Module._apply`` function so float64 tensors keep their dtype.
+
+    Device moves and dtype-preserving functions pass through. When ``fn``
+    would cast a float64 tensor to another dtype, the original tensor is only
+    moved to the device ``fn`` targeted, so no precision is lost (casting down
+    and back up would round the values).
+    """
+
+    def apply(t: torch.Tensor) -> torch.Tensor:
+        out = fn(t)
+        if t.dtype == torch.float64 and out.dtype != torch.float64:
+            return t.to(device=out.device)
+        return out
+
+    return apply
+
+
 @torch.no_grad()
 def kmeans_medoids(
     x: Float[torch.Tensor, "points dim"],
@@ -199,11 +217,11 @@ def kmeans_medoids(
         Points of shape :math:`(N, D)`.
     k : int
         Number of medoids.
-    n_iter : int, optional
-        Lloyd iterations. Default is 25.
-    generator : torch.Generator | None, optional
-        CPU generator for the random draws, for reproducibility. Default is
-        ``None`` (torch's global RNG).
+    n_iter : int, optional, default=25
+        Lloyd iterations.
+    generator : torch.Generator | None, optional, default=None
+        CPU generator for the random draws, for reproducibility (``None`` uses
+        torch's global RNG).
 
     Returns
     -------
@@ -224,10 +242,15 @@ def kmeans_medoids(
     x = x.float()
     first = int(torch.randint(0, n, (1,), generator=generator))
     centres = [x[first]]
+    chosen = torch.zeros(n, dtype=torch.bool, device=x.device)
+    chosen[first] = True
     d2 = (x - x[first]).pow(2).sum(-1)
     for _ in range(1, k):
-        probs = (d2 / d2.sum().clamp_min(1e-30)).cpu()
-        nxt = int(torch.multinomial(probs, 1, generator=generator))
+        # Once every distinct row is a centre (fewer distinct rows than k),
+        # all distances are zero: draw uniformly from the rows not yet chosen.
+        weights = d2 if bool(d2.sum() > 0) else (~chosen).to(d2.dtype)
+        nxt = int(torch.multinomial(weights.cpu(), 1, generator=generator))
+        chosen[nxt] = True
         centres.append(x[nxt])
         d2 = torch.minimum(d2, (x - x[nxt]).pow(2).sum(-1))
     c = torch.stack(centres)

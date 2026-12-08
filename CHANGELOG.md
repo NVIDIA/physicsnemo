@@ -250,7 +250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `VariationalGPHead` and `FieldVariationalGPHead` keep their GP internals in
   float64 when a parent module is cast with `.to(dtype)` / `.float()` (as the
   active-learning `Driver` does), instead of failing in gpytorch on mixed
-  float32 / float64 operands.
+  float32 / float64 operands. The cast only moves them between devices, so
+  their values are not rounded.
 
 ### Security
 

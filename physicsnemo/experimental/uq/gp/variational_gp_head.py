@@ -56,6 +56,8 @@ from jaxtyping import Float
 
 from physicsnemo.core.version_check import check_version_spec
 
+from .training import _keep_float64
+
 _GPYTORCH_AVAILABLE = check_version_spec("gpytorch", hard_fail=False)
 
 if _GPYTORCH_AVAILABLE:
@@ -338,6 +340,11 @@ class VariationalGPHead(nn.Module):
         n : int
             Number of training samples (one per pooled embedding). Values
             below 1 are clamped to 1.
+
+        Returns
+        -------
+        None
+            The ELBO's ``num_data`` is updated in place.
         """
         self.mll.num_data = max(int(n), 1)
 
@@ -346,13 +353,18 @@ class VariationalGPHead(nn.Module):
 
         A blanket dtype cast of the parent model would otherwise downcast the
         GP layer while :meth:`_apply_fe` still upcasts embeddings to float64.
-        The feature extractor stays in the backbone's precision.
+        The GP internals only follow device moves, so a cast never rounds
+        them; the feature extractor follows ``fn`` and stays in the backbone's
+        precision.
         """
-        super()._apply(fn, recurse)
-        if self._use_double:
-            self.gp_layer.double()
-            self.likelihood.double()
-        return self
+        if not self._use_double:
+            return super()._apply(fn, recurse)
+        keep = _keep_float64(fn)
+        gp_ids = {id(self.gp_layer), id(self.likelihood), id(self.mll)}
+        if recurse:
+            for child in self.children():
+                child._apply(keep if id(child) in gp_ids else fn)
+        return super()._apply(keep, recurse=False)
 
     def _apply_fe(
         self, embedding: Float[torch.Tensor, "batch dim"]

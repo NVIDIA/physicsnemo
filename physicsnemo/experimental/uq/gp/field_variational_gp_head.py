@@ -145,6 +145,8 @@ from jaxtyping import Float
 
 from physicsnemo.core.version_check import check_version_spec
 
+from .training import _keep_float64, kmeans_medoids
+
 _GPYTORCH_AVAILABLE = check_version_spec("gpytorch", hard_fail=False)
 
 if _GPYTORCH_AVAILABLE:
@@ -458,6 +460,7 @@ class FieldVariationalGPHead(nn.Module):
             )
 
         self.num_tasks = num_tasks
+        self.input_dim = input_dim
         self._use_double = use_double
         self._jitter = jitter
         self._confidence_z = confidence_z
@@ -823,21 +826,34 @@ class FieldVariationalGPHead(nn.Module):
         Parameters
         ----------
         features : torch.Tensor
-            Candidate raw features of shape :math:`(..., D)`, the same space
-            :meth:`forward` takes; leading dims are flattened.
-        method : {"kmeans", "random"}, optional
-            Selection rule. Default is ``"kmeans"``.
-        generator : torch.Generator | None, optional
-            CPU generator for reproducible selection. Default is ``None``.
+            Candidate raw features of shape :math:`(..., D)` with
+            :math:`D` = ``input_dim``, the same space :meth:`forward` takes;
+            leading dims are flattened.
+        method : {"kmeans", "random"}, optional, default="kmeans"
+            Selection rule.
+        generator : torch.Generator | None, optional, default=None
+            CPU generator for reproducible selection (``None`` uses torch's
+            global RNG).
+
+        Returns
+        -------
+        None
+            The inducing points and variational distribution are updated in
+            place.
 
         Raises
         ------
         ValueError
-            If ``method`` is unknown or there are fewer candidates than
-            inducing points.
+            If ``features`` is not at least 2-D with last dim ``input_dim``,
+            ``method`` is unknown, or there are fewer candidates than inducing
+            points.
         """
-        from .training import kmeans_medoids
-
+        if not torch.compiler.is_compiling():
+            if features.ndim < 2 or features.shape[-1] != self.input_dim:
+                raise ValueError(
+                    f"Expected features of shape (..., {self.input_dim}) with at "
+                    f"least 2 dims, got tensor of shape {tuple(features.shape)}"
+                )
         if method not in ("kmeans", "random"):
             raise ValueError(f"method must be 'kmeans' or 'random', got {method!r}")
         raw, _ = self._flatten_points(features)
@@ -890,6 +906,11 @@ class FieldVariationalGPHead(nn.Module):
         n : int
             Number of training observations (points, for this head). Values
             below 1 are clamped to 1.
+
+        Returns
+        -------
+        None
+            The ELBO's ``num_data`` is updated in place.
         """
         n = max(int(n), 1)
         self.mll.num_data = n
@@ -905,10 +926,10 @@ class FieldVariationalGPHead(nn.Module):
 
         Parameters
         ----------
-        gp_lr : float, optional
-            Learning rate for GP state. Default is ``1e-2``.
-        nn_lr : float, optional
-            Learning rate for the networks. Default is ``1e-3``.
+        gp_lr : float, optional, default=1e-2
+            Learning rate for GP state.
+        nn_lr : float, optional, default=1e-3
+            Learning rate for the networks.
 
         Returns
         -------
@@ -936,17 +957,24 @@ class FieldVariationalGPHead(nn.Module):
         A blanket dtype cast of the parent model (e.g. ``model.to(device,
         torch.float32)``) would otherwise downcast the GP layer while
         :meth:`_apply_fe` still upcasts features to float64, and gpytorch then
-        fails on mixed dtypes. Only the GP internals are restored; the DKL
-        extractor and radial BatchNorm stay in the backbone's precision.
+        fails on mixed dtypes. The GP internals (including ``log_base_noise``
+        and the noise MLP) only follow device moves, so a cast never rounds
+        them; the DKL extractor and radial BatchNorm follow ``fn`` and stay in
+        the backbone's precision.
         """
-        super()._apply(fn, recurse)
-        if self._use_double:
-            for sub in (self.gp_layer, self.likelihood, self.noise_head):
-                if sub is not None:
-                    sub.double()
-            if self.log_base_noise is not None:
-                self.log_base_noise.data = self.log_base_noise.data.double()
-        return self
+        if not self._use_double:
+            return super()._apply(fn, recurse)
+        keep = _keep_float64(fn)
+        gp_ids = {
+            id(m)
+            for m in (self.gp_layer, self.likelihood, self.mll, self.noise_head)
+            if m is not None
+        }
+        if recurse:
+            for child in self.children():
+                child._apply(keep if id(child) in gp_ids else fn)
+        # The head's own tensors (``log_base_noise``) are GP state.
+        return super()._apply(keep, recurse=False)
 
     def forward(
         self, features: Float[torch.Tensor, "... dim"]
