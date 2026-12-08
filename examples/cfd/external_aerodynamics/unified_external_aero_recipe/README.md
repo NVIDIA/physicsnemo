@@ -21,12 +21,13 @@ Here, you're able to train (and run inference with) the following models:
 - [AB-UPT](https://arxiv.org/abs/2502.09692v4) (experimental; surface, volume, or joint)
 
 We currently support the following datasets:
+- [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
+  `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
 - DrivaerML
-
-Support for these datasets is coming imminently, with pre-processing support from
-PhysicsNeMo-Curator:
 - ShiftSUV Estate
 - ShiftSUV Fastback
+
+Support for these datasets is coming imminently:
 - ShiftWING
 - HiftliftAeroML
 
@@ -211,7 +212,7 @@ geometric embeddings.
 | Output | Pressure (1) + wall shear stress (3) = 4 channels |
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
-| Scheduler | StepLR (step=100, gamma=0.1) |
+| Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
 | Precision | bfloat16 (float16/float32 also supported) |
 | Batch size | 1 |
 
@@ -306,7 +307,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -366,6 +367,8 @@ targets, such as the volume interior and a surface point set. The keys:
   of another form (such as a `cell_data` one) is an error at startup.
 - `dataset_append_transforms: [...]` (model YAML) appends transforms to every
   chosen dataset's `pipeline.transforms`, for training and validation.
+  `dataset_prepend_transforms: [...]` puts them first instead, so they see
+  each sample as read, before every augmentation.
 - `extra_task: {transforms, targets, target_sources, field_weights}` (model
   YAML) adds a prediction set to every chosen dataset: its transforms run
   last, and its targets, sources and loss weights join the dataset's. In its
@@ -436,6 +439,17 @@ supports checkpointing (auto-resume), TensorBoard + JSONL logging,
 mixed precision (float16/bfloat16), `torch.compile`, and NVIDIA
 profiling.
 
+`training.ema_decay` (default `null`, off) keeps an exponential moving
+average of the weights with `physicsnemo.optim.ExponentialMovingAverage`,
+for example `training.ema_decay=0.9999`. Validation runs on the averages.
+Each checkpoint saves them in a file of their own, next to the model's
+file, which keeps the trained weights. A resume continues both, and
+`infer.py` scores the averages with `training.ema_decay` set.
+`training.ema_relative_std` (for example `0.05`) keeps a power-function
+average instead, whose width is a fixed fraction of the steps so far, so it
+needs no tuning to the run's length. `infer.py` scores the averages with
+either key set.
+
 ### Infer
 
 ```bash
@@ -469,8 +483,9 @@ ${output_dir}/${run_id}/
 - **Physical units**: written fields are re-dimensionalized
   (`redimensionalize=true`, default) by inverting normalization then
   non-dimensionalization; `rescale_geometry=true` additionally restores
-  physical-scale coordinates (the lost `CenterMesh` offset leaves them
-  centered at the origin).
+  physical scale and position, adding back the `CenterMesh` center that
+  the dataset stores in `global_data.center` (a dataset that does not
+  store it stays centered at the origin).
 - **Force / moment coefficients** (surface cases): integrates the
   predicted and reference surface traction over
   the `vehicle` boundary into `CD`/`CL`/`CS` (drag/lift/side) and
@@ -538,8 +553,8 @@ unified_external_aero_recipe/
     train.yaml                 # the training entry point
     infer.yaml                 # the inference entry point (companion)
     scheduler/                 # learning-rate schedules (Hydra group)
-      step_lr.yaml             # the default
-      warmup_cosine.yaml
+      step_lr.yaml
+      warmup_cosine.yaml       # the default
     model/                     # model templates (Hydra group)
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
@@ -547,7 +562,7 @@ unified_external_aero_recipe/
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
-      isla_{surface,volume,volume_joint}.yaml
+      isla_{surface,surface_shift_suv,volume,volume_joint}.yaml
       domino_{surface,volume}.yaml
   datasets/                    # one file per dataset (loaded at runtime
                                #  by load_dataset_config, NOT by Hydra)
@@ -580,7 +595,7 @@ unified_external_aero_recipe/
 ```yaml
 defaults:
   - base
-  - scheduler@training.scheduler: step_lr   # conf/scheduler/step_lr.yaml
+  - scheduler@training.scheduler: warmup_cosine   # conf/scheduler/warmup_cosine.yaml
   - _self_
   - model: geotransolver_volume
 
@@ -609,19 +624,57 @@ training:
     lr: 3.0e-3
 ```
 
-The schedule is the `scheduler` config group in `conf/scheduler/`.
-`step_lr` (the default) is StepLR with `step_size: 100` and `gamma: 0.1`.
-`warmup_cosine` is a warmup to the peak learning rate over the first 5 of 500
-epochs, then a cosine decay to 1e-6 (at the ISLA learning rate of 3.75e-4).
-Its default `pct_start: 0.01` assumes about 500 epochs:
-`training.num_epochs=100` raises, and fewer epochs get no warmup. For another
-length, set `training.scheduler.pct_start=<5/num_epochs>`. Under
-`scheduler_update_mode: step`, also set `training.scheduler.total_steps` to
-the number of optimizer updates.
-Pick one on the CLI (`scheduler@training.scheduler=warmup_cosine`) or in a
+### Learning-rate schedules
+
+The schedule is the `scheduler` config group in `conf/scheduler/`, one file per
+schedule. Over the default run (`lr=3e-3`, 500 epochs), they give these learning
+rates, on linear (left) and log (right) axes:
+
+![Learning rate over 500 epochs for warmup_cosine and step_lr, on linear and log axes](../../../../docs/img/unified_external_aero_recipe/lr_schedules.png)
+
+- `warmup_cosine` (the default) is torch's `OneCycleLR`: a half-cosine warmup
+  from the peak learning rate / 5 to the peak over the first 1% of the run, then
+  a half-cosine decay to the peak / 375 (1e-6 at the ISLA learning rate of
+  3.75e-4). It steps after every optimizer update, and `train.py` sets its
+  length from the train loader, so it fits any `training.num_epochs`.
+- `step_lr` is `StepLR`: the learning rate drops tenfold every 100 epochs
+  (`step_size: 100`, `gamma: 0.1`). It steps once per epoch.
+
+Pick one on the CLI (`scheduler@training.scheduler=step_lr`) or in a
 model template's defaults list
 (`- override /scheduler@training.scheduler: warmup_cosine`). Its keys
-still take CLI overrides, such as `training.scheduler.gamma=0.5`.
+still take CLI overrides, such as `training.scheduler.gamma=0.5` after
+`scheduler@training.scheduler=step_lr`. A key that the chosen schedule
+lacks fails to compose.
+
+To bring your own schedule:
+
+1. Add a file to `conf/scheduler/`, such as `conf/scheduler/cosine.yaml`:
+
+   ```yaml
+   _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+   update_mode: epoch
+   T_max: ${training.num_epochs}
+   eta_min: 1.0e-6
+   ```
+
+   `update_mode` sets when the schedule steps: `epoch` once per epoch, or
+   `step` after every optimizer update. A `steps_per_epoch: ???` key gets the
+   number of optimizer updates per epoch, or 1 under `update_mode: epoch`.
+   `train.py` passes the optimizer and every key but `_target_` and
+   `update_mode` to the `_target_` class, then calls its `step()` with no
+   arguments, so `ReduceLROnPlateau` does not fit. A class of your own works
+   too: subclass `torch.optim.lr_scheduler.LRScheduler` in
+   `src/my_schedules.py` and set `_target_: my_schedules.MySchedule`.
+2. Train with it: `python src/train.py scheduler@training.scheduler=cosine`.
+
+`training.scheduler_update_mode=step` or `=epoch` forces one mode on any
+schedule. A `OneCycleLR` warmup of one step or less becomes none, since
+`OneCycleLR` raises `ZeroDivisionError` on a one-step warmup. A checkpoint
+keeps its schedule's length in updates, so resume on the same number of GPUs.
+Resume a `warmup_cosine` run trained before it stepped per update with
+`training.scheduler_update_mode=epoch`, and a StepLR run with
+`scheduler@training.scheduler=step_lr`.
 
 ### How the pieces compose
 
@@ -674,7 +727,10 @@ Notes on the composition:
 
 ### Recipe Gallery
 
-Canonical CLI invocations for every named recipe the recipe ships with:
+Canonical CLI invocations for every named recipe the recipe ships with.
+Those that set `training.scheduler.step_size` or `gamma` keep StepLR with
+`scheduler@training.scheduler=step_lr`, and SMART selects it in its model
+templates. Every other recipe trains with the default `warmup_cosine`.
 
 ```bash
 # Default (GeoTransolver + DrivAerML volume)
@@ -693,6 +749,7 @@ python src/train.py model=geotransolver_volume dataset=drivaer_ml_volume \
     +model.attention_type=GALE_FA model.n_layers=20 \
     model.state_mixing_mode=concat_project \
     sampling_resolution=100000 'metrics=[l2,l1]' \
+    scheduler@training.scheduler=step_lr \
     training.scheduler.step_size=50 training.scheduler.gamma=0.05 \
     dataloader.pin_memory=false
 
@@ -703,20 +760,25 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 
 # Transolver
 python src/train.py model=transolver_surface dataset=drivaer_ml_surface \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=transolver_volume dataset=drivaer_ml_volume \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # Transolver across DrivAerML + SHIFT SUV (multi-dataset)
 python src/train.py model=transolver_surface dataset=drivaer_ml_surface \
     'extra_datasets=[shift_suv_estate_surface, shift_suv_fastback_surface]' \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # FLARE
 python src/train.py model=flare_surface dataset=drivaer_ml_surface \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=flare_volume dataset=drivaer_ml_volume \
-    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 
 # SMART (experimental, separate surface and volume models)
 python src/train.py model=smart_surface dataset=drivaer_ml_surface
@@ -744,16 +806,25 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume \
     compile=false training.num_epochs=200 sampling_resolution=100000
 
+# AirfRANS (convert the download first; see the AirfRANS section below)
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
+python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
 # DoMINO (DRAFT, doesn't run end-to-end)
 python src/train.py model=domino_surface dataset=drivaer_ml_surface \
-    compile=false training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    compile=false training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 python src/train.py model=domino_volume dataset=drivaer_ml_volume \
-    compile=false training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+    compile=false training.optimizer.lr=1e-3 \
+    scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
 ```
 
 Note the `+` prefix on `+model.attention_type=...` — Hydra requires `+`
@@ -843,15 +914,63 @@ the dataset files and the other models' samples stay as they are.
   `sampling_resolution=200000 model.n_boundary_tokens=200000`, needs about
   234 GiB. Inference reports no integrated forces for this config, since
   the force code integrates only at the vehicle's cell centroids.
+- `isla_surface_shift_suv` is `isla_surface` on SHIFT-SUV. Its case files
+  store the vehicle alone, while the CFD domain is a box. The dataset files
+  hold the box as `domain_box` constants, and the config's
+  `dataset_prepend_transforms: [AddBoxBoundaries]` builds its `inlet`,
+  `outlet`, `floor`, `side_walls` and `roof` in the files' raw metres,
+  before any augmentation, so every transform moves the box with the
+  vehicle.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
-files wind the vehicle with its normals into the body, so all three configs
-append `FlipBoundaryOrientation` for the vehicle. They then declare
-`dataset_overrides: {surface_normals_point: outward}`, so the force
-coefficients keep their sign. All three use the `warmup_cosine` schedule,
+DrivAerML files wind the vehicle with its normals into the body, so the
+three DrivAerML configs append `FlipBoundaryOrientation` for the vehicle.
+They then declare `dataset_overrides: {surface_normals_point: outward}`, so
+the force coefficients keep their sign. The SHIFT-SUV files wind the vehicle
+into the fluid already. All ISLA configs use the `warmup_cosine` schedule,
 a learning rate of 3.75e-4, and `compile: false` with the model's own
 per-block compile (`model.compile_blocks: true`). Its fast paths on CUDA
 need Triton.
+
+### AirfRANS
+
+[AirfRANS](https://airfrans.readthedocs.io) (Bonnet et al., 2022) holds
+1,000 two-dimensional incompressible RANS solutions around NACA airfoils,
+under the Open Database License. Download it with the `airfrans` package or
+from its documentation. The recipe ships no AirfRANS data, and needs no outside
+pre-processing: `tools/convert_airfrans.py` turns your download's `Dataset`
+folder into the recipe's case files.
+
+```bash
+python tools/convert_airfrans.py <download>/Dataset <out_dir>
+```
+
+Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh` in the
+plane `z = 0`: the solution points with `velocity`, `pressure`, `nut`, `sdf`
+and `sdf_normals`, the `airfoil` and `freestream` curves, and the case's
+freestream values in `global_data`. The converter writes `manifest.json`
+beside the cases, listing only the cases it converted. Set
+`airfrans: <out_dir>` in `datasets/dataset_paths.yaml`
+and train with a model's AirfRANS config:
+
+```bash
+python src/train.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    train_split=full_train val_split=full_test
+```
+
+The manifest has train and test splits only (`full_*`, `scarce_train`,
+`reynolds_*` and `aoa_*`), so `val_split` names a test split. The speed
+varies per case, so `geotransolver_volume_airfrans` and
+`transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
+and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
+speed in place. Inference writes this standardized `U_inf_mag` with its
+predictions, and `U_inf` keeps the physical speed. To score a run on the test
+split:
+
+```bash
+python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    run_id=<run_id> train_split=full_train infer_split=full_test
+```
 
 ### Dataset config anatomy
 
@@ -1034,14 +1153,17 @@ No Python code changes are needed.
 Training and validation metrics are logged in two places per run:
 
 - **TensorBoard** under `${output_dir}/${run_id}/tb/{train,val}/`. Per-step
-  loss / per-field loss / per-field metrics / learning rate / step time /
-  GPU memory go in the `train/` writer; per-epoch summaries (loss + metrics)
-  go in both writers.
+  loss / per-field loss / per-field metrics / learning rate / step and
+  iteration times / GPU memory go in the `train/` writer; per-epoch summaries
+  (loss + metrics) go in both writers.
 - **JSONL** at `${output_dir}/${run_id}/metrics.jsonl`. One record per
   line, tagged by a `phase` field: `config` (resolved run config),
   `dataset` (split sizes + targets), `train_step` / `val_step` (per-step
-  loss + metrics), and `train_summary` / `val_summary` (per-epoch loss +
-  metrics). Easy to grep, easy to ship to an external store.
+  loss + metrics; `train_step` adds the learning rate `lr`), and
+  `train_summary` / `val_summary` (per-epoch loss + metrics, `lr` on
+  `train_summary`, `epoch_seconds`, and on GPU `peak_memory_gib`, the epoch's
+  peak allocated memory, maximum over ranks). Easy to grep, easy to ship to an
+  external store.
 
 Under multi-GPU (DDP), all logged loss and metric values -- per-step and
 per-epoch alike -- are global all-rank means (reduced across ranks with a
@@ -1050,9 +1172,13 @@ TensorBoard / JSONL files; no external tracker required.
 
 The training loop does not wait for the GPU to read back each step's values:
 a step's console line, TensorBoard scalars and JSONL record are written once
-its values reach the host, usually about one step later. `step_time_s` is the
-host's time for the step, including any wait for the GPU inside it, so compare
-speed by the epoch's wall time per step.
+its values reach the host, usually about one step later. Each step logs two
+times (console `Step:` and `Iter:`). `step_time_s` is the host's time for the
+step, including any wait for the GPU inside it, but not the device work still
+queued. `iter_time_s` is the time per iteration on the GPU's stream, between
+consecutive steps' logs, and is read once the step's values have landed, so it
+adds no host sync. Off GPU it equals `step_time_s`. Compare speed by
+`iter_time_s` or by the epoch's wall time per step.
 
 ## Source modules
 

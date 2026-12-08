@@ -57,6 +57,7 @@ pipeline:
       global_data: [TimeValue]
     - _target_: ${dp:CenterMesh}
       use_area_weighting: false
+      store_center_as: center
     - _target_: ${dp:NonDimensionalizeByMetadata}
       fields:
         pMeanTrim: pressure

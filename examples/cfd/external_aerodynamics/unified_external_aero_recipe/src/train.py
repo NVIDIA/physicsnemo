@@ -33,6 +33,7 @@ Usage::
     python src/train.py benchmark_io=true +training.benchmark_max_steps=20
 """
 
+import gc
 import math
 import os
 import time
@@ -68,19 +69,22 @@ from utils import (
     make_jsonl_logger,
     recursive_to_device,
     resolve_field_weights,
+    resolve_scheduler,
     set_seed,
 )
 
 from physicsnemo import datapipes  # noqa: F401 - registers ${dp:...} resolver
 from physicsnemo.datapipes import DataLoader
-from physicsnemo.distributed import DistributedManager
+from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.domain_parallel import sync_module_over_mesh
 from physicsnemo.mesh import MESH_FIELD_ASSOCIATIONS, DomainMesh, Mesh
+from physicsnemo.optim import ExponentialMovingAverage
 from physicsnemo.utils import load_checkpoint, save_checkpoint
 from physicsnemo.utils.logging import (
     NonBlockingLogger,
     PythonLogger,
     RankZeroLoggingWrapper,
+    write_tensorboard_scalars,
 )
 from physicsnemo.utils.profiling import Profiler, profile
 
@@ -246,6 +250,21 @@ def _log_to_tensorboard(
         writer.add_scalar(f"{tag_prefix}/{k}", v, global_step=global_step)
 
 
+def _log_step_to_tensorboard(
+    writer: SummaryWriter | None,
+    values: Mapping[str, float],
+    global_step: int,
+) -> None:
+    """Write one step's ``{tag: scalar}`` mapping to TensorBoard as one event
+    (:func:`~physicsnemo.utils.logging.write_tensorboard_scalars`), not one per tag, so the
+    training loop waits less for the file system. No-op when *writer* is
+    ``None``.
+    """
+    if writer is None:
+        return
+    write_tensorboard_scalars(writer, values, global_step)
+
+
 ### ---------------------------------------------------------------------------
 ### Forward pass
 ### ---------------------------------------------------------------------------
@@ -352,6 +371,7 @@ def _run_epoch(
     scaler: GradScaler | None = None,
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -361,11 +381,24 @@ def _run_epoch(
     step and emits per-step TensorBoard + JSONL entries (``phase:
     "train_step"``); val mode wraps the loop in ``torch.no_grad()``, skips
     TensorBoard per-step logging, and emits a JSONL record per step (``phase:
-    "val_step"``) carrying ``epoch``, ``val_step``, ``loss``, ``step_time_s``
-    and the per-field losses and metrics (no ``mem_gb``). Each step's records
-    are logged once its values reach the host
+    "val_step"``) carrying ``epoch``, ``val_step``, ``loss``, ``step_time_s``,
+    ``iter_time_s`` and the per-field losses and metrics (no ``mem_gb``).
+    Each step's records are logged once its values reach the host
     (:class:`~physicsnemo.utils.logging.NonBlockingLogger`), so logging never
-    makes a step wait for the GPU.
+    makes a step wait for the GPU. Epoch summaries carry ``epoch_seconds``
+    and, on GPU, ``peak_memory_gib``: the epoch's peak allocated memory, the
+    maximum over ranks.
+
+    The two per-step times (console ``Step:`` and ``Iter:``):
+
+    - ``step_time_s``: host time from the end of the previous step, the
+      loader's fetch included, to just before this step's log; it misses the
+      device work still queued.
+    - ``iter_time_s``: the time per iteration on the device's stream, between
+      consecutive steps' logs (the first from the start of the loop), read
+      once the step's values have landed, so it adds no host sync
+      (``NonBlockingLogger(device_time=True)``). The iteration times sum to
+      the loop's time. Off CUDA it is ``step_time_s``.
 
     Args:
         mode: ``"train"`` or ``"val"``. ``"train"`` requires *optimizer*
@@ -377,6 +410,8 @@ def _run_epoch(
         log_jsonl: Optional ``record -> None`` callback for JSONL logs.
             See ``forward_pass`` and ``main`` docstrings for the rest of
             the parameters.
+        ema: The EMA of the weights (``training.ema_decay``), updated after
+            each optimizer step (train mode only).
     """
     is_train = mode == "train"
     if is_train and (optimizer is None or scheduler is None):
@@ -405,9 +440,17 @@ def _run_epoch(
     output_layout = resolve_output_layout(cfg)
 
     def log_step(
-        values: dict[str, Any], i: int, step_dt: float, mem_gb: float, lr: float | None
+        values: dict[str, Any],
+        i: int,
+        step_dt: float,
+        mem_gb: float,
+        lr: float | None,
+        device_seconds: float | None = None,
     ) -> None:
-        """Log one step once its values, global all-rank means, reach the host."""
+        """Log one step once its values, global all-rank means, reach the host.
+        ``device_seconds`` is the step's time on the device's stream, or
+        ``None`` off CUDA, where the host's step time is the iteration's."""
+        iter_dt = step_dt if device_seconds is None else device_seconds
         step_loss, step_losses, step_metrics = _step_means(values)
         ### Train mode includes Mem in the per-step line; val drops it
         ### because the no_grad path is the lowest-noise place to look.
@@ -415,7 +458,8 @@ def _run_epoch(
         logger.info(
             f"{log_prefix} {epoch} [{i + 1}/{num_steps}] "
             f"Loss: {step_loss:.6f} "
-            f"Step: {step_dt:.3f}s"
+            f"Step: {step_dt:.3f}s "
+            f"Iter: {iter_dt:.3f}s"
             f"{mem_str}"
         )
 
@@ -426,26 +470,31 @@ def _run_epoch(
         if is_rank0:
             if is_train:
                 global_step = epoch * num_steps + i
-                if writer is not None:
-                    ### Tags: iteration/loss/... and iteration/metrics/...
-                    _log_to_tensorboard(writer, step_losses, "iteration", global_step)
-                    _log_to_tensorboard(
-                        writer, step_metrics, "iteration/metrics", global_step
-                    )
-                    for tag, value in (
-                        ("lr", lr),
-                        ("performance/mem_gb", mem_gb),
-                        ("performance/step_time_s", step_dt),
-                    ):
-                        writer.add_scalar(f"iteration/{tag}", value, global_step)
+                ### Tags: iteration/loss/... and iteration/metrics/...
+                _log_step_to_tensorboard(
+                    writer,
+                    {
+                        **{f"iteration/{k}": v for k, v in step_losses.items()},
+                        **{
+                            f"iteration/metrics/{k}": v for k, v in step_metrics.items()
+                        },
+                        "iteration/lr": lr,
+                        "iteration/performance/mem_gb": mem_gb,
+                        "iteration/performance/step_time_s": step_dt,
+                        "iteration/performance/iter_time_s": iter_dt,
+                    },
+                    global_step,
+                )
                 if log_jsonl is not None:
                     log_jsonl(
                         {
                             "phase": "train_step",
                             "global_step": global_step,
                             "loss": step_loss,
+                            "lr": lr,
                             "mem_gb": mem_gb,
                             "step_time_s": step_dt,
+                            "iter_time_s": iter_dt,
                             **step_losses,
                             **step_metrics,
                         }
@@ -459,15 +508,23 @@ def _run_epoch(
                         "val_step": i,
                         "loss": step_loss,
                         "step_time_s": step_dt,
+                        "iter_time_s": iter_dt,
                         **step_losses,
                         **step_metrics,
                     }
                 )
 
+    ### Each summary's peak memory measures only its own epoch.
+    on_cuda = torch.device(dist_manager.device).type == "cuda"
+    if on_cuda:
+        torch.cuda.reset_peak_memory_stats(dist_manager.device)
+
     epoch_t0 = time.perf_counter()
     ### Each step logs once its values reach the host, usually a step later;
     ### the block's end waits for the rest.
-    step_logger = NonBlockingLogger(log_step, reduce_op=dist.ReduceOp.AVG)
+    step_logger = NonBlockingLogger(
+        log_step, reduce_op=dist.ReduceOp.AVG, device_time=on_cuda
+    )
     with grad_ctx, step_logger:
         step_t0 = time.perf_counter()
         for i, batch in enumerate(dataloader):
@@ -493,6 +550,8 @@ def _run_epoch(
                 else:
                     loss.backward()
                     optimizer.step()
+                if ema is not None:
+                    ema.update()
                 if cfg.training.get("scheduler_update_mode", "epoch") == "step":
                     scheduler.step()
 
@@ -562,6 +621,16 @@ def _run_epoch(
         f"({n_local} steps, {epoch_dt / n:.3f}s/step avg)"
     )
 
+    ### Peak device memory of the epoch, the maximum over ranks: one
+    ### all_reduce and one host read per epoch.
+    peak_gib = None
+    if on_cuda:
+        peak = torch.tensor(
+            torch.cuda.max_memory_allocated(dist_manager.device) / 2**30,
+            device=dist_manager.device,
+        )
+        peak_gib = fused_all_reduce(peak, op=dist.ReduceOp.MAX).item()
+
     if is_rank0:
         _log_to_tensorboard(writer, avg_losses, "epoch", epoch)
         _log_to_tensorboard(writer, avg_metrics, "epoch/metrics", epoch)
@@ -572,8 +641,13 @@ def _run_epoch(
                     "phase": summary_phase,
                     "epoch": epoch,
                     "loss": avg_loss,
+                    ### group 0's lr, as the last train_step's (under per-epoch
+                    ### stepping, the lr the epoch trained at)
+                    **({"lr": scheduler.get_last_lr()[0]} if is_train else {}),
                     **avg_losses,
                     **avg_metrics,
+                    "epoch_seconds": epoch_dt,
+                    **({"peak_memory_gib": peak_gib} if peak_gib is not None else {}),
                 }
             )
 
@@ -598,6 +672,7 @@ def train_epoch(
     target_config: dict[str, FieldType],
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -617,6 +692,7 @@ def train_epoch(
         scaler=scaler,
         writer=train_writer,
         log_jsonl=log_jsonl,
+        ema=ema,
     )
 
 
@@ -635,23 +711,26 @@ def val_epoch(
     target_config: dict[str, FieldType],
     val_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
+    ema: ExponentialMovingAverage | None = None,
 ) -> tuple[float, dict[str, float]]:
-    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode)."""
-    return _run_epoch(
-        dataloader,
-        model,
-        loss_calculator,
-        metric_calculator,
-        logger,
-        epoch,
-        cfg,
-        dist_manager,
-        mode="val",
-        output_type=output_type,
-        target_config=target_config,
-        writer=val_writer,
-        log_jsonl=log_jsonl,
-    )
+    """Run one validation epoch (delegates to :func:`_run_epoch` in val mode),
+    with the model holding the EMA of its weights when ``ema`` is given."""
+    with nullcontext() if ema is None else ema.swapped():
+        return _run_epoch(
+            dataloader,
+            model,
+            loss_calculator,
+            metric_calculator,
+            logger,
+            epoch,
+            cfg,
+            dist_manager,
+            mode="val",
+            output_type=output_type,
+            target_config=target_config,
+            writer=val_writer,
+            log_jsonl=log_jsonl,
+        )
 
 
 ### ---------------------------------------------------------------------------
@@ -846,6 +925,7 @@ def main(cfg: DictConfig) -> None:
         data_parallel_mesh=data_parallel_mesh,
     )
     target_config: dict[str, FieldType] = dataset_info["targets"]
+    resolve_scheduler(cfg, updates_per_epoch=len(train_loader))
     ### `metrics_list` is derived later from cfg.metrics (recipe-side);
     ### build_dataloaders no longer ships a "metrics" key in dataset_info.
 
@@ -984,12 +1064,22 @@ def main(cfg: DictConfig) -> None:
         f"Model contract: input_type={cfg.input_type}, output_type={output_type}"
     )
 
+    ### The EMA of the weights (`training.ema_decay` or
+    ### `training.ema_relative_std`) is checkpointed as a file of its own; the
+    ### model's file keeps the trained weights.
+    ema_decay = cfg.training.get("ema_decay", None)
+    ema_relative_std = cfg.training.get("ema_relative_std", None)
+    ema = (
+        None
+        if ema_decay is None and ema_relative_std is None
+        else ExponentialMovingAverage(model, ema_decay, relative_std=ema_relative_std)
+    )
     ckpt_args = {
         "path": os.path.join(checkpoint_dir, cfg.run_id, "checkpoints"),
         "optimizer": optimizer,
         "scheduler": scheduler,
         "scaler": scaler,
-        "models": model,
+        "models": model if ema is None else [model, ema],
     }
     loaded_epoch = load_checkpoint(device=device, **ckpt_args)
 
@@ -1027,6 +1117,7 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 train_writer=train_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
 
             val_loss, val_metrics = val_epoch(
@@ -1042,7 +1133,17 @@ def main(cfg: DictConfig) -> None:
                 target_config=target_config,
                 val_writer=val_writer,
                 log_jsonl=log_jsonl,
+                ema=ema,
             )
+
+            ### A training process can hold over a million long-lived Python
+            ### objects, and every full collection scans them all, stalling
+            ### every DDP rank. After the first epoch, collect once and freeze
+            ### the survivors, so later collections skip them. A reference
+            ### cycle through a frozen object is never collected.
+            if epoch == loaded_epoch:
+                gc.collect()
+                gc.freeze()
 
             if is_rank0:
                 all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))

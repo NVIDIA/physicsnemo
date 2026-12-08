@@ -578,6 +578,95 @@ def test_far_admissions_satisfy_mac_in_float64(device):
 # ---------------------------------------------------------------------------
 
 
+def _one_leaf_forest(lo, hi, diameter_sq, device):
+    """A forest of one-leaf trees, one per row of ``lo`` and ``hi`` ``(n, 3)``
+    (each leaf a source at ``lo``), with the given squared diagonals ``(n,)``."""
+    n = lo.shape[0]
+    ar, one = (
+        torch.arange(n, device=device),
+        torch.ones(n, dtype=torch.long, device=device),
+    )
+    leaves = torch.full((n,), -1, device=device)
+    return ClusterTree(
+        node_aabb_min=lo,
+        node_aabb_max=hi,
+        node_diameter_sq=diameter_sq,
+        node_left_child=leaves,
+        node_right_child=leaves,
+        leaf_start=ar,
+        leaf_count=one,
+        node_range_start=ar,
+        node_range_count=one,
+        node_total_area=one.float(),
+        sorted_source_order=ar,
+        source_points=lo,
+        max_depth=torch.zeros((), dtype=torch.long, device=device),
+        root_ids=ar,
+        batch_size=torch.Size([]),
+    )
+
+
+def _float32_tie(seed=0):
+    """Gaps ``(3,)`` and a squared diagonal, float32, at which the squared gaps
+    summed as ``(x + y) + z`` pass the walk's ``(sqrt(d_sq) + 0) ** 2`` and
+    summed as ``x + (y + z)`` equal it."""
+    g = torch.Generator().manual_seed(seed)
+    while True:
+        d_sq = torch.rand((), generator=g) * 0.3 + 0.1
+        limit = d_sq.sqrt().pow(2)  # what the walk compares with
+        xy = torch.rand(2, generator=g) * limit.sqrt() * 0.6
+        z0 = (limit - xy.pow(2).sum()).clamp_min(0).sqrt()
+        ### z0 and its neighbours within 8 ulps
+        for z in (z0.view(torch.int32) + torch.arange(-8, 9, dtype=torch.int32)).view(
+            torch.float32
+        ):
+            x, y, zz = (*xy.pow(2), z * z)
+            if (x + y) + zz > limit and x + (y + zz) == limit:
+                return torch.stack([*xy, z]), d_sq
+
+
+@pytest.mark.parametrize("n", [1, 2**31 // 12 + 1])
+def test_squared_gaps_sum_axis_by_axis(device, n):
+    """Both walks' opening tests sum the squared gaps as ``(x + y) + z``, the
+    Warp walks' order: at a float32 tie the other association, ``x + (y + z)``,
+    falls on the other side of the test. On CUDA, ``sum(dim=0)`` adds
+    ``x + (y + z)`` from ``2**31 // 12 + 1`` float32 columns, where torch splits
+    the sum, so that size catches a return to it (it peaks at 3.3 GiB)."""
+    from physicsnemo.mesh.spatial.cluster_tree import _sum_squares_in_order
+
+    if n > 1 and (device == "cpu" or torch.cuda.mem_get_info()[0] < 4 * 2**30):
+        pytest.skip("needs CUDA and about 4 GiB of free device memory")
+    gap, d_sq = _float32_tie()
+    sq = gap.to(device).pow(2)[:, None].expand(3, n).contiguous()
+    limit = d_sq.sqrt().pow(2).to(device).reshape(1)
+    x, y, z = sq[:, :1]
+    assert torch.equal(x + (y + z), limit)
+    got = _sum_squares_in_order(sq, torch.float32)
+    assert torch.equal(got[:1], (x + y) + z)
+    assert bool((got > limit).all())
+
+
+@pytest.mark.cuda
+def test_dual_opening_test_sums_the_axes_in_order_at_any_size():
+    """The dual walk's opening test sums the squared gaps axis by axis,
+    ``(x + y) + z``, however many node pairs a level holds: CUDA's
+    ``sum(dim=0)`` of a ``(3, N)`` float32 tensor associates the axes as
+    ``x + (y + z)`` for 1.8e8 to 2.7e8 pairs, which decided a tie the other
+    way.
+    Every one of the 2e8 root pairs here is far only in order."""
+    dev = torch.device("cuda")
+    n_t, n_s = 10_000, 20_000  # 2e8 root pairs
+    if torch.cuda.mem_get_info(dev)[0] < 96 * 2**30:
+        pytest.skip("needs about 96 GiB of free device memory")
+    gap, d_sq = _float32_tie()
+    zero = torch.zeros(n_t, 3, device=dev)
+    targets = _one_leaf_forest(zero, zero, torch.zeros(n_t, device=dev), dev)
+    lo = gap.to(dev).expand(n_s, 3).contiguous()
+    sources = _one_leaf_forest(lo, lo + 1.0, d_sq.to(dev).expand(n_s).contiguous(), dev)
+    plan = sources.find_dual_interaction_pairs(targets, theta=1.0, validate=False)
+    assert plan.far_target_node_ids.numel() == n_t * n_s
+
+
 @pytest.mark.parametrize("n_dims", [2, 3])
 @pytest.mark.parametrize("theta", [0.0, 0.7, 1.5])
 @pytest.mark.parametrize("leaf_size", [1, 7])
@@ -1739,6 +1828,34 @@ def test_warp_build_non_default_cuda_stream():
     assert not _tree_differences(forest, baseline)
 
 
+@pytest.mark.cuda
+def test_node_areas_and_means_of_a_large_tree_repeat_on_cuda():
+    """A tree's node areas and node means are the same in every bit build after
+    build on CUDA, at a size where ATen's own scan of the sorted areas is not
+    (pytorch/pytorch#75240): a million points in one tree and in three, areas
+    spread over decades, and a million points on a line, whose aggregates with
+    no source data scan one coordinate and the areas."""
+    n = 1_000_000
+    points = _points(n, 3, "cuda", seed=71)
+    line = points[:, :1].contiguous()
+    areas = (2.0 * _points(n, 1, "cuda", seed=72)[:, 0]).exp()
+    groups = torch.arange(n, device="cuda") % 3
+
+    def build():
+        tree = ClusterTree.from_points(points, leaf_size=4, areas=areas)
+        forest, _ = ClusterTree.from_point_groups(
+            points, groups, n_groups=3, leaf_size=4, areas=areas
+        )
+        centroid = tree.compute_source_aggregates(points, areas).node_centroid
+        line_tree = ClusterTree.from_points(line, leaf_size=4, areas=areas)
+        on_line = line_tree.compute_source_aggregates(line, areas).node_centroid
+        return tree.node_total_area, forest.node_total_area, centroid, on_line
+
+    first = build()
+    for _ in range(4):
+        assert all(map(_bitwise, build(), first))
+
+
 def test_importing_the_package_registers_no_warp_tree_kernels():
     """The Warp modules are imported on first use, not with the package."""
     import subprocess
@@ -1893,11 +2010,16 @@ def test_warp_walk_is_the_torch_walk(device, n_dims, dtype, theta):
 
 @pytest.mark.parametrize("implementation", ["torch", "warp"])
 @pytest.mark.parametrize("n_dims", [2, 3])
-def test_point_plan_with_a_row_of_targets_per_root(device, implementation, n_dims):
+def test_point_plan_with_a_row_of_targets_per_root(
+    device, implementation, n_dims, monkeypatch
+):
     """With targets ``(R, M, D)`` and ``root_rows``, each root's tree reads
     its row: the plan is that of one walk per row, each root's entries taken
     from its row's walk, in the walk's order (so the torch and Warp walks give
-    the same plan); ``count_only`` counts it; bad rows are refused."""
+    the same plan, the Warp walk's also in ranges of targets); ``count_only``
+    counts it; bad rows are refused."""
+    import physicsnemo.mesh.spatial.cluster_tree as ct
+
     points, groups, _, n_groups = _group_case(device, n_dims, seed=66)
     forest, _ = ClusterTree.from_point_groups(
         points, groups, n_groups=n_groups, leaf_size=4
@@ -1933,6 +2055,16 @@ def test_point_plan_with_a_row_of_targets_per_root(device, implementation, n_dim
     assert torch.equal(plan.near_source_ids, near[1])
     assert torch.equal(plan.far_target_ids, far[0])
     assert torch.equal(plan.far_source_node_ids, far[1])
+    if implementation == "warp":
+        ### Arrays past the limit: the fill takes ranges of targets.
+        limit = plan.n_far // 3
+        assert limit > max(targets.numel(), forest.n_nodes * n_dims)  # Warp still walks
+        with monkeypatch.context() as m:
+            m.setattr(ct, "_WARP_MAX_ELEMENTS", limit)
+            ranged = forest.find_point_interaction_pairs(
+                targets, implementation="warp", root_rows=rows, **kwargs
+            )
+        assert _same_point_plans(ranged, plan)
     n_near, n_far = forest.find_point_interaction_pairs(
         targets,
         implementation=implementation,
@@ -1976,13 +2108,15 @@ def test_warp_walk_opening_test_is_the_torch_walks_at_the_threshold(
     c = torch.randn(n, d, generator=g, dtype=f64) * 3 * scale
     half = torch.rand(n, d, generator=g, dtype=f64) * scale
     p, lo, hi = (x.to(boxes).to(dev) for x in (p, c - half, c + half))
-    ar, one = torch.arange(n, device=dev), torch.ones(n, dtype=torch.long, device=dev)
+    ar = torch.arange(n, device=dev)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=autocast):
         pt = p.t().contiguous()
         gap = torch.clamp(
             torch.maximum(pt - hi.t().contiguous(), lo.t().contiguous() - pt), min=0
         )
-        at = (gap.pow(2).sum(dim=0) * theta**2).to(diagonals)
+        sq = gap.pow(2)
+        wide = sq.to(torch.promote_types(sq.dtype, torch.float32))
+        at = (((wide[0] + wide[1]) + wide[2]).to(sq.dtype) * theta**2).to(diagonals)
         bits = {
             torch.bfloat16: torch.int16,
             torch.float16: torch.int16,
@@ -1993,24 +2127,7 @@ def test_warp_walk_opening_test_is_the_torch_walks_at_the_threshold(
             at > 0, (at.view(bits[diagonals]) - 1).view(diagonals), at
         )  # one ulp toward zero
         diam_sq = torch.where(ar % 2 == 0, at, below)
-        leaves = torch.full((n,), -1, device=dev)
-        tree = ClusterTree(
-            node_aabb_min=lo,
-            node_aabb_max=hi,
-            node_diameter_sq=diam_sq,
-            node_left_child=leaves,
-            node_right_child=leaves,
-            leaf_start=ar,
-            leaf_count=one,
-            node_range_start=ar,
-            node_range_count=one,
-            node_total_area=one.float(),
-            sorted_source_order=ar,
-            source_points=p.float(),
-            max_depth=torch.zeros((), dtype=torch.long, device=dev),
-            root_ids=ar,
-            batch_size=torch.Size([]),
-        )
+        tree = _one_leaf_forest(lo, hi, diam_sq, dev)
         plans = [
             tree.find_point_interaction_pairs(p, theta=theta, implementation=impl)
             for impl in ("torch", "warp")
@@ -2066,8 +2183,10 @@ def _left_deep_tree(depth, device):
 
 def test_warp_walk_refuses_or_falls_back_past_its_limits(monkeypatch):
     """A forced Warp walk refuses trees it cannot take (4-D), a walk too deep
-    for its stack and streams past Warp's array limit; under ``None`` such
-    walks run in torch."""
+    for its stack and a target whose entries pass Warp's array limit; under
+    ``None`` such walks run in torch. Streams past the limit are filled in
+    ranges of targets that fit, with the same plan."""
+    import physicsnemo.mesh.spatial._point_walk_warp as pw
     import physicsnemo.mesh.spatial.cluster_tree as ct
 
     ### The torch walk takes trees up to about 64 levels deeper than a Morton
@@ -2092,13 +2211,42 @@ def test_warp_walk_refuses_or_falls_back_past_its_limits(monkeypatch):
         )
     sources = _points(300, 3, "cpu", seed=55)
     tree4 = ClusterTree.from_points(sources, leaf_size=4)
-    targets4 = _points(40, 3, "cpu", seed=56) * 3.0
+    targets4 = _points(400, 3, "cpu", seed=56) * 3.0
     ref4 = tree4.find_point_interaction_pairs(targets4, implementation="torch")
-    monkeypatch.setattr(ct, "_WARP_MAX_ELEMENTS", ref4.n_near)
-    with pytest.raises(ValueError, match="2\\*\\*31"):
-        tree4.find_point_interaction_pairs(targets4, implementation="warp")
+    ### A quarter of the far stream: the fill takes at least five ranges.
+    monkeypatch.setattr(ct, "_WARP_MAX_ELEMENTS", ref4.n_far // 4)
+    plan4 = tree4.find_point_interaction_pairs(targets4, implementation="warp")
+    assert _same_point_plans(plan4, ref4)
+    assert (
+        pw.point_walk(tree4, targets4, 1.0, None, count_only=False, max_elements=2)
+        is None
+    )
+    ### One target alone past the limit, which _resolve_walk's checks pass: big
+    ### leaves, and points inside the cloud that read every source.
+    big = ClusterTree.from_points(_points(4000, 3, "cpu", seed=57), leaf_size=64)
+    inside = _points(3, 3, "cpu", seed=58)
+    ref_big = big.find_point_interaction_pairs(inside, 0.2, implementation="torch")
+    n_most = int(ref_big.near_target_ids.bincount().max())
+    assert n_most > big.n_nodes * 3
+    monkeypatch.setattr(ct, "_WARP_MAX_ELEMENTS", n_most)
+    with pytest.raises(ValueError, match="cannot run"):
+        big.find_point_interaction_pairs(inside, 0.2, implementation="warp")
     monkeypatch.setattr(ct, "_resolve_walk", lambda *args: "warp")
-    assert _same_point_plans(tree4.find_point_interaction_pairs(targets4), ref4)
+    assert _same_point_plans(big.find_point_interaction_pairs(inside, 0.2), ref_big)
+
+
+@pytest.mark.cuda
+def test_torch_point_walk_on_cuda_refuses_a_sort_past_torchs_limit(monkeypatch):
+    """On CUDA the torch walk raises a clear error, before torch's sort would,
+    where its far pairs or leaf hits reach the CUDA sort's limit."""
+    import physicsnemo.mesh.spatial.cluster_tree as ct
+
+    tree = ClusterTree.from_points(_points(300, 3, "cuda", seed=55), leaf_size=4)
+    targets = _points(40, 3, "cuda", seed=56) * 3.0
+    plan = tree.find_point_interaction_pairs(targets, implementation="torch")
+    monkeypatch.setattr(ct, "_CUDA_SORT_MAX_ELEMENTS", plan.n_far)
+    with pytest.raises(ValueError, match="cannot sort"):
+        tree.find_point_interaction_pairs(targets, implementation="torch")
 
 
 def test_walk_implementation_resolution(monkeypatch):

@@ -85,20 +85,24 @@ def _unwrap_ddp_compile(
     model: torch.nn.Module, loading: bool = False
 ) -> torch.nn.Module:
     """
-    Strip DDP / DataParallel / ``torch.compile`` wrappers, keep FSDP.
+    Strip DDP / DataParallel / ``torch.compile`` wrappers in any nesting, keep FSDP.
     """
-    if isinstance(
-        model,
-        (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
-    ):
-        model = model.module
-    if isinstance(model, torch._dynamo.eval_frame.OptimizedModule):
-        if loading:
-            checkpoint_logging.warning(
-                f"Model {type(model._orig_mod).__name__} is already compiled, "
-                "consider loading first and then compiling."
-            )
-        model = model._orig_mod
+    compiled = False
+    while True:
+        if isinstance(
+            model,
+            (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel),
+        ):
+            model = model.module
+        elif isinstance(model, torch._dynamo.OptimizedModule):
+            model, compiled = model._orig_mod, True
+        else:
+            break
+    if compiled and loading:
+        checkpoint_logging.warning(
+            f"Model {type(model).__name__} is already compiled, "
+            "consider loading first and then compiling."
+        )
     return model
 
 
@@ -366,6 +370,7 @@ def _redistribute_optim_sd_for_dtensor(
 def _materialize_optimizer_state_for_dcp(
     optimizer: torch.optim.Optimizer,
     loaded_state: dict[Any, Any],
+    loaded_param_groups: list[dict[str, Any]] | None = None,
 ) -> None:
     """
     Pre-fills optimizer.state[p] with zero placeholders (step, exp_avg, etc.) before set_optimizer_state_dict.
@@ -373,35 +378,52 @@ def _materialize_optimizer_state_for_dcp(
     Without this fix, loading a trained checkpoint into a freshly
     constructed FSDP2 optimizer raises ``KeyError: 'state.0.step'``
     inside DCP's ``_unflatten_state_dict``.
+
+    Given ``loaded_param_groups`` (the state dict's ``param_groups``), each
+    parameter gets the state keys of its own entry in ``loaded_state``,
+    matched by position in ``param_groups`` as
+    :meth:`torch.optim.Optimizer.load_state_dict` matches them, so optimizers
+    whose parameters hold different state (for example a
+    :class:`~physicsnemo.optim.CombinedOptimizer` of Muon, with
+    ``momentum_buffer``, and AdamW, with ``exp_avg`` and ``exp_avg_sq``) load
+    too. Without it, or if the parameter groups do not line up, every
+    parameter gets the keys of one sample entry instead.
     """
     if not loaded_state:
         return
 
-    # Loaded state is keyed by *index* (0, 1, ...) on save; pick any entry
-    # to learn the per-param state keys.
-    sample = next(iter(loaded_state.values()), None)
-    if not isinstance(sample, dict):
-        return
-    state_keys = list(sample.keys())
-    if not state_keys:
-        return
-    for group in optimizer.param_groups:
-        for p in group["params"]:
-            slot = optimizer.state[p]
-            for k in state_keys:
-                if k in slot:
-                    continue
-                ref = sample.get(k)
-                if isinstance(ref, torch.Tensor) and ref.dim() == 0:
-                    # Scalar state (typically ``step``).  Match dtype/device
-                    # of the live param so subsequent .copy_ inside DCP
-                    # doesn't trip on a mismatch.
-                    slot[k] = torch.zeros((), dtype=ref.dtype, device=p.device)
-                else:
-                    # Tensor-shaped state (``exp_avg``, ``exp_avg_sq``, ...);
-                    # zeros_like matches dtype/device/sharding of the live
-                    # param, which is what DCP will copy into.
-                    slot[k] = torch.zeros_like(p)
+    live_params = [p for g in optimizer.param_groups for p in g["params"]]
+    loaded_groups = loaded_param_groups or []
+    loaded_keys = [k for g in loaded_groups for k in g["params"]]
+    if len(loaded_groups) == len(optimizer.param_groups) and all(
+        len(lg["params"]) == len(g["params"])
+        for lg, g in zip(loaded_groups, optimizer.param_groups)
+    ):
+        entries = [loaded_state.get(k) for k in loaded_keys]
+    else:
+        # Loaded state is keyed by *index* (0, 1, ...) or name on save; pick
+        # any entry to learn the per-param state keys.
+        sample = next(iter(loaded_state.values()), None)
+        entries = [sample] * len(live_params)
+
+    for p, entry in zip(live_params, entries):
+        if not isinstance(entry, dict):
+            continue
+        slot = optimizer.state[p]
+        for k, ref in entry.items():
+            if k in slot:
+                continue
+            if isinstance(ref, torch.Tensor) and ref.dim() == 0:
+                # Scalar state (typically ``step``).  Match dtype/device
+                # of the live param so subsequent .copy_ inside DCP
+                # doesn't trip on a mismatch.
+                slot[k] = torch.zeros((), dtype=ref.dtype, device=p.device)
+            else:
+                # Tensor-shaped state (``exp_avg``, ``exp_avg_sq``,
+                # ``momentum_buffer``, ...); zeros_like matches
+                # dtype/device/sharding of the live param, which is what DCP
+                # will copy into.
+                slot[k] = torch.zeros_like(p)
 
 
 def _fsdp_uses_flat_param_optim(model: torch.nn.Module | None) -> bool:
@@ -870,7 +892,7 @@ def save_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models)
@@ -1153,7 +1175,7 @@ def load_checkpoint(
     # Prepare models and detect distributed mode
     named_models: dict[str, torch.nn.Module] = {}
     is_distributed = False
-    if models:
+    if models is not None:
         if not isinstance(models, list):
             models = [models]
         named_models = _unique_model_names(models, loading=True)
@@ -1517,7 +1539,7 @@ def _load_checkpoint_distributed(
                 # ``_unflatten_state_dict``.  The placeholders are
                 # overwritten by the following ``set_optimizer_state_dict``.
                 _materialize_optimizer_state_for_dcp(
-                    optimizer, optim_sd.get("state", {})
+                    optimizer, optim_sd.get("state", {}), optim_sd.get("param_groups")
                 )
                 set_optimizer_state_dict(
                     opt_model, optimizer, optim_sd, options=full_options
@@ -1537,7 +1559,7 @@ def _load_checkpoint_distributed(
                 optim_sd = _redistribute_optim_sd_for_dtensor(dtensor_plc, osd_list[0])
                 optim_sd = _remap_channels_last_optim_sd(opt_model, optim_sd)
                 _materialize_optimizer_state_for_dcp(
-                    optimizer, optim_sd.get("state", {})
+                    optimizer, optim_sd.get("state", {}), optim_sd.get("param_groups")
                 )
                 set_optimizer_state_dict(
                     opt_model, optimizer, optim_sd, options=full_options
