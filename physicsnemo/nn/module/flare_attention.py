@@ -26,7 +26,6 @@ import math
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
 
@@ -375,13 +374,13 @@ class FLAREPlusPlus(nn.Module):
         )
 
         seeds = self.q_seed.to(dtype=x.dtype).expand(x.shape[0], -1, -1, -1)
-        queries = F.scaled_dot_product_attention(
-            seeds, query_k, query_v, scale=self.scale
-        )
-        routed_values = F.scaled_dot_product_attention(
+        # Two encodes (M queries over N keys/values), then one decode (N
+        # queries over M keys/values), as in :func:`_flare_self_attention`.
+        queries = _chunked_encode_sdpa(seeds, query_k, query_v, scale=self.scale)
+        routed_values = _chunked_encode_sdpa(
             queries, physical_k, physical_v, scale=self.scale
         )
-        output = F.scaled_dot_product_attention(
+        output = _chunked_decode_sdpa(
             physical_k, queries, routed_values, scale=self.scale
         )
         return output, physical_k
