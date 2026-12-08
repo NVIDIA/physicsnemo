@@ -33,9 +33,12 @@ from physicsnemo.utils._chunked_sdpa import (
     _any_sharded,
     _chunked_decode_sdpa,
     _chunked_encode_sdpa,
+    _encode_local_fwd,
+    _lse_kernel_layout,
     _num_chunks,
     _probe_encode_backend,
     _select_encode_backend,
+    _split_kernel_lse,
 )
 
 
@@ -903,6 +906,157 @@ def test_chunked_sdpa_cpu_fallback():
     torch.testing.assert_close(
         decode, F.scaled_dot_product_attention(k, q, latents, scale=1.0), atol=0, rtol=0
     )
+
+
+@pytest.mark.parametrize(
+    "batch_size,heads,long_len,short_len,expected",
+    [
+        # 132 SMs / 8 heads -> 17 chunks; 16 is the closest divisor of 200000.
+        (1, 8, 200_000, 64, 16),
+        # Prime N: capped at N // 2048 = 8 chunks, no divisor to snap to.
+        (1, 8, PRIME_N, 64, 8),
+        # Capped at 9 chunks; 8 is the closest divisor of 20000.
+        (1, 8, 20_000, 64, 8),
+        # 16 and 18 both divide 36864 and are equally close to 17: the smaller.
+        (1, 8, 36_864, 64, 16),
+        # The target or the cap already divides N.
+        (2, 4, 16_384, 64, 8),
+        (4, 8, 200_000, 64, 5),
+        (1, 8, 32_768, 256, 16),
+        (1, 8, 4096, 64, 2),
+        # One head: 132 chunks wanted, capped at 97; 80 is the closest divisor.
+        (1, 1, 200_000, 64, 80),
+        # No chunking: enough heads, short N, or too many latents.
+        (1, 132, 200_000, 64, 1),
+        (1, 8, 4095, 64, 1),
+        (1, 8, 128, 64, 1),
+        (1, 8, 32_768, 257, 1),
+        (1, 8, 32_768, 512, 1),
+    ],
+)
+def test_num_chunks_exact_values(
+    monkeypatch, batch_size, heads, long_len, short_len, expected
+):
+    """``_num_chunks`` returns exact chunk counts for a 132-SM GPU (runs on CPU)."""
+    monkeypatch.setattr(
+        "physicsnemo.utils._chunked_sdpa._get_sm_count", lambda _index: 132
+    )
+    # Only the device type and index are read; no CUDA runtime is needed.
+    cuda = torch.device("cuda", 0)
+    assert _num_chunks(batch_size, heads, long_len, short_len, cuda) == expected
+    assert _num_chunks(batch_size, heads, long_len, short_len, torch.device("cpu")) == 1
+
+
+def test_chunked_decode_tail_cpu(monkeypatch):
+    """Chunked decode with a tail matches plain SDPA (runs on CPU).
+
+    ``_num_chunks`` is patched to 8, so the prime ``N`` leaves 3 tail rows.
+    """
+    n_chunks = 8
+    monkeypatch.setattr(
+        "physicsnemo.utils._chunked_sdpa._num_chunks", lambda *a, **kw: n_chunks
+    )
+    assert PRIME_N % n_chunks != 0
+    torch.manual_seed(0)
+    batch_size, heads, n_latents, head_dim = 1, 2, 64, 16
+    dtype = torch.float64
+    q = torch.randn(batch_size, heads, PRIME_N, head_dim, dtype=dtype)
+    k = torch.randn(batch_size, heads, n_latents, head_dim, dtype=dtype)
+    v = torch.randn(batch_size, heads, n_latents, head_dim, dtype=dtype)
+    grad_out = torch.randn_like(q)
+
+    got = _sdpa_forward_backward(_chunked_decode_sdpa, q, k, v, grad_out, scale=0.5)
+    ref = _sdpa_forward_backward(
+        F.scaled_dot_product_attention, q, k, v, grad_out, scale=0.5
+    )
+    assert got[0].shape == ref[0].shape
+    for g, r in zip(got, ref):
+        torch.testing.assert_close(g, r, atol=1e-10, rtol=1e-10)
+
+
+def _cpu_flash_sdpa_fwd(q, k, v, backend, *, scale=None):
+    """CPU stand-in for ``_aten_sdpa_fwd``: the CPU flash kernel returns its log-sum-exp."""
+    out, lse = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(
+        q, k, v, 0.0, False, scale=scale
+    )
+    return out, lse, torch.empty(0), torch.empty(0)
+
+
+@pytest.mark.parametrize("seq_len", [16384, PRIME_N])
+def test_encode_local_fwd_merge_cpu(monkeypatch, seq_len):
+    """Chunked encode forward merges chunks and tail exactly (runs on CPU).
+
+    The fused CUDA kernels are replaced by the CPU flash kernel, so the chunk
+    split, the tail call and the log-sum-exp merge of ``_encode_local_fwd``
+    run in CPU CI. Dropping or shifting the 3-key tail of the prime ``N``
+    moves the output by about 1e-2 relative.
+    """
+    monkeypatch.setattr(
+        "physicsnemo.utils._chunked_sdpa._aten_sdpa_fwd", _cpu_flash_sdpa_fwd
+    )
+    torch.manual_seed(0)
+    batch_size, heads, n_queries, head_dim, n_chunks = 1, 2, 64, 16, 8
+    scale = head_dim**-0.5
+    q = torch.randn(batch_size, heads, n_queries, head_dim)
+    k = torch.randn(batch_size, heads, seq_len, head_dim)
+    v = torch.randn(batch_size, heads, seq_len, head_dim)
+
+    out, lse, _seed, _offset, lse_layout = _encode_local_fwd(
+        q, k, v, "flash", n_chunks, scale=scale
+    )
+
+    q64, k64, v64 = q.double(), k.double(), v.double()
+    ref_out = F.scaled_dot_product_attention(q64, k64, v64, scale=scale)
+    ref_lse = torch.logsumexp(q64 @ k64.transpose(-2, -1) * scale, dim=-1)
+
+    assert out.shape == ref_out.shape
+    assert out.dtype == torch.float32
+    assert lse.shape == (batch_size, heads, n_queries)
+    assert lse.dtype == torch.float32
+    assert lse_layout == (3, n_queries)
+    err = ((out.double() - ref_out).norm() / ref_out.norm()).item()
+    assert err <= 1e-4, f"out rel L2 error {err:.3e} > 1e-4"
+    torch.testing.assert_close(lse.double(), ref_lse, atol=1e-4, rtol=0)
+
+    # The unchunked call returns the same plain log-sum-exp.
+    out_1, lse_1, _, _, lse_layout_1 = _encode_local_fwd(
+        q, k, v, "flash", 1, scale=scale
+    )
+    assert lse_layout_1 == lse_layout
+    torch.testing.assert_close(out, out_1, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(lse, lse_1, atol=1e-4, rtol=0)
+
+
+def test_kernel_lse_layout_round_trip():
+    """``_split_kernel_lse`` / ``_lse_kernel_layout`` invert each kernel layout."""
+    torch.manual_seed(0)
+    batch_size, heads, n_queries = 2, 3, 40
+    plain = torch.randn(batch_size, heads, n_queries)
+
+    # Flash: plain (B, H, S_q).
+    lse, layout = _split_kernel_lse(plain, n_queries)
+    assert layout == (3, n_queries)
+    torch.testing.assert_close(lse, plain, atol=0, rtol=0)
+    torch.testing.assert_close(_lse_kernel_layout(lse, layout), plain, atol=0, rtol=0)
+
+    # cuDNN: (B, H, S_q, 1).
+    lse, layout = _split_kernel_lse(plain.unsqueeze(-1), n_queries)
+    assert layout == (4, n_queries)
+    torch.testing.assert_close(lse, plain, atol=0, rtol=0)
+    rebuilt = _lse_kernel_layout(lse, layout)
+    assert rebuilt.shape == (batch_size, heads, n_queries, 1)
+    torch.testing.assert_close(rebuilt.squeeze(-1), plain, atol=0, rtol=0)
+
+    # Efficient attention: sequence dim padded to an alignment multiple.
+    padded = torch.full((batch_size, heads, 64), float("inf"))
+    padded[..., :n_queries] = plain
+    lse, layout = _split_kernel_lse(padded, n_queries)
+    assert layout == (3, 64)
+    torch.testing.assert_close(lse, plain, atol=0, rtol=0)
+    rebuilt = _lse_kernel_layout(lse, layout)
+    assert rebuilt.shape == padded.shape
+    torch.testing.assert_close(rebuilt[..., :n_queries], plain, atol=0, rtol=0)
+    assert torch.count_nonzero(rebuilt[..., n_queries:]) == 0
 
 
 def test_select_encode_backend_cpu():

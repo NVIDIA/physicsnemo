@@ -823,7 +823,6 @@ def _chunked_decode_local(
         q.ndim == 4
         and k.ndim == 4
         and v.ndim == 4
-        and q.device.type == "cuda"
         and kwargs.get("attn_mask") is None
         and not kwargs.get("is_causal", False)
         and kwargs.get("dropout_p", 0.0) == 0.0
@@ -844,6 +843,7 @@ def _chunked_decode_local(
         seq_len_kv,
         q.device,
     )
+    # ``_num_chunks`` returns 1 off CUDA, so CPU inputs take this fallback.
     if num_chunks <= 1:
         return F.scaled_dot_product_attention(q, k, v, scale=scale, **kwargs)
 
