@@ -1230,36 +1230,28 @@ def sdpa_wrapper(
             local_k = GradReducer.apply(local_k, q._spec)
             local_v = GradReducer.apply(local_v, q._spec)
 
-        if (
-            q_sharded
-            and local_mask is None
-            and not kwargs["is_causal"]
-            and kwargs["dropout_p"] == 0.0
-        ):
-            # When N_local >> S_kv (e.g. FLARE decode), unchunked SDPA backward
-            # parallelizes over K/V blocks (B * H CTAs), leaving SMs idle.
-            # The chunked decode folds chunks of N_local into the head dim and
-            # falls back to plain SDPA when N_local is small or S_kv > 256.
-            # Different ranks may pick different chunk counts on uneven shards;
-            # this is safe because forward is local and GradReducer all-reduces
-            # (B, H, S_kv, D) gradients after local chunk reduction.
-            # The local tensors are stand-ins (FakeTensor / FunctionalTensor)
-            # under torch.compile, hence the entry point without the
-            # sharded-input check.
-            local_output = _chunked_decode_local(
-                ContiguousGrad.apply(q.to_local()),
-                ContiguousGrad.apply(local_k),
-                ContiguousGrad.apply(local_v),
-                **kwargs,
-            )
-        else:
-            local_output = torch.nn.functional.scaled_dot_product_attention(
-                ContiguousGrad.apply(q.to_local()),
-                ContiguousGrad.apply(local_k),
-                ContiguousGrad.apply(local_v),
-                attn_mask=local_mask,
-                **kwargs,
-            )
+        # When N_local >> S_kv (e.g. FLARE decode), unchunked SDPA backward
+        # parallelizes over K/V blocks (B * H CTAs), leaving SMs idle.
+        # The chunked decode folds chunks of N_local into the head dim and
+        # falls back to plain SDPA for a mask, dropout, small N_local or
+        # S_kv > 256. Different ranks may pick different chunk counts on
+        # uneven shards; this is safe because forward is local and
+        # GradReducer all-reduces (B, H, S_kv, D) gradients after local chunk
+        # reduction. The local tensors are stand-ins (FakeTensor /
+        # FunctionalTensor) under torch.compile, hence the entry point without
+        # the sharded-input check.
+        local_sdpa = (
+            _chunked_decode_local
+            if q_sharded
+            else torch.nn.functional.scaled_dot_product_attention
+        )
+        local_output = local_sdpa(
+            ContiguousGrad.apply(q.to_local()),
+            ContiguousGrad.apply(local_k),
+            ContiguousGrad.apply(local_v),
+            attn_mask=local_mask,
+            **kwargs,
+        )
         return wrap_output_like_q(local_output)
 
     # --- Sharded K/V: blocks accumulate via the log-sum-exp combine. --------
