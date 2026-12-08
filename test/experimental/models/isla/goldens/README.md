@@ -68,7 +68,7 @@ registered: check that each side ran the code you meant. CPU records run on one
 thread (`--threads`). On CUDA (`--device cuda`) each case runs five times in-process
 (`--repeats`).
 
-How `compare.py reads` the records:
+How `compare.py` reads the records:
 
 - **CPU: bitwise**, every input, output and gradient.
 - **CUDA, kernels auto: bitwise** (the draw's kept cells and weights included: its
