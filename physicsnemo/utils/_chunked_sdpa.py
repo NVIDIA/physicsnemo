@@ -365,6 +365,101 @@ def _aten_sdpa_fwd(
     raise ValueError(f"Unsupported encode SDPA backend: {backend!r}")
 
 
+def _kernel_output_layout(
+    t: torch.Tensor, like: torch.Tensor | None = None
+) -> torch.Tensor:
+    r"""Return ``t`` in a fused attention kernel's output memory layout.
+
+    The efficient-attention kernels write their ``(B, H, S, D)`` output with
+    ``(B, S, H, D)``-contiguous memory. In half precision the backward kernel
+    computes ``delta = rowsum(dO * O)`` itself and reads ``O`` assuming that
+    layout, so a saved output in plain ``(B, H, S, D)``-contiguous order gives
+    garbage dQ/dK (dV is unaffected); fp32 computes ``delta`` with strided ops
+    and does not care. Other kernels write ``(B, H, S, D)``-contiguous
+    outputs and expect that layout back. Elementwise products of the kernel
+    output keep the layout, but reductions and collectives return contiguous
+    tensors. No copy if ``t`` is already in the requested layout.
+
+    Parameters
+    ----------
+    t : torch.Tensor
+        ``(B, H, S, D)`` attention output.
+    like : torch.Tensor | None, optional
+        Output of the forward kernel whose layout to match. ``None`` selects
+        the efficient-attention ``(B, S, H, D)``-contiguous layout.
+
+    Returns
+    -------
+    torch.Tensor
+        Same values viewed as ``(B, H, S, D)``: ``(B, H, S, D)``-contiguous
+        when ``like`` is, ``(B, S, H, D)``-contiguous memory otherwise.
+    """
+    if like is not None and like.is_contiguous():
+        return t.contiguous()
+    return t.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def _split_kernel_lse(
+    kernel_lse: torch.Tensor, seq_len_q: int
+) -> tuple[torch.Tensor, tuple[int, int]]:
+    r"""Take a forward kernel's log-sum-exp apart into values and layout.
+
+    Each fused kernel returns its log-sum-exp in its own layout: cuDNN may
+    return ``(..., S_q, 1)``, and efficient attention pads the sequence dim to
+    an alignment multiple. This function and :func:`_lse_kernel_layout` are
+    the only places that know about those layouts.
+
+    Parameters
+    ----------
+    kernel_lse : torch.Tensor
+        Log-sum-exp as returned by the forward kernel.
+    seq_len_q : int
+        Query sequence length :math:`S_q`.
+
+    Returns
+    -------
+    tuple[torch.Tensor, tuple[int, int]]
+        The plain fp32 ``(..., S_q)`` log-sum-exp, and the kernel layout as
+        ``(ndim, padded_len)`` for :func:`_lse_kernel_layout`.
+    """
+    flat = kernel_lse.squeeze(-1) if kernel_lse.ndim == 4 else kernel_lse
+    return flat[..., :seq_len_q].float(), (kernel_lse.ndim, flat.shape[-1])
+
+
+def _lse_kernel_layout(lse: torch.Tensor, layout: tuple[int, int]) -> torch.Tensor:
+    r"""Rebuild the layout a backward kernel expects from a plain log-sum-exp.
+
+    Inverse of :func:`_split_kernel_lse`: a backward kernel reads the
+    log-sum-exp in the layout its forward kernel produced.
+
+    Parameters
+    ----------
+    lse : torch.Tensor
+        Plain fp32 log-sum-exp of shape :math:`(B, H, S_q)`.
+    layout : tuple[int, int]
+        ``(ndim, padded_len)`` of the forward kernel's log-sum-exp, from
+        :func:`_split_kernel_lse`.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(B, H, S_q, 1)`` for a 4D kernel layout, ``(B, H, padded_len)`` with
+        ``lse`` in the valid region and zeros in the padding for a padded
+        one, and contiguous ``(B, H, S_q)`` otherwise.
+    """
+    ndim, padded_len = layout
+    if ndim == 4:
+        return lse.unsqueeze(-1).contiguous()
+    seq_len_q = lse.shape[-1]
+    if padded_len != seq_len_q:
+        out = torch.zeros(
+            lse.shape[0], lse.shape[1], padded_len, device=lse.device, dtype=lse.dtype
+        )
+        out[..., :seq_len_q] = lse
+        return out
+    return lse.contiguous()
+
+
 def _encode_local_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -373,7 +468,7 @@ def _encode_local_fwd(
     num_chunks: int,
     *,
     scale: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]:
     r"""Encode SDPA forward with keys/values chunked along the sequence.
 
     Splits ``k``/``v`` (length :math:`N`) into ``num_chunks`` slices folded
@@ -385,20 +480,28 @@ def _encode_local_fwd(
     needed.
 
     The returned output and log-sum-exp equal those of one unchunked kernel
-    call on the full ``k``/``v`` (up to rounding) and are laid out as that
-    backend's backward kernel expects, so backward can run unchunked on the
-    full tensors (:func:`_encode_local_bwd`). Shared by the single-GPU encode
-    and the domain-parallel replicated-query SDPA.
+    call on the full ``k``/``v`` (up to rounding), so backward can run
+    unchunked on the full tensors (:func:`_encode_local_bwd`). The output is
+    in the kernel's memory layout. The log-sum-exp is the plain fp32
+    :math:`(B, H, M)` one, which the caller puts back into the kernel's
+    layout with :func:`_lse_kernel_layout` once any further merging is done.
+    Shared by the single-GPU encode and the domain-parallel replicated-query
+    SDPA.
 
     Returns
     -------
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ``(output, log_sumexp, philox_seed, philox_offset)``.
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]
+        ``(output, log_sumexp, philox_seed, philox_offset, lse_layout)``.
     """
+    seq_len_q = q.shape[2]
     if num_chunks <= 1:
-        return _aten_sdpa_fwd(q, k, v, backend, scale=scale)
+        out, kernel_lse, philox_seed, philox_offset = _aten_sdpa_fwd(
+            q, k, v, backend, scale=scale
+        )
+        lse, lse_layout = _split_kernel_lse(kernel_lse, seq_len_q)
+        return out, lse, philox_seed, philox_offset, lse_layout
 
-    batch_size, num_heads, seq_len_q, dim_qk = q.shape
+    batch_size, num_heads, _, dim_qk = q.shape
     seq_len_kv = k.shape[2]
     dim_v = v.shape[3]
     chunk_len = seq_len_kv // num_chunks
@@ -418,11 +521,8 @@ def _encode_local_fwd(
     out_c, lse_c, philox_seed, philox_offset = _aten_sdpa_fwd(
         q_c, k_c, v_c, backend, scale=scale
     )
-    lse_4d = lse_c.ndim == 4
-    lse_flat = lse_c.squeeze(-1) if lse_4d else lse_c
-    valid_lse_c = lse_flat[..., :seq_len_q].reshape(
-        batch_size, num_heads, num_chunks, seq_len_q
-    )
+    valid_lse_c, lse_layout = _split_kernel_lse(lse_c, seq_len_q)
+    valid_lse_c = valid_lse_c.reshape(batch_size, num_heads, num_chunks, seq_len_q)
     out_view = out_c.reshape(batch_size, num_heads, num_chunks, seq_len_q, dim_v)
 
     if main_len < seq_len_kv:
@@ -433,42 +533,18 @@ def _encode_local_fwd(
             backend,
             scale=scale,
         )
-        lse_t_flat = lse_t.squeeze(-1) if lse_t.ndim == 4 else lse_t
-        valid_lse_t = lse_t_flat[..., :seq_len_q].unsqueeze(2)
-        all_lse = torch.cat([valid_lse_c.float(), valid_lse_t.float()], dim=2)
+        valid_lse_t, _ = _split_kernel_lse(lse_t, seq_len_q)
+        all_lse = torch.cat([valid_lse_c, valid_lse_t.unsqueeze(2)], dim=2)
         all_out = torch.cat([out_view, out_t.unsqueeze(2)], dim=2)
     else:
-        all_lse = valid_lse_c.float()
+        all_lse = valid_lse_c
         all_out = out_view
 
     global_lse = torch.logsumexp(all_lse, dim=2)  # (B, H, M), fp32
     weights = torch.exp(all_lse - global_lse.unsqueeze(2))
     merged_out = (all_out.float() * weights.unsqueeze(-1)).sum(dim=2).to(out_c.dtype)
-    # Match the forward kernel's output memory layout: some kernels (e.g.
-    # efficient attention in half precision) write (B, S, H, D)-contiguous
-    # outputs and read the saved output assuming that layout in backward,
-    # whereas others write (B, H, S, D)-contiguous outputs and expect that
-    # layout in backward.
-    if out_c.is_contiguous():
-        merged_out = merged_out.contiguous()
-    else:
-        merged_out = merged_out.transpose(1, 2).contiguous().transpose(1, 2)
-
-    if lse_4d:
-        lse_out = global_lse.unsqueeze(-1).contiguous()
-    elif lse_flat.shape[-1] != seq_len_q:
-        # Efficient attention pads the log-sum-exp sequence dim.
-        lse_out = torch.zeros(
-            batch_size,
-            num_heads,
-            lse_flat.shape[-1],
-            device=global_lse.device,
-            dtype=global_lse.dtype,
-        )
-        lse_out[..., :seq_len_q] = global_lse
-    else:
-        lse_out = global_lse.contiguous()
-    return merged_out, lse_out, philox_seed, philox_offset
+    merged_out = _kernel_output_layout(merged_out, like=out_c)
+    return merged_out, global_lse, philox_seed, philox_offset, lse_layout
 
 
 def _encode_local_bwd(
@@ -489,7 +565,8 @@ def _encode_local_bwd(
     Backward kernels already parallelize over key/value blocks, so the long
     sequence keeps the GPU busy without chunking. ``output`` and
     ``log_sumexp`` come from :func:`_encode_local_fwd` (or, under domain
-    parallelism, its cross-rank merge).
+    parallelism, its cross-rank merge), in the kernel's layouts
+    (:func:`_kernel_output_layout`, :func:`_lse_kernel_layout`).
 
     Returns
     -------
@@ -577,7 +654,10 @@ class _ChunkedEncodeSDPA(torch.autograd.Function):
         scale: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         r"""Return ``(output, log_sumexp, philox_seed, philox_offset)``."""
-        return _encode_local_fwd(q, k, v, backend, num_chunks, scale=scale)
+        out, lse, philox_seed, philox_offset, lse_layout = _encode_local_fwd(
+            q, k, v, backend, num_chunks, scale=scale
+        )
+        return out, _lse_kernel_layout(lse, lse_layout), philox_seed, philox_offset
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
