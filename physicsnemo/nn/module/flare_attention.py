@@ -31,7 +31,7 @@ from einops import rearrange
 from jaxtyping import Float
 
 from physicsnemo.core.version_check import OptionalImport
-from physicsnemo.nn.functional._chunked_sdpa import (
+from physicsnemo.utils._chunked_sdpa import (
     _chunked_decode_sdpa,
     _chunked_encode_sdpa,
 )

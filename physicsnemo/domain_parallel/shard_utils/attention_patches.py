@@ -39,7 +39,7 @@ from physicsnemo.domain_parallel.shard_utils.ring import (
     finish_ring_iteration,
     perform_ring_iteration_funcol,
 )
-from physicsnemo.nn.functional._chunked_sdpa import (
+from physicsnemo.utils._chunked_sdpa import (
     _chunked_decode_local,
     _encode_local_bwd,
     _encode_local_fwd,

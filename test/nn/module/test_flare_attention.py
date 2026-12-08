@@ -28,7 +28,8 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.nn import FLARE, FLAREPlusPlus
-from physicsnemo.nn.functional._chunked_sdpa import (
+from physicsnemo.testing.pytest_plugin import requires_module
+from physicsnemo.utils._chunked_sdpa import (
     _any_sharded,
     _chunked_decode_sdpa,
     _chunked_encode_sdpa,
@@ -36,7 +37,6 @@ from physicsnemo.nn.functional._chunked_sdpa import (
     _probe_encode_backend,
     _select_encode_backend,
 )
-from physicsnemo.testing.pytest_plugin import requires_module
 
 
 def _load_or_create_output_reference(
@@ -1145,7 +1145,7 @@ def test_flare_compile_dynamic_shapes(monkeypatch):
     trace a symbolic chunk count, and the encode must not take its attention
     scale through the autograd function as a traced float.
     """
-    from physicsnemo.nn.functional import _chunked_sdpa
+    from physicsnemo.utils import _chunked_sdpa
 
     model = _flare_for_compile()
     model32 = _flare_fp32_ref(model)
@@ -1182,7 +1182,7 @@ def test_flare_compile_default_varying_point_counts(monkeypatch):
     """
     from torch._dynamo.utils import counters
 
-    from physicsnemo.nn.functional import _chunked_sdpa
+    from physicsnemo.utils import _chunked_sdpa
 
     model = _flare_for_compile()
     model32 = _flare_fp32_ref(model)

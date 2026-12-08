@@ -38,7 +38,7 @@ from torch.distributed.tensor.placement_types import Shard
 
 from physicsnemo.domain_parallel import scatter_tensor
 from physicsnemo.models.flare import FLARE
-from physicsnemo.nn.functional._chunked_sdpa import _any_sharded, _num_chunks
+from physicsnemo.utils._chunked_sdpa import _any_sharded, _num_chunks
 from test.domain_parallel.models.harness import (
     DomainParallelModelCase,
     run_domain_parallel_model_check,

@@ -29,7 +29,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel import scatter_tensor
-from physicsnemo.nn.functional._chunked_sdpa import (
+from physicsnemo.utils._chunked_sdpa import (
     _num_chunks,
     _probe_encode_backend,
     _select_encode_backend,

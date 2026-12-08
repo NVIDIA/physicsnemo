@@ -46,7 +46,7 @@ from physicsnemo.domain_parallel.shard_utils.halo import (
     halo_padding,
     unhalo_padding,
 )
-from physicsnemo.nn.functional._chunked_sdpa import _num_chunks
+from physicsnemo.utils._chunked_sdpa import _num_chunks
 
 
 def _scalar_loss(out: Any) -> torch.Tensor:
