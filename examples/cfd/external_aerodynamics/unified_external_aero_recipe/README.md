@@ -529,8 +529,9 @@ torchrun --nproc-per-node 4 src/train.py model=geotransolver_volume \
 ```
 
 The other keys in the `domain_parallelism` block (`auto_shard_size`,
-`placements`, `mesh_layout`) are the readers' sharding policy; surface
-datasets default to `mesh_layout: local`, `global` restores the old layout. See the
+`placements`, `mesh_layout`) are the readers' sharding policy; `mesh_layout`
+defaults to `global`, and surface datasets can set `mesh_layout: local` for
+rank-local cell shards. See the
 [Domain Parallelism Guide](https://docs.nvidia.com/deeplearning/physicsnemo/physicsnemo-core/tutorials/domain_parallelism_entry_point.html)
 for more information on domain parallelism.
 

@@ -38,6 +38,8 @@ import torch.distributed as dist
 from torch.distributed.tensor.placement_types import Shard
 
 from physicsnemo.datapipes import MeshDataset
+from physicsnemo.datapipes._domain_parallel import ShardedProto
+from physicsnemo.datapipes._local_shard import LocalMeshShard
 from physicsnemo.datapipes.readers.mesh import MeshReader
 from physicsnemo.datapipes.transforms.mesh import (
     CenterMesh,
@@ -339,6 +341,31 @@ def test_local_layout_rejects_unsupported_chains(root_and_fmt, distributed_mesh)
                 dataset[0]
         finally:
             dataset.close()
+
+
+def test_mesh_reader_defaults_to_global_layout(root_and_fmt, distributed_mesh):
+    r"""Without ``mesh_layout``, ``MeshReader`` uses the ``"global"`` layout."""
+    root, fmt = root_and_fmt
+    default_reader = MeshReader(
+        root,
+        pattern=f"**/*.{fmt}",
+        subsample_n_cells=WINDOW,
+        domain_parallel={"auto_shard_size": 2},
+        device_mesh=distributed_mesh,
+    )
+    local_reader = MeshReader(
+        root,
+        pattern=f"**/*.{fmt}",
+        subsample_n_cells=WINDOW,
+        domain_parallel={"auto_shard_size": 2, "mesh_layout": "local"},
+        device_mesh=distributed_mesh,
+    )
+    try:
+        assert isinstance(default_reader[0][0], ShardedProto)
+        assert isinstance(local_reader[0][0], LocalMeshShard)
+    finally:
+        default_reader.close()
+        local_reader.close()
 
 
 def test_local_layout_restructure_without_cells(root_and_fmt, distributed_mesh):

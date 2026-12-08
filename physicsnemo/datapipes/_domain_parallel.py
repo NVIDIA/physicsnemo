@@ -35,8 +35,8 @@ Configuration
         # Optional overrides, keyed by axis name: "shard" | "replicate".
         # Anything not named falls back to the auto gate.
         "placements": {"interior.points": "shard", "boundaries.stl": "replicate"},
-        # Optional: layout of a sharded mesh with cells, "local" | "global".
-        "mesh_layout": "local",
+        # Optional: layout of a sharded mesh with cells, "global" (default) | "local".
+        "mesh_layout": "global",
     }
 
 ``auto_shard_size`` looks at the length of dim 0 for each tensor, not the
@@ -140,8 +140,9 @@ class DomainParallelConfig:
         beneath it.
     mesh_layout : {"local", "global"} or None
         Layout of a sharded mesh with cells; ``None`` lets the reader pick
-        its default (``"local"`` for ``MeshReader``, ``"global"`` for
-        ``DomainMeshReader``, which supports only that one).
+        its default (``"global"`` for both ``MeshReader`` and
+        ``DomainMeshReader``; set ``"local"`` on ``MeshReader`` to opt into
+        rank-local cell shards).
     """
 
     device_mesh: DeviceMesh

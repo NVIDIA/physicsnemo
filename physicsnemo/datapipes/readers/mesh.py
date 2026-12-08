@@ -1229,9 +1229,10 @@ class MeshReader(_MeshReaderBase):
         domain_parallel : dict, optional
             Optional dict to configure domain-parallel (rank-local)
             reading; see :mod:`physicsnemo.datapipes._domain_parallel` for
-            the schema. Sharded cells follow ``mesh_layout`` (``"local"`` by
-            default; see :mod:`physicsnemo.datapipes._local_shard`, or
-            ``"global"`` for routed-gather ShardTensor meshes). The sample
+            the schema. Sharded cells follow ``mesh_layout`` (``"global"`` by
+            default, for routed-gather ShardTensor meshes; set
+            ``"mesh_layout": "local"`` to opt into rank-local cell shards,
+            see :mod:`physicsnemo.datapipes._local_shard`). The sample
             returns as a payload that ``MeshDataset`` turns into a
             ShardTensor-backed ``Mesh`` on the device.
         device_mesh : torch.distributed.device_mesh.DeviceMesh, optional
@@ -1352,7 +1353,7 @@ class MeshReader(_MeshReaderBase):
         if (
             prep.n_cells > 0
             and shard_cells
-            and self._domain_parallel.mesh_layout != "global"
+            and self._domain_parallel.mesh_layout == "local"
         ):
             return self._load_local_shard(index, prep)
         tensors, sharded = _read_prepared(prep, shard_points, shard_cells, device_mesh)
