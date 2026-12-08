@@ -468,6 +468,7 @@ def _encode_local_fwd(
     num_chunks: int,
     *,
     scale: float | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]:
     r"""Encode SDPA forward with keys/values chunked along the sequence.
 
@@ -488,6 +489,11 @@ def _encode_local_fwd(
     Shared by the single-GPU encode and the domain-parallel replicated-query
     SDPA.
 
+    ``out_dtype`` is the dtype of the returned output and defaults to the
+    kernel's output dtype. A caller that merges the result further (across
+    ranks) passes ``torch.float32`` so that a half-precision output is rounded
+    only once, after its own merge.
+
     Returns
     -------
     tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]
@@ -499,6 +505,8 @@ def _encode_local_fwd(
             q, k, v, backend, scale=scale
         )
         lse, lse_layout = _split_kernel_lse(kernel_lse, seq_len_q)
+        if out_dtype is not None and out_dtype != out.dtype:
+            out = _kernel_output_layout(out.to(out_dtype), like=out)
         return out, lse, philox_seed, philox_offset, lse_layout
 
     batch_size, num_heads, _, dim_qk = q.shape
@@ -542,7 +550,8 @@ def _encode_local_fwd(
 
     global_lse = torch.logsumexp(all_lse, dim=2)  # (B, H, M), fp32
     weights = torch.exp(all_lse - global_lse.unsqueeze(2))
-    merged_out = (all_out.float() * weights.unsqueeze(-1)).sum(dim=2).to(out_c.dtype)
+    merged_out = (all_out.float() * weights.unsqueeze(-1)).sum(dim=2)
+    merged_out = merged_out.to(out_c.dtype if out_dtype is None else out_dtype)
     merged_out = _kernel_output_layout(merged_out, like=out_c)
     return merged_out, global_lse, philox_seed, philox_offset, lse_layout
 

@@ -953,9 +953,18 @@ class ReplicatedQSDPA(torch.autograd.Function):
         num_chunks = _num_chunks(
             q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
         )
-        # ``valid_lse`` is the plain fp32 (B, H, S_q) log-sum-exp.
+        # ``valid_lse`` is the plain fp32 (B, H, S_q) log-sum-exp. For
+        # bf16/fp16 inputs the local output stays fp32 too, so the result is
+        # rounded only once, after the cross-rank merge.
+        half = q.dtype in (torch.float16, torch.bfloat16)
         output, valid_lse, philox_seed, philox_offset, lse_layout = _encode_local_fwd(
-            q, k, v, backend, num_chunks, scale=attn_args["scale"]
+            q,
+            k,
+            v,
+            backend,
+            num_chunks,
+            scale=attn_args["scale"],
+            out_dtype=torch.float32 if half else None,
         )
 
         mesh_size = mesh.size(0)
@@ -972,14 +981,11 @@ class ReplicatedQSDPA(torch.autograd.Function):
         global_output = funcol.all_reduce(rescaled, "sum", (mesh, 0))
         if isinstance(global_output, funcol.AsyncCollectiveTensor):
             global_output = global_output.wait()
-        # log_sumexp is fp32, so ``rescaled`` is fp32 for bf16/fp16 inputs. The
-        # backward kernel requires output and q in the same dtype; without this
-        # cast a bf16 model gets garbage gradients.
-        # all_reduce hands back a plain contiguous tensor; match the forward
-        # kernel's output layout for half-precision backward.
-        global_output = _kernel_output_layout(
-            global_output.to(output.dtype), like=output
-        )
+        # The merge ran in fp32. The backward kernel requires output and q in
+        # the same dtype (without this cast a bf16 model gets garbage
+        # gradients), and all_reduce hands back a plain contiguous tensor:
+        # cast once and match the forward kernel's output layout.
+        global_output = _kernel_output_layout(global_output.to(q.dtype), like=output)
 
         # The backward kernel expects log_sumexp in the forward kernel's layout.
         lse_for_backward = _lse_kernel_layout(global_log_sumexp, lse_layout)
