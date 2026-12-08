@@ -324,8 +324,6 @@ def _aten_sdpa_fwd(
     backend: str,
     *,
     scale: float | None = None,
-    dropout_p: float = 0.0,
-    is_causal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Run one SDPA forward kernel that also returns its log-sum-exp.
 
@@ -338,7 +336,7 @@ def _aten_sdpa_fwd(
     """
     if backend == "cudnn":
         out = aten._scaled_dot_product_cudnn_attention(
-            q, k, v, None, True, dropout_p, is_causal, False, scale=scale
+            q, k, v, None, True, 0.0, False, False, scale=scale
         )
         return out[0], out[1], out[6], out[7]
     if backend == "flash":
@@ -346,8 +344,8 @@ def _aten_sdpa_fwd(
             q,
             k,
             v,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
+            dropout_p=0.0,
+            is_causal=False,
             return_debug_mask=False,
             scale=scale,
         )
@@ -359,8 +357,8 @@ def _aten_sdpa_fwd(
             v,
             None,
             compute_log_sumexp=True,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
+            dropout_p=0.0,
+            is_causal=False,
             scale=scale,
         )
         return out[0], out[1], out[2], out[3]
@@ -375,8 +373,6 @@ def _encode_local_fwd(
     num_chunks: int,
     *,
     scale: float | None = None,
-    dropout_p: float = 0.0,
-    is_causal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Encode SDPA forward with keys/values chunked along the sequence.
 
@@ -400,9 +396,7 @@ def _encode_local_fwd(
         ``(output, log_sumexp, philox_seed, philox_offset)``.
     """
     if num_chunks <= 1:
-        return _aten_sdpa_fwd(
-            q, k, v, backend, scale=scale, dropout_p=dropout_p, is_causal=is_causal
-        )
+        return _aten_sdpa_fwd(q, k, v, backend, scale=scale)
 
     batch_size, num_heads, seq_len_q, dim_qk = q.shape
     seq_len_kv = k.shape[2]
@@ -422,7 +416,7 @@ def _encode_local_fwd(
     v_c = v_main.reshape(batch_size, num_heads * num_chunks, chunk_len, dim_v)
 
     out_c, lse_c, philox_seed, philox_offset = _aten_sdpa_fwd(
-        q_c, k_c, v_c, backend, scale=scale, dropout_p=dropout_p, is_causal=is_causal
+        q_c, k_c, v_c, backend, scale=scale
     )
     lse_4d = lse_c.ndim == 4
     lse_flat = lse_c.squeeze(-1) if lse_4d else lse_c
@@ -438,8 +432,6 @@ def _encode_local_fwd(
             v[:, :, main_len:, :].contiguous(),
             backend,
             scale=scale,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
         )
         lse_t_flat = lse_t.squeeze(-1) if lse_t.ndim == 4 else lse_t
         valid_lse_t = lse_t_flat[..., :seq_len_q].unsqueeze(2)
@@ -491,8 +483,6 @@ def _encode_local_bwd(
     backend: str,
     *,
     scale: float | None = None,
-    dropout_p: float = 0.0,
-    is_causal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Unchunked encode SDPA backward on the full ``q``/``k``/``v``.
 
@@ -523,8 +513,8 @@ def _encode_local_bwd(
             None,
             q.shape[2],
             k.shape[2],
-            dropout_p,
-            is_causal,
+            0.0,
+            False,
             scale=scale,
         )
     elif backend == "flash":
@@ -539,8 +529,8 @@ def _encode_local_bwd(
             None,
             q.shape[2],
             k.shape[2],
-            dropout_p,
-            is_causal,
+            0.0,
+            False,
             philox_seed,
             philox_offset,
             scale=scale,
@@ -562,8 +552,8 @@ def _encode_local_bwd(
             philox_seed,
             philox_offset,
             grad_input_mask=(True, True, True, False),
-            dropout_p=dropout_p,
-            is_causal=is_causal,
+            dropout_p=0.0,
+            is_causal=False,
             scale=scale,
         )
     else:

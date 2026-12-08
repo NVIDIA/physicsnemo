@@ -990,7 +990,7 @@ class ReplicatedQSDPA(torch.autograd.Function):
             q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
         )
         output, log_sumexp, philox_seed, philox_offset = _encode_local_fwd(
-            q, k, v, backend, num_chunks, **attn_args
+            q, k, v, backend, num_chunks, scale=attn_args["scale"]
         )
 
         # The cuDNN kernel returns log_sumexp as (B, H, S_q, 1) and the
@@ -1077,7 +1077,7 @@ class ReplicatedQSDPA(torch.autograd.Function):
             philox_seed,
             philox_offset,
             ctx.backend,
-            **ctx.attn_args,
+            scale=ctx.attn_args["scale"],
         )
 
         # Every K/V block contributes to the (replicated) queries' gradient.
