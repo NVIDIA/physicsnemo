@@ -141,7 +141,7 @@ physicsnemo/nn/ @loliverhennigh
 physicsnemo/sym/ @ktangsali
 
 # Functional operations (KNN, radius search, SDF)
-physicsnemo/nn/functional/ @loliverhennigh
+physicsnemo/nn/functional/ @loliverhennigh @coreyjadams 
 physicsnemo/nn/functional/neighbors/knn/ @coreyjadams @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/neighbors/radius_search/ @coreyjadams @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/equivariant_ops.py @peterdsharpe @loliverhennigh
@@ -150,7 +150,7 @@ physicsnemo/nn/functional/geometry/sdf.py @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/geometry/deform/ @mehdiataei @loliverhennigh
 
 # Module layers
-physicsnemo/nn/module/ @loliverhennigh
+physicsnemo/nn/module/ @loliverhennigh @coreyjadams @mnabian
 physicsnemo/nn/module/gnn_layers/ @mnabian
 physicsnemo/nn/module/attention_layers.py @pzharrington @CharlelieLrt
 physicsnemo/nn/module/conv_layers.py @mnabian @CharlelieLrt
