@@ -66,6 +66,8 @@ from physicsnemo.utils import weighted_multinomial
 class ScaleMesh(MeshTransform):
     r"""Scale mesh geometry (and optionally point/cell/global data) by a uniform factor."""
 
+    local_shard_safe = True
+
     def __init__(
         self,
         factor: float | Float[torch.Tensor, ""],
@@ -115,6 +117,8 @@ class ScaleMesh(MeshTransform):
 class TranslateMesh(MeshTransform):
     r"""Translate mesh geometry by a vector."""
 
+    local_shard_safe = True
+
     def __init__(
         self, vector: Float[torch.Tensor, " spatial_dims"] | list[float]
     ) -> None:
@@ -148,6 +152,8 @@ class TranslateMesh(MeshTransform):
 @register()
 class RotateMesh(MeshTransform):
     r"""Rotate mesh geometry (and optionally point/cell/global data) about an axis."""
+
+    local_shard_safe = True
 
     def __init__(
         self,
@@ -456,6 +462,7 @@ class DropMeshFields(MeshTransform):
     """
 
     preserves_geometry = True
+    local_shard_safe = True
 
     def __init__(
         self,
@@ -532,6 +539,7 @@ class RenameMeshFields(MeshTransform):
     """
 
     preserves_geometry = True
+    local_shard_safe = True
 
     def __init__(
         self,
@@ -632,6 +640,7 @@ class SetGlobalField(MeshTransform):
     """
 
     preserves_geometry = True
+    local_shard_safe = True
 
     def __init__(
         self,
@@ -736,6 +745,7 @@ class NormalizeMeshFields(MeshTransform):
     """
 
     preserves_geometry = True
+    local_shard_safe = True
 
     def __init__(
         self,
@@ -1024,7 +1034,9 @@ class ComputeSurfaceNormals(MeshTransform):
                 "point_data normals need cells across the rank seam; use cell_data "
                 'or mesh_layout "global"'
             )
-        return super().apply_local_shard(data, shard)
+        if isinstance(data, DomainMesh):
+            return self.apply_to_domain(data)
+        return self(data)
 
     def extra_repr(self) -> str:
         return f"store_as={self.store_as!r}, field_name={self.field_name!r}"
@@ -1080,6 +1092,7 @@ class FlipBoundaryOrientation(MeshTransform):
     """
 
     preserves_geometry = True
+    local_shard_safe = True
 
     def __init__(
         self, boundaries: Sequence[str] = (), normal_fields: Sequence[str] = ()
@@ -1324,6 +1337,8 @@ class MeshToTensorDict(MeshTransform):
         })
     """
 
+    local_shard_safe = True
+
     def __call__(self, mesh: Mesh) -> TensorDict:  # type: ignore[override]
         return _mesh_to_tensordict(mesh)
 
@@ -1537,6 +1552,7 @@ class MeshToDomainMesh(MeshTransform):
     """
 
     _IMPLEMENTED_INTERIOR_POINTS = ("cell_centroids", "vertices")
+    local_shard_safe = True
 
     def __init__(
         self,

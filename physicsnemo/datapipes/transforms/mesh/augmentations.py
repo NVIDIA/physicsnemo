@@ -97,6 +97,8 @@ class RandomScaleMesh(MeshTransform):
     with an ``icdf`` method can be used; see ``DISTRIBUTIONS.md``.
     """
 
+    local_shard_safe = True
+
     def __init__(
         self,
         distribution: torch.distributions.Distribution | None = None,
@@ -200,6 +202,8 @@ class RandomTranslateMesh(MeshTransform):
     ``Uniform(tensor([-0.1, -0.2, -0.3]), tensor([0.1, 0.2, 0.3]))``.
     """
 
+    local_shard_safe = True
+
     def __init__(
         self,
         distribution: torch.distributions.Distribution | None = None,
@@ -293,6 +297,8 @@ class RandomRotateMesh(MeshTransform):
     When *mode* is not given it defaults to ``"axis_aligned"`` if *axes*
     is given and ``"uniform"`` otherwise.
     """
+
+    local_shard_safe = True
 
     def __init__(
         self,

@@ -51,6 +51,13 @@ class MeshTransform(ABC):
     #: from the read stay valid only until a transform moves the geometry.
     preserves_geometry: bool = False
 
+    #: Whether the transform is safe to run per rank on a ``"local"``
+    #: domain-parallel shard (no whole-mesh reductions or cross-rank
+    #: dependencies). Transforms that do not override
+    #: :meth:`apply_local_shard` raise ``NotImplementedError`` under
+    #: ``mesh_layout="local"`` unless this is ``True``.
+    local_shard_safe: bool = False
+
     def __init__(self) -> None:
         self._device: Optional[torch.device] = None
 
@@ -108,8 +115,9 @@ class MeshTransform(ABC):
     def apply_local_shard(self, data: Any, shard: LocalMeshShard) -> Any:
         """Apply this transform to one rank's share (``"local"`` layout).
 
-        The default applies the transform as usual, exact for per-point and
-        per-cell transforms; override for whole-mesh reductions.
+        Requires ``local_shard_safe = True`` on the class (or an explicit
+        override) so transforms with whole-mesh reductions never silently
+        run per rank.
 
         Parameters
         ----------
@@ -122,7 +130,19 @@ class MeshTransform(ABC):
         -------
         Any
             The transformed local sample.
+
+        Raises
+        ------
+        NotImplementedError
+            If ``self.local_shard_safe`` is ``False``.
         """
+        if not self.local_shard_safe:
+            raise NotImplementedError(
+                f"{type(self).__name__} is not marked local_shard_safe and does not "
+                "override apply_local_shard; set local_shard_safe = True if it has "
+                "no whole-mesh reductions, override apply_local_shard, or use "
+                'domain_parallel={"mesh_layout": "global"}'
+            )
         if isinstance(data, DomainMesh):
             return self.apply_to_domain(data)
         return self(data)

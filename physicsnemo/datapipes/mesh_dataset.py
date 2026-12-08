@@ -264,10 +264,19 @@ class MeshDataset(DatasetBase):
                 apply = getattr(t, "apply_local_shard", None)
                 if apply is not None:
                     out = apply(data, shard)
-                elif isinstance(data, DomainMesh):
-                    out = t.apply_to_domain(data)
+                elif getattr(t, "local_shard_safe", False):
+                    out = (
+                        t.apply_to_domain(data)
+                        if isinstance(data, DomainMesh)
+                        else t(data)
+                    )
                 else:
-                    out = t(data)
+                    raise NotImplementedError(
+                        f"{type(t).__name__} is not marked local_shard_safe and does "
+                        "not define apply_local_shard; set local_shard_safe = True "
+                        "if it has no whole-mesh reductions, or use "
+                        'domain_parallel={"mesh_layout": "global"}'
+                    )
                 if (
                     geometry_moved is None
                     and out is not data

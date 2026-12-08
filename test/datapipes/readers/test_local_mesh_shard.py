@@ -49,6 +49,7 @@ from physicsnemo.datapipes.readers.mesh import (
 from physicsnemo.datapipes.transforms.mesh import (
     CenterMesh,
     ComputeSurfaceNormals,
+    MeshTransform,
     SubsampleMesh,
 )
 from physicsnemo.distributed.utils import compute_split_shapes
@@ -369,3 +370,29 @@ def test_unsupported_transforms_raise(pmsh_source):
         ComputeSurfaceNormals(store_as="point_data").apply_local_shard(
             payload.mesh, payload
         )
+
+
+def test_local_shard_safe_opt_in(pmsh_source):
+    r"""Unmarked MeshTransform subclasses raise under apply_local_shard;
+    setting ``local_shard_safe = True`` opts them in."""
+    open_source, full = pmsh_source
+    window, _ = _window_and_reference(full, True)
+    payload = _shares(open_source, 2, window)[0]
+
+    class _Unmarked(MeshTransform):
+        def __call__(self, mesh: Mesh) -> Mesh:
+            return mesh
+
+    class _Safe(MeshTransform):
+        local_shard_safe = True
+
+        def __call__(self, mesh: Mesh) -> Mesh:
+            return mesh.translate(torch.tensor([1.0, 0.0, 0.0]))
+
+    with pytest.raises(NotImplementedError, match="local_shard_safe"):
+        _Unmarked().apply_local_shard(payload.mesh, payload)
+
+    out = _Safe().apply_local_shard(payload.mesh, payload)
+    torch.testing.assert_close(
+        out.points, payload.mesh.points + torch.tensor([1.0, 0.0, 0.0])
+    )

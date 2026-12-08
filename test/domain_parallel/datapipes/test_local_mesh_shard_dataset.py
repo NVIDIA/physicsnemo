@@ -45,6 +45,7 @@ from physicsnemo.datapipes.transforms.mesh import (
     CenterMesh,
     ComputeSurfaceNormals,
     MeshToTensorDict,
+    MeshTransform,
     RandomTranslateMesh,
     RestructureTensorDict,
     SubsampleMesh,
@@ -366,6 +367,52 @@ def test_mesh_reader_defaults_to_global_layout(root_and_fmt, distributed_mesh):
     finally:
         default_reader.close()
         local_reader.close()
+
+
+def test_local_shard_safe_enforcement(root_and_fmt, distributed_mesh):
+    r"""Unmarked MeshTransform subclasses and plain callables raise under
+    ``mesh_layout="local"``; marking ``local_shard_safe = True`` allows them."""
+    dm = DistributedManager()
+
+    class _Unmarked(MeshTransform):
+        def __call__(self, mesh):
+            return mesh
+
+    class _Safe(MeshTransform):
+        local_shard_safe = True
+
+        def __call__(self, mesh):
+            return mesh.translate(
+                torch.tensor([1.0, 0.0, 0.0], device=mesh.points.device)
+            )
+
+    def _plain_unmarked(mesh):
+        return mesh
+
+    def _plain_safe(mesh):
+        return mesh.translate(torch.tensor([2.0, 0.0, 0.0], device=mesh.points.device))
+
+    _plain_safe.local_shard_safe = True
+
+    for bad in (_Unmarked(), _plain_unmarked):
+        dataset = _dataset(
+            root_and_fmt, dm.device, chain=[bad], device_mesh=distributed_mesh
+        )
+        try:
+            with pytest.raises(NotImplementedError, match="local_shard_safe"):
+                dataset[0]
+        finally:
+            dataset.close()
+
+    for good in (_Safe(), _plain_safe):
+        dataset = _dataset(
+            root_and_fmt, dm.device, chain=[good], device_mesh=distributed_mesh
+        )
+        try:
+            sample, _ = dataset[0]
+            assert isinstance(sample.points, ShardTensor)
+        finally:
+            dataset.close()
 
 
 def test_local_layout_restructure_without_cells(root_and_fmt, distributed_mesh):
