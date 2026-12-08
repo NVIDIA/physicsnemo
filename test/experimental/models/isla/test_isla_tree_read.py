@@ -18,9 +18,10 @@
 
 Prediction points read every boundary cell after every block: a softmax over the
 cells with the log measure fraction as bias, a learned kernel of the pair invariants
-and a query-key match. The read walks a forest of Barnes-Hut cluster trees over the
-boundary cells (GLOBE's ``ClusterTree``, one tree per normal cube face) once per
-prediction point, at the opening angle ``TREE_READ_THETA``.
+and a query-key match. The read walks a forest of Barnes-Hut trees over the boundary
+cells (the intrinsic trees, one per condition: test_isla_tree_intrinsic.py tests
+their rule and walk) once per prediction point, at the opening angle
+``TREE_READ_THETA``.
 
 At ``theta = 0`` (the model's ``tree_read_theta``, which these tests set) the read
 takes every cell pair, so it must equal the brute-force all-pairs read kept in this
@@ -28,31 +29,27 @@ file, be invariant under similarity, refinement and a rescale of the measures, a
 give the same outputs on CUDA as on CPU. Query independence holds exactly at every ``theta``: a point's
 walk depends on the forest and the point alone. At a finite ``theta`` the read is an
 approximation: the tests measure its error, and check that each point's pairs cover
-the boundary measure exactly once and admit only well-separated, orientation-coherent
-clusters. The forest is a function of the boundary alone: the same in float32 poses
-of a mesh aligned with its own frame (where rounding would decide sign octants and
-the box test's ties), bitwise the same under bf16 autocast, and the same under a
-renumbering of the cells. Covariance under rigid motions is tested with the other
-model contracts, in test_isla_dtt_contracts.py.
+the boundary measure exactly once. The forest is bitwise the same under bf16
+autocast. Covariance under rigid motions is tested with the other model contracts,
+in test_isla_dtt_contracts.py and test_isla_frame_free.py.
 
 The read's output projection starts at zero, so most tests give every read parameter
 a random value first.
 """
 
 import copy
-import itertools
 import logging
 import math
 import types
+import warnings
 
 import pytest
 import torch
 
-import physicsnemo.experimental.models.isla._tree_build as tree_build
 import physicsnemo.experimental.models.isla._tree_read as tree_read
 import physicsnemo.experimental.models.isla.model as model_mod
-import physicsnemo.mesh.spatial.cluster_tree as cluster_tree
 from physicsnemo.experimental.models.isla import ISLA
+from physicsnemo.experimental.models.isla._blocks import _cosine_logits
 from physicsnemo.experimental.models.isla._tree_read import (
     KERNEL_READ_HEADS,
     KERNEL_READ_KEY,
@@ -62,17 +59,13 @@ from physicsnemo.experimental.models.isla._tree_read import (
     BoundaryForest,
     _KernelBasis,
     _TreeKernelRead,
-    frame_coordinates,
     kernel_geo_width,
-    normal_error_bound,
-    normal_faces,
     tree_pair_invariants,
 )
+from physicsnemo.experimental.models.isla._triton import HAS_TRITON
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
-from physicsnemo.mesh.spatial._point_walk_warp import point_walk
-from physicsnemo.mesh.spatial.cluster_tree import ClusterTree
-from test.experimental.models.isla._forced import in_another_thread_while_compiling, ran
+from test.experimental.models.isla._forced import ran
 from test.experimental.models.isla._kernel_cases import (
     _basis_case,
     _basis_step,
@@ -80,6 +73,7 @@ from test.experimental.models.isla._kernel_cases import (
     _SinkRead,
     _to,
     _two_x,
+    kernel_gelu,
     node_cells,
     pair_invariants,
     point_pairs,
@@ -89,6 +83,7 @@ from test.experimental.models.isla._marks import (
     DEVICES,
     requires_cuda,
     requires_cuda_triton,
+    requires_gluon,
 )
 from test.experimental.models.isla._meshes import (
     cloud,
@@ -98,6 +93,7 @@ from test.experimental.models.isla._meshes import (
     refine,
     same,
     soup,
+    step_grads,
     transform,
 )
 
@@ -135,9 +131,7 @@ def _tree(dim=3, theta=0.0, **kw):
     return _model(dim, theta, **kw).double().eval()
 
 
-def _exact_pairs(
-    bnd, qry, q_wall, g_unit, normal_tol=None, conditions=None, shifts=None
-):
+def _exact_pairs(bnd, qry, q_wall, g_unit, conditions=None, shifts=None):
     """What the brute-force read needs of the tokens (one case), with the cells' log
     share shift of the per-condition quadrature (``None``: none)."""
     return {
@@ -149,12 +143,15 @@ def _exact_pairs(
     }
 
 
-def _exact_read(model, read, h_b, h_q, tok):
+def _exact_read(model, read, h_b, h_q, tok, carried=False):
     r"""The boundary read of one block over every (point, cell) pair, written out
     densely: the invariants :math:`[r, \log r, \log(r / |d_q|), \hat\rho\cdot n_j,
     \hat\rho\cdot n_q, n_q\cdot n_j, \hat\rho\cdot g_k, n_j\cdot g_k, \hat\rho\cdot u,
     n_q\cdot u]`, the kernel basis, and a softmax over the
-    cells of the kernel term, the query-key match and the log measure fraction."""
+    cells of the kernel term, the query-key match and the log measure fraction. With
+    ``carried`` (the last block's read) also each head's means, under the same
+    weights, of the cells' positions, normals and vector channels:
+    ``(update, means)``."""
     bnd, qry, wall, g = tok["bnd"], tok["qry"], tok["q_wall"][0], tok["g_unit"][0]
     nb = model._n_boundary_vecs
     y, n_j = bnd["r"][0], bnd["n_hat"][0]
@@ -203,7 +200,11 @@ def _exact_read(model, read, h_b, h_q, tok):
         "qhc,nhc->qnh", q, k
     ) / math.sqrt(kc)
     att = torch.softmax(logit + log_frac[None, :, None], dim=1)
-    return read.out(torch.einsum("qnh,nhc->qhc", att, v).reshape(nq_, nh * c))
+    delta = read.out(torch.einsum("qnh,nhc->qhc", att, v).reshape(nq_, nh * c))
+    if not carried:
+        return delta
+    fixed = [y, n_j] + ([bnd["vecs"][0].flatten(1)] if "vecs" in bnd.keys() else [])
+    return delta, torch.einsum("qnh,nm->qhm", att, torch.cat(fixed, -1))
 
 
 def _with_exact_read(model):
@@ -213,9 +214,16 @@ def _with_exact_read(model):
     ref = copy.deepcopy(model)
     walk, query_tokens, tok = ref._tree_read_walk, ref._query_tokens, {}
 
-    def spy(bnd, q_r, g_unit, normal_tol=None, conditions=None):
+    def spy(bnd, q_r, g_unit, conditions=None, structures=None, **kw):
         tok.update(bnd=bnd, g_unit=g_unit)
-        return walk(bnd, q_r, g_unit, normal_tol, conditions=conditions)
+        return walk(
+            bnd,
+            q_r,
+            g_unit,
+            conditions=conditions,
+            structures=structures,
+            **kw,
+        )
 
     def spy_tokens(*args):
         ### (the chunk's points with their geometry, as the read's walk takes them)
@@ -230,8 +238,8 @@ def _with_exact_read(model):
             lambda self, h_b, walk, compiled=False: h_b, read
         )
         read.read = types.MethodType(
-            lambda self, h_b, h_q, pairs, compiled=False: _exact_read(
-                ref, self, h_b, h_q, tok
+            lambda self, h_b, h_q, pairs, compiled=False, carried=None: _exact_read(
+                ref, self, h_b, h_q, tok, carried is not None
             ),
             read,
         )
@@ -292,9 +300,12 @@ def _rel(a, b):
 @pytest.mark.parametrize("dim", [3, 2])
 def test_tree_read_at_theta_zero_is_the_exact_read(dim, vectors):
     """At theta 0 the forest read is the all-pairs read (the brute-force reference
-    above), with and without rank-1 boundary inputs; at the model's angle it is not."""
+    above), the vectors the last read carries to the head included (their
+    coefficients given values), with and without rank-1 boundary inputs; at the
+    model's angle it is not."""
     extra = {"boundary_schemas": {"wall": {"tr": {"rank": 1}}}} if vectors else {}
     tree = _tree(dim, 0.0, **extra)
+    torch.nn.init.normal_(tree.head_read_carried.weight, 0.0, 0.1)
     assert (
         isinstance(tree.kernel_reads[0], _TreeKernelRead)
         and len(tree.kernel_reads) == 2
@@ -339,7 +350,9 @@ def test_tree_read_pairs_cover_the_boundary_measure_once(theta):
         eps=1e-12,
     )
     plan = pairs.plan
-    mass = torch.zeros(plan.n_q, dtype=D).index_add(0, plan.qi, torch.exp(pairs.log_m))
+    mass = torch.zeros(plan.n_q, dtype=D).index_add(
+        0, plan.qi, torch.exp(pairs.src_log_m[plan.bj.long()])
+    )
     assert torch.allclose(mass, torch.ones(plan.n_q, dtype=D), atol=1e-12)
     assert pairs.basis.shape == (pairs.n_pairs, tree_read.KERNEL_READ_BASIS)
     assert pairs.basis.isfinite().all()
@@ -352,133 +365,6 @@ def test_tree_read_pairs_cover_the_boundary_measure_once(theta):
 def _node_cells(f, i):
     cells, _ = node_cells(f, torch.tensor([i]))
     return cells
-
-
-@pytest.mark.parametrize("dim", [3, 2])
-def test_boundary_forest_splits_by_normal_face_and_its_nodes_are_tight(dim):
-    """One cluster tree per normal cube face: the trees' cells partition the cells and
-    each tree's cells share a face; every node's box holds its cells; its virtual
-    cell is their measure-weighted centroid, renormalized mean normal, mean rank-1
-    input and total measure; its coherence is the RMS-chord test; the children split
-    their parent's range; the leaves tile the cells with at most the leaf size each."""
-    pts, nrm, w, _ = cloud(1000, d=dim, seed=8)
-    vecs = torch.nn.functional.normalize(torch.randn(1000, 2, dim, dtype=D), dim=-1)
-    theta = 0.5
-    f = BoundaryForest.build(pts, w, nrm, vecs, theta=theta, leaf_size=8, eps=1e-12)
-    n, m = f.n_cells, f.n_nodes
-    assert (
-        n == 1000
-        and len(f.trees) == len(f.tree_cells) == int(f.node_offset.shape[0]) - 1
-    )
-    assert len(f.trees) == 2 * dim
-    assert sum(t.n_nodes for t in f.trees) == m
-    assert torch.equal(torch.sort(torch.cat(f.tree_cells)).values, torch.arange(n))
-    assert torch.equal(torch.sort(f.cells).values, torch.arange(n))
-    ### Faces and boxes live in the boundary's own frame about its centroid.
-    assert torch.allclose(f.frame.t() @ f.frame, torch.eye(dim, dtype=D), atol=1e-12)
-    assert torch.allclose(f.origin, (w[:, None] * pts).sum(0) / w.sum())
-    pts_f = frame_coordinates(pts - f.origin, f.frame)
-    face = normal_faces(frame_coordinates(nrm, f.frame), torch.zeros(1000, dtype=D))
-    for sel in f.tree_cells:
-        assert len(set(face[sel].tolist())) == 1
-    for i in range(m):
-        cells = _node_cells(f, i)
-        assert bool((pts_f[cells] >= f.aabb_min[i] - 1e-9).all())
-        assert bool((pts_f[cells] <= f.aabb_max[i] + 1e-9).all())
-        assert f.diameter_sq[i] >= (f.aabb_max[i] - f.aabb_min[i]).square().sum()
-        assert torch.allclose(f.measure[i], w[cells].sum())
-        assert torch.allclose(
-            f.center[i], (pts[cells] * w[cells, None]).sum(0) / w[cells].sum()
-        )
-        mean_n = (nrm[cells] * w[cells, None]).sum(0) / w[cells].sum()
-        assert torch.allclose(f.normal[i], mean_n / mean_n.norm(), atol=1e-9)
-        mean_u = (vecs[cells] * w[cells, None, None]).sum(0) / w[cells].sum()
-        assert torch.allclose(f.vecs[i], mean_u, atol=1e-9)
-        rms_chord = math.sqrt(2 * (1 - float(mean_n.norm())))
-        assert bool(f.coherent[i]) == (rms_chord < theta)
-        left, right = int(f.left[i]), int(f.right[i])
-        if left >= 0:
-            a, b = sorted(
-                [(int(f.range_start[c]), int(f.range_count[c])) for c in (left, right)]
-            )
-            assert a[0] == int(f.range_start[i]) and a[0] + a[1] == b[0]
-            assert b[0] + b[1] == int(f.range_start[i] + f.range_count[i])
-        else:
-            assert 1 <= int(f.range_count[i]) <= 8
-    leaves = f.leaf_ids
-    ends = torch.cumsum(f.range_count[leaves], 0)
-    assert torch.equal(f.range_start[leaves][1:], ends[:-1]) and int(ends[-1]) == n
-    assert torch.allclose(f.normal.norm(dim=-1), torch.ones(m, dtype=D))
-    assert f.vecs.shape == (m, 2, dim)
-
-
-def test_boundary_forest_never_mixes_opposite_normals():
-    """A thin plate in a random orientation (two faces a hair apart, opposite normals)
-    lands in two trees, one per face, so no node holds cells of both faces whatever
-    its position, and every node is coherent with its face's normal."""
-    g = torch.Generator().manual_seed(11)
-    xy = torch.rand(400, 2, generator=g, dtype=D)
-    up = torch.cat([xy, torch.full((400, 1), 1e-3, dtype=D)], -1)
-    down = torch.cat([xy, torch.full((400, 1), -1e-3, dtype=D)], -1)
-    R = orthogonal(3, 5, False)
-    pts = torch.cat([up, down]) @ R.T
-    nrm = (
-        torch.cat(
-            [
-                torch.tensor([[0.0, 0.0, 1.0]] * 400, dtype=D),
-                torch.tensor([[0.0, 0.0, -1.0]] * 400, dtype=D),
-            ]
-        )
-        @ R.T
-    )
-    w = torch.ones(800, dtype=D)
-    f = BoundaryForest.build(pts, w, nrm, None, theta=0.5, leaf_size=8, eps=1e-12)
-    assert len(f.trees) == 2
-    for sel in f.tree_cells:
-        assert len(set((sel >= 400).tolist())) == 1
-    assert bool(f.coherent.all())
-    assert torch.allclose(f.normal, nrm[f.cells[f.range_start]], atol=1e-9)
-
-
-@pytest.mark.parametrize("dim", [2, 3])
-def test_normal_faces_are_antipodal_and_ties_take_the_lowest_axis(dim):
-    """Every normal with components in {-1, 0, 1}: -n lands on the face opposite n's;
-    a normal whose largest components are equal (or within twice their error bound)
-    takes the lowest of those axes, and one outside the bound its largest axis."""
-    grid = torch.tensor(list(itertools.product((-1.0, 0.0, 1.0), repeat=dim)), dtype=D)
-    nrm = torch.nn.functional.normalize(grid[grid.abs().sum(-1) > 0], dim=-1)
-    for tol in (0.0, 1e-3):
-        t = torch.full((nrm.shape[0],), tol, dtype=D)
-        faces = normal_faces(nrm, t)
-        assert torch.equal(normal_faces(-nrm, t), faces ^ 1)
-        lowest = (nrm.abs() >= nrm.abs().amax(1, keepdim=True)).to(torch.int8).argmax(1)
-        assert torch.equal(faces // 2, lowest)
-    if dim == 3:
-        ### Components 1 and 1 + 4e-4: tied within twice a bound of 1e-3 (the lower axis,
-        ### 1), not within twice 1e-4 (the larger, 2).
-        n = torch.tensor([[0.0, 1.0, 1.0 + 4e-4]], dtype=D)
-        assert int(normal_faces(n, torch.full((1,), 1e-3, dtype=D))) == 3
-        assert int(normal_faces(n, torch.full((1,), 1e-4, dtype=D))) == 5
-
-
-def test_boundary_forest_partition_is_the_same_under_a_winding_flip():
-    """A 2 x 1 rectangle, symmetric about both axes, so its own frame is exact and
-    its normals there have zero components: reversing every normal maps each tree's
-    cells to the opposite face, so the forest partitions the cells the same way."""
-    s = (torch.arange(8, dtype=D) + 0.5) / 8
-    bottom = torch.stack([2 * s - 1, torch.full_like(s, -0.5)], -1)
-    left = torch.stack([torch.full_like(s, -1.0), s - 0.5], -1)
-    pts = torch.cat([bottom, -bottom, left, -left])
-    axes = torch.tensor([[0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]], dtype=D)
-    nrm = axes.repeat_interleave(8, 0)
-    w = torch.cat([torch.full((16,), 0.25), torch.full((16,), 0.125)]).to(D)
-    forests = [
-        BoundaryForest.build(pts, w, n, None, theta=0.5, leaf_size=4, eps=1e-12)
-        for n in (nrm, -nrm)
-    ]
-    assert bool((frame_coordinates(nrm, forests[0].frame) == 0).any())
-    blocks = [{frozenset(c.tolist()) for c in f.tree_cells} for f in forests]
-    assert blocks[0] == blocks[1]
 
 
 def test_node_means_are_the_measure_weighted_means_of_every_node():
@@ -506,11 +392,10 @@ def test_node_means_are_the_measure_weighted_means_of_every_node():
 
 
 @pytest.mark.parametrize("theta", [0.0, 0.5, 1.0])
-def test_point_pairs_admit_only_separated_coherent_nodes_and_cover_every_cell(theta):
-    """Each point's walk admits a node only when the node's box diagonal is below theta
-    times the distance from the point to the box and the node is coherent (RMS normal
-    chord below theta), and its cells and nodes together hold every cell exactly once;
-    a point's list is the same whether it walks alone or with the others."""
+def test_point_pairs_cover_every_cell_once(theta):
+    """Each point's cells and nodes together hold every cell exactly once (the walk's
+    admission test is test_isla_tree_intrinsic.py's); a point's list is the same
+    whether it walks alone or with the others."""
     pts, nrm, w, _ = cloud(700, d=3, seed=6)
     q, _, _, _ = cloud(90, d=3, seed=7, scale=(3.0, 3.0, 3.0))
     f = BoundaryForest.build(pts, w, nrm, None, theta=theta)
@@ -520,10 +405,6 @@ def test_point_pairs_admit_only_separated_coherent_nodes_and_cover_every_cell(th
     is_node = si >= n
     assert int(is_node.sum()) == n_node
     node = si[is_node] - n
-    p = frame_coordinates(q - f.origin, f.frame)[qi[is_node]]  # the boxes' frame
-    gap = torch.clamp(torch.maximum(p - f.aabb_max[node], f.aabb_min[node] - p), min=0)
-    assert bool((gap.square().sum(-1) * theta**2 > f.diameter_sq[node]).all())
-    assert bool(f.coherent[node].all())
     ### Coverage: a cell is counted through itself or through exactly one node.
     counts = torch.zeros(q.shape[0], n, dtype=torch.long)
     counts.index_put_(
@@ -542,104 +423,11 @@ def test_point_pairs_admit_only_separated_coherent_nodes_and_cover_every_cell(th
     assert bool((qi_one == 0).all())
 
 
-@pytest.mark.parametrize("theta", [0.5, 1.0])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, "bfloat16 autocast"])
-@pytest.mark.parametrize("dim", [2, 3])
-def test_fast_walk_gives_the_reference_lists_in_the_reference_order(dim, dtype, theta):
-    """The fast walk (Warp; forced here, on CPU) gives the reference walk's lists
-    entry for entry and in its order, with the same node count, for points near and
-    far from the boundary, a NaN point (opened down to every cell) and an infinite
-    one; under bfloat16 autocast (as in training) too, in whatever precision the
-    reference forest is built."""
-    autocast = dtype == "bfloat16 autocast"
-    dtype = torch.float32 if autocast else dtype
-    pts, nrm, w, _ = cloud(900, d=dim, seed=3, dtype=dtype)
-    q, _, _, _ = cloud(150, d=dim, seed=4, dtype=dtype, scale=(3.0,) * dim)
-    q[5] = float("nan")
-    q[6, 0] = float("inf")
-    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
-        f = BoundaryForest.build(pts, w, nrm, None, theta=theta)
-        qi, si, n_node = point_pairs(f, q, walk="reference")
-        qi_f, si_f, n_node_f = point_pairs(f, q, walk="fast")
-    assert torch.equal(qi_f, qi) and torch.equal(si_f, si)
-    assert n_node_f == n_node > 0
-    assert torch.equal(torch.sort(si[qi == 5]).values, torch.arange(f.n_cells))
-
-
-def test_tree_walk_resolution_and_the_models_walks_agree(monkeypatch):
-    """``auto`` walks by the reference on CPU and at theta 0, a forced walk is kept and
-    an unknown one refused; the model's two walks (the resolvers patched to force
-    each, and Warp for the fast one) give the same pairs, so the same outputs
-    bitwise."""
-    pts, nrm, w, _ = cloud(300, d=3, seed=1)
-    f = BoundaryForest.build(pts, w, nrm, None, theta=1.0)
-    assert tree_read.resolve_walk("auto", pts, 1.0, f) == "reference"
-    assert tree_read.resolve_walk("fast", pts, 1.0, f) == "fast"
-    assert tree_read.resolve_walk("fast", pts, 0.0, f) == "reference"
-    with pytest.raises(ValueError, match="walk must be"):
-        tree_read.resolve_walk("warp", pts, 1.0, f)
-    tree = _tree(3, 0.5)
-    mesh, drv, q = _sphere_case(n=1500, nq=120)
-    runs = {}
-    for walk in ("reference", "fast"):
-        monkeypatch.setattr(tree_read, "resolve_walk", lambda *a, w=walk: w)
-        if walk == "fast":
-            monkeypatch.setattr(
-                cluster_tree, "_resolve_walk", lambda i, *a: i or "warp"
-            )
-        with ran(point_walk) as r:
-            runs[walk] = outputs(_run(tree, mesh, drv, q))
-        assert (r.count(point_walk) > 0) == (walk == "fast")
-        assert None not in r.returns(point_walk)  # no silent fallback
-    assert all(
-        torch.equal(runs["fast"][k], runs["reference"][k]) for k in runs["reference"]
-    )
-
-
-_KERNELS = pytest.mark.parametrize("kernel", ["reference", "fast"])
-
-
-@_KERNELS
-@pytest.mark.parametrize("improper", [False, True], ids=["rotation", "reflection"])
-def test_forest_and_every_list_are_the_same_in_every_pose_at_finite_theta(
-    improper, kernel
-):
-    """The trees live in the boundary's own frame (principal axes signed by the third
-    moments), so a rotated, reflected, translated and rescaled copy of a generic case
-    gives the same frame (moved with the case), the same cells in the same order, the
-    same nodes and, for every point, the same far-field list at theta 1."""
-    pts, nrm, w, _ = cloud(700, d=3, seed=6)
-    q, _, _, _ = cloud(90, d=3, seed=7, scale=(3.0, 3.0, 3.0))
-    R = orthogonal(3, 4, improper)
-    t = torch.arange(1.0, 4.0, dtype=D)
-    k = 2.5
-    f0 = BoundaryForest.build(pts, w, nrm, None, theta=1.0, build=kernel)
-    f1 = BoundaryForest.build(
-        k * pts @ R.T + t, 3.0 * w, nrm @ R.T, None, theta=1.0, build=kernel
-    )
-    assert torch.allclose(f1.frame, R @ f0.frame, atol=1e-9)
-    assert torch.equal(f1.cells, f0.cells)
-    assert torch.equal(f1.range_start, f0.range_start) and torch.equal(
-        f1.range_count, f0.range_count
-    )
-    assert torch.equal(f1.coherent, f0.coherent)
-    assert torch.allclose(f1.center, k * f0.center @ R.T + t, atol=1e-9)
-    assert torch.allclose(f1.normal, f0.normal @ R.T, atol=1e-9)
-    qi0, si0, n0 = point_pairs(f0, q, walk=kernel)
-    qi1, si1, n1 = point_pairs(f1, k * q @ R.T + t, walk=kernel)
-    assert n0 == n1 and torch.equal(qi0, qi1) and torch.equal(si0, si1)
-
-
 def _lattice_cells():
     """Cells on a product lattice with unit measures, ``(points, normals)`` in float64:
-    the coordinates take uneven values per axis, so the cells' covariance is diagonal
-    (to float64 roundoff, in any precision of the coordinates) with distinct variances
-    and every third moment nonzero: the canonical frame is the coordinate axes, with no
-    tie of its own. The normals are the six axis directions and the twelve directions
-    at exactly 45 degrees between two axes, so in their own frame they have zero
-    components and equal largest components: the orientation split has exact ties. The
-    values are generic (no dyadic fractions of the extent, which would sit on lines of
-    the trees' Morton grid; the box test's ties have their own test)."""
+    the coordinates take uneven values per axis, and the normals are the six axis
+    directions and the twelve directions at exactly 45 degrees between two axes, so a
+    posed float32 copy has many near-ties for rounding to decide."""
     axes = [
         torch.tensor(v, dtype=D)
         for v in (
@@ -670,70 +458,13 @@ def _lattice_queries():
     return torch.cartesian_prod(*g) * 0.2713 + 0.0917
 
 
-def _lattice_forest(R=None, t=None, kernel="reference"):
-    """The lattice case posed by ``R``, ``t`` in float64 and rounded to float32, its
-    forest at the model's angle and every query's list, built and walked by
-    ``kernel``."""
-    pts, nrm = _lattice_cells()
-    q = _lattice_queries()
-    if R is not None:
-        pts, nrm, q = pts @ R.T + t, nrm @ R.T, q @ R.T + t
-    f = BoundaryForest.build(
-        pts.float(),
-        torch.ones(pts.shape[0]),
-        nrm.float(),
-        None,
-        theta=TREE_READ_THETA,
-        build=kernel,
-    )
-    return f, point_pairs(f, q.float(), walk=kernel)
-
-
-def _float32_cells(simplex):
-    """A float32 mesh's cells as ISLA reads them: centroids, unit normals and areas
-    computed in float32, and the bound on each normal's rounding."""
-    e1, e2 = simplex[:, 1] - simplex[:, 0], simplex[:, 2] - simplex[:, 0]
-    cr = torch.linalg.cross(e1, e2, dim=-1)
-    area = 0.5 * cr.norm(dim=-1)
-    centroid = simplex.mean(1)
-    centre = (area.double()[:, None] * centroid.double()).sum(0) / area.double().sum()
-    return (
-        centroid,
-        cr / cr.norm(dim=-1, keepdim=True),
-        area,
-        normal_error_bound(simplex, centre),
-    )
-
-
-def test_forest_is_the_same_in_float32_poses_of_a_frame_aligned_case():
-    """Posing in float32 a case whose normals lie along its own frame or at exactly 45
-    degrees to it (``_lattice_cells``) rounds every input differently; the faces take
-    the normals' error bounds, so the posed forest holds the same cells in the same
-    trees and nodes and gives every query the same list. Sign octants, decided by the
-    sign of the rounding of the zero components, would give different lists."""
-    f0, (qi0, si0, n0) = _lattice_forest()
-    assert len(f0.trees) == 6 and n0 > 0
-    assert torch.allclose(
-        f0.frame.abs().amax(0), torch.ones(3, dtype=D)
-    )  # the axes, in ascending variance
-    for seed in range(4):
-        R = orthogonal(3, 20 + seed, seed % 2 == 1)
-        t = torch.tensor([0.37, -1.21, 2.03], dtype=D) * (seed + 1)
-        f1, (qi1, si1, n1) = _lattice_forest(R, t)
-        assert torch.equal(f1.cells, f0.cells), seed
-        assert torch.equal(f1.range_start, f0.range_start) and torch.equal(
-            f1.range_count, f0.range_count
-        )
-        assert n1 == n0 and torch.equal(qi1, qi0) and torch.equal(si1, si0), seed
-
-
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
 )
 def test_forest_is_bitwise_the_same_under_bf16_autocast(device):
     """The forest is built and walked outside autocast in the inputs' precision: under
-    bf16 autocast its lists, boxes, diameters, measures and virtual cells are bitwise
-    those of the float32 build (a training forward reads the forest a float32 score
+    bf16 autocast its lists, walk table, measures and virtual cells are bitwise those
+    of the float32 build (a training forward reads the forest a float32 score
     reads)."""
     pts, nrm = _lattice_cells()
     R, t = orthogonal(3, 7, False), torch.tensor([1.5, -0.5, 3.0], dtype=D)
@@ -744,307 +475,18 @@ def test_forest_is_bitwise_the_same_under_bf16_autocast(device):
     )
 
     def forest():
-        f = BoundaryForest.build(
-            pts, w, nrm, None, theta=TREE_READ_THETA, build="reference"
-        )
-        return f, point_pairs(f, q32, walk="reference")
+        f = BoundaryForest.build(pts, w, nrm, None, theta=TREE_READ_THETA)
+        return f, point_pairs(f, q32)
 
     f0, l0 = forest()
     with torch.autocast(device, dtype=torch.bfloat16):
         f1, l1 = forest()
     assert l0[2] == l1[2] and torch.equal(l0[0], l1[0]) and torch.equal(l0[1], l1[1])
-    for name in (
-        "cells",
-        "aabb_min",
-        "aabb_max",
-        "diameter_sq",
-        "measure",
-        "center",
-        "normal",
-        "coherent",
-    ):
+    for name in ("cells", "measure", "center", "normal"):
         a, b = getattr(f0, name), getattr(f1, name)
         assert a.dtype == b.dtype and torch.equal(a, b), name
-    assert f1.aabb_min.dtype == torch.float32 and f1.measure.dtype == torch.float32
-
-
-def test_forest_is_the_same_under_renumbering_of_the_cells():
-    """The forest is a function of the cells' positions, normals and measures, not of
-    their order: a permutation of the cells permutes its cell indices and nothing else."""
-    pts, nrm = _lattice_cells()
-    R, t = orthogonal(3, 9, False), torch.full((3,), 0.5, dtype=D)
-    pts, nrm, q = (
-        (pts @ R.T + t).float(),
-        (nrm @ R.T).float(),
-        (_lattice_queries() @ R.T + t).float(),
-    )
-    w = torch.ones(pts.shape[0])
-    f0 = BoundaryForest.build(
-        pts, w, nrm, None, theta=TREE_READ_THETA, build="reference"
-    )
-    qi0, si0, _ = point_pairs(f0, q, walk="reference")
-    perm = torch.randperm(pts.shape[0], generator=torch.Generator().manual_seed(4))
-    f1 = BoundaryForest.build(
-        pts[perm], w, nrm[perm], None, theta=TREE_READ_THETA, build="reference"
-    )
-    qi1, si1, _ = point_pairs(f1, q, walk="reference")
-    assert torch.equal(perm[f1.cells], f0.cells)
-    n = pts.shape[0]
-    mapped = torch.where(si1 < n, perm[si1.clamp_max(n - 1)], si1)
-    order0, order1 = (
-        torch.argsort(qi0 * (2 * n + f0.n_nodes) + si0),
-        torch.argsort(qi1 * (2 * n + f1.n_nodes) + mapped),
-    )
-    assert torch.equal(qi0[order0], qi1[order1]) and torch.equal(
-        si0[order0], mapped[order1]
-    )
-
-
-def test_normal_error_bound_covers_the_rounding_of_rotated_float32_normals():
-    """Each component of a float32 cell normal, computed from its rotated and rounded
-    vertices, is within the bound of the exact normal of the exact rotated cell, for
-    cells from equilateral to thin."""
-    g = torch.Generator().manual_seed(5)
-    base = torch.rand(4000, 3, 3, generator=g, dtype=D) * 2 - 1
-    thin = base.clone()
-    thin[:2000, 2] = thin[:2000, 0] + 1e-3 * (thin[:2000, 2] - thin[:2000, 0])
-    for seed in range(3):
-        R = orthogonal(3, 30 + seed, False)
-        exact = thin @ R.T
-        n64 = torch.linalg.cross(
-            exact[:, 1] - exact[:, 0], exact[:, 2] - exact[:, 0], dim=-1
-        )
-        n64 = n64 / n64.norm(dim=-1, keepdim=True)
-        _, n32, _, tol = _float32_cells(exact.float())
-        assert bool(((n32.double() - n64).abs().amax(-1) <= tol).all())
-        assert (
-            float(((n32.double() - n64).abs().amax(-1) / tol).max()) > 1e-3
-        )  # not vacuous
-
-
-def _tie_queries(f, nodes, theta):
-    """For each node, the float32 lab point at exactly ``1 / theta`` times its box
-    diagonal from the box, beyond the middle of its upper face along the frame's first
-    axis (computed in float64, then rounded)."""
-    lo, hi = f.aabb_min[nodes].double(), f.aabb_max[nodes].double()
-    diam = (hi - lo).norm(dim=-1)
-    q_f = 0.5 * (lo + hi)
-    q_f[:, 0] = hi[:, 0] + diam / theta
-    return (f.origin + q_f @ f.frame.t()).float()
-
-
-def test_box_test_ties_are_opened():
-    """A point at exactly theta times a node's box diagonal from its box is a tie of the
-    admission criterion, which rounding of the point would decide either way: the walk
-    never admits the node for it (it reads the node's children or cells instead)."""
-    pts, nrm, w, _ = cloud(2000, d=3, seed=12)
-    f = BoundaryForest.build(
-        pts.float(),
-        w.float(),
-        nrm.float(),
-        None,
-        theta=TREE_READ_THETA,
-        build="reference",
-    )
-    inner = (f.left >= 0).nonzero().squeeze(-1)
-    nodes = inner[
-        torch.randperm(inner.numel(), generator=torch.Generator().manual_seed(1))[:400]
-    ]
-    q = _tie_queries(f, nodes, TREE_READ_THETA)
-    qi, si, _ = point_pairs(f, q, walk="reference")
-    admitted = (si == f.n_cells + nodes[qi]).sum()
-    assert int(admitted) == 0
-    ### A point a little beyond the tie (1 % farther) reads the node whole.
-    far = _tie_queries(f, nodes, TREE_READ_THETA / 1.01)
-    qi, si, _ = point_pairs(f, far, walk="reference")
-    assert float((si == f.n_cells + nodes[qi]).sum()) >= 0.9 * nodes.numel()
-
-
-def _nearly_tied_ellipsoid(n, gap_over_bound, seed):
-    r"""A float32 boundary like a near-spherical far field: ``n`` cells of equal measure
-    on an ellipsoid of semi-axes 1, 1 and 1.5, normals inward, and 400 points inside it
-    near the wall (at 0.8 to 0.99 of its radius), in a random orientation. The two lower
-    variances of the cells' covariance are set apart by ``gap_over_bound`` times the
-    rounding bound :math:`E = 4 u \operatorname{tr} C` of
-    :func:`~physicsnemo.experimental.models.isla._tree_read.frame_rotation_bound`, so the
-    canonical frame's two lower axes tie to within that many times their rounding, as
-    those of spherical and hemispherical far fields do."""
-    g = torch.Generator().manual_seed(seed)
-    axes = torch.tensor([1.0, 1.0, 1.5], dtype=D)
-    x = torch.nn.functional.normalize(torch.randn(n, 3, generator=g, dtype=D), dim=-1)
-    nrm = -x
-    x = x * axes
-    c = x.mean(0)
-    lam, V = torch.linalg.eigh((x - c).t() @ (x - c) / n)
-    y = (x - c) @ V
-    y[:, 1] *= math.sqrt((lam[0] + gap_over_bound * 4 * 2.0**-24 * lam.sum()) / lam[1])
-    R = orthogonal(3, seed + 1)
-    d = torch.nn.functional.normalize(torch.randn(400, 3, generator=g, dtype=D), dim=-1)
-    q = d * axes * (0.8 + 0.19 * torch.rand(400, 1, generator=g, dtype=D))
-    w = torch.full((n,), 1.0 / n)
-    return (y @ R.T).float(), (nrm @ V @ R.T).float(), w, ((q - c) @ V @ R.T).float()
-
-
-def test_a_nearly_tied_frame_widens_the_separation_test_by_the_nodes_own_size(
-    monkeypatch,
-):
-    """When the canonical frame's variances nearly tie, its rotation bound eta is large
-    (about 0.05 here). The rotation moves the points and the cells together, so it
-    widens each node's separation diameter in proportion to the node's own size, and
-    the pairs stay within 1.4 times those of the same forest with eta at zero. An error
-    of eta times each coordinate's distance from the centroid (kappa = 3u + eta) would
-    open the small nodes near the wall for the points beside them: 3.0 times the
-    pairs."""
-    pts, nrm, w, q = _nearly_tied_ellipsoid(6000, 21.0, seed=3)
-    seen = {}
-    bound = tree_read.frame_rotation_bound
-
-    def spy(x, wt, u):
-        seen["eta"] = float(bound(x, wt, u))
-        return bound(x, wt, u)
-
-    monkeypatch.setattr(tree_read, "frame_rotation_bound", spy)
-    tied = BoundaryForest.build(pts, w, nrm, None, theta=TREE_READ_THETA)
-    assert 0.03 < seen["eta"] < 0.08
-    monkeypatch.setattr(
-        tree_read, "frame_rotation_bound", lambda x, wt, u: torch.zeros((), dtype=D)
-    )
-    exact = BoundaryForest.build(pts, w, nrm, None, theta=TREE_READ_THETA)
-    n_tied, n_exact = point_pairs(tied, q)[0].numel(), point_pairs(exact, q)[0].numel()
-    assert n_tied <= 1.6 * n_exact, (n_tied, n_exact)
-
-
-def _admitted_boxes_in(f, q, qi, si, frame_map):
-    """For every admitted (point, node) pair, the squared gap from the point to the
-    node's box and the box's squared diagonal, both in the coordinates ``frame_map``
-    gives the trees' coordinates (float64)."""
-    n = f.n_cells
-    is_node = si >= n
-    node = si[is_node] - n
-    cells, which = node_cells(f, node)
-    pts_f = frame_map(frame_coordinates(f._points - f.origin, f.frame))
-    p = frame_map(frame_coordinates(q.double() - f.origin, f.frame))[qi[is_node]]
-    lo = torch.full((node.numel(), 3), math.inf, dtype=D).scatter_reduce(
-        0, which[:, None].expand(-1, 3), pts_f[cells], "amin"
-    )
-    hi = torch.full((node.numel(), 3), -math.inf, dtype=D).scatter_reduce(
-        0, which[:, None].expand(-1, 3), pts_f[cells], "amax"
-    )
-    gap = torch.clamp(torch.maximum(p - hi, lo - p), min=0).square().sum(-1)
-    return gap, (hi - lo).square().sum(-1)
-
-
-@pytest.mark.parametrize("eta", [0.0, 0.01, 0.2, 2.0])
-def test_admitted_nodes_are_separated_in_every_frame_within_the_rotation_bound(
-    eta, monkeypatch
-):
-    """The separation diameter certifies the criterion in the exact frame: for every
-    node a point admits, the point's distance from the node's box exceeds the box's
-    diagonal over theta in every frame rotated from the trees' by at most eta per
-    coordinate (any frame once eta is 2: the ball about the box's centre certifies it
-    there)."""
-    monkeypatch.setattr(
-        tree_read, "frame_rotation_bound", lambda x, wt, u: torch.tensor(eta, dtype=D)
-    )
-    pts, nrm, w, _ = cloud(800, d=3, seed=6)
-    q, _, _, _ = cloud(150, d=3, seed=7, scale=(3.0, 3.0, 3.0))
-    f = BoundaryForest.build(pts, w, nrm, None, theta=TREE_READ_THETA)
-    f._points = pts
-    qi, si, n_node = point_pairs(f, q)
-    assert n_node > 0
-    g = torch.Generator().manual_seed(2)
-    for k in range(6):
-        if eta >= 2.0:
-            Q = orthogonal(3, 40 + k)
-        else:
-            ### a rotation by the angle whose chord is eta, about a random axis
-            axis = torch.nn.functional.normalize(
-                torch.randn(3, generator=g, dtype=D), dim=0
-            )
-            phi = 2 * math.asin(eta / 2)
-            K = torch.tensor(
-                [
-                    [0, -axis[2], axis[1]],
-                    [axis[2], 0, -axis[0]],
-                    [-axis[1], axis[0], 0],
-                ],
-                dtype=D,
-            )
-            Q = torch.eye(3, dtype=D) + math.sin(phi) * K + (1 - math.cos(phi)) * K @ K
-        gap, diag = _admitted_boxes_in(f, q, qi, si, lambda x: x @ Q.T)
-        assert bool((gap * TREE_READ_THETA**2 > diag).all()), k
-
-
-def test_separation_diameter_is_bounded_as_the_frame_ties():
-    """The separation diameter grows with the frame's rotation bound, never past the
-    frame-free ball bound, and in proportion to the node's own size: a node far from the
-    centroid widens as much as one near it."""
-    pts, nrm, w, _ = cloud(600, d=3, seed=9)
-    f = BoundaryForest.build(pts.float(), w.float(), nrm.float(), None, theta=1.0)
-    tree = f.trees[0]
-    near = (tree.node_aabb_min, tree.node_aabb_max)
-    far = (tree.node_aabb_min + 1e3, tree.node_aabb_max + 1e3)
-    u = 2.0**-24
-    sep = tree_read.separation_diameter_sq
-    etas = [0.0, 1e-4, 0.01, 0.05, 0.3, 0.57, 0.58, 1.0, 10.0]
-    near_d = [sep(*near, 1.0, torch.tensor(e, dtype=D), 3, u).double() for e in etas]
-    far_d = [sep(*far, 1.0, torch.tensor(e, dtype=D), 3, u).double() for e in etas]
-    for a, b in zip(near_d, near_d[1:]):
-        assert bool((b >= a).all())
-    ### Past sqrt(3) eta = 1 no rotation bound certifies anything, and the ball does.
-    assert torch.equal(near_d[-1], near_d[-2]) and torch.equal(near_d[-2], near_d[-3])
-    diam_sq = (tree.node_aabb_max - tree.node_aabb_min).double().square().sum(-1)
-    big = diam_sq > 1e-4
-    ball = (3 * math.sqrt(3) / 2) ** 2 * diam_sq[big]
-    assert torch.allclose(near_d[-1][big], ball, rtol=1e-4)
-    ### At eta 0.05 the widening is about f = (1 + 2 sqrt(3) eta) / (1 - sqrt(3) eta),
-    ### the same near the centroid and 1000 units away (up to rounding's own share).
-    f05 = (1 + 2 * math.sqrt(3) * 0.05) / (1 - math.sqrt(3) * 0.05)
-    for d_ in (near_d, far_d):
-        ratio = (d_[3][big] / d_[0][big]).sqrt()
-        assert bool((ratio <= f05 * (1 + 1e-3)).all()), float(ratio.max())
-
-
-def test_model_forward_is_the_same_in_float32_poses_of_a_frame_aligned_case(
-    monkeypatch,
-):
-    """The interior model on a float32 boundary whose normals lie along its own frame
-    or at exactly 45 degrees to it (``_lattice_cells`` as small triangles): the forest
-    of a posed copy, built from the posed mesh's normals with the bounds on their
-    rounding, gives every point the same pairs, so the outputs equal the native ones
-    to float32 roundoff."""
-    pts, nrm = _lattice_cells()
-    mesh = soup(pts, nrm, torch.full((pts.shape[0],), 1e-3, dtype=D))
-    q = _lattice_queries()[::7] + 0.013
-    drv = torch.tensor([0.3, 1.0, 0.2], dtype=D)
-    m = _model().eval()
-    plans = []
-    inner = model_mod.walk_range_pairs
-
-    def recording(*a, **kw):
-        out = inner(*a, **kw)
-        plans.append((out.plan.qi.clone(), out.plan.bj.clone()))
-        return out
-
-    monkeypatch.setattr(model_mod, "walk_range_pairs", recording)
-    f = lambda t: t.float()  # noqa: E731
-
-    def f32(mm):
-        data = {k: f(v) for k, v in mm.cell_data.items()}
-        return Mesh(points=f(mm.points), cells=mm.cells, cell_data=data)
-
-    base = outputs(_run(m, f32(mesh), f(drv), f(q)))
-    for seed in range(2):
-        R = orthogonal(3, 40 + seed, False)
-        t = torch.tensor([0.37, -1.21, 2.03], dtype=D) * (seed + 1)
-        posed = f32(transform(mesh, R, t))
-        out = outputs(_run(m, posed, f(drv @ R.T), f(q @ R.T + t)))
-        assert torch.equal(plans[-1][0], plans[0][0]) and torch.equal(
-            plans[-1][1], plans[0][1]
-        ), seed
-        assert float((out["p"] - base["p"]).norm() / base["p"].norm()) < 1e-5
-        rot = base["v"] @ R.T.float()
-        assert float((out["v"] - rot).norm() / rot.norm()) < 1e-5
+    assert torch.equal(f0.box_walk["table"], f1.box_walk["table"])
+    assert f1.center.dtype == torch.float32 and f1.measure.dtype == torch.float32
 
 
 @pytest.mark.parametrize("theta", [0.0, 0.5, 1.0])
@@ -1085,9 +527,16 @@ def test_tree_read_similarity_refinement_and_measure_scale_at_theta_zero():
 
 
 #: The default read's deviation from the exact read (theta = 0), measured on CPU in
-#: float64: the cloud case 3.0e-2 and refined 3.5e-2, the sphere 1.4e-2
-#: both. The bounds are about 1.4 times the larger of each pair.
-@pytest.mark.parametrize("case, seed, bound", [("cloud", 0, 0.05), ("sphere", 1, 0.02)])
+#: float64: the cloud case 1.67e-2 and refined 1.84e-2, the sphere 7.0e-2 both. The
+#: bounds are about 1.4 times the larger of each pair.
+@pytest.mark.parametrize(
+    "case, seed, bound",
+    [
+        ("cloud", 0, 0.026),
+        # sphere: the longest case
+        pytest.param("sphere", 1, 0.098, marks=pytest.mark.slow),
+    ],
+)
 def test_tree_read_at_the_default_theta_under_refinement_and_similarity(
     case, seed, bound
 ):
@@ -1189,31 +638,42 @@ def _spies(calls):
     "dtype, autocast, compiled",
     [
         (torch.float32, False, False),
-        (torch.float64, False, False),
+        pytest.param(torch.float64, False, False, marks=pytest.mark.slow),
         (torch.float32, True, False),
         pytest.param(torch.float32, False, True, marks=pytest.mark.slow),
     ],
     ids=["float32", "float64", "bf16_autocast", "compiled_blocks"],
 )
-@pytest.mark.parametrize("theta", [0.0, 0.5, 1.0])
-@pytest.mark.parametrize("measures", ["effective", "geometric"])
+@pytest.mark.parametrize(
+    "measures, theta",
+    [
+        (m, t)
+        if (m, t) != ("geometric", 0.0) and t < 1
+        # theta 1, and theta 0 with geometric measures (at theta 0 neither runs,
+        # whatever the measures): the slow cases
+        else pytest.param(m, t, marks=pytest.mark.slow)
+        for t in (0.0, 0.5, 1.0)
+        for m in ("effective", "geometric")
+    ],
+    ids=lambda v: str(v),
+)
 def test_virtual_cells_gradient_leaves_the_forward_bitwise_unchanged(
     measures, theta, dtype, autocast, compiled, device, monkeypatch
 ):
     """When the boundary's vertices require a gradient at ``theta > 0``, the read's
     virtual cells take their cells' gradient (``_ClusterGeometry``, called once per
-    case), and so do the nodes' means of the cells' keys and values in the cells'
-    weights (``_NodeMeanWeights``, once per block). Both give the values as they are:
-    the outputs are those of the read whose virtual cells and means take no such
-    gradient, at ``theta`` 0.5 and 1, in float32, float64, bf16 autocast and with
-    compiled blocks, and the vertex gradient changes. At ``theta = 0`` no cluster is
-    read and neither runs: outputs and vertex gradient are the same. The cells'
-    measures are either given (``EFFECTIVE_MEASURE_KEY``, so the weights take no
-    gradient and the means' weights gradient never runs) or the cells' own, from the
-    vertices. "The same" is measured against a rerun of the read without the gradient:
-    bitwise where that rerun repeats bitwise (every CPU case, and float32 and bf16 on
-    CUDA), else within rounding as ``_within_rerun`` defines it (float64 on CUDA, whose
-    forward does not repeat bitwise run to run, at ``theta = 0`` too)."""
+    case), and so do the nodes' means of the cells' keys, values and carried vectors
+    in the cells' weights (``_NodeMeanWeights``, once per block and once for the
+    carried vectors). Both give the values as they are: the outputs are those of the
+    read whose virtual cells and means take no such gradient, at ``theta`` 0.5 and 1,
+    in float32, float64, bf16 autocast and with compiled blocks, and the vertex
+    gradient changes. At ``theta = 0`` no cluster is read and neither runs: outputs
+    and vertex gradient are the same. The cells' measures are either given
+    (``EFFECTIVE_MEASURE_KEY``, so the weights take no gradient and the means' weights
+    gradient never runs) or the cells' own, from the vertices. "The same" is measured against a rerun of the read without
+    the gradient: bitwise where that rerun repeats bitwise (every CPU case, and float32
+    and bf16 on CUDA), else within rounding as ``_within_rerun`` defines it (float64 on
+    CUDA, whose forward does not repeat bitwise run to run, at ``theta = 0`` too)."""
     m = _model(3, theta, compile_blocks=compiled).to(device, dtype).eval()
     mesh, drv, q = _case()
     if measures == "geometric":
@@ -1242,9 +702,10 @@ def test_virtual_cells_gradient_leaves_the_forward_bitwise_unchanged(
     finally:
         torch.set_num_threads(threads)
     (out, grad), (out_base, grad_base), (out_again, grad_again) = runs
+    assert m._n_carried > 0
     assert calls.count(cells) == (1 if theta > 0 else 0)
     live = theta > 0 and measures == "geometric"
-    assert calls.count(means) == (len(m.kernel_reads) if live else 0)
+    assert calls.count(means) == (len(m.blocks) + 1 if live else 0)
     assert out.keys() == out_base.keys() == out_again.keys()
     assert all(_within_rerun(out[k], out_base[k], out_again[k]) for k in out)
     assert torch.isfinite(grad).all()
@@ -1258,8 +719,8 @@ def test_virtual_cells_take_no_gradient_work_in_training(vectors, monkeypatch):
     cells' weights: neither ``_ClusterGeometry`` nor ``_NodeMeanWeights`` is called,
     and the walk reads the forest's own tensors, as the read did before, with and
     without a rank-1 boundary input (whose values require a gradient in training). A
-    vertex-gradient call runs each: once per case, and once per block, plus once per
-    case for the means of the rank-1 inputs."""
+    vertex-gradient call runs each: once per case, and once per block and for the
+    carried vectors, plus once per case for the means of the rank-1 inputs."""
     calls = []
     cells, means = tree_read._ClusterGeometry, tree_read._NodeMeanWeights
     for fn, spy in _spies(calls).items():
@@ -1285,7 +746,7 @@ def test_virtual_cells_take_no_gradient_work_in_training(vectors, monkeypatch):
     assert all(p.grad is not None for p in m.parameters())
     _vertex_grad_forward(m, mesh, drv, q)
     assert calls.count(cells) == 1
-    assert calls.count(means) == len(m.kernel_reads) + int(vectors)
+    assert calls.count(means) == len(m.blocks) + 1 + int(vectors)
 
 
 def test_tree_read_starts_as_no_update_and_is_live_everywhere():
@@ -1296,10 +757,16 @@ def test_tree_read_starts_as_no_update_and_is_live_everywhere():
     for randomize in (False, True):
         m = _model(randomize=randomize).double().eval()
         no_read = copy.deepcopy(m)
+
+        def nothing(self, kv, h_q, pairs, compiled=False, carried=None):
+            """No update (and, of the last read, vectors of zeros)."""
+            zero = torch.zeros_like(h_q)
+            if carried is None:
+                return zero
+            return zero, h_q.new_zeros(len(h_q), KERNEL_READ_HEADS, carried.shape[1])
+
         for read in no_read.kernel_reads:
-            read.read = types.MethodType(
-                lambda self, kv, h_q, pairs, compiled=False: torch.zeros_like(h_q), read
-            )
+            read.read = types.MethodType(nothing, read)
         a, b = _run(m, mesh, drv, q), _run(no_read, mesh, drv, q)
         if not randomize:
             assert same(a, outputs(b), atol=1e-12, rtol=0)
@@ -1382,9 +849,9 @@ def test_tree_read_bf16_autocast_is_finite():
 @requires_cuda_triton
 def test_tree_read_cuda_fused_and_compiled_training_path():
     """The protocol's training path on CUDA: fused geometry kernel, compiled blocks,
-    bf16 autocast. One training step is finite with every parameter's gradient
-    present, the compiled forward matches the eager one to bf16 roundoff, and the
-    prediction stays query-independent (float32 roundoff)."""
+    bf16 autocast. One training step is finite with every
+    parameter's gradient present, the compiled forward matches the eager one to bf16
+    roundoff, and the prediction stays query-independent (float32 roundoff)."""
     dev = "cuda"
     m_e = _model().to(dev)
     m_c = _model(compile_blocks=True).to(dev)
@@ -1474,25 +941,6 @@ def test_pair_plan_is_the_histogram_plan_and_builds_without_a_host_sync(device):
 
 @pytest.mark.cuda
 @requires_cuda
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("dim", [2, 3])
-def test_fast_walk_on_cuda_gives_the_reference_lists_in_the_reference_order(dim, dtype):
-    """On CUDA, ``auto`` picks the fast walk, which gives the reference walk's lists
-    on the same device entry for entry and in its order."""
-    dev = torch.device("cuda")
-    pts, nrm, w, _ = cloud(3000, d=dim, seed=8, dtype=dtype)
-    q, _, _, _ = cloud(2000, d=dim, seed=9, dtype=dtype, scale=(3.0,) * dim)
-    pts, nrm, w, q = (t.to(dev) for t in (pts, nrm, w, q))
-    f = BoundaryForest.build(pts, w, nrm, None, theta=TREE_READ_THETA)
-    assert tree_read.resolve_walk("auto", q, TREE_READ_THETA, f) == "fast"
-    qi, si, n_node = point_pairs(f, q, walk="reference")
-    qi_f, si_f, n_node_f = point_pairs(f, q)
-    assert torch.equal(qi_f, qi) and torch.equal(si_f, si)
-    assert n_node_f == n_node > 0
-
-
-@pytest.mark.cuda
-@requires_cuda
 @pytest.mark.parametrize("theta", [0.0, 0.5])
 def test_tree_read_cuda_matches_cpu_float64(theta, monkeypatch):
     """The float64 model on CUDA against CPU: both walk the forest to the same pair
@@ -1520,308 +968,23 @@ def test_tree_read_cuda_matches_cpu_float64(theta, monkeypatch):
     assert same(gpu, cpu, atol=1e-9)
 
 
-_TREE_FIELDS = (
-    "node_aabb_min",
-    "node_aabb_max",
-    "node_diameter_sq",
-    "node_left_child",
-    "node_right_child",
-    "leaf_start",
-    "leaf_count",
-    "node_range_start",
-    "node_range_count",
-    "node_total_area",
-    "sorted_source_order",
-    "source_points",
-    "max_depth",
-    "root_ids",
-)
-_FOREST_FIELDS = (
-    "frame",
-    "origin",
-    "node_offset",
-    "cells",
-    "range_start",
-    "range_count",
-    "left",
-    "right",
-    "leaf_ids",
-    "position_leaf",
-    "aabb_min",
-    "aabb_max",
-    "diameter_sq",
-    "center",
-    "normal",
-    "vecs",
-    "measure",
-    "coherent",
-)
-
-
-def _bitwise(a, b) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    if a.dtype != b.dtype or a.shape != b.shape:
-        return False
-    if a.is_floating_point():
-        ints = {8: torch.int64, 4: torch.int32, 2: torch.int16}[a.element_size()]
-        a, b = a.contiguous().view(ints), b.contiguous().view(ints)
-    return torch.equal(a, b)
-
-
-def _forest_differences(ref, fast) -> list[str]:
-    """The fields in which two forests differ in any bit, their trees' included."""
-    bad = [k for k in _FOREST_FIELDS if not _bitwise(getattr(ref, k), getattr(fast, k))]
-    if len(ref.levels) != len(fast.levels) or not all(
-        _bitwise(x, y) for a, b in zip(ref.levels, fast.levels) for x, y in zip(a, b)
-    ):
-        bad.append("levels")
-    if len(ref.trees) != len(fast.trees):
-        return [*bad, "trees"]
-    for t, (a, b) in enumerate(zip(ref.trees, fast.trees)):
-        bad += [
-            f"trees[{t}].{k}"
-            for k in _TREE_FIELDS
-            if not _bitwise(getattr(a, k), getattr(b, k))
-        ]
-        if not _bitwise(ref.tree_cells[t], fast.tree_cells[t]):
-            bad.append(f"tree_cells[{t}]")
-    return bad
-
-
-def _build_cases(dim, dtype):
-    """Boundaries for the fast build: a random cloud with rank-1 inputs, half of it on
-    one point (equal Morton codes, midpoint splits), and tiny ones (a tree of one cell,
-    trees no larger than a leaf), at three leaf sizes."""
-    pts, nrm, w, _ = cloud(1500, d=dim, seed=21, dtype=dtype)
-    vecs = torch.randn(1500, 2, dim, dtype=dtype)
-    dup = pts.clone()
-    dup[:700] = dup[0]
-    yield pts, w, nrm, vecs, 4
-    yield dup, w, nrm, None, 4
-    yield pts, w, nrm, vecs[:, :1], 1
-    yield pts, w, nrm, None, 8
-    for n in (1, 3, 9, 40):
-        yield pts[:n], w[:n], nrm[:n], vecs[:n], 4
-
-
-def _check_fast_build(dim, dtype, device, autocast):
-    for pts, w, nrm, vecs, leaf in _build_cases(dim, dtype):
-        pts, w, nrm = pts.to(device), w.to(device), nrm.to(device)
-        vecs = None if vecs is None else vecs.to(device)
-        with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
-            forests = [
-                BoundaryForest.build(
-                    pts, w, nrm, vecs, theta=1.0, leaf_size=leaf, build=b
-                )
-                for b in ("reference", "fast")
-            ]
-            q = pts[:50] * 1.5 + 0.25
-            (qa, sa, na), (qb, sb, nb) = (point_pairs(f, q) for f in forests)
-        ### The fast build follows the precision the reference builds in (under
-        ### autocast too): _forest_differences compares dtypes as well as bits.
-        assert not _forest_differences(*forests), (pts.shape[0], leaf)
-        assert torch.equal(qa, qb) and torch.equal(sa, sb) and na == nb
-
-
-_PRECISIONS = pytest.mark.parametrize(
-    "dtype, autocast",
-    [(torch.float32, False), (D, False), (torch.float32, True)],
-    ids=["float32", "float64", "bf16-autocast"],
-)
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
-)
-@_PRECISIONS
-@pytest.mark.parametrize("dim", [3, 2])
-def test_fast_forest_build_is_the_reference_forest(dim, dtype, autocast, device):
-    """The fast build (one pass over all faces; on CPU, Warp's CPU backend) gives the
-    reference's forest in every bit, under bfloat16 autocast too: node table, levels,
-    boxes, diameters, virtual cells, measures, coherence and every tree's own fields,
-    so the reference walk makes the same pair lists on it. On CUDA "auto" picks it."""
-    if device == "cuda":
-        assert (
-            tree_build.resolve_tree_build("auto", torch.zeros(1, dim, device="cuda"))
-            == "fast"
-        )
-    _check_fast_build(dim, dtype, device, autocast)
-
-
-def test_fast_forest_build_makes_its_trees_on_first_use():
-    """The fast build makes no per-face ``ClusterTree``: the fast walk reads the tables
-    alone, and the first reference walk makes the trees, once, and walks the same
-    lists."""
-    pts, nrm, w, _ = cloud(1500, d=3, seed=21, dtype=torch.float32)
-    q = pts[:50] * 1.5 + 0.25
-    f = BoundaryForest.build(
-        pts, w, nrm, None, theta=1.0, groups=torch.arange(1500) % 3, build="fast"
-    )
-    fast = point_pairs(f, q, walk="fast")
-    assert "_per_tree" not in vars(f)
-    ref = point_pairs(f, q, walk="reference")
-    assert "_per_tree" in vars(f) and f.trees is f.trees
-    assert len(f.trees) == len(f.tree_cells) == int(f.node_offset.shape[0]) - 1
-    assert ref[2] == fast[2] > 0
-    assert torch.equal(ref[0], fast[0]) and torch.equal(ref[1], fast[1])
-
-
-def test_tree_build_auto_resolves_to_the_reference_off_cuda(monkeypatch):
-    """The build's "auto" is the reference build off CUDA, a forced "fast" (the
-    resolver patched) gives the model the same outputs, and an unknown name is
-    refused."""
-    from physicsnemo.experimental.models.isla._tree_build import resolve_tree_build
-
-    pts = torch.zeros(4, 3)
-    assert resolve_tree_build("auto", pts) == "reference"
-    assert resolve_tree_build("fast", pts) == "fast"
-    with pytest.raises(ValueError, match="build must be"):
-        resolve_tree_build("gpu", pts)
-    m = _tree(3, 1.0)
-    mesh, drv, q = _case(n=400, nq=60)
-    ref = outputs(_run(m, mesh, drv, q))
-    monkeypatch.setattr(tree_read, "resolve_tree_build", lambda *a: "fast")
-    with ran(tree_build.forest_tables, ClusterTree.from_points) as r:
-        fast = outputs(_run(m, mesh, drv, q))
-    tables = r.returns(tree_build.forest_tables)
-    assert tables and None not in tables and r.count(ClusterTree.from_points) == 0
-    assert all(torch.equal(v, fast[k]) for k, v in ref.items())
-
-
-def test_tree_read_kernel_is_the_tree_reads_one_execution_attribute(monkeypatch):
+def test_tree_read_kernel_is_the_tree_reads_one_execution_attribute():
     """``_tree_read_kernel`` is an execution choice, not in the state dict: "auto" by
-    default hands "auto" to the forest build and the walk, "reference" hands them
-    "reference" and keeps the reference read, and any other name is refused."""
-    seen = []
-    build, walk = tree_read.resolve_tree_build, tree_read.resolve_walk
-    monkeypatch.setattr(
-        tree_read, "resolve_tree_build", lambda b, *a: seen.append(b) or build(b, *a)
-    )
-    monkeypatch.setattr(
-        tree_read, "resolve_walk", lambda w, *a: seen.append(w) or walk(w, *a)
-    )
+    default and "reference" both run the reference read on CPU, and any other name is
+    refused."""
     m = _tree(3, 1.0)
     keys = list(m.state_dict())
     mesh, drv, q = _case(n=400, nq=60)
     assert m._tree_read_kernel == "auto"
     for mode in ("auto", "reference"):
         m._tree_read_kernel = mode
-        seen.clear()
         _run(m, mesh, drv, q)
-        ### the forest build, the walk counting the pairs and the walk of the points
-        assert len(seen) == 3 and set(seen) == {mode}
         assert m._resolve_tree_read_kernel(q) == "reference"
     assert list(m.state_dict()) == keys
     for bad in ("fused", "fast"):
         m._tree_read_kernel = bad
         with pytest.raises(ValueError, match="tree_read_kernel must be"):
             _run(m, mesh, drv, q)
-
-
-def test_tree_build_auto_logs_its_choice_in_another_thread_while_one_compiles(
-    caplog, monkeypatch
-):
-    """The build's "auto" logs its choice in eager code that runs while another
-    thread compiles (a data-loading thread, say): only a trace skips the log."""
-    monkeypatch.setattr(tree_build, "_LOGGED", set())
-    caplog.set_level(logging.INFO, logger=tree_build.__name__)
-    chosen = in_another_thread_while_compiling(
-        lambda: tree_build.resolve_tree_build("auto", torch.zeros(4, 3))
-    )
-    assert chosen == "reference"
-    logged = [r.getMessage() for r in caplog.records]
-    assert sum("tree_build=auto resolved to 'reference'" in m for m in logged) == 1
-
-
-def test_fast_forest_build_refuses_what_it_cannot_build():
-    """A forced "fast" build refuses a dimension it has no Morton code for ("auto"
-    picks the reference there)."""
-    import physicsnemo.experimental.models.isla._tree_build as tree_build
-
-    with pytest.raises(ValueError, match="does not take 4-D points"):
-        tree_build.resolve_tree_build("fast", torch.zeros(4, 4))
-    assert tree_build.resolve_tree_build("auto", torch.zeros(4, 4)) == "reference"
-
-
-@pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
-)
-def test_fast_forest_and_walk_are_the_reference_on_face_and_box_ties(device):
-    """On the cases where rounding would decide the forest (``_lattice_cells``: normals
-    along the frame or at exactly 45 degrees to it, native, in the poses of the forest
-    tests above, posed in float32 and renumbered, under bf16 autocast too; and points
-    at a box-test tie), the fast build and walk give the reference's forest in every
-    bit and its lists entry for entry. So the forest tests above, which build and walk
-    by the reference, hold for the fast build and walk too."""
-    pts0, nrm0 = _lattice_cells()
-    q0 = _lattice_queries()
-    perm = torch.randperm(pts0.shape[0], generator=torch.Generator().manual_seed(4))
-    cases = [(pts0, nrm0, q0)]
-    ### the poses of the reference-only forest tests above
-    shift = torch.tensor([0.37, -1.21, 2.03], dtype=D)
-    poses = [(orthogonal(3, 20 + i, i % 2 == 1), shift * (i + 1)) for i in range(4)]
-    poses += [
-        (orthogonal(3, 7, False), torch.tensor([1.5, -0.5, 3.0], dtype=D)),
-        (orthogonal(3, 9, False), torch.full((3,), 0.5, dtype=D)),
-    ]
-    for R, t in poses:
-        cases.append((pts0 @ R.T + t, nrm0 @ R.T, q0 @ R.T + t))
-    cases.append((cases[1][0][perm], cases[1][1][perm], cases[1][2]))
-    for i, (pts, nrm, q) in enumerate(cases):
-        pts, nrm, q = (x.float().to(device) for x in (pts, nrm, q))
-        w = torch.ones(pts.shape[0], device=device)
-        for autocast in (False, True):
-            with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
-                ref, fast = (
-                    BoundaryForest.build(
-                        pts, w, nrm, None, theta=TREE_READ_THETA, build=k
-                    )
-                    for k in ("reference", "fast")
-                )
-                lists = [
-                    point_pairs(ref, q, walk="reference"),
-                    point_pairs(fast, q, walk="fast"),
-                ]
-            assert not _forest_differences(ref, fast), (i, autocast)
-            (qa, sa, na), (qb, sb, nb) = lists
-            assert na == nb > 0 and torch.equal(qa, qb) and torch.equal(sa, sb), (
-                i,
-                autocast,
-            )
-    p, n, w, _ = cloud(2000, d=3, seed=12)
-    p, n, w = (x.float().to(device) for x in (p, n, w))
-    ref, fast = (
-        BoundaryForest.build(p, w, n, None, theta=TREE_READ_THETA, build=k)
-        for k in ("reference", "fast")
-    )
-    assert not _forest_differences(ref, fast)
-    inner = (ref.left >= 0).nonzero().squeeze(-1)[:400]
-    q = _tie_queries(ref, inner.cpu(), TREE_READ_THETA).to(device)
-    (qa, sa, na), (qb, sb, nb) = (
-        point_pairs(ref, q, walk="reference"),
-        point_pairs(fast, q, walk="fast"),
-    )
-    assert na == nb and torch.equal(qa, qb) and torch.equal(sa, sb)
-
-
-def _step_grads(m, mesh, drv, q, autocast=False):
-    """One training step's outputs and every parameter's gradient, in float64."""
-    m.zero_grad()
-    dev = q.device.type
-    with torch.autocast(dev, dtype=torch.bfloat16, enabled=autocast):
-        out = outputs(
-            m(
-                boundary_meshes={"wall": mesh},
-                prediction_points=points_mesh(q),
-                global_data={"g": drv},
-            )
-        )
-    sum(o.double().square().mean() for o in out.values()).backward()
-    grads = {
-        n: p.grad.double().cpu() for n, p in m.named_parameters() if p.grad is not None
-    }
-    return {k: v.detach().double().cpu() for k, v in out.items()}, grads
 
 
 def test_tree_read_kernel_resolves_to_the_reference_on_cpu(monkeypatch):
@@ -1837,10 +1000,10 @@ def test_tree_read_kernel_resolves_to_the_reference_on_cpu(monkeypatch):
     ### Some CPU reductions are not run-to-run bitwise across threads.
     torch.set_num_threads(1)
     try:
-        ref = _step_grads(m, mesh, drv, q)
+        ref = step_grads(m, mesh, drv, q)
         monkeypatch.setattr(ISLA, "_resolve_tree_read_kernel", lambda self, p: "fused")
         with ran(tree_read.tree_read_walk, tree_read._chunked_basis_from_plan) as r:
-            fused = _step_grads(m, mesh, drv, q)
+            fused = step_grads(m, mesh, drv, q)
     finally:
         torch.set_num_threads(threads)
     ### The forced name reached the read (else the reference is compared with itself),
@@ -1915,22 +1078,28 @@ def test_fused_kernel_read_matches_the_reference_read(dtype):
 
 @pytest.mark.cuda
 @requires_cuda_triton
-@pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16_autocast"])
+@pytest.mark.parametrize(
+    "autocast",
+    # bf16 autocast: the slow case (the fused basis and read meet their bounds in
+    # bf16 in their own tests below)
+    [False, pytest.param(True, marks=pytest.mark.slow)],
+    ids=["fp32", "bf16_autocast"],
+)
 def test_tree_read_fused_matches_the_reference_on_cuda(autocast):
     """The model on CUDA reads through the fused read by default; one training step's
     outputs and every parameter's gradient are as close to the CPU float64 model's as
     the reference read's are (float32, and bf16 autocast)."""
     m = _model(3, 0.5)
     mesh, drv, q = _sphere_case(n=1500, nq=200)
-    exact = _step_grads(copy.deepcopy(m).double(), mesh, drv, q)
+    exact = step_grads(copy.deepcopy(m).double(), mesh, drv, q)
     dev = torch.device("cuda")
     m = m.to(dev).float()
     mesh_c = mesh.to(dev).apply(lambda t: t.float() if t.is_floating_point() else t)
     args = (mesh_c, drv.to(dev).float(), q.to(dev).float())
     assert m._resolve_tree_read_kernel(args[2]) == "fused"
-    fused = _step_grads(m, *args, autocast=autocast)
+    fused = step_grads(m, *args, autocast=autocast)
     m._tree_read_kernel = "reference"
-    ref = _step_grads(m, *args, autocast=autocast)
+    ref = step_grads(m, *args, autocast=autocast)
     floor = 1e-6 if not autocast else 1e-3
     for a, b, e in zip(fused, ref, exact):
         groups = {k.split(".")[0] for k in e}
@@ -1989,6 +1158,206 @@ def test_fused_reads_sum_their_basis_gradients_as_autograd_does():
     assert torch.equal(grads[0], grads[1])
     del grads
     assert torch.cuda.memory_allocated() == base
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize(
+    "dtype, m, carried_grad",
+    [
+        (torch.float32, 9, True),
+        pytest.param(torch.bfloat16, 9, True, marks=pytest.mark.slow),
+        pytest.param(torch.float32, 6, False, marks=pytest.mark.slow),
+        (torch.bfloat16, 6, False),
+        (torch.float32, 4, False),
+        pytest.param(torch.bfloat16, 4, False, marks=pytest.mark.slow),
+    ],
+    # each m in one dtype: the routine cases
+    ids=["fp32-m9", "bf16-m9", "fp32-m6", "bf16-m6", "fp32-m4", "bf16-m4"],
+)
+def test_fused_kernel_read_with_carried_values_matches_the_wide_read(
+    m, carried_grad, dtype
+):
+    """The fused read with ``carried`` against the read of one table of values (the
+    learned values, then the carried ones for every head, in float32, with zeros to the
+    power of two that the fused read takes without ``carried``): its learned output
+    (rounded to the learned values' dtype, as the model's output projection rounds it),
+    the carried means and every gradient. The two are the same function in another
+    summation order, so they agree to a tolerance, not bit for bit: each tensor within
+    1e-5 of the wide read's largest magnitude in float32 and within 2e-2 in bfloat16 (a
+    few values round to the neighbouring bfloat16), and no farther from the float64
+    eager read than twice the wide read's error plus a floor (1e-6, bfloat16 1e-3).
+    ``m`` 9 (r, n and one vector channel, which takes a gradient), 6 (geometry only, no
+    gradient) and 4 (two dimensions: a power of two, so no carried channel is
+    masked)."""
+    from physicsnemo.experimental.models.isla._fused_read import (
+        fused_kernel_read,
+        supported,
+    )
+    from physicsnemo.experimental.models.isla._segment_softmax import (
+        PairPlan,
+        _eager_segment_softmax_read,
+    )
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(7)
+    n_q, n_b, h, kc, cl, f = 300, 400, 8, 4, 8, 16
+    counts = torch.randint(1, 600, (n_q,), generator=g, device=dev)
+    counts[5] = 0  # a point without pairs
+    qi = torch.repeat_interleave(torch.arange(n_q, device=dev), counts)
+    bj = torch.randint(0, n_b, (qi.shape[0],), generator=g, device=dev)
+    bj[::2] = 3  # one source read by half the pairs: several by-source chunks
+    leaves0 = [
+        torch.randn(*s, generator=g, device=dev)
+        for s in ((qi.shape[0], f), (h, f), (n_q, h, kc), (n_b, h * (kc + cl)))
+    ]
+    leaves0 += [-8 * torch.rand(n_b, generator=g, device=dev)]
+    leaves0 += [torch.randn(n_b, m, generator=g, device=dev)]
+    grad_out = torch.randn(n_q, h, cl, generator=g, device=dev)
+    grad_means = torch.randn(n_q, h, m, generator=g, device=dev)
+
+    def run(kind, device, dt):
+        plan = PairPlan.build(qi.to(device), bj.to(device), n_q, n_b)
+        basis, w, q, kv, logm, carried = leaves = [
+            t.to(device, D if dt == D else (torch.float32 if i >= 4 else dt)).clone()
+            for i, t in enumerate(leaves0)
+        ]
+        for t in leaves[:-1] + ([carried] if carried_grad else []):
+            t.requires_grad_(True)
+        k = kv[:, : h * kc].reshape(-1, h, kc)
+        v = kv[:, h * kc :].reshape(-1, h, cl)
+        if kind == "split":
+            assert supported(basis, q, k, v, carried)
+            out, means = fused_kernel_read(
+                basis, w, logm, q, k, v, plan, 0.5, out_dtype=dt, carried=carried
+            )
+        else:
+            pad = carried.new_zeros(n_b, (1 << (cl + m - 1).bit_length()) - cl - m)
+            wide = torch.cat(
+                [v, torch.cat([carried, pad], dim=1)[:, None].expand(-1, h, -1)], dim=-1
+            )
+            if kind == "wide":
+                read = fused_kernel_read(basis, w, logm, q, k, wide, plan, 0.5)
+            else:
+                read = _eager_segment_softmax_read(
+                    basis @ w.t(), logm[plan.bj.long()], q, k, wide, plan, 0.5
+                )
+            out, means = read[..., :cl].to(dt), read[..., cl : cl + m]
+        loss = (out.double() * grad_out.to(device)).sum()
+        (loss + (means.double() * grad_means.to(device)).sum()).backward()
+        return [out.detach().double().cpu(), means.detach().double().cpu()] + [
+            t.grad.double().cpu() for t in leaves if t.requires_grad
+        ]
+
+    exact = run("eager", "cpu", D)
+    split, wide = run("split", dev, dtype), run("wide", dev, dtype)
+    assert len(split) == len(wide) == len(exact) == 7 + carried_grad
+    rows = counts.cpu() > 0
+    floor, bound = (1e-6, 1e-5) if dtype == torch.float32 else (1e-3, 2e-2)
+    for i, (a, b, e) in enumerate(zip(split, wide, exact)):
+        if i < 2:
+            a, b, e = a[rows], b[rows], e[rows]
+        scale = e.abs().max()
+        d_split, d_wide = (a - e).abs().max() / scale, (b - e).abs().max() / scale
+        assert d_split <= 2 * d_wide + floor, i
+        apart = float((a - b).abs().max() / b.abs().max())
+        assert apart <= bound, (i, apart)
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize("m", [0, 9], ids=["plain", "carried"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_fused_kernel_read_on_short_and_ragged_points(dtype, m):
+    """Points of 0 to 70 pairs (fewer pairs than a tile has slots, partial tiles,
+    lengths that are no multiple of a tile) and a source of log measure -inf (read
+    beside finite ones): the fused read, with and without carried values, is as close
+    to the float64 eager read as the reference read is, every output and gradient
+    (the log measures' included: zero at the -inf source); and with the keys and
+    values as views of one table (the model's layout) it is bitwise the read of their
+    copies."""
+    from physicsnemo.experimental.models.isla._fused_read import fused_kernel_read
+    from physicsnemo.experimental.models.isla._segment_softmax import (
+        PairPlan,
+        _eager_segment_softmax_read,
+        segment_softmax_read,
+    )
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(11)
+    n_b, h, kc, cl, f = 50, 8, 4, 8, 16
+    counts = torch.arange(71, device=dev)
+    n_q = counts.shape[0]
+    qi = torch.repeat_interleave(torch.arange(n_q, device=dev), counts)
+    bj = torch.randint(0, n_b - 1, (qi.shape[0],), generator=g, device=dev)
+    bj = bj + (bj >= 7).long()  # no pair reads source 7 ...
+    first = torch.cumsum(counts, 0) - counts
+    bj[(first + 1)[counts >= 2]] = 7  # ... but the second of every longer point
+    logm = -4 * torch.rand(n_b, generator=g, device=dev)
+    logm[7] = float("-inf")
+    leaves0 = [
+        torch.randn(*s, generator=g, device=dev)
+        for s in ((qi.shape[0], f), (h, f), (n_q, h, kc), (n_b, h * (kc + cl)))
+    ]
+    carried = torch.randn(n_b, m, generator=g, device=dev) if m else None
+    grad_out = torch.randn(n_q, h, cl, generator=g, device=dev)
+    grad_means = torch.randn(n_q, h, max(m, 1), generator=g, device=dev)[..., :m]
+
+    def run(kind, device, dt):
+        plan = PairPlan.build(qi.to(device), bj.to(device), n_q, n_b)
+        basis, w, q, kv = leaves = [
+            t.to(device, dt).clone().requires_grad_(True) for t in leaves0
+        ]
+        lm = logm.to(device, D if dt == D else torch.float32, copy=True)
+        lm.requires_grad_(True)
+        car = (
+            None
+            if carried is None
+            else carried.to(device, D if dt == D else torch.float32)
+        )
+        k = kv[:, : h * kc].reshape(-1, h, kc)
+        v = kv[:, h * kc :].reshape(-1, h, cl)
+        if kind in ("fused", "copies"):
+            if kind == "copies":
+                k, v = k.contiguous(), v.contiguous()
+            read = fused_kernel_read(basis, w, lm, q, k, v, plan, 0.5, carried=car)
+            out, means = read if m else (read, None)
+        else:
+            vv = (
+                v
+                if not m
+                else torch.cat([v.to(car.dtype), car[:, None].expand(-1, h, -1)], -1)
+            )
+            fn = (
+                segment_softmax_read
+                if kind == "reference"
+                else _eager_segment_softmax_read
+            )
+            read = fn(basis @ w.t(), lm[plan.bj.long()], q, k, vv, plan, 0.5)
+            out, means = read[..., :cl], (read[..., cl:] if m else None)
+        loss = (out.double() * grad_out.to(device)).sum()
+        if m:
+            loss = loss + (means.double() * grad_means.to(device)).sum()
+        loss.backward()
+        res = [out.detach().double().cpu()] + (
+            [means.detach().double().cpu()] if m else []
+        )
+        return res + [t.grad.double().cpu() for t in leaves + [lm]]
+
+    exact = run("eager", "cpu", D)
+    assert exact[-1][7] == 0  # the -inf source's log-measure gradient
+    fused, ref = run("fused", dev, dtype), run("reference", dev, dtype)
+    rows = counts.cpu() > 0
+    floor = 1e-6 if dtype == torch.float32 else 1e-3
+    for i, (a, b, e) in enumerate(zip(fused, ref, exact)):
+        assert torch.isfinite(a).all(), i
+        if i < 1 + bool(m):
+            a, b, e = a[rows], b[rows], e[rows]
+        scale = e.abs().max()
+        d_fused, d_ref = (a - e).abs().max() / scale, (b - e).abs().max() / scale
+        assert d_fused <= 2 * d_ref + floor, i
+    for a, b in zip(fused, run("copies", dev, dtype)):
+        assert torch.equal(a, b)
 
 
 def _int32_plan_past(limit, tail, per=1024, n_b=4096):
@@ -2061,7 +1430,7 @@ def test_tree_read_pairs_basis_from_the_plan_is_exact_for_a_batch(
     reference's plan, values and basis-MLP gradients, bitwise, so each case's point,
     source and pair offsets are right. The fallback to the reference basis (here, on
     CPU) is logged once."""
-    monkeypatch.setattr(tree_read, "_BASIS_FALLBACKS_LOGGED", set())
+    monkeypatch.setattr(tree_read, "_FALLBACKS_LOGGED", set())
     caplog.set_level(logging.INFO, logger=tree_read.__name__)
     torch.manual_seed(0)
     cases = [cloud(400 + 60 * i, d=dim, seed=3 + i) for i in range(2)]
@@ -2309,7 +1678,8 @@ def test_fused_node_means_take_the_weights_gradient_as_the_reference():
 @requires_cuda_triton
 def test_fused_node_means_refuse_a_second_derivative():
     """The fused node means' backward is one Triton pass, not differentiable: a
-    second backward pass through it raises instead of leaving out its term."""
+    backward pass that would record a graph for a second derivative
+    (``create_graph=True``) raises instead of leaving out its term."""
     from physicsnemo.experimental.models.isla._fused_read import fused_node_means
 
     mesh, _, _ = _sphere_case(n=300, nq=10)
@@ -2321,11 +1691,9 @@ def test_fused_node_means_refuse_a_second_derivative():
         pts, omega, mesh.cell_normals.float().to(dev), None, theta=1.0
     )
     x = torch.randn(pts.shape[0], 8, device=dev, requires_grad=True)
-    (gx,) = torch.autograd.grad(
-        fused_node_means(x, forest, omega).square().sum(), x, create_graph=True
-    )
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        (gx.square().sum() + x.sum()).backward()
+    loss = fused_node_means(x, forest, omega).square().sum()
+    with pytest.raises(RuntimeError, match="reference_kernels = True"):
+        torch.autograd.grad(loss, x, create_graph=True)
 
 
 def _chunked_step(m, kw, loss_of, size):
@@ -2382,9 +1750,9 @@ def test_query_chunks_equal_the_forward_pass_and_its_gradients(theta, vectors, c
             p.add_(0.05 * torch.randn_like(p))
     mesh, drv, q = _case() if case == "cloud" else _far_sphere_case()
     if case == "far_sphere":
-        _, _, _, tied, _, _, _, on_wall, _, _ = _closest_features(
+        _, _, _, tied, _, _, _, on_wall, _, _, _ = _closest_features(
             q, mesh.points, mesh.cells
-        )
+        )[0]
         assert bool(tied[0]) and bool(on_wall[1:13].all())
     assert (mesh.n_cells + q.shape[0]) % isla_model._TOKEN_ALIGNMENT
     assert mesh.n_cells % isla_model._TOKEN_ALIGNMENT
@@ -2426,11 +1794,11 @@ def test_query_chunks_equal_the_forward_pass_and_its_gradients(theta, vectors, c
 
 
 def _recorded_geometry(monkeypatch, peaks=False):
-    """Record every call of the model's :func:`exact_boundary_geometry`: its points and
-    outputs, or with ``peaks`` its point count and the CUDA memory it allocated above
-    what was allocated before it."""
+    """Record every call of the model's :func:`interpolated_normal_geometry`: its points
+    and outputs, or with ``peaks`` its point count and the CUDA memory it allocated
+    above what was allocated before it."""
     calls = []
-    inner = model_mod.exact_boundary_geometry
+    inner = model_mod.interpolated_normal_geometry
 
     def recording(q, *args, **kwargs):
         if peaks:
@@ -2444,7 +1812,7 @@ def _recorded_geometry(monkeypatch, peaks=False):
             calls.append((q, d, u))
         return d, u
 
-    monkeypatch.setattr(model_mod, "exact_boundary_geometry", recording)
+    monkeypatch.setattr(model_mod, "interpolated_normal_geometry", recording)
     return calls
 
 
@@ -2453,7 +1821,7 @@ def _recorded_geometry(monkeypatch, peaks=False):
 )
 def test_query_chunks_measure_each_chunk_s_geometry_when_it_runs(device, monkeypatch):
     """ISLA.query_chunks measures the prediction points' geometry chunk by chunk, as
-    each chunk runs: each call of exact_boundary_geometry takes one chunk's points
+    each chunk runs: each call of the model's geometry takes one chunk's points
     alone, their distances and directions are bitwise those the forward pass measures
     for every point at once (in one chunk here), and the outputs are the forward
     pass's to the roundoff of test_query_chunks_equal_the_forward_pass_and_its_gradients
@@ -2489,6 +1857,181 @@ def test_query_chunks_measure_each_chunk_s_geometry_when_it_runs(device, monkeyp
     assert same(chunked, full, atol=1e-10)
 
 
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
+)
+def test_a_case_s_chunks_make_the_surface_s_side_once(device, monkeypatch):
+    """The surface's side of the prediction points' geometry (the weld, the search's
+    trees, the normals' tables: ``prepared_surface``) is made once per case, by the
+    first chunk of some of the points, and every later chunk reuses it until the
+    chunk of the last points lets it go; a ``for_model`` copy shares the case's
+    holder, and so makes none either. The forward pass's chunks of walk pairs make
+    their own once; a chunk of every point makes none, nor does a chunk with
+    gradient. Each chunk's geometry is bitwise the one-chunk call's."""
+    calls, made = _recorded_geometry(monkeypatch), []
+    inner = model_mod.prepared_surface
+
+    def counting(*args, **kwargs):
+        made.append(args[0].shape[0])
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "prepared_surface", counting)
+    ### (the device's free memory known, and ample: off CUDA it is unknown, and nothing is held)
+    monkeypatch.setattr(model_mod, "_free_bytes", lambda device: 2**62)
+    m = _tree(3, TREE_READ_THETA).to(device).eval()
+    mesh, drv, q = _far_sphere_case()
+    mesh, drv, q = mesh.to(device), drv.to(device), q.to(device)
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    size = 7
+    with torch.no_grad():
+        m(**kw)
+        assert made == []
+        chunks = m.query_chunks(**kw)
+        copy = chunks.for_model(m)
+        for c in (chunks, copy):
+            for a in range(0, c.n_points, size):
+                c(a, min(a + size, c.n_points))
+        assert made == [mesh.n_points]
+        m.query_chunk_pairs = int(chunks.pair_counts.sum()) // 3
+        m(**kw)
+        assert made == [mesh.n_points] * 2
+    m.query_chunks(**kw)(0, size)
+    assert made == [mesh.n_points] * 2
+    (_, d_f, u_f), *rest = calls
+    rest = rest[:-1]
+    n_chunks = -(-q.shape[0] // size)
+    for part in (rest[:n_chunks], rest[n_chunks : 2 * n_chunks], rest[2 * n_chunks :]):
+        assert torch.equal(torch.cat([c[1] for c in part]), d_f)
+        assert torch.equal(torch.cat([c[2] for c in part]), u_f)
+
+
+def test_a_training_mode_model_s_chunks_make_their_own_surface_side(monkeypatch):
+    """A training-mode model's chunks make their own geometry's surface side, in a
+    pass without gradient too (a two-pass training step's first pass), so the step's
+    chunks keep to the memory they were planned with; its gradient pass then makes
+    its own as well."""
+    made = []
+    inner = model_mod.prepared_surface
+
+    def counting(*args, **kwargs):
+        made.append(args[0].shape[0])
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "prepared_surface", counting)
+    m = _tree(3, TREE_READ_THETA).train()
+    mesh, drv, q = _far_sphere_case()
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    chunks, size = m.query_chunks(**kw), 7
+    with torch.no_grad():
+        for a in range(0, chunks.n_points, size):
+            chunks(a, min(a + size, chunks.n_points))
+    for a in range(0, chunks.n_points, size):
+        chunks(a, min(a + size, chunks.n_points))
+    assert made == []
+
+
+def test_a_chunk_that_runs_out_of_memory_lets_the_held_surface_side_go(monkeypatch):
+    """A chunk that runs out of memory while the chunks hold the surface's side of
+    their geometry lets it go and runs again without it, and every later chunk makes
+    its own: the outputs are those of the chunks run without it, bitwise."""
+    m = _tree(3, TREE_READ_THETA).eval()
+    mesh, drv, q = _far_sphere_case()
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    size = 7
+
+    def run():
+        chunks = m.query_chunks(**kw)
+        with torch.no_grad():
+            parts = [
+                outputs(chunks(a, min(a + size, chunks.n_points)))
+                for a in range(0, chunks.n_points, size)
+            ]
+        return chunks, {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+
+    _, ref = run()
+    monkeypatch.setattr(model_mod, "_free_bytes", lambda device: 2**62)
+    inner, raised = model_mod.ISLA._points_geometry, []
+
+    def failing(self, q_points, surface, prepared=None):
+        if prepared is not None and not raised:
+            raised.append(True)
+            raise torch.OutOfMemoryError("test")
+        return inner(self, q_points, surface, prepared)
+
+    monkeypatch.setattr(model_mod.ISLA, "_points_geometry", failing)
+    chunks, out = run()
+    assert (
+        raised and chunks._prepared["surface"] is None and chunks._prepared["decided"]
+    )
+    for k in ref:
+        assert torch.equal(out[k], ref[k])
+
+
+@pytest.mark.cuda
+@requires_cuda
+@pytest.mark.parametrize("fits", ["fits", "does not fit", "out of memory"])
+def test_a_case_s_chunks_hold_the_surface_s_side_only_where_it_fits(fits, monkeypatch):
+    """On CUDA the chunks keep the surface's side of their geometry only where the
+    memory the device can still give them (``model._free_bytes``) covers the working set
+    predicted for the first chunk of some of the points (``QueryChunks._chunk_bytes``)
+    and its own size (``prepared_bytes``): it is made there and kept, or not made
+    when it would not fit, or let go when making it runs out of memory, and then
+    every chunk makes its own; the chunk of the last points lets it go. The geometry
+    of every chunk is the one-chunk call's, bitwise, either way."""
+    calls, made = _recorded_geometry(monkeypatch), []
+    inner = model_mod.prepared_surface
+
+    def counting(*args, **kwargs):
+        made.append(args[0].shape[0])
+        if fits == "out of memory":
+            raise torch.OutOfMemoryError("test")
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "prepared_surface", counting)
+    if fits == "does not fit":
+        monkeypatch.setattr(model_mod, "_free_bytes", lambda device: 0)
+    held, geometry = [], model_mod.ISLA._points_geometry
+
+    def recording(self, q_points, surface, prepared=None):
+        held.append(prepared is not None)
+        return geometry(self, q_points, surface, prepared)
+
+    monkeypatch.setattr(model_mod.ISLA, "_points_geometry", recording)
+    m = _tree(3, TREE_READ_THETA).cuda().eval()
+    mesh, drv, q = _far_sphere_case()
+    mesh, drv, q = mesh.cuda(), drv.cuda(), q.cuda()
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    size = 7
+    with torch.no_grad():
+        m(**kw)
+        chunks = m.query_chunks(**kw)
+        for a in range(0, chunks.n_points, size):
+            chunks(a, min(a + size, chunks.n_points))
+    assert made == ([] if fits == "does not fit" else [mesh.n_points])
+    assert chunks._prepared["surface"] is None  # (the last chunk let it go)
+    ### (the forward pass's one chunk measures with its own)
+    assert held[0] is False and held[1:] == [fits == "fits"] * (len(held) - 1)
+    (_, d_f, u_f), *rest = calls
+    assert torch.equal(torch.cat([c[1] for c in rest]), d_f)
+    assert torch.equal(torch.cat([c[2] for c in rest]), u_f)
+
+
 @pytest.mark.cuda
 @requires_cuda
 def test_query_chunks_bound_the_geometry_s_memory_by_the_chunk(monkeypatch):
@@ -2496,7 +2039,7 @@ def test_query_chunks_bound_the_geometry_s_memory_by_the_chunk(monkeypatch):
     million prediction points against a 5,120-face sphere in sixteen chunks, through
     ISLA.query_chunks and through the forward pass in chunks of walk pairs
     (``query_chunk_pairs``), each allocate under a quarter of what
-    exact_boundary_geometry allocates for all of them at once."""
+    the model's geometry allocates for all of them at once."""
     from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 
     calls = _recorded_geometry(monkeypatch, peaks=True)
@@ -2512,7 +2055,7 @@ def test_query_chunks_bound_the_geometry_s_memory_by_the_chunk(monkeypatch):
     }
     m = _model(3, TREE_READ_THETA).cuda().eval()
     with torch.no_grad():
-        model_mod.exact_boundary_geometry(q, mesh.points, mesh.cells)
+        model_mod.interpolated_normal_geometry(q, mesh.points, mesh.cells)
         ((_, whole),) = calls
         chunks = m.query_chunks(**kw)
         size = -(-n // n_chunks)
@@ -2552,41 +2095,6 @@ def test_query_chunks_pad_the_boundary_side_to_the_token_alignment():
     assert seen == [mesh.n_cells + (-mesh.n_cells) % align]
 
 
-def test_query_chunks_read_the_forest_with_the_normals_error_bounds(monkeypatch):
-    """The forward and :meth:`ISLA.query_chunks` build the forest from the same drawn
-    tokens with the same bounds on their normals (``normal_tol``, from the meshes'
-    vertices), so the chunked step walks the forward's forest."""
-    import physicsnemo.experimental.models.isla.model as isla_model
-
-    seen = []
-    inner = isla_model.tree_read_walk
-
-    def recording(**kw):
-        out = inner(**kw)
-        seen.append((kw["normal_tol"], out))
-        return out
-
-    monkeypatch.setattr(isla_model, "tree_read_walk", recording)
-    m = _tree(3, TREE_READ_THETA)
-    mesh, drv, q = _case()
-    kw = {
-        "boundary_meshes": {"wall": mesh},
-        "prediction_points": points_mesh(q),
-        "global_data": {"g": drv},
-    }
-    with torch.no_grad():
-        m(**kw)
-        m.query_chunks(**kw)
-    (tol_f, walk_f), (tol_c, walk_c) = seen
-    assert tol_f is not None and tol_f.dtype == D and bool((tol_f > 0).all())
-    assert torch.equal(tol_c, tol_f)
-    assert not _forest_differences(walk_f.forests[0], walk_c.forests[0])
-    lists_f, lists_c = (
-        w.forests[0].frame_pairs(w.points_f[0], walk=w.walk) for w in (walk_f, walk_c)
-    )
-    assert all(torch.equal(a, b) for a, b in zip(lists_f[:2], lists_c[:2]))
-
-
 def test_query_chunks_of_an_empty_range_are_empty_fields():
     """An empty range of prediction points (a caller's own chunking can make one) has
     empty output fields of every rank, as a scalar output does."""
@@ -2623,8 +2131,9 @@ def test_query_chunks_need_an_interior_model():
 @pytest.mark.slow  # 23 s on CPU, 3 s with warm caches: compiled blocks
 def test_compile_blocks_compiles_the_reads_projections_as_eager_computes_them():
     """Under ``compile_blocks`` the boundary read's LayerNorms and projections run
-    compiled, in the forward and in :meth:`ISLA.query_chunks`: outputs and every
-    parameter's gradient equal the eager model's to float64 roundoff."""
+    compiled, as do the head frame's logits, in the forward and in
+    :meth:`ISLA.query_chunks`: outputs and every parameter's gradient equal the eager
+    model's to float64 roundoff."""
     m_e = _model(3, TREE_READ_THETA).double()
     m_c = _model(3, TREE_READ_THETA, compile_blocks=True).double()
     m_c.load_state_dict(m_e.state_dict())
@@ -2656,6 +2165,7 @@ def test_compile_blocks_compiles_the_reads_projections_as_eager_computes_them():
     assert set(tree_read._COMPILED) == {
         tree_read._source_states,
         tree_read._query_states,
+        _cosine_logits,
     }
     (out_e, grad_e), *compiled = runs
     scale = max(float(g.abs().max()) for g in grad_e.values())
@@ -2726,17 +2236,16 @@ def test_tree_read_knobs_change_the_outputs_only_where_they_should():
 
 
 @pytest.mark.parametrize(
-    "device,walk,autocast",
+    "device,autocast",
     [
-        ("cpu", "reference", False),
-        ("cpu", "fast", False),
-        pytest.param("cuda", "auto", False, marks=[pytest.mark.cuda, requires_cuda]),
-        pytest.param("cuda", "auto", True, marks=[pytest.mark.cuda, requires_cuda]),
+        ("cpu", False),
+        pytest.param("cuda", False, marks=[pytest.mark.cuda, requires_cuda]),
+        pytest.param("cuda", True, marks=[pytest.mark.cuda, requires_cuda]),
     ],
-    ids=["cpu-reference", "cpu-fast", "cuda", "cuda-bf16_autocast"],
+    ids=["cpu", "cuda", "cuda-bf16_autocast"],
 )
 def test_walk_of_a_range_of_points_is_those_rows_of_the_walk_of_every_point(
-    device, walk, autocast
+    device, autocast
 ):
     """A walk made without its lists (``walk_points=False``, as ISLA.query_chunks makes
     it) walks a range of points on demand (``walk_points_range``, here outside the
@@ -2759,7 +2268,6 @@ def test_walk_of_a_range_of_points_is_those_rows_of_the_walk_of_every_point(
         g_unit=torch.nn.functional.normalize(g, dim=-1)[None, None],
         theta=0.5,
         eps=1e-12,
-        walk=walk,
     )
     with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
         full = tree_read.tree_read_walk(**kw)
@@ -2767,7 +2275,7 @@ def test_walk_of_a_range_of_points_is_those_rows_of_the_walk_of_every_point(
     assert lazy.lists == [None]
     qi, si, n_node = full.lists[0]
     with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
-        ref = point_pairs(full.forests[0], q, walk=walk)  # the forest's own walk
+        ref = point_pairs(full.forests[0], q)  # the forest's own walk
     assert torch.equal(ref[0], qi) and torch.equal(ref[1], si) and ref[2] == n_node
     assert 0 < n_node < qi.numel()
     counts = tree_read.walk_pair_counts(lazy)
@@ -2844,24 +2352,26 @@ def test_fused_basis_chunks_sum_their_weight_gradients_as_the_reference(monkeypa
 @pytest.mark.cuda
 @requires_cuda_triton
 @pytest.mark.parametrize(
-    "gelu_tables", [False, True], ids=["gelu_computed", "gelu_tables"]
+    "autocast, dim, n_vecs",
+    [
+        (False, 3, 1),
+        pytest.param(False, 2, 0, marks=pytest.mark.slow),
+        pytest.param(True, 3, 1, marks=pytest.mark.slow),
+        (True, 2, 0),
+    ],
+    # each dimension in one precision: the routine cases
+    ids=["fp32-3-1", "fp32-2-0", "bf16_autocast-3-1", "bf16_autocast-2-0"],
 )
-@pytest.mark.parametrize("dim,n_vecs", [(3, 1), (2, 0)])
-@pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16_autocast"])
 def test_fused_kernel_basis_matches_the_reference_basis(
-    autocast, dim, n_vecs, gelu_tables, monkeypatch
+    autocast, dim, n_vecs, monkeypatch
 ):
     """The fused basis (invariants and MLP in one kernel per chunk) against the
     reference's chunked basis on CUDA, the basis and every MLP gradient for a given
     basis gradient: each as close to the CPU float64 reference as the reference is
-    (float32, and bf16 autocast, its backward's GELU computed or from the tables);
-    the fused invariants equal ``tree_pair_invariants``'s to float32 roundoff."""
+    (float32, and bf16 autocast with GELU from the tables); the fused invariants
+    equal ``tree_pair_invariants``'s to float32 roundoff."""
     from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
 
-    if gelu_tables:
-        monkeypatch.setattr(
-            fused_basis, "_computed_gelu_is_pytorchs", lambda device, dtype: False
-        )
     monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
     geometry, plan, basis = _basis_case(dim, n_vecs)
     seed = 1e-3 * torch.randn(20000, 16, generator=torch.Generator().manual_seed(1))
@@ -2948,28 +2458,500 @@ def test_fused_basis_gelu_tables_are_pytorchs_gelu_on_every_input(dtype):
 @pytest.mark.cuda
 @requires_cuda_triton
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_fused_basis_backward_computes_pytorchs_gelu_on_every_input(dtype):
-    """The fused basis backward's computed GELU (CUDA 13's erff, ported) is PyTorch's
-    16-bit GELU, and its factor PyTorch's float32 ``gelu_backward(1, x)``, bitwise at
-    every finite input on PyTorch's CUDA 13 builds, where the check that chooses it
-    over the tables passes; it passes only where they hold."""
+def test_fused_basis_kernels_read_pytorchs_gelu_on_every_input(dtype):
+    """Inside a kernel, as the fused basis reads its tables, the GELU is PyTorch's 16-bit
+    GELU and its factor PyTorch's float32 ``gelu_backward(1, x)``, bitwise at every
+    finite input."""
+    x, f, a, g = kernel_gelu(dtype)
+    ok, xf = torch.isfinite(x), x.float()
+    gelu = torch.nn.functional.gelu(x).float()
+    factor = torch.ops.aten.gelu_backward(torch.ones_like(xf), xf)
+    assert torch.equal(f[ok], gelu[ok])
+    assert torch.equal(a[ok], gelu[ok])
+    assert torch.equal(g[ok], factor[ok])
+
+
+def _gluon_basis_case(dim, n_vecs, hidden=64, f=16, n_pairs=20000, exact=True):
+    """A fused-basis case on CUDA (float32 geometry and MLP) with ``hidden`` hidden units
+    and a basis of width ``f``, its basis gradient ``seed``, and (with ``exact``) its
+    float64 step on CPU (the basis and the MLP's gradients on the reference)."""
+    geometry, plan, basis = _basis_case(dim, n_vecs, n_pairs=n_pairs)
+    if (hidden, f) != (basis.net[0].out_features, basis.net[4].out_features):
+        torch.manual_seed(0)
+        lin, n_geo = torch.nn.Linear, basis.net[0].in_features
+        basis.net = torch.nn.Sequential(
+            lin(n_geo, hidden),
+            torch.nn.GELU(),
+            lin(hidden, hidden),
+            torch.nn.GELU(),
+            lin(hidden, f, bias=False),
+        ).double()
+    seed = 1e-3 * torch.randn(n_pairs, f, generator=torch.Generator().manual_seed(1))
+    ref = _basis_step(basis, plan, geometry, seed.double()) if exact else None
+    dev = torch.device("cuda")
+    case = (
+        copy.deepcopy(basis).float().to(dev),
+        _to(plan, dev, torch.float32),
+        _to(geometry, dev, torch.float32),
+    )
+    return case, seed.to(dev), ref
+
+
+def _on_triton_kernels(monkeypatch):
+    """The fused basis on its Triton kernels only (the Gluon kernels never apply)."""
     from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
 
-    dev = torch.device("cuda")
-    x = torch.arange(1 << 16, dtype=torch.int32, device=dev).to(torch.int16).view(dtype)
-    out = torch.empty(1 << 16, 2, device=dev)
-    fused_basis._gelu_check_kernel[(64,)](
-        x, out, 1 << 16, BLOCK=1024, enable_fp_fusion=False
+    monkeypatch.setattr(
+        fused_basis, "gluon_kernels", lambda device, meta, backward=False: None
     )
-    ok, xf = torch.isfinite(x), x.float()
-    gelu = torch.nn.functional.gelu(xf).to(dtype).float()
-    factor = torch.ops.aten.gelu_backward(torch.ones_like(xf), xf)
-    same = torch.equal(out[ok, 0], gelu[ok]) and torch.equal(out[ok, 1], factor[ok])
-    fused_basis._GELU_COMPUTED.clear()
-    computed = fused_basis._computed_gelu_is_pytorchs(dev, dtype)
-    assert same or not computed
-    if int(torch.version.cuda.split(".")[0]) >= 13:
-        assert same and computed
+
+
+def _gluon_warnings(record, kind=None) -> list[str]:
+    """The messages of ``record``'s warnings of ``kind``, by default an
+    ISLAFallbackWarning."""
+    from physicsnemo.experimental.models.isla._fallback import ISLAFallbackWarning
+
+    kind = kind or ISLAFallbackWarning
+    return [str(w.message) for w in record if issubclass(w.category, kind)]
+
+
+@pytest.mark.cuda
+@requires_gluon
+@pytest.mark.parametrize(
+    "dim,n_vecs,hidden,f",
+    [(3, 1, 64, 16), (2, 0, 64, 16), (3, 4, 64, 16), (3, 1, 64, 32), (3, 0, 128, 16)],
+    ids=["3d", "2d", "gp32", "f32", "hidden128"],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_the_gluon_basis_matches_the_triton_kernels(
+    dim, n_vecs, hidden, f, dtype, monkeypatch
+):
+    """On a GPU and a Triton the Gluon kernels are tested on, the 16-bit fused basis runs
+    on them, forward and backward: its basis is the Triton kernels' bit for bit; its MLP
+    gradients differ from theirs in summation order only (as close to the float64
+    reference as theirs, and within a few ulps of theirs at each tensor's largest
+    value); two runs agree bit for bit. 20000 pairs in chunks of 4096: ragged tiles. The
+    widths cover 32 invariant columns (four rank-1 inputs), a basis of 32 and 128 hidden
+    units, each with its own tensor-memory budget (one program per multiprocessor)."""
+    from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
+
+    monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
+    case, seed, exact = _gluon_basis_case(dim, n_vecs, hidden, f)
+    calls = []
+    for name in ("forward", "backward_parts"):
+        real = getattr(gluon, name)
+        monkeypatch.setattr(
+            gluon, name, lambda *a, real=real, name=name: calls.append(name) or real(*a)
+        )
+    got = _basis_step(*case, seed, autocast=True, weights=True, dtype=dtype)
+    again = _basis_step(*case, seed, autocast=True, weights=True, dtype=dtype)
+    assert set(calls) == {"forward", "backward_parts"}
+    _on_triton_kernels(monkeypatch)
+    want = _basis_step(*case, seed, autocast=True, weights=True, dtype=dtype)
+    assert all(torch.equal(a, b) for a, b in zip(got, again))
+    assert got[0].dtype == dtype and torch.equal(got[0], want[0])
+    eps = torch.finfo(dtype).eps
+    names = [n for n, _ in case[0].named_parameters()]
+    for name, a, b, e in zip(names, got[1:], want[1:], exact[1:]):
+        _two_x(name, a, b, e, floor=1e-3)
+        ulps = float((a - b).abs().max() / (eps * 2.0 ** b.abs().max().log2().floor()))
+        assert ulps <= 4, (name, ulps)
+
+
+@pytest.mark.cuda
+@requires_gluon
+def test_the_gluon_basis_matches_the_triton_kernels_over_many_tiles_per_program():
+    """One chunk of 150,000 pairs (1,172 tiles, the last ragged): each program of the
+    persistent Gluon kernels takes several tiles (the next tile's loads in flight, the
+    weight gradients summed over its tiles in tensor memory, the barrier's phases
+    turning over), and the basis is still the Triton kernels' bit for bit, the gradients
+    theirs to a few ulps, two runs bitwise equal."""
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
+    from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
+
+    case, seed, _ = _gluon_basis_case(3, 1, n_pairs=150_000, exact=False)
+    meta = dict(HID=64, F=16, GP=16)
+    n_sm = fused_basis._sm_count(torch.device("cuda"))
+    assert -(-150_000 // gluon.BLOCK) >= 3 * gluon.programs(meta, True, 1 << 30, n_sm)
+    got = _basis_step(*case, seed, autocast=True, weights=True)
+    again = _basis_step(*case, seed, autocast=True, weights=True)
+    with pytest.MonkeyPatch.context() as m:
+        _on_triton_kernels(m)
+        want = _basis_step(*case, seed, autocast=True, weights=True)
+    assert all(torch.equal(a, b) for a, b in zip(got, again))
+    assert torch.equal(got[0], want[0])
+    eps = torch.finfo(torch.bfloat16).eps
+    for a, b in zip(got[1:], want[1:]):
+        assert (
+            float((a - b).abs().max() / (eps * 2.0 ** b.abs().max().log2().floor()))
+            <= 4
+        )
+
+
+@pytest.mark.cuda
+@requires_gluon
+@pytest.mark.parametrize(
+    "dim,n_vecs,hidden,f,n_pairs",
+    [
+        (3, 1, 64, 16, 20000),
+        (2, 0, 64, 16, 20000),
+        (3, 4, 64, 16, 20000),
+        (3, 1, 64, 32, 20000),
+        (3, 0, 128, 16, 20000),
+        (3, 1, 64, 16, 300_000),
+    ],
+    ids=["3d", "2d", "gp32", "f32", "hidden128", "many-tiles"],
+)
+def test_the_gluon_float32_basis_is_the_triton_kernels_bit_for_bit(
+    dim, n_vecs, hidden, f, n_pairs, monkeypatch
+):
+    """On a GPU and a Triton the Gluon kernels are tested on, a float32 fused basis runs
+    its forward on the Gluon float32 kernel (IEEE float32 on the CUDA cores) and its
+    backward on the Triton kernel. Its basis is the Triton kernel's bit for bit, without
+    gradient (one launch per case) and under gradient (chunks of 4096 pairs: ragged
+    tiles), and so are the MLP's gradients; two runs agree bit for bit. The widths cover
+    32 invariant columns (four rank-1 inputs), a basis of 32 and 128 hidden units; at
+    300,000 pairs each program of the persistent kernel takes several tiles."""
+    from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
+
+    monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
+    (basis, plan, geo), seed, _ = _gluon_basis_case(
+        dim, n_vecs, hidden, f, n_pairs=n_pairs, exact=False
+    )
+    calls = []
+    for name in ("forward", "backward_parts"):
+        real = getattr(gluon, name)
+        monkeypatch.setattr(
+            gluon, name, lambda *a, real=real, name=name: calls.append(name) or real(*a)
+        )
+
+    def without_grad():
+        with torch.no_grad():
+            w = tree_read.fused_basis.mlp_weights(basis)
+            return tree_read._chunked_basis_from_plan(
+                basis, plan, 0, n_pairs, 0, 0, geo, w
+            )
+
+    got = (without_grad(), *_basis_step(basis, plan, geo, seed, weights=True))
+    again = (without_grad(), *_basis_step(basis, plan, geo, seed, weights=True))
+    assert set(calls) == {"forward"}
+    _on_triton_kernels(monkeypatch)
+    want = (without_grad(), *_basis_step(basis, plan, geo, seed, weights=True))
+    assert got[0].dtype == torch.float32
+    bits = lambda t: t.view(torch.int32)  # noqa: E731  (torch.equal takes -0 for +0)
+    assert all(torch.equal(bits(a), bits(b)) for a, b in zip(got, again))
+    assert all(torch.equal(bits(a), bits(b)) for a, b in zip(got, want))
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
+def test_the_float32_basis_under_float32_emulation_keeps_float32_accuracy(monkeypatch):
+    """In a process that opts into float32 emulation, the float32 fused basis runs the
+    Triton kernels' bf16x6 dots (not the IEEE forward, Gluon's or Triton's): another
+    rounding than IEEE's, and its basis and MLP gradients as close to the float64
+    reference as the IEEE kernels' (the 2x-error rule)."""
+    from physicsnemo.experimental.models.isla import _triton as isla_triton
+
+    monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
+    case, seed, exact = _gluon_basis_case(3, 1)
+    ieee = _basis_step(*case, seed, weights=True)
+    monkeypatch.setattr(isla_triton, "float32_dot_precision", lambda device: "bf16x6")
+    emulated = _basis_step(*case, seed, weights=True)
+    ### Both passes take bf16x6 dots: the basis and the MLP's gradients round otherwise.
+    assert not torch.equal(emulated[0], ieee[0])
+    assert any(not torch.equal(a, b) for a, b in zip(emulated[1:], ieee[1:]))
+    names = ["basis"] + [n for n, _ in case[0].named_parameters()]
+    for name, a, b, e in zip(names, emulated, ieee, exact):
+        _two_x(name, a, b, e, floor=1e-6)
+
+
+@pytest.mark.cuda
+@requires_gluon
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_the_gluon_basis_without_gradient_past_2_31_basis_offsets(dtype):
+    """Without gradient a case's pairs go to the forward kernel in one launch: 140
+    million pairs, whose basis offsets p * F pass 2**31, get the Triton kernels' basis
+    bit for bit at the start and the end of the range. Needs about 12 GiB of device
+    memory in bfloat16 (the two bases and the plan), 22 GiB in float32."""
+    need = 16 if dtype == torch.bfloat16 else 26
+    if torch.cuda.mem_get_info()[0] < need * 2**30:
+        pytest.skip(f"needs {need} GiB of free device memory")
+    (basis, plan, geo), _, _ = _gluon_basis_case(3, 1, n_pairs=1000, exact=False)
+    n = 140_000_000
+    g = torch.Generator(device="cuda").manual_seed(3)
+    plan.qi = torch.randint(0, 300, (n,), generator=g, device="cuda", dtype=torch.int32)
+    plan.bj = torch.randint(0, 500, (n,), generator=g, device="cuda", dtype=torch.int32)
+
+    def basis_of_every_pair():
+        with (
+            torch.no_grad(),
+            torch.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=dtype == torch.bfloat16
+            ),
+        ):
+            w = tree_read.fused_basis.mlp_weights(basis)
+            out = tree_read._chunked_basis_from_plan(basis, plan, 0, n, 0, 0, geo, w)
+        return torch.cat([out[: 1 << 20], out[-(1 << 20) :]])
+
+    got = basis_of_every_pair()
+    with pytest.MonkeyPatch.context() as m:
+        _on_triton_kernels(m)
+        want = basis_of_every_pair()
+    assert torch.equal(
+        got.view(torch.int16 if dtype == torch.bfloat16 else torch.int32),
+        want.view(torch.int16 if dtype == torch.bfloat16 else torch.int32),
+    )
+
+
+def _gluon_fallback_case(monkeypatch, dtype=torch.bfloat16):
+    """A fused-basis step (under bfloat16 autocast, or in float32), its Triton kernels'
+    result, and a clean fallback state."""
+    from physicsnemo.experimental.models.isla import _fallback
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
+
+    monkeypatch.setattr(tree_read, "TREE_READ_PAIR_CHUNK", 4096)
+    case, seed, _ = _gluon_basis_case(3, 1)
+
+    def step():
+        return _basis_step(
+            *case, seed, autocast=dtype != torch.float32, weights=True, dtype=dtype
+        )
+
+    with monkeypatch.context() as m:
+        _on_triton_kernels(m)
+        want = step()
+    monkeypatch.setattr(_fallback, "_DISABLED", {})
+    monkeypatch.setattr(fused_basis, "_UNTESTED_TOLD", set())
+    return step, want
+
+
+@pytest.mark.cuda
+@requires_gluon
+@pytest.mark.parametrize(
+    "fails,dtype",
+    [
+        ("version", torch.bfloat16),
+        ("import", torch.bfloat16),
+        ("forward build", torch.bfloat16),
+        ("backward build", torch.bfloat16),
+        ("version", torch.float32),
+        ("import", torch.float32),
+        ("forward build", torch.float32),
+    ],
+    ids=[
+        "version",
+        "import",
+        "forward-build",
+        "backward-build",
+        "fp32-version",
+        "fp32-import",
+        "fp32-forward-build",
+    ],
+)
+def test_the_gluon_basis_where_it_cannot_run_warns_once_and_runs_the_triton_kernels(
+    fails, dtype, monkeypatch
+):
+    """On a tested GPU, a Gluon that cannot be imported, or a Gluon kernel that cannot
+    be built (its forward, or its backward after a Gluon forward) gives one
+    ISLAFallbackWarning naming the Gluon kernel basis and the versions, and an untested
+    Triton one ISLAReferencePathWarning naming the tested ones (a path by design, not a
+    fallback), and the Triton kernels' basis and gradients bit for bit, from then on:
+    for a 16-bit MLP and for a float32 one (whose backward is the Triton kernel's
+    anyway)."""
+    import sys
+
+    from physicsnemo.experimental.models.isla import _fallback
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
+    from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
+    from physicsnemo.experimental.models.isla._triton import triton
+
+    step, want = _gluon_fallback_case(monkeypatch, dtype)
+
+    class _Refused:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                raise triton.runtime.errors.OutOfResources(
+                    1 << 20, 1 << 16, "shared memory"
+                )
+
+            return launch
+
+    if fails == "version":
+        monkeypatch.setattr(fused_basis, "GLUON_TRITON_VERSIONS", ("0.0.0",))
+    elif fails == "import":
+        monkeypatch.setitem(sys.modules, "triton.experimental.gluon", None)
+        monkeypatch.delitem(sys.modules, gluon.__name__)
+    else:
+        kernel = (
+            "_basis_bwd_kernel"
+            if fails == "backward build"
+            else "_basis_fwd32_kernel"
+            if dtype == torch.float32
+            else "_basis_fwd_kernel"
+        )
+        monkeypatch.setattr(gluon, kernel, _Refused())
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        got = step()
+        again = step()
+    fallbacks = _gluon_warnings(record)
+    paths = [
+        m
+        for m in _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
+        if "Gluon" in m
+    ]
+    if fails == "version":
+        assert not fallbacks and len(paths) == 1, (fallbacks, paths)
+        assert (
+            "the Gluon kernel basis runs only on the Triton versions it is tested on "
+            f"(0.0.0), not on Triton {triton.__version__}"
+        ) in paths[0]
+    else:
+        assert len(fallbacks) == 1 and not paths, (fallbacks, paths)
+        assert "the Gluon kernel basis cannot be built" in fallbacks[0]
+        assert (
+            f"Triton {triton.__version__}" in fallbacks[0]
+            and f"torch {torch.__version__}" in fallbacks[0]
+        )
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert all(torch.equal(a, b) for a, b in zip(again, want))
+
+
+@pytest.mark.cuda
+@requires_gluon
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_the_gluon_basis_on_an_untested_gpu_runs_the_triton_kernels_silently(
+    dtype, monkeypatch
+):
+    """On a GPU the Gluon kernels are not tested on (by design, not a degradation) the
+    16-bit and the float32 fused basis run on the Triton kernels, with no warning."""
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
+    from physicsnemo.experimental.models.isla import _fused_basis_gluon as gluon
+
+    step, want = _gluon_fallback_case(monkeypatch, dtype)
+    monkeypatch.setattr(fused_basis, "_capability", lambda device: (9, 0))
+    monkeypatch.setattr(gluon, "forward", None)
+    monkeypatch.setattr(gluon, "backward_parts", None)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        got = step()
+    assert not _gluon_warnings(record)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
+def test_the_gluon_kernels_apply_only_where_they_are_tested(monkeypatch):
+    """``gluon_kernels`` (CPU, the GPU's capability forced, the kernels' module a stand-in,
+    so that the guard is tested whatever Gluon the installed Triton has): the Gluon
+    kernels apply to a 16-bit MLP of 64 or 128 hidden units whose backward fits a
+    multiprocessor's tensor memory, forward and backward, and to a float32 MLP's forward
+    where one program fits a multiprocessor, on a tested CUDA GPU with a tested Triton; a
+    float32 backward, another width, an untested GPU or ROCm take the Triton kernels
+    silently; a tested GPU with an untested Triton takes them with one
+    ISLAReferencePathWarning, and a Gluon that cannot be imported with one
+    ISLAFallbackWarning, for the rest of the process."""
+    import sys
+    import types
+
+    from physicsnemo.experimental.models.isla import _fallback, _triton
+    from physicsnemo.experimental.models.isla import _fused_basis as fused_basis
+
+    monkeypatch.setattr(_triton, "float32_dot_precision", lambda device: "ieee")
+    name = "physicsnemo.experimental.models.isla._fused_basis_gluon"
+    stand_in = types.ModuleType(name)
+    stand_in.TMEM_COLUMNS = 512
+    ### The backward's columns, as _fused_basis_gluon.tmem_columns counts them (h1, h2, dW2, dW1, two 16-wide bias sums, dW3).
+    stand_in.tmem_columns = lambda meta, backward: (
+        3 * meta["HID"] + meta["GP"] + 32 + meta["F"]
+    )
+    ### The float32 forward's programs per multiprocessor (none where one does not fit its shared memory).
+    stand_in.float32_occupancy = lambda meta, device: (
+        (4, 128) if meta["HID"] <= 128 else (0, 0)
+    )
+    monkeypatch.setitem(sys.modules, name, stand_in)
+    monkeypatch.setattr(_fallback, "_DISABLED", {})
+    monkeypatch.setattr(fused_basis, "_UNTESTED_TOLD", set())
+    monkeypatch.setattr(
+        fused_basis, "GLUON_TRITON_VERSIONS", (fused_basis.triton.__version__,)
+    )
+    monkeypatch.setattr(fused_basis, "_capability", lambda device: (10, 0))
+    monkeypatch.setattr(torch.version, "hip", None)
+    dev = torch.device("cuda", 0)
+    meta = dict(NARROW=True, HID=64, GP=16, F=16)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert fused_basis.gluon_kernels(dev, meta) is stand_in
+        assert fused_basis.gluon_kernels(dev, dict(meta, HID=128)) is stand_in
+        assert fused_basis.gluon_kernels(dev, dict(meta, NARROW=False)) is stand_in
+        assert (
+            fused_basis.gluon_kernels(dev, dict(meta, NARROW=False, HID=32)) is stand_in
+        )
+        assert fused_basis.gluon_kernels(dev, dict(meta, NARROW=False), True) is None
+        assert fused_basis.gluon_kernels(dev, dict(meta, NARROW=False, HID=256)) is None
+        assert fused_basis.gluon_kernels(dev, meta, True) is stand_in
+        with monkeypatch.context() as m:
+            ### Under float32 emulation the float32 forward takes the Triton kernel's bf16x6 dots.
+            m.setattr(_triton, "float32_dot_precision", lambda device: "bf16x6")
+            assert fused_basis.gluon_kernels(dev, dict(meta, NARROW=False)) is None
+            assert fused_basis.gluon_kernels(dev, meta) is stand_in
+        assert fused_basis.gluon_kernels(dev, dict(meta, HID=32)) is None
+        assert fused_basis.gluon_kernels(dev, dict(meta, HID=128, F=128)) is None
+        with monkeypatch.context() as m:
+            m.setattr(fused_basis, "_capability", lambda device: (9, 0))
+            assert fused_basis.gluon_kernels(dev, meta) is None
+            m.setattr(fused_basis, "_capability", lambda device: (10, 3))
+            m.setattr(torch.version, "hip", "7.0")
+            assert fused_basis.gluon_kernels(dev, meta) is None
+        assert not _gluon_warnings(record)
+        with monkeypatch.context() as m:
+            ### An exact version string: a local build of a tested release is untested.
+            m.setattr(
+                fused_basis.triton,
+                "__version__",
+                fused_basis.triton.__version__ + "+git0123abc",
+            )
+            assert fused_basis.gluon_kernels(dev, meta) is None
+            assert fused_basis.gluon_kernels(dev, meta) is None
+        paths = _gluon_warnings(record, _fallback.ISLAReferencePathWarning)
+        assert len(paths) == 1 and "+git0123abc;" in paths[0]
+        assert not _gluon_warnings(record) and _fallback.enabled(fused_basis._GLUON)
+        monkeypatch.setitem(sys.modules, "triton.experimental.gluon", None)
+        monkeypatch.delitem(sys.modules, name)
+        assert fused_basis.gluon_kernels(dev, meta) is None
+        assert (
+            fused_basis.gluon_kernels(dev, meta) is None
+        )  # for the rest of the process
+    messages = _gluon_warnings(record)
+    assert len(messages) == 1 and "ImportError" in messages[0].replace(
+        "ModuleNotFoundError", "ImportError"
+    ), messages
+
+
+@pytest.mark.parametrize(
+    "hid,want", [(64, (4, 128)), (128, (1, 255)), (16, (16, 32)), (256, (0, 0))]
+)
+def test_the_float32_gluon_forward_fills_a_multiprocessor(hid, want, monkeypatch):
+    """``float32_occupancy`` on a Blackwell multiprocessor's properties (CPU, the device
+    properties forced; the kernels' module needs Gluon): as many programs as its shared
+    memory holds, at most its threads' worth, and the register file split among them.
+    At 64 hidden units 4 programs of 128 registers; at 128 one (registers capped at
+    255); at 16 the threads bound it (16 programs of 4 warps); at 256 none fits."""
+    import types
+
+    gluon = pytest.importorskip(
+        "physicsnemo.experimental.models.isla._fused_basis_gluon"
+    )
+    props = types.SimpleNamespace(
+        shared_memory_per_multiprocessor=233472,
+        shared_memory_per_block_optin=232448,
+        regs_per_multiprocessor=65536,
+        max_threads_per_multi_processor=2048,
+        warp_size=32,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    meta = dict(HID=hid, F=16, GP=16)
+    assert gluon.float32_occupancy(meta, torch.device("cuda", 0)) == want
 
 
 @pytest.mark.cuda
@@ -3082,35 +3064,3 @@ def test_tree_read_pairs_fused_on_cuda_builds_the_basis_in_the_fused_kernel(
     assert torch.equal(ref.plan.qi.long(), fus.plan.qi.long())
     assert torch.equal(ref.plan.bj.long(), fus.plan.bj.long())
     assert torch.allclose(fus.basis, ref.basis, rtol=1e-5, atol=1e-5 * scale)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_a_forced_reference_runs_the_cluster_trees_torch_code(device, monkeypatch):
-    """With ``build="reference"`` and ``walk="reference"`` (as ``reference_kernels``
-    sets them) the forest's cluster trees are built and walked by the library's torch
-    implementation on every device, Warp's included; under ``"auto"`` the library
-    picks."""
-    from physicsnemo.mesh.spatial import cluster_tree
-
-    seen = []
-    for name in ("_resolve_build", "_resolve_walk"):
-        real = getattr(cluster_tree, name)
-
-        def spy(implementation, *args, _real=real, _name=name):
-            seen.append((_name, implementation, _real(implementation, *args)))
-            return seen[-1][-1]
-
-        monkeypatch.setattr(cluster_tree, name, spy)
-    pts, nrm, w, _ = (t.to(device) for t in cloud(300, seed=3))
-    q = cloud(40, seed=7, scale=(4.0,) * 3)[0].to(device)
-    for kind in ("reference", "auto"):
-        seen.clear()
-        forest = BoundaryForest.build(
-            pts, w / w.sum(), nrm, None, theta=0.5, build=kind
-        )
-        point_pairs(forest, q, walk=kind)
-        if kind == "reference":
-            assert {s[0] for s in seen} == {"_resolve_build", "_resolve_walk"}
-            assert all(s[1:] == ("torch", "torch") for s in seen), seen
-        else:
-            assert all(s[1] is None for s in seen), seen

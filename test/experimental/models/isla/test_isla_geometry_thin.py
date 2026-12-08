@@ -29,7 +29,6 @@ import pytest
 import torch
 
 from physicsnemo.experimental.models.isla import _geometry as geometry
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.mesh.geometry import compute_cell_normals
 from test.experimental.models.isla._geometry_cases import (
     _capped_cube,
@@ -37,6 +36,7 @@ from test.experimental.models.isla._geometry_cases import (
     _face_queries,
     _rotation,
     _soup,
+    exact_boundary_geometry,
 )
 from test.experimental.models.isla._marks import DEVICES
 
@@ -93,7 +93,7 @@ def _search(q, p, c, kernel):
         "reference": geometry._closest_candidates,
         "fast": geometry._closest_candidates_fast,
     }[kernel]
-    idx, _, _, _, on_wall, _ = op(q, p, cells, parity, n64)
+    idx, _, _, _, on_wall, *_ = op(q, p, cells, parity, n64)
     return idx, on_wall
 
 
@@ -157,7 +157,7 @@ def _check(q, p, c, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float32, D])
-@pytest.mark.parametrize("rho", [1e-3, 1e-6])
+@pytest.mark.parametrize("rho", [pytest.param(1e-3, marks=pytest.mark.slow), 1e-6])
 @pytest.mark.parametrize("kind", ["cap", "needle"])
 def test_rotated_thin_cells(kind, rho, dtype, device):
     """A cap or a needle in a face of a rotated, shifted cube: the distance, the
@@ -177,7 +177,7 @@ def test_rotated_thin_cells(kind, rho, dtype, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("h", [1e-16, 1e-13])
-@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("seed", [0, pytest.param(1, marks=pytest.mark.slow)])
 def test_sliver_soups(seed, h, device):
     """Float64 sliver soups, whose slivers lie below the certainty of
     their float64 normal: the search keeps their cells, and the answers are the
@@ -262,7 +262,7 @@ def test_certified_normal():
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [torch.float32, D])
 def test_switch_on_ordinary_cell_changes_nothing_visible(dtype, device, monkeypatch):
-    """On a large cell of ordinary shape (rho about 0.4, as DrivAerML's tunnel floor)
+    """On a large cell of ordinary shape (rho about 0.4, as a tunnel floor's)
     the guard covers on-wall queries, and the switch to the accurate point fires
     where the two points differ by rounding alone. The search's internal weights then
     differ by an ulp or two, but d, u and their gradients in the queries are bitwise

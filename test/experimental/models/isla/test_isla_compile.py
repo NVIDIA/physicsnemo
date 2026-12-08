@@ -22,13 +22,15 @@ rather than recompile. Every whole model compiled here is a surface task. The
 ``global_source`` case has one boundary mesh and takes its scales from a global
 input; the ``inputs`` and ``scales`` cases have two, so their token axis is a sum of
 two independent counts, and predict on one of them. The ``inputs`` case has a rank-2
-boundary input and a rank-0 one.
+boundary input and a rank-0 one; the ``priors`` case is the ``scales`` one with prior
+fields, residual and affine, its prior matrices awake.
 
 The interior task does not compile as one graph: its boundary read sizes its pairs
 from the data, so it compiles per block (``compile_blocks``) instead. Its in-model
 boundary draw does compile as one graph: the last tests compile the interior model's
-case inputs (``ISLA._case_inputs``: the draw) and a chunk's geometry
-(``ISLA._query_geometry``) with ``fullgraph=True`` and dynamic shapes.
+case inputs (``ISLA._case_inputs``: the draw) with ``fullgraph=True`` and dynamic
+shapes, and a chunk's geometry (``ISLA._query_geometry``) with dynamic shapes, in
+several graphs: the smooth direction sizes its pieces' searches from the data.
 """
 
 import copy
@@ -38,11 +40,20 @@ import torch
 from tensordict import TensorDict
 from torch._inductor.utils import fresh_cache
 
-from physicsnemo.experimental.models.isla import ISLA
+import physicsnemo.experimental.models.isla.model as isla_model
+from physicsnemo.experimental.models.isla import ISLA, QueryChunks
+from physicsnemo.experimental.models.isla._inductor_choices import (
+    split_reduction_options,
+)
 from test.experimental.models.isla._marks import DEVICES, requires_cuda
 from test.experimental.models.isla._meshes import cloud, outputs, soup
 
 PV = {"p": {"rank": 0}, "v": {"rank": 1}}
+#: The ``priors`` task's prior fields, of the ``scales`` task's outputs' units.
+PRIORS = {
+    "pp": {"rank": 0, "units": {"U": 2, "rho": 1}},
+    "pu": {"rank": 1, "units": {"U": 1}},
+}
 
 #: Per-case token counts, all distinct (and distinct from every other input
 #: dimension) so that duck sizing ties no two of them together.
@@ -89,7 +100,14 @@ def _model(task: str) -> ISLA:
             n_slices=8,
         )
     else:  # scales: ISLA's own, with the derived direction, a global scalar and output_stats
-        return ISLA(
+        priors = {}
+        if task == "priors":
+            priors = {
+                "prior_schema": PRIORS,
+                "prior_residual": {"p": "pp", "v": "pu"},
+                "prior_affine": ["p", "v"],
+            }
+        model = ISLA(
             output_schema={
                 "p": {"rank": 0, "units": {"U": 2, "rho": 1}},
                 "v": {"rank": 1, "units": {"U": 1}},
@@ -106,7 +124,14 @@ def _model(task: str) -> ISLA:
             hidden=32,
             n_layers=2,
             n_slices=8,
+            **priors,
         )
+        gen = torch.Generator().manual_seed(1)
+        with torch.no_grad():
+            for n, p in model.named_parameters():
+                if "prior" in n:  # the prior matrices, zero at construction
+                    p.copy_(torch.randn(p.shape, generator=gen) * 0.3)
+        return model
     return ISLA(output_schema=PV, hidden=32, n_layers=2, n_slices=8, **kw)
 
 
@@ -118,6 +143,8 @@ def _case(task: str, sizes: dict, device, seed: int, nq: int = 0) -> dict:
     for k, (name, n) in enumerate(sorted(sizes.items())):
         pts, nrm, w, _ = cloud(n, seed=seed + k, dtype=torch.float32)
         schema = SCHEMAS[task][name] if task in SCHEMAS else {}
+        if task == "priors":
+            schema = {**SCHEMAS["scales"][name], **PRIORS}
         data = {
             f: torch.randn(n, *(3,) * spec["rank"], generator=g)
             for f, spec in schema.items()
@@ -126,7 +153,7 @@ def _case(task: str, sizes: dict, device, seed: int, nq: int = 0) -> dict:
     drv = torch.nn.functional.normalize(torch.randn(3, generator=g), dim=0)
     case = {"boundary_meshes": meshes, "global_data": {"g": drv.to(device)}}
 
-    if task in ("scales", "global_source"):
+    if task in ("scales", "global_source", "priors"):
         case["global_data"]["rho"] = torch.tensor(1.2, device=device)
         case["global_data"]["re_z"] = torch.tensor(0.3, device=device)
     if task == "interior":
@@ -161,7 +188,7 @@ def _assert_close(a, b, device, rel=3e-2):
 @pytest.mark.parametrize("device", DEVICES)
 ### (A surface model without inputs is the "inputs" task's simpler case, and
 ### test_isla_kernels.py compiles it whole on CUDA.)
-@pytest.mark.parametrize("task", ["inputs", "scales", "global_source"])
+@pytest.mark.parametrize("task", ["inputs", "scales", "global_source", "priors"])
 def test_whole_model_compiles_fullgraph_with_dynamic_shapes_and_matches_eager(
     task, device
 ):
@@ -193,6 +220,88 @@ def test_whole_model_compiles_fullgraph_with_dynamic_shapes_and_matches_eager(
             _assert_close(flat(grads), flat(ref_grads), device, rel=5e-2)
 
 
+@pytest.mark.cuda
+@requires_cuda
+def test_a_prediction_in_chunks_compiles_whole_and_equals_eager(monkeypatch):
+    """An interior model's prediction on CUDA in two chunks of ``"auto"``, compiled
+    whole by Dynamo alone (``backend="eager"``), gives the eager outputs in every bit:
+    the reads of the device's free memory that size the chunks and decide whether they
+    hold the surface's side of their geometry are left out of the trace. (The case's
+    inputs, the points' geometry and the boundary side run eagerly inside the compiled
+    call, which keeps the trace to the chunks.)"""
+    for cls, name in (
+        (ISLA, "_case_inputs"),
+        (ISLA, "_points_geometry"),
+        (QueryChunks, "__init__"),
+    ):
+        monkeypatch.setattr(cls, name, torch.compiler.disable(getattr(cls, name)))
+    torch.manual_seed(0)
+    m = ISLA(
+        output_schema={"p": {"rank": 0}},
+        global_schema={"g": {"rank": 1}},
+        boundary_schemas={"wall": {}},
+        interior=True,
+        hidden=32,
+        n_layers=2,
+        n_slices=8,
+        query_chunk_pairs="auto",
+    )
+    m = m.cuda().eval()
+    pts, nrm, w, drv = cloud(200, seed=0, dtype=torch.float32)
+    g = torch.Generator().manual_seed(1)
+    q = pts[:150] + 0.3 * torch.randn(150, 3, generator=g)
+    case = {
+        "boundary_meshes": {"wall": soup(pts, nrm, w).to("cuda")},
+        "prediction_points": q.cuda(),
+        "global_data": {"g": drv.cuda()},
+    }
+    with torch.no_grad():
+        total = int(m.query_chunks(**case).pair_counts.sum())
+        monkeypatch.setattr(isla_model, "_QUERY_CHUNK_PAIRS", total // 2)
+        eager = m(**case).point_data["p"]
+        with torch._dynamo.config.patch(recompile_limit=1):
+            compiled = torch.compile(m, backend="eager")(**case).point_data["p"]
+    assert torch.equal(compiled, eager)
+
+
+def test_the_blocks_compile_in_inductor_s_deterministic_mode(monkeypatch):
+    """``compile_blocks`` compiles every block's forward and read, and the boundary
+    read's projections, with Inductor's deterministic mode beside mix-order reduction
+    off, as options of each ``torch.compile``: an option holds in every compile of
+    the function, its lazily compiled backward included, where the environment's
+    ``TORCHINDUCTOR_DETERMINISTIC`` holds in a process's first compiled frame only
+    (torch 2.13). Without the mode Inductor chooses kernels by timings it takes on
+    the device, and two processes train to different bits. ``ISLA.compile`` does not
+    add it (a caller may ask it to autotune)."""
+    from physicsnemo.experimental.models.isla import _tree_read
+
+    seen = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: seen.append(kw) or fn)
+    monkeypatch.setattr(_tree_read, "_COMPILED", {})
+    m = ISLA(
+        output_schema={"p": {"rank": 0}},
+        boundary_schemas={"wall": {}},
+        interior=True,
+        hidden=32,
+        n_layers=2,
+        n_slices=8,
+        compile_blocks=True,
+    )
+    m._block_callables(), m._block_read_callables()
+    _tree_read._compiled(_tree_read._source_states, "compiled read projections")
+    want = {
+        "triton.mix_order_reduction": False,
+        **split_reduction_options(),
+        "deterministic": True,
+    }
+    assert [kw["options"] for kw in seen] == [want] * 5
+    m.compile()
+    assert seen[-1]["options"] == {
+        "triton.mix_order_reduction": False,
+        **split_reduction_options(),
+    }
+
+
 def test_the_model_s_compile_turns_mix_order_reduction_off(monkeypatch):
     """ISLA.compile passes torch.compile the whole model with Inductor's mix-order
     reduction off (pytorch/pytorch#195845, torch 2.13): a mode becomes its
@@ -215,12 +324,12 @@ def test_the_model_s_compile_turns_mix_order_reduction_off(monkeypatch):
         m.compile(backend=None)
     finally:
         set_default_backend(None)
-    off = {"triton.mix_order_reduction": False}
+    off = {"triton.mix_order_reduction": False, **split_reduction_options()}
     autotune = {"max_autotune": True, "coordinate_descent_tuning": True}
     assert seen == [
         {"fullgraph": True, "dynamic": True, "options": off},
         {"options": {**autotune, **off, "epilogue_fusion": False}},
-        {"options": {"triton.mix_order_reduction": True}},
+        {"options": {**off, "triton.mix_order_reduction": True}},
         {"backend": None, "options": off},
         {"backend": "eager", "fullgraph": True},
         {"fullgraph": True},
@@ -237,7 +346,7 @@ def _reversed_keys(td) -> None:
         td[k] = items[k]
 
 
-@pytest.mark.slow  # 25 s on CPU: the whole model traced, then rerun at other key orders
+@pytest.mark.slow  # the whole model traced, then rerun at other key orders
 def test_whole_model_does_not_guard_on_the_key_order_of_its_inputs():
     """Datasets add fields at different stages, so a field's position among the
     keys varies by case (a boundary may get the effective measure before or after
@@ -297,7 +406,7 @@ def _drawn(fn, case) -> dict:
     return leaves
 
 
-@pytest.mark.slow  # 32 s on CPU: the case inputs compiled in evaluation and training
+@pytest.mark.slow  # the case inputs compiled in evaluation and training
 def test_the_in_model_boundary_draw_compiles_once_across_the_budget():
     """The interior model's case inputs (the in-model draw) compiled with one graph,
     in evaluation (the fixed start), give the eager draw, whether the cells are
@@ -325,7 +434,7 @@ def test_the_in_model_boundary_draw_compiles_once_across_the_budget():
         assert all(torch.isfinite(v).all() for v in out.values())
 
 
-@pytest.mark.slow  # 30 s on CPU: a cold and a warm compile
+@pytest.mark.slow  # a cold and a warm compile
 def test_a_warm_compile_cache_reuses_the_graph_across_the_budget():
     """A second run on the first run's Inductor cache (a cache hit on its first
     case) compiles no second graph for the cases on the other side of the budget.
@@ -348,9 +457,9 @@ def test_a_warm_compile_cache_reuses_the_graph_across_the_budget():
                     _drawn(compiled, case)
 
 
-@pytest.mark.slow  # 13 s on CPU: the case inputs traced in evaluation and training
+@pytest.mark.slow  # the case inputs traced in evaluation and training
 def test_the_compiled_case_inputs_run_every_sum_as_the_opaque_scan():
-    """The interior model's case inputs (the graph the recipe compiles) traced with
+    """The interior model's case inputs (the graph a training loop compiles) traced with
     one graph, before Inductor, run every sum as the custom op
     ``physicsnemo::mesh_cumsum`` and have no cumsum of their own: a cumsum added
     anywhere in them, not only in the draw (test_isla_sampling's guard), would
@@ -375,11 +484,14 @@ def test_the_compiled_case_inputs_run_every_sum_as_the_opaque_scan():
     assert scans and set(scans) == {torch.ops.physicsnemo.mesh_cumsum.default}, scans
 
 
-def test_a_chunk_s_geometry_compiles_once_with_no_cumsum_of_its_own():
+@pytest.mark.slow  # the geometry traced at every budget size
+def test_a_chunk_s_geometry_compiles_with_no_cumsum_of_its_own():
     """The prediction points' geometry (``ISLA._query_geometry``, which each chunk
-    runs: ``exact_boundary_geometry`` against the case's surface) traced with one
-    graph and dynamic shapes gives the eager geometry, reuses its graph across
-    cases and point counts, and runs any sum as ``physicsnemo::mesh_cumsum``."""
+    runs: ``interpolated_normal_geometry`` against the case's surface) traced with
+    dynamic shapes gives the eager geometry and runs any float sum as
+    ``physicsnemo::mesh_cumsum`` (an integer one, exact in any order, may be
+    torch's); it breaks its graph where the smooth direction sizes its pieces'
+    searches from the data."""
     graphs = []
 
     def capture(gm, example_inputs):
@@ -389,9 +501,7 @@ def test_a_chunk_s_geometry_compiles_once_with_no_cumsum_of_its_own():
     torch._dynamo.reset()
     model = _budget_model()
     eager = copy.deepcopy(model)  # never called under compile: no shared module state
-    compiled = torch.compile(
-        model._query_geometry, fullgraph=True, dynamic=True, backend=capture
-    )
+    compiled = torch.compile(model._query_geometry, dynamic=True, backend=capture)
     for i, (s, nq) in enumerate(BUDGET_SIZES):
         case = _case("interior", s, "cpu", seed=i, nq=nq)
         with torch.no_grad():
@@ -404,14 +514,23 @@ def test_a_chunk_s_geometry_compiles_once_with_no_cumsum_of_its_own():
                 inputs.gauge,
                 inputs.boundary["points"],
             )
-            with torch._dynamo.config.patch(error_on_recompile=i > 0):
-                out = compiled(*args)
+            out = compiled(*args)
             ref = eager._query_geometry(*args)
         for a, b in zip(out, ref, strict=True):
             _assert_close(a, b, "cpu")
-    assert len(graphs) == 1
-    scans = [n.target for n in graphs[0].graph.nodes if "cumsum" in str(n.target)]
-    assert set(scans) <= {torch.ops.physicsnemo.mesh_cumsum.default}, scans
+    assert graphs
+    ### (an integer scan, exact in any order, may run as torch's: the pieces' search,
+    ### which runs eager, numbers its pairs with one)
+    scans = [
+        n
+        for g in graphs
+        for n in g.graph.nodes
+        if "cumsum" in str(n.target)
+        and n.target != torch.ops.physicsnemo.mesh_cumsum.default
+    ]
+    assert all(
+        not n.args[0].meta["example_value"].is_floating_point() for n in scans
+    ), [n.format_node() for n in scans]
 
 
 @pytest.mark.slow
