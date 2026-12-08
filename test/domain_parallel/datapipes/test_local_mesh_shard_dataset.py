@@ -348,6 +348,8 @@ def test_mesh_reader_defaults_to_global_layout(root_and_fmt, distributed_mesh):
         domain_parallel={"auto_shard_size": 2, "mesh_layout": "local"},
         device_mesh=distributed_mesh,
     )
+    default_reader.set_generator(torch.Generator().manual_seed(0))
+    local_reader.set_generator(torch.Generator().manual_seed(0))
     try:
         assert isinstance(default_reader[0][0], ShardedProto)
         assert isinstance(local_reader[0][0], LocalMeshShard)
