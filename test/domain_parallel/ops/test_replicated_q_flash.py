@@ -35,7 +35,47 @@ from physicsnemo.utils._chunked_sdpa import (
     _select_encode_backend,
 )
 
-from .utils import numerical_shard_tensor_check
+from .utils import (
+    collective_assert,
+    default_tensor_comparison,
+    numerical_shard_tensor_check,
+    sharded_to_local,
+    validate_shard_tensor_spec,
+)
+
+# Relative L2 bound for fp16/bf16 outputs and gradients. An elementwise
+# tolerance cannot be used: the outputs are ~0.05 and the gradients below 0.01,
+# so a loose one passes an all-zero result, and a dropped chunk or tail (a
+# relative L2 error above 1e-2) with it.
+_HALF_REL_L2 = 1e-2
+
+
+def _rel_l2_comparison(output, d_output, atol, rtol, group=None) -> bool:
+    """Collectively assert a relative L2 error of at most ``rtol`` (``atol`` unused)."""
+    if hasattr(d_output, "_spec"):
+        validate_shard_tensor_spec(d_output, group)
+    expected = output.detach().float()
+    actual = sharded_to_local(d_output).detach().float()
+    err = ((actual - expected).norm() / expected.norm().clamp_min(1e-12)).item()
+    collective_assert(err <= rtol, f"relative L2 error {err:.3e} > {rtol:.1e}", group)
+    return True
+
+
+def _parity_check_kwargs(dtype: torch.dtype) -> dict:
+    """Comparison settings for ``numerical_shard_tensor_check`` by dtype.
+
+    fp32 is compared elementwise; fp16/bf16 by relative L2 error.
+    """
+    if dtype == torch.float32:
+        compare, tol = default_tensor_comparison, 1e-4
+    else:
+        compare, tol = _rel_l2_comparison, _HALF_REL_L2
+    return {
+        "fwd_comparison_fn": compare,
+        "grad_comparison_fn": compare,
+        "atol": tol,
+        "rtol": tol,
+    }
 
 
 def _ap():
@@ -199,8 +239,6 @@ def test_replicated_q_flash_parity(
     # Local shards of at least 4096 keys are split into chunks in the forward
     # (the shortest shard holds seq_len_kv // world_size keys).
     expect_chunked = seq_len_kv // distributed_mesh.size(0) >= 4096
-    # Elementwise tolerance; fp16/bf16 outputs and grads agree to ~2e-2.
-    tol = 1e-4 if dtype == torch.float32 else 5e-2
 
     numerical_shard_tensor_check(
         distributed_mesh,
@@ -208,8 +246,7 @@ def test_replicated_q_flash_parity(
         [sq, sk, sv],
         {},
         check_grads=True,
-        atol=tol,
-        rtol=tol,
+        **_parity_check_kwargs(dtype),
         loss_fn=_sum_of_squares,
         output_check_fn=_check_replicated,
     )
@@ -349,15 +386,13 @@ def test_replicated_q_chunked_tail_parity(distributed_mesh, dtype):
     sk = scatter_tensor(k, 0, distributed_mesh, (Shard(2),), requires_grad=True)
     sv = scatter_tensor(v, 0, distributed_mesh, (Shard(2),), requires_grad=True)
 
-    tol = 1e-4 if dtype == torch.float32 else 5e-2
     numerical_shard_tensor_check(
         distributed_mesh,
         ReplicatedQSDPA(False, expected_backend(q, k, v), True, True),
         [sq, sk, sv],
         {},
         check_grads=True,
-        atol=tol,
-        rtol=tol,
+        **_parity_check_kwargs(dtype),
         loss_fn=_sum_of_squares,
         output_check_fn=_check_replicated,
     )

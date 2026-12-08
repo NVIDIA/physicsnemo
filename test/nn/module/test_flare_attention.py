@@ -386,18 +386,53 @@ def _assert_sdpa_close(
     expected: torch.Tensor,
     dtype: torch.dtype,
     label: str,
+    exact: torch.Tensor | None = None,
 ) -> None:
-    """Assert SDPA output/gradient parity with dtype-appropriate tolerances."""
+    """Assert SDPA output/gradient parity with dtype-appropriate tolerances.
+
+    With an fp32 reference ``exact``, a bf16 ``actual`` may be at most twice as
+    far from it as the bf16 ``expected`` is (plus 1e-3). That bound is a few
+    1e-3, tight enough to catch a dropped chunk or tail (about 1e-2).
+    """
     if dtype == torch.float32:
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
     elif dtype == torch.float16:
         err = _rel_l2_error(actual, expected)
         assert err <= 5e-3, f"{label} rel L2 error {err:.3e} > 5e-3"
+    elif dtype == torch.bfloat16 and exact is not None:
+        err = _rel_l2_error(actual, exact)
+        plain_err = _rel_l2_error(expected, exact)
+        assert err <= 2 * plain_err + 1e-3, (
+            f"{label} bf16 rel L2 error {err:.3e} vs plain SDPA bf16 "
+            f"{plain_err:.3e} (both against fp32)"
+        )
     elif dtype == torch.bfloat16:
         err = _rel_l2_error(actual, expected)
         assert err <= 2e-2, f"{label} rel L2 error {err:.3e} > 2e-2"
     else:
         raise AssertionError(f"Unexpected dtype: {dtype}")
+
+
+def _fp32_reference(q, k, v, grad_out):
+    """Plain SDPA forward and backward (``scale=1.0``) on the same inputs in fp32."""
+    return _sdpa_forward_backward(
+        F.scaled_dot_product_attention,
+        q.float(),
+        k.float(),
+        v.float(),
+        grad_out.float(),
+        scale=1.0,
+    )
+
+
+def _assert_sdpa_parity(got, ref, exact, dtype: torch.dtype, prefix: str = "") -> None:
+    """Assert parity of ``(out, dq, dk, dv)`` between ``got`` and ``ref``.
+
+    ``exact`` is the fp32 reference (:func:`_fp32_reference`) that bf16 errors
+    are measured against.
+    """
+    for label, g, r, x in zip(("out", "dq", "dk", "dv"), got, ref, exact):
+        _assert_sdpa_close(g, r, dtype, prefix + label, exact=x)
 
 
 def _can_use_flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
@@ -642,8 +677,8 @@ def test_chunked_encode_sdpa_parity(dtype, seq_len):
     ref = _sdpa_forward_backward(
         F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
     )
-    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
-        _assert_sdpa_close(g, r, dtype, label)
+    exact = _fp32_reference(q, k, v, grad_out)
+    _assert_sdpa_parity(got, ref, exact, dtype)
 
     for override in overrides:
         with sdpa_kernel(override):
@@ -653,8 +688,8 @@ def test_chunked_encode_sdpa_parity(dtype, seq_len):
             ref_o = _sdpa_forward_backward(
                 F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
             )
-        for label, g, r in zip(("out", "dq", "dk", "dv"), got_o, ref_o):
-            _assert_sdpa_close(g, r, dtype, f"{override.name}/{label}")
+        prefix = f"{override.name}/"
+        _assert_sdpa_parity(got_o, ref_o, exact, dtype, prefix)
 
     if dtype == torch.bfloat16 and seq_len == 16384:
 
@@ -710,8 +745,8 @@ def test_chunked_decode_sdpa_parity(dtype, seq_len):
     ref = _sdpa_forward_backward(
         F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
     )
-    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
-        _assert_sdpa_close(g, r, dtype, label)
+    exact = _fp32_reference(q, k, v, grad_out)
+    _assert_sdpa_parity(got, ref, exact, dtype)
 
 
 @pytest.mark.cuda
@@ -749,8 +784,8 @@ def test_chunked_decode_sdpa_unequal_head_dims(dtype, seq_len):
         F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
     )
     assert got[0].shape == (batch_size, heads, seq_len, dim_v)
-    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
-        _assert_sdpa_close(g, r, dtype, label)
+    exact = _fp32_reference(q, k, v, grad_out)
+    _assert_sdpa_parity(got, ref, exact, dtype)
 
 
 @pytest.mark.cuda
@@ -1231,8 +1266,8 @@ def test_chunked_encode_sdpa_unequal_head_dims(dtype):
         F.scaled_dot_product_attention, q, k, v, grad_out, scale=1.0
     )
     assert got[0].shape == (batch_size, heads, n_queries, dim_v)
-    for label, g, r in zip(("out", "dq", "dk", "dv"), got, ref):
-        _assert_sdpa_close(g, r, dtype, label)
+    exact = _fp32_reference(q, k, v, grad_out)
+    _assert_sdpa_parity(got, ref, exact, dtype)
 
 
 def _flare_for_compile() -> FLARE:
