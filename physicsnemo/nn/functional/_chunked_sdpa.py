@@ -168,6 +168,7 @@ def _probe_encode_backend(
     device_index: int,
     dtype: torch.dtype,
     head_dim: int,
+    head_dim_v: int,
     cudnn_enabled: bool,
     flash_enabled: bool,
     efficient_enabled: bool,
@@ -178,7 +179,7 @@ def _probe_encode_backend(
     r"""Ask PyTorch which SDPA backend it would run for this configuration.
 
     Calls PyTorch's own dispatcher (``torch._fused_sdp_choice``) once per key
-    on tiny real tensors of the same device, dtype and head dim (requiring
+    on tiny real tensors of the same device, dtype and head dims (requiring
     grad, as the backward kernel runs too), for the case the chunked encode
     handles: no mask, no dropout, not causal. The answer therefore follows
     PyTorch's backend priority order, its cuDNN version and hardware checks,
@@ -196,14 +197,14 @@ def _probe_encode_backend(
     """
     device = torch.device("cuda", device_index)
 
-    def _mk(seq_len: int) -> torch.Tensor:
+    def _mk(seq_len: int, dim: int = head_dim) -> torch.Tensor:
         return torch.zeros(
-            1, 1, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True
+            1, 1, seq_len, dim, device=device, dtype=dtype, requires_grad=True
         )
 
     # Real tensors even if reached while a fake / proxy dispatch mode is active.
     with _disable_current_modes():
-        q, k, v = _mk(8), _mk(16), _mk(16)
+        q, k, v = _mk(8), _mk(16), _mk(16, head_dim_v)
         choice = int(torch._fused_sdp_choice(q, k, v, None, 0.0, False))
     if choice == int(SDPBackend.CUDNN_ATTENTION):
         return "cudnn"
@@ -256,7 +257,7 @@ def _select_encode_backend(
     if device_type != "cuda":
         return fallback
     eff_dtypes = (
-        tuple(autocast_dtype if d.is_floating_point else d for d in dtypes)
+        tuple(autocast_dtype if d == torch.float32 else d for d in dtypes)
         if autocast_dtype is not None
         else dtypes
     )
@@ -288,6 +289,7 @@ def _select_encode_backend(
         index,
         eff_dtypes[0],
         head_dims[0],
+        head_dims[2],
         cudnn_enabled,
         flash_enabled,
         efficient_enabled,
@@ -305,7 +307,7 @@ def _select_encode_backend(
         # SDPA pads the head dim; the raw flash op does not).
         backend = (
             "efficient"
-            if efficient_enabled and head_dims[0] == head_dims[1]
+            if efficient_enabled and not deterministic and head_dims[0] == head_dims[1]
             else "none"
         )
     if backend == "none":
@@ -716,7 +718,7 @@ def _chunked_encode_sdpa(
         return F.scaled_dot_product_attention(q, k, v, scale=scale)
     if autocast_dtype is not None:
         q, k, v = (
-            t.to(autocast_dtype) if t.is_floating_point() else t for t in (q, k, v)
+            t.to(autocast_dtype) if t.dtype == torch.float32 else t for t in (q, k, v)
         )
     out, _lse, _seed, _offset = _ChunkedEncodeSDPA.apply(
         q.contiguous(), k.contiguous(), v.contiguous(), backend, num_chunks, scale
@@ -826,8 +828,8 @@ def _chunked_decode_sdpa(
     small ``k`` and ``v`` across chunks) and calls plain
     :func:`torch.nn.functional.scaled_dot_product_attention`. Each query row
     has its own softmax, so no merge is needed and autograd handles backward.
-    Any non-divisible tail runs in a second SDPA call and is concatenated
-    back along the sequence dimension.
+    Any non-divisible tail is computed directly (in fp32 for fp16/bf16
+    inputs) and concatenated back along the sequence dimension.
 
     Small or unsupported problems (CPU, :math:`M > 256`, short :math:`N`, a
     mask, dropout, causal attention, broadcast shapes, symbolic shapes) and

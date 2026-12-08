@@ -941,6 +941,62 @@ def test_select_encode_backend_unsupported_dtype(fresh_probe_cache):
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_select_encode_backend_autocast_keeps_float64(fresh_probe_cache):
+    """CUDA autocast only downcasts float32, so float64 inputs stay unfused."""
+    index = torch.cuda.current_device()
+    assert (
+        _select_encode_backend(
+            "cuda",
+            index,
+            (torch.float64,) * 3,
+            (16,) * 3,
+            torch.bfloat16,
+            allow_fallback_none=True,
+        )
+        == "none"
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_select_encode_backend_unequal_head_dims_deterministic(fresh_probe_cache):
+    """Unequal ``D_k`` / ``D_v`` under deterministic mode matches PyTorch's
+    dispatcher and never promotes a rejected flash/cuDNN probe to efficient."""
+    from torch.nn.attention import SDPBackend
+
+    index = torch.cuda.current_device()
+    device = torch.device("cuda", index)
+    dtypes = (torch.bfloat16,) * 3
+    prev = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        q = torch.zeros(
+            1, 1, 8, 16, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        k = torch.zeros(
+            1, 1, 16, 16, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        v = torch.zeros(
+            1, 1, 16, 32, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        choice = int(torch._fused_sdp_choice(q, k, v, None, 0.0, False))
+        expected = {
+            int(SDPBackend.CUDNN_ATTENTION): "none",
+            int(SDPBackend.FLASH_ATTENTION): "none",
+            int(SDPBackend.EFFICIENT_ATTENTION): "efficient",
+        }.get(choice, "none")
+        assert (
+            _select_encode_backend(
+                "cuda", index, dtypes, (16, 16, 32), None, allow_fallback_none=True
+            )
+            == expected
+        )
+    finally:
+        torch.use_deterministic_algorithms(prev)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 def test_chunked_encode_backend_matches_pytorch_dispatcher(fresh_probe_cache):
     """Encode picks the backend plain SDPA would, in every dispatcher setting.
 
