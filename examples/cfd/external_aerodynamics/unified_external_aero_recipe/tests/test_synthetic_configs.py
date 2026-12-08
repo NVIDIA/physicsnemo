@@ -62,11 +62,12 @@ from datasets import (
     load_dataset_config,
 )
 from hydra import compose, initialize_config_dir
+from hydra.errors import ConfigCompositionException
 from loss import LossCalculator
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
 from tensordict import TensorDict
-from utils import field_dim, resolve_field_weights
+from utils import field_dim, resolve_field_weights, resolve_scheduler
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
@@ -144,18 +145,67 @@ def test_volume_dataset_reader_boundary_policy(
 
 
 _MODEL_NAMES = sorted(p.stem for p in (_RECIPE_ROOT / "conf" / "model").glob("*.yaml"))
-### The schedule train.yaml held before it became the `scheduler` group.
+### conf/scheduler/step_lr.yaml.
 _STEP_LR = {
     "_target_": "torch.optim.lr_scheduler.StepLR",
+    "update_mode": "epoch",
     "step_size": 100,
     "gamma": 0.1,
 }
+### Optimizer updates per epoch, for schedules stepped after every update.
+_UPDATES = 7
 
 
-@pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if not m.startswith("isla")])
-def test_scheduler_group_keeps_every_other_models_schedule(model: str) -> None:
-    """The default `step_lr` choice resolves as train.yaml's inline StepLR did,
-    with each model template's own scheduler keys and a CLI override on top."""
+def _build_scheduler(
+    cfg: DictConfig,
+) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
+    """Build cfg's schedule over a one-parameter optimizer, as train.py does."""
+    resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
+    opt = torch.optim.SGD(
+        [torch.nn.Parameter(torch.zeros(1))], lr=cfg.training.optimizer.lr
+    )
+    return opt, hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+
+
+@pytest.mark.parametrize(
+    "model", [m for m in _MODEL_NAMES if not m.startswith(("isla", "smart"))]
+)
+def test_model_configs_default_to_warmup_cosine_per_update(model: str) -> None:
+    """Every model config without its own schedule trains with `warmup_cosine`,
+    torch's OneCycleLR, stepped after every optimizer update over the whole run,
+    starting at its own learning rate / 5."""
+    dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
+    cfg = _compose_train_cfg(model, dataset)
+    opt, scheduler = _build_scheduler(cfg)
+    assert isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR)
+    assert cfg.training.scheduler_update_mode == "step"
+    assert scheduler.total_steps == cfg.training.num_epochs * _UPDATES
+    assert opt.param_groups[0]["lr"] == pytest.approx(
+        cfg.training.optimizer.lr / 5, rel=1e-12
+    )
+
+
+def test_readme_step_lr_override_keeps_step_lr() -> None:
+    """The README gallery's `scheduler@training.scheduler=step_lr` keeps StepLR
+    with its own keys, and those keys alone fail against the default."""
+    model, dataset = "transolver_surface", "drivaer_ml_surface"
+    cfg = _compose_train_cfg(
+        model,
+        dataset,
+        overrides=[
+            "scheduler@training.scheduler=step_lr",
+            "training.scheduler.gamma=0.5",
+        ],
+    )
+    assert cfg.training.scheduler == OmegaConf.merge(_STEP_LR, {"gamma": 0.5})
+    with pytest.raises(ConfigCompositionException, match="training.scheduler.gamma"):
+        _compose_train_cfg(model, dataset, overrides=["training.scheduler.gamma=0.5"])
+
+
+@pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if m.startswith("smart")])
+def test_smart_keeps_its_step_lr(model: str) -> None:
+    """SMART selects `step_lr` with its own scheduler keys, and a CLI override
+    still lands on top."""
     own = OmegaConf.load(_RECIPE_ROOT / "conf" / "model" / f"{model}.yaml")
     expected = OmegaConf.merge(
         _STEP_LR, OmegaConf.select(own, "training.scheduler", default={})
@@ -163,33 +213,116 @@ def test_scheduler_group_keeps_every_other_models_schedule(model: str) -> None:
     dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
     cfg = _compose_train_cfg(model, dataset)
     assert cfg.training.scheduler == expected
+    resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
+    assert cfg.training.scheduler_update_mode == "epoch"
     cfg = _compose_train_cfg(
         model, dataset, overrides=["training.scheduler.gamma=0.25"]
     )
     assert cfg.training.scheduler == OmegaConf.merge(expected, {"gamma": 0.25})
 
 
+@pytest.mark.parametrize("epochs", [10, 14])
+def test_a_one_step_warmup_becomes_none(epochs: int) -> None:
+    """OneCycleLR raises ZeroDivisionError on a warmup of exactly one step: 10
+    epochs of 10 updates at the default pct_start of 0.01. The resolved schedule
+    then has no warmup and starts at the peak. Longer runs keep their warmup."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=[f"training.num_epochs={epochs}"],
+    )
+    resolve_scheduler(cfg, updates_per_epoch=10)
+    opt = torch.optim.SGD(
+        [torch.nn.Parameter(torch.zeros(1))], lr=cfg.training.optimizer.lr
+    )
+    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    for _ in range(epochs * 10):
+        opt.step()
+        scheduler.step()
+    peak = cfg.training.optimizer.lr
+    assert cfg.training.scheduler.pct_start == (0.0 if epochs == 10 else 0.01)
+    fresh = hydra.utils.instantiate(
+        cfg.training.scheduler,
+        optimizer=torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=peak),
+    )
+    first = fresh.optimizer.param_groups[0]["lr"]
+    if epochs == 10:  # the decay's first step, a hair below the peak
+        assert first == pytest.approx(peak, rel=1e-3)
+    else:
+        assert first == pytest.approx(peak / 5, rel=1e-6)
+
+
 @pytest.mark.parametrize("model", [m for m in _MODEL_NAMES if m.startswith("isla")])
 def test_isla_schedule_warms_up_then_decays(model: str) -> None:
-    """`warmup_cosine` at the defaults: 0.2 of the peak at the first epoch, the
-    peak at the fifth, 1e-6 at the last, one step per epoch."""
+    """`warmup_cosine` at the defaults, stepped after every update: 0.2 of the
+    peak at the first update, the peak once 1% of the run is done, 1e-6 at the
+    last update."""
     dataset = "drivaer_ml_surface" if "surface" in model else "drivaer_ml_volume"
     cfg = _compose_train_cfg(model, dataset)
-    assert cfg.training.scheduler_update_mode == "epoch"
     peak = cfg.training.optimizer.lr
     assert peak == 3.75e-4
-    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=peak)
-    scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=opt)
+    opt, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == "step"
+    total = cfg.training.num_epochs * _UPDATES
     lrs = []
-    for _ in range(cfg.training.num_epochs):
+    for _ in range(total):
         lrs.append(opt.param_groups[0]["lr"])
         opt.step()
         scheduler.step()
+    top = round(0.01 * total) - 1
     assert lrs[0] == pytest.approx(0.2 * peak, rel=1e-9)
-    assert max(range(len(lrs)), key=lrs.__getitem__) == 4
-    assert lrs[4] == pytest.approx(peak, rel=1e-9)
+    assert max(range(total), key=lrs.__getitem__) == top
+    assert lrs[top] == pytest.approx(peak, rel=1e-9)
     assert lrs[-1] == pytest.approx(1e-6, rel=1e-9)
-    assert all(a >= b for a, b in zip(lrs[4:], lrs[5:]))
+    assert all(a >= b for a, b in zip(lrs[top:], lrs[top + 1 :]))
+
+
+@pytest.mark.parametrize(
+    ("override", "mode", "total"),
+    [(None, "step", 100 * _UPDATES), ("epoch", "epoch", 101)],
+)
+def test_scheduler_update_mode_overrides_the_schedule(
+    override: str | None, mode: str, total: int
+) -> None:
+    """`training.scheduler_update_mode` forces a mode on any schedule, and the
+    step count follows it. Stepped per update, a 100-epoch OneCycleLR builds."""
+    epochs = 100 if override is None else 101
+    overrides = [f"training.num_epochs={epochs}"]
+    if override is not None:
+        overrides.append(f"training.scheduler_update_mode={override}")
+    cfg = _compose_train_cfg(
+        "transolver_surface", "drivaer_ml_surface", overrides=overrides
+    )
+    _, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == mode
+    assert "update_mode" not in cfg.training.scheduler
+    assert scheduler.total_steps == total
+
+
+def test_a_schedule_without_update_mode_steps_once_per_epoch() -> None:
+    """A schedule config of one's own without `update_mode` keeps stepping once
+    per epoch, as before."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=["scheduler@training.scheduler=step_lr"],
+    )
+    with open_dict(cfg):
+        del cfg.training.scheduler.update_mode
+    _, scheduler = _build_scheduler(cfg)
+    assert cfg.training.scheduler_update_mode == "epoch"
+    assert isinstance(scheduler, torch.optim.lr_scheduler.StepLR)
+
+
+def test_scheduler_update_mode_must_be_step_or_epoch() -> None:
+    """Any other update mode raises before the schedule is built."""
+    cfg = _compose_train_cfg(
+        "transolver_surface",
+        "drivaer_ml_surface",
+        overrides=["training.scheduler_update_mode=batch"],
+    )
+    with pytest.raises(ValueError, match="'step' or 'epoch'"):
+        resolve_scheduler(cfg, updates_per_epoch=_UPDATES)
 
 
 @pytest.mark.parametrize("config_name", ["train", "infer"])
@@ -575,6 +708,13 @@ _MESH_INPUT_RECIPES: list[tuple[str, str, str, str, list[str]]] = [
     ("globe_surface", "globe_surface", "drivaer_ml_surface", "surface", []),
     ("globe_volume", "globe_volume", "drivaer_ml_volume", "volume", []),
     ("isla_surface", "isla_surface", "drivaer_ml_surface", "surface", _ISLA_SMALL),
+    (
+        "isla_surface_shift_suv",
+        "isla_surface_shift_suv",
+        "shift_suv_estate_surface",
+        "surface",
+        _ISLA_SMALL,
+    ),
     ("isla_volume", "isla_volume", "drivaer_ml_volume", "volume", _ISLA_SMALL),
     (
         "isla_volume_joint",

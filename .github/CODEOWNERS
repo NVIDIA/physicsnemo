@@ -40,7 +40,7 @@ CODING_STANDARDS/ @CharlelieLrt @coreyjadams @loliverhennigh
 CODING_STANDARDS/FUNCTIONAL_APIS.md @loliverhennigh
 
 # Interrogate "grandfathered exceptions" list
-./test/ci_tests/interrogate_baseline.txt @ktangsali @coreyjadams @nickgeneva @peterdsharpe
+./test/interrogate_baseline.txt @ktangsali @coreyjadams @nickgeneva @peterdsharpe
 
 # ==============================================================================
 # DOCUMENTATION
@@ -141,7 +141,7 @@ physicsnemo/nn/ @loliverhennigh
 physicsnemo/sym/ @ktangsali
 
 # Functional operations (KNN, radius search, SDF)
-physicsnemo/nn/functional/ @loliverhennigh
+physicsnemo/nn/functional/ @loliverhennigh @coreyjadams 
 physicsnemo/nn/functional/neighbors/knn/ @coreyjadams @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/neighbors/radius_search/ @coreyjadams @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/equivariant_ops.py @peterdsharpe @loliverhennigh
@@ -150,7 +150,7 @@ physicsnemo/nn/functional/geometry/sdf.py @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/geometry/deform/ @mehdiataei @loliverhennigh
 
 # Module layers
-physicsnemo/nn/module/ @loliverhennigh
+physicsnemo/nn/module/ @loliverhennigh @coreyjadams @mnabian
 physicsnemo/nn/module/gnn_layers/ @mnabian
 physicsnemo/nn/module/attention_layers.py @pzharrington @CharlelieLrt
 physicsnemo/nn/module/conv_layers.py @mnabian @CharlelieLrt
@@ -184,10 +184,10 @@ physicsnemo/datapipes/benchmarks/
 physicsnemo/datapipes/readers/ @coreyjadams @negin513
 physicsnemo/datapipes/transforms/ @coreyjadams @negin513
 
-physicsnemo/datapipes/mesh_dataset.py @coreyjadams @negin513 @peterdsharpe
-physicsnemo/datapipes/readers/mesh.py @coreyjadams @negin513 @peterdsharpe
-physicsnemo/datapipes/transforms/geometric.py @coreyjadams @negin513 @peterdsharpe
-physicsnemo/datapipes/transforms/mesh/ @coreyjadams @negin513 @peterdsharpe
+physicsnemo/datapipes/mesh_dataset.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+physicsnemo/datapipes/readers/mesh.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+physicsnemo/datapipes/transforms/geometric.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+physicsnemo/datapipes/transforms/mesh/ @coreyjadams @negin513 @peterdsharpe @melo-gonzo
 
 physicsnemo/datapipes/cae/domino_datapipe.py  @coreyjadams
 physicsnemo/datapipes/cae/mesh_datapipe.py @mnabian
@@ -337,6 +337,7 @@ physicsnemo/models/vfgn/ @mnabian
 # Experimental deliberately has no codeowner
 physicsnemo/experimental/
 physicsnemo/experimental/datapipes/healda/ @pzharrington
+physicsnemo/experimental/datapipes/healda/loaders/zarr_loader.py @negin513 @pzharrington
 physicsnemo/experimental/models/aerojepa/ @mnabian
 physicsnemo/experimental/models/globe/ @peterdsharpe
 physicsnemo/experimental/models/isla/ @peterdsharpe
@@ -374,7 +375,7 @@ examples/cfd/external_aerodynamics/globe/ @peterdsharpe
 examples/cfd/external_aerodynamics/moe/ @mnabian
 examples/cfd/external_aerodynamics/transformer_models/ @coreyjadams 
 examples/cfd/external_aerodynamics/transformer_models/src/finetune/ @mnabian
-examples/cfd/external_aerodynamics/unified_external_aero_recipe/ @coreyjadams @peterdsharpe
+examples/cfd/external_aerodynamics/unified_external_aero_recipe/ @coreyjadams @peterdsharpe @melo-gonzo
 examples/cfd/external_aerodynamics/xaeronet/ @mnabian
 examples/cfd/flow_reconstruction_diffusion/
 examples/cfd/gray_scott_rnn/
@@ -481,12 +482,12 @@ test/distributed/ @coreyjadams @negin513
 test/domain_parallel/ @coreyjadams @negin513 @peterdsharpe
 test/datapipes/core/ @coreyjadams @negin513
 test/datapipes/ @coreyjadams @negin513
-test/datapipes/test_mesh_dataset*.py @coreyjadams @negin513 @peterdsharpe
-test/datapipes/readers/test_mesh_readers.py @coreyjadams @negin513 @peterdsharpe
-test/datapipes/transforms/test_*mesh*.py @coreyjadams @negin513 @peterdsharpe
-test/datapipes/transforms/test_geometric.py @coreyjadams @negin513 @peterdsharpe
-test/datapipes/transforms/test_nested_fields.py @coreyjadams @negin513 @peterdsharpe
-test/datapipes/transforms/test_set_global_field.py @coreyjadams @negin513 @peterdsharpe
+test/datapipes/test_mesh_dataset*.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+test/datapipes/readers/test_mesh_readers.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+test/datapipes/transforms/test_*mesh*.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+test/datapipes/transforms/test_geometric.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+test/datapipes/transforms/test_nested_fields.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
+test/datapipes/transforms/test_set_global_field.py @coreyjadams @negin513 @peterdsharpe @melo-gonzo
 
 # ==============================================================================
 # TESTS - Models
@@ -527,4 +528,3 @@ test/experimental/uq/conformal/ @melo-gonzo
 # TESTS - CI
 # ==============================================================================
 
-test/ci_tests/ @ktangsali @coreyjadams

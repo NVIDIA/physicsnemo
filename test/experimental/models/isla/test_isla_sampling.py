@@ -335,7 +335,7 @@ def test_the_draw_is_bitwise_reproducible_on_cuda_and_the_cpu_one():
         _whole_kept_once(kept, measures, 200_000)
 
 
-@pytest.mark.slow  # 54 s on CPU: a compile over every cell count
+@pytest.mark.slow  # a compile over every cell count
 @pytest.mark.parametrize("device", DEVICES)
 def test_the_compiled_draw_is_the_eager_one_bitwise(device):
     """torch.compile(fullgraph=True, dynamic=True) of the draw gives bitwise the eager
