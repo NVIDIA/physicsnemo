@@ -45,6 +45,11 @@ from torch.utils._python_dispatch import _disable_current_modes
 
 aten = torch.ops.aten
 
+# Minimum tokens per chunk of the long sequence.
+_MIN_CHUNK_SIZE = 2048
+# Longest short sequence (latent queries) for which chunking is used.
+_MAX_SHORT_SEQ_LEN = 256
+
 
 def _any_sharded(*tensors: torch.Tensor) -> bool:
     r"""Return whether any tensor is something other than a plain tensor.
@@ -91,8 +96,6 @@ def _num_chunks(
     long_seq_len: int,
     short_seq_len: int,
     device: torch.device,
-    *,
-    min_chunk_size: int = 2048,
 ) -> int:
     r"""Choose how many chunks to split the long sequence of an SDPA into.
 
@@ -101,7 +104,7 @@ def _num_chunks(
     by encode (chunks of keys/values) and decode (chunks of queries).
 
     The chunk count targets ``ceil(num_sms / (B * H))`` chunks, is capped so
-    each chunk holds at least ``min_chunk_size`` tokens, and is snapped to the
+    each chunk holds at least ``_MIN_CHUNK_SIZE`` tokens, and is snapped to the
     closest exact divisor of ``long_seq_len`` within a factor of two when one
     exists, so the reshape needs no tail.
 
@@ -117,9 +120,6 @@ def _num_chunks(
         Length :math:`M` of the short sequence.
     device : torch.device
         Device on which attention runs.
-    min_chunk_size : int, optional
-        Minimum tokens per chunk. Default is ``2048``.
-
     Returns
     -------
     int
@@ -128,8 +128,8 @@ def _num_chunks(
     Notes
     -----
     Chunking is disabled (``1`` is returned) for non-CUDA devices, for
-    ``short_seq_len > 256``, for ``long_seq_len < max(4 * short_seq_len,
-    2 * min_chunk_size)``, and when any size is symbolic (for example under
+    ``short_seq_len > _MAX_SHORT_SEQ_LEN``, for ``long_seq_len < max(4 * short_seq_len,
+    2 * _MIN_CHUNK_SIZE)``, and when any size is symbolic (for example under
     ``torch.compile`` with ``dynamic=True``, or once the default compile has
     seen a second sequence length), because the chunk count must be a
     concrete integer.
@@ -141,12 +141,14 @@ def _num_chunks(
         and _is_static_int(short_seq_len)
     ):
         return 1
-    if short_seq_len > 256 or long_seq_len < max(4 * short_seq_len, 2 * min_chunk_size):
+    if short_seq_len > _MAX_SHORT_SEQ_LEN or long_seq_len < max(
+        4 * short_seq_len, 2 * _MIN_CHUNK_SIZE
+    ):
         return 1
     target_chunks = math.ceil(
         _get_sm_count(device.index) / max(batch_size * num_heads, 1)
     )
-    max_chunks = max(1, long_seq_len // min_chunk_size)
+    max_chunks = max(1, long_seq_len // _MIN_CHUNK_SIZE)
     k_raw = max(1, min(target_chunks, max_chunks))
     if k_raw <= 1 or long_seq_len % k_raw == 0:
         return k_raw
@@ -628,7 +630,6 @@ def _chunked_encode_sdpa(
     v: torch.Tensor,
     *,
     scale: float | None = None,
-    min_chunk_size: int = 2048,
 ) -> torch.Tensor:
     r"""Scaled dot-product attention for few queries over many keys (:math:`M \ll N`).
 
@@ -671,8 +672,6 @@ def _chunked_encode_sdpa(
         Value tensor of shape :math:`(B, H, N, D_v)`.
     scale : float | None, optional
         Attention scale factor passed to SDPA.
-    min_chunk_size : int, optional
-        Minimum key/value tokens per chunk. Default is ``2048``.
 
     Returns
     -------
@@ -698,7 +697,6 @@ def _chunked_encode_sdpa(
         k.shape[2],
         q.shape[2],
         q.device,
-        min_chunk_size=min_chunk_size,
     )
     # ``scale`` is baked into the autograd function, so it must be static too.
     if num_chunks <= 1 or not _is_static_scale(scale):
@@ -732,7 +730,6 @@ def _chunked_decode_local(
     v: torch.Tensor,
     *,
     scale: float | None = None,
-    min_chunk_size: int = 2048,
     **kwargs,
 ) -> torch.Tensor:
     r"""Chunked decode SDPA on local tensors (:func:`_chunked_decode_sdpa`).
@@ -767,7 +764,6 @@ def _chunked_decode_local(
         seq_len_q,
         seq_len_kv,
         q.device,
-        min_chunk_size=min_chunk_size,
     )
     if num_chunks <= 1:
         return F.scaled_dot_product_attention(q, k, v, scale=scale, **kwargs)
@@ -816,7 +812,6 @@ def _chunked_decode_sdpa(
     v: torch.Tensor,
     *,
     scale: float | None = None,
-    min_chunk_size: int = 2048,
     **kwargs,
 ) -> torch.Tensor:
     r"""Scaled dot-product attention for many queries over few keys (:math:`N \gg M`).
@@ -846,8 +841,6 @@ def _chunked_decode_sdpa(
         Value tensor of shape :math:`(B, H, M, D_v)`.
     scale : float | None, optional
         Attention scale factor passed to SDPA.
-    min_chunk_size : int, optional
-        Minimum query tokens per chunk. Default is ``2048``.
     **kwargs
         Additional keyword arguments forwarded to
         :func:`torch.nn.functional.scaled_dot_product_attention`.
@@ -859,6 +852,4 @@ def _chunked_decode_sdpa(
     """
     if _any_sharded(q, k, v):
         return F.scaled_dot_product_attention(q, k, v, scale=scale, **kwargs)
-    return _chunked_decode_local(
-        q, k, v, scale=scale, min_chunk_size=min_chunk_size, **kwargs
-    )
+    return _chunked_decode_local(q, k, v, scale=scale, **kwargs)
