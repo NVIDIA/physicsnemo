@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
+  `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
   step of `physicsnemo.optim.Muon`, or of a `CombinedOptimizer` whose optimizers
   all allow this, such as Muon with fused AdamW. The unified external
@@ -27,11 +29,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- ISLA can read prior fields (`prior_schema`), a known approximation of the
+  solution at its prediction points, and predict an output as its prior plus
+  a learned correction (`prior_residual`), optionally with a learned gain per
+  case (`prior_affine`), so that the network learns only the difference.
+- ISLA's `query_chunk_pairs="auto"` and `QueryChunks.spans(max_bytes=...)`
+  size the chunks of prediction points by the memory the GPU can still give,
+  so a large case predicts without choosing a chunk size by hand.
+- `ISLA.query_chunks(ready=...)` runs a training step's parameter-free start
+  on a second CUDA stream, and `QueryChunks.for_model` lets the members of an
+  ensemble share one case's preparation.
+- `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
+  path or its reference, and on CUDA a reference path warns once with its
+  reason (`ISLAReferencePathWarning`).
+- Domain-parallel SDPA with replicated queries and sharded keys/values now uses
+  flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
+  sharded FLARE training.
 - `physicsnemo.optim.Muon(cuda_graph=True)` replays its momentum and
   Newton-Schulz kernels as one CUDA graph, which saves host time and matches
   the eager step bit for bit, with or without a learning-rate schedule. The
   unified external aerodynamics recipe exposes it as
   `training.optimizer.muon_cuda_graph`, off by default.
+- `physicsnemo.optim.Muon` supports FSDP2 and other DTensor parameters, with
+  the same update as unsharded Muon. By default each rank orthogonalizes only
+  its share of the matrices; `distributed_ns=False` repeats the work on every
+  rank.
 - `physicsnemo.utils.logging.write_tensorboard_scalars` writes a step's TensorBoard scalars
   as one event instead of one per tag, so a training loop that logs many values
   per step waits less for the file system. TensorBoard reads back the same tags
@@ -43,16 +65,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: step records add `iter_time_s`, each step's
   time on the GPU's stream, and `lr`. Epoch summaries add `epoch_seconds` and
   `peak_memory_gib`, so models' cost can be compared from the logs.
+- Unified external aero recipe: the new `isla_surface_shift_suv` config
+  trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
+  the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
+  samples are unchanged.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
-  weights that checkpoints as a file of its own next to the model's. The
-  unified external aero recipe uses it for `training.ema_decay`, off by default.
+  weights over a fixed number of steps (`decay`) or a fixed fraction of the run
+  so far (`relative_std`), that checkpoints as a file of its own next to the
+  model's. The unified external aero recipe uses it for `training.ema_decay` or
+  `training.ema_relative_std`, off by default.
+- Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
+  AirfRANS download into `DomainMesh` case files with the airfoil and far
+  field as boundaries, the freestream values and the dataset's split manifest.
+- Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
+  a spherical transformer built on torch-harmonics attention. It needs the
+  optional `torch_harmonics>=0.9.3` package, installed separately.
+- Unified external aero recipe: trains Transolver and GeoTransolver on the
+  converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
+  per case, they read the freestream direction and the standardized speed.
 
 ### Changed
 
+- `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
+  `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
+  `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
+  checkpoint saved with FSDP2 also loads without distributed training.
+  `load_state_dict` still accepts the old format, and
+  `CombinedOptimizer.state[p]` now reads the state of `p` in the optimizer
+  that owns it.
 - Unified external aero recipe: training steps no longer wait for the GPU to
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- ISLA learns a gain on each output, the exponential of a linear map of the
+  state, so an output's scale can vary by orders of magnitude between cases.
+- ISLA's interior task adds to each even-parity vector output the boundary
+  positions, normals and vector inputs that its boundary read averages, weighted
+  pair by pair, so the boundary's overall symmetry does not fix those outputs'
+  directions.
+- ISLA's interior task reads each slice anchor's distance without a pole at the
+  anchor, so a prediction point at an anchor gets a finite input.
+- ISLA's interior task reads at each prediction point a direction that turns
+  continuously on the convex side of the boundary's edges and vertices and
+  between its separate pieces.
+- ISLA's interior task reads the boundary through trees built from each
+  cluster's own cells' positions and normals, so for the same drawn cells the
+  read does not depend on how the boundary is oriented, up to rounding. At
+  exact ties (symmetric boundaries, uniform grid patches such as a box's faces)
+  the trees, and so the outputs at `tree_read_theta > 0`, can differ between
+  poses and between CPU and CUDA.
+- ISLA's slice blocks use the tanh approximation of GELU in their MLPs.
+- ISLA falls back to each accelerated path's reference, with one
+  `ISLAFallbackWarning`, where the installed packages cannot build it, so a new
+  release leaves ISLA working instead of stopping it.
+- In prediction, a case's chunks of ISLA prediction points build the
+  boundary's search structures once where memory allows, so a chunk no longer
+  repeats that work, with the same outputs.
+- ISLA refuses model files of any other version, PhysicsNeMo 2.3.0's
+  included: read them with the code they were trained with.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
@@ -79,6 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `infer.py` now reads its cases through the
   datapipes `DataLoader`, which prepares the next case on the GPU while the
   current one is predicted. Samples, their order and the metrics are unchanged.
+- Unified external aero recipe: the `l2` metrics now use the library's
+  `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
+  of all-zero or near-zero targets change, not training.
 
 ### Deprecated
 
@@ -90,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `load_checkpoint` loads optimizers whose parameters hold different state
+  keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
+  DTensor paths that pre-fill the optimizer state. It failed with
+  `KeyError: 'state.<name>.step'`.
 - `physicsnemo.optim.CombinedOptimizer` now keeps its wrapped optimizers when
   pickled, deep-copied, or saved with `torch.save`, as its docstring says.
   Before, the copy failed at its first step.
@@ -110,6 +187,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On macOS it could split the face's edges instead.
 - `Mesh.cell_normals` and `Mesh.point_normals` compile with `fullgraph=True`
   on Python 3.11.
+- The backward passes of ISLA's fused kernels raise under
+  `create_graph=True`, where they left out second-order terms and so gave
+  wrong second derivatives without a word. With `reference_kernels = True`
+  ISLA gives second derivatives in its prediction points and parameters,
+  through its geometry too.
+- ISLA's routing prototypes read the magnitude of each block's learned gain,
+  so a gain trained negative no longer puts a pole in them.
 - ISLA's tree read at `tree_read_theta > 0` now passes gradients with respect
   to the boundary's vertices through its clusters, which shape sensitivities
   need. Predictions and training are unchanged.
@@ -145,6 +229,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   silently skipped.
 - The unified external aero recipe reads a config key set to `null`, such as
   `+training.field_weights=null`, as unset. It raised a `ValueError` before.
+- Unified external aero recipe: `infer.py` with `rescale_geometry=true` now
+  restores physical scale and position, so predictions sit where the input case
+  does, not centered at the origin. The dataset configs store each case's
+  `CenterMesh` center, and a dataset without it stays centered.
+- `NormalizeMeshFields(association="global_data")` now also normalizes a
+  `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
+  domain-level fields in raw units before.
 
 ### Security
 
