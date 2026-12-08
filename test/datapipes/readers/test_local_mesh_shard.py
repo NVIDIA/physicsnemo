@@ -145,7 +145,12 @@ def _reduced_stats(shares) -> TensorDict:
 
 
 def _with_stats(share, stats) -> LocalMeshShard:
-    return LocalMeshShard(mesh=share.mesh, info=share.info, stats=stats)
+    return LocalMeshShard(
+        mesh=share.mesh,
+        info=share.info,
+        stats=stats,
+        local_to_global=share.local_to_global,
+    )
 
 
 @pytest.mark.parametrize("windowed", [False, True])
@@ -161,17 +166,21 @@ def test_shares_reproduce_unsharded_read(source, world, windowed):
         s.info.cell_sizes == tuple(compute_split_shapes(n_cells, world)) for s in shares
     )
     point_sizes = shares[0].info.point_sizes
+    # Owned point partition is disjoint and sums to the exact global point count.
+    assert sum(point_sizes) == reference.n_points
     for rank, share in enumerate(shares):
         mesh = share.mesh
         assert share.info.point_sizes == point_sizes
         assert mesh.n_cells == share.info.cell_sizes[rank]
-        assert mesh.n_points == point_sizes[rank]
-        # Cells index exactly this rank's points.
+        assert mesh.n_points == share.info.local_n_points
+        assert mesh.n_points >= point_sizes[rank]
+        assert len(share.local_to_global) == mesh.n_points
+        # Cells index exactly this rank's local [owned | halo] points.
         assert int(mesh.cells.max()) == mesh.n_points - 1
         assert torch.unique(mesh.cells).numel() == mesh.n_points
         assert share.info.n_points == reference.n_points
-    if world > 1:  # seam vertices are held by both neighbours
-        assert sum(point_sizes) > reference.n_points
+    if world > 1:  # halo holds seam copies locally, while owned axis has none
+        assert sum(s.info.local_n_points for s in shares) > reference.n_points
 
     # Per-cell geometry, point data seen through the cells, cell data and
     # the window's measure correction: exactly the unsharded rows.
@@ -182,6 +191,23 @@ def test_shares_reproduce_unsharded_read(source, world, windowed):
     )
     assert torch.equal(
         cat([s.mesh.point_data["velocity"][s.mesh.cells] for s in shares]),
+        reference.point_data["velocity"][reference.cells],
+    )
+    # Owned-only point axis + remapped cells reproduce the exact same geometry.
+    owned_points = cat(
+        [s.mesh.points[: s.info.point_sizes[r]] for r, s in enumerate(shares)]
+    )
+    owned_velocity = cat(
+        [
+            s.mesh.point_data["velocity"][: s.info.point_sizes[r]]
+            for r, s in enumerate(shares)
+        ]
+    )
+    remapped_cells = cat([s.local_to_global[s.mesh.cells.long()] for s in shares])
+    assert owned_points.shape == reference.points.shape
+    assert torch.equal(owned_points[remapped_cells], reference.points[reference.cells])
+    assert torch.equal(
+        owned_velocity[remapped_cells],
         reference.point_data["velocity"][reference.cells],
     )
     assert set(shares[0].mesh.cell_data.keys()) == set(reference.cell_data.keys())
@@ -225,66 +251,50 @@ def test_statistics_only_on_request(pmsh_source, tmp_path):
         reader.request_shard_stats({"median"})
 
 
-def test_cached_point_sizes_read_only_own_cells(pmsh_source):
-    r"""Passing cached ``point_sizes`` reproduces the same shares."""
-    open_source, _ = pmsh_source
-    first = _shares(open_source, 3, None)
-    again = [
-        read_local_cell_shard(
-            open_source(),
-            device_mesh=None,
-            rank=r,
-            world_size=3,
-            point_sizes=first[r].info.point_sizes,
-        )
-        for r in range(3)
-    ]
-    for a, b in zip(first, again):
-        assert a.info.point_sizes == b.info.point_sizes
-        assert torch.equal(a.mesh.points, b.mesh.points)
-        assert torch.equal(a.mesh.cells, b.mesh.cells)
+def test_loose_vertices_owned_by_rank_zero(tmp_path):
+    r"""Unreferenced vertices in an unwindowed mesh are assigned to rank 0's
+    owned slice so global point count and POINT_MEAN match the global layout."""
+    base = grid_mesh()
+    loose = torch.tensor([[500.0, -200.0, 10.0], [-300.0, 400.0, -5.0]])
+    points = torch.cat([base.points, loose], dim=0)
+    vel = torch.cat([base.point_data["velocity"], torch.ones(2, 3)], dim=0)
+    mesh = Mesh(
+        points=points,
+        cells=base.cells,
+        point_data={"velocity": vel},
+        cell_data=base.cell_data,
+        global_data=base.global_data,
+    )
+    write_sample(mesh, tmp_path, "loose", "pmsh")
+    open_src = lambda: Mesh.load(tmp_path / "loose.pmsh", mode="r")  # noqa: E731
+    shares = _shares(open_src, 3, None, {POINT_MEAN})
 
-
-def test_area_weighted_only_with_cached_sizes_reads_only_own_cells(
-    pmsh_source, monkeypatch
-):
-    r"""Unwindowed + cached ``point_sizes`` + area-weighted stats alone: no
-    rank reads the whole connectivity, and the center is unchanged."""
-    import physicsnemo.datapipes.readers.mesh as mesh_mod
-
-    open_source, full = pmsh_source
-    world = 3
-    sizes = _shares(open_source, world, None)[0].info.point_sizes
-    real = mesh_mod._source_rows
-    reads = []
-
-    def spy(src, leaf, selection, n):
-        reads.append(selection)
-        return real(src, leaf, selection, n)
-
-    monkeypatch.setattr(mesh_mod, "_source_rows", spy)
-    shares = []
-    for r in range(world):
-        reads.clear()
-        shares.append(
-            read_local_cell_shard(
-                open_source(),
-                device_mesh=None,
-                rank=r,
-                world_size=world,
-                point_sizes=sizes,
-                stats={AREA_WEIGHTED_CENTER},
-            )
-        )
-        # Only own-cell slice and own-point index reads; never "every row".
-        assert all(sel is not None for sel in reads)
-        assert any(isinstance(sel, slice) for sel in reads)
+    assert sum(shares[0].info.point_sizes) == mesh.n_points
+    owned_points = torch.cat(
+        [s.mesh.points[: s.info.point_sizes[r]] for r, s in enumerate(shares)]
+    )
+    remapped_cells = torch.cat([s.local_to_global[s.mesh.cells.long()] for s in shares])
+    assert owned_points.shape == mesh.points.shape
+    assert torch.equal(owned_points[remapped_cells], mesh.points[mesh.cells])
     reduced = _reduced_stats(shares)
     torch.testing.assert_close(
-        reduced[AREA_WEIGHTED_CENTER].to(full.points.dtype),
-        CenterMesh(use_area_weighting=True)._compute_com(full),
+        reduced[POINT_MEAN].to(mesh.points.dtype),
+        CenterMesh(use_area_weighting=False)._compute_com(mesh),
         **_TOL,
     )
+
+
+def test_unwindowed_repeat_reads_are_consistent(pmsh_source):
+    r"""Repeat reads of an unwindowed sample produce identical owned/halo shards."""
+    open_source, _ = pmsh_source
+    first = _shares(open_source, 3, None)
+    again = _shares(open_source, 3, None)
+    for a, b in zip(first, again):
+        assert a.info.point_sizes == b.info.point_sizes
+        assert a.info.local_n_points == b.info.local_n_points
+        assert torch.equal(a.mesh.points, b.mesh.points)
+        assert torch.equal(a.mesh.cells, b.mesh.cells)
+        assert torch.equal(a.local_to_global, b.local_to_global)
 
 
 def test_too_few_cells_for_the_ranks_raises(pmsh_source):

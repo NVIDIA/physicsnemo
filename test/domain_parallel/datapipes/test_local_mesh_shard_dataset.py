@@ -148,12 +148,16 @@ def _assert_matches(
             key == "_effective_measure",
         )
 
-    # The surface: its cells index this rank's copy of their vertices on the
-    # concatenated point axis, so the routed gather resolves the unsharded
+    # The surface: points hold only each rank's owned vertices (exact global
+    # point count, no seam duplicates), and cells are remapped into that
+    # owned-partitioned point axis so the routed gather resolves the unsharded
     # per-cell geometry.
     bnd, ref_bnd = sample.boundaries["vehicle"], reference.boundaries["vehicle"]
     assert isinstance(bnd.cells, ShardTensor)
     assert bnd.n_cells == ref_bnd.n_cells
+    assert bnd.n_points == ref_bnd.n_points
+    assert bnd.points.full_tensor().shape == ref_bnd.points.shape
+    check(bnd.points.full_tensor().mean(dim=0), ref_bnd.points.mean(dim=0), True)
     check(bnd.cell_data["normals"].full_tensor(), ref_bnd.cell_data["normals"], True)
     check(
         bnd.points.full_tensor()[bnd.cells.full_tensor()],
@@ -515,6 +519,90 @@ def test_equal_points_and_cells_per_rank_wraps_cleanly(
             assert sample is not None
         finally:
             dataset.close()
+
+
+def test_owned_point_axis_matches_global_layout(tmp_path_factory, distributed_mesh):
+    r"""Owned-only sharded point axis has no seam duplicates: ``points``,
+    ``point_data``, boundary point mean after ``CenterMesh``, and
+    ``MeshToDomainMesh(..., interior_points='vertices')`` match the global
+    layout (including ``grid_mesh()`` with ``subsample_n_cells=330``)."""
+    dm = DistributedManager()
+    if dm.rank == 0:
+        root = tmp_path_factory.mktemp("owned_point_axis")
+        write_sample(grid_mesh(), root, "s", "pmsh")
+        holder = [str(root)]
+    else:
+        holder = [None]
+    dist.broadcast_object_list(holder, src=0)
+
+    def _make(layout: str, subsample: int | None):
+        reader = MeshReader(
+            holder[0],
+            pattern="**/*.pmsh",
+            subsample_n_cells=subsample,
+            domain_parallel={"auto_shard_size": 2, "mesh_layout": layout},
+            device_mesh=distributed_mesh,
+        )
+        chain = [
+            CenterMesh(use_area_weighting=False),
+            MeshToDomainMesh(
+                point_data_targets=["velocity"], interior_points="vertices"
+            ),
+        ]
+        ds = MeshDataset(reader, transforms=chain, device=dm.device)
+        gen = torch.Generator()
+        gen.manual_seed(_SEED)
+        ds.set_generator(gen)
+        ds.set_epoch(1)
+        return ds
+
+    for subsample in (330, None):
+        local_ds = _make("local", subsample)
+        global_ds = _make("global", subsample)
+        try:
+            # Read twice when unwindowed to verify repeat epochs stay consistent.
+            for _ in range(2 if subsample is None else 1):
+                local_sample, _ = local_ds[0]
+                global_sample, _ = global_ds[0]
+
+                l_bnd = local_sample.boundaries["vehicle"]
+                g_bnd = global_sample.boundaries["vehicle"]
+                assert l_bnd.points.shape == g_bnd.points.shape
+                assert l_bnd.n_points == g_bnd.n_points
+
+                # Boundary point mean after CenterMesh is ~0, matching global.
+                l_mean = l_bnd.points.full_tensor().mean(dim=0)
+                g_mean = g_bnd.points.full_tensor().mean(dim=0)
+                torch.testing.assert_close(
+                    l_mean, torch.zeros_like(l_mean), rtol=0.0, atol=1e-4
+                )
+                torch.testing.assert_close(l_mean, g_mean, rtol=1e-5, atol=1e-4)
+
+                # Vertex interior has exact n_points rows (no seam duplicates).
+                l_int = local_sample.interior
+                g_int = global_sample.interior
+                assert l_int.points.shape == g_int.points.shape
+                assert (
+                    l_int.point_data["velocity"].shape
+                    == g_int.point_data["velocity"].shape
+                )
+                torch.testing.assert_close(
+                    l_int.points.full_tensor().mean(dim=0),
+                    g_int.points.full_tensor().mean(dim=0),
+                    rtol=1e-5,
+                    atol=1e-4,
+                )
+
+                # Remapped cells resolve the exact same vertex coordinates.
+                torch.testing.assert_close(
+                    l_bnd.points.full_tensor()[l_bnd.cells.full_tensor()],
+                    g_bnd.points.full_tensor()[g_bnd.cells.full_tensor()],
+                    rtol=1e-5,
+                    atol=1e-4,
+                )
+        finally:
+            local_ds.close()
+            global_ds.close()
 
 
 def test_local_layout_restructure_without_cells(root_and_fmt, distributed_mesh):

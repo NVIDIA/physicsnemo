@@ -916,14 +916,14 @@ def read_local_cell_shard(
     world_size: int,
     cell_window: torch.Tensor | None = None,
     stats: frozenset[str] | set[str] = frozenset(),
-    point_sizes: tuple[int, ...] | None = None,
 ) -> LocalMeshShard:
     r"""Read rank *rank*'s ``"local"``-layout share of a mesh with cells.
 
     Keeps this rank's contiguous ``torch.chunk`` of the (windowed) cells and
-    the vertices they reference (see ``physicsnemo.datapipes._local_shard``).
-    Communication-free; requested statistics are returned as per-rank partial
-    sums for :func:`reduce_shard_stats`.
+    the vertices they reference, ordered as ``[owned | halo]`` (see
+    ``physicsnemo.datapipes._local_shard``). Communication-free; requested
+    statistics are returned as per-rank partial sums for
+    :func:`reduce_shard_stats`.
 
     Parameters
     ----------
@@ -938,14 +938,12 @@ def read_local_cell_shard(
     stats : set of str
         Whole-sample statistics (:data:`SHARD_STATS`) whose float64 partial
         sums over this rank's owned vertices / own cells to return.
-    point_sizes : tuple of int, optional
-        Per-rank vertex counts from an earlier read of the same sample
-        without a window; skips reading the other ranks' cells.
 
     Returns
     -------
     LocalMeshShard
-        Local mesh, global sizes and partial statistics.
+        Local mesh, global sizes, partial statistics, and local-to-global
+        vertex remap table.
     """
     n_src_points, n_src_cells = _mesh_counts(src)
     cells_src = src["cells"] if _is_zarr(src) else src.cells
@@ -960,76 +958,95 @@ def read_local_cell_shard(
     start = sum(cell_sizes[:rank])
     stop = start + cell_sizes[rank]
 
-    # Every rank's vertex count (for the communication-free wrap of the point
-    # axis) and the point-mean statistic (seam-vertex ownership) need the whole
-    # window's connectivity; integers, read sequentially. Without a window or
-    # POINT_MEAN, a cached count lets this rank read only its own cells (the
-    # area-weighted partials use only this rank's cells).
-    need_all = cell_window is not None or point_sizes is None or POINT_MEAN in stats
-    if need_all:
-        all_cells = _source_rows(src, cells_src, cell_window, n_src_cells)
-        own_cells = all_cells[start:stop]
-    else:
-        own_cells = _source_rows(src, cells_src, slice(start, stop), n_src_cells)
+    # Every rank derives the same owned-vertex partition and halo remap table
+    # deterministically from the (windowed) connectivity; integers, read
+    # sequentially, with zero cross-rank communication.
+    all_cells = _source_rows(src, cells_src, cell_window, n_src_cells)
+    own_cells = all_cells[start:stop]
 
-    referenced = None
-    remap = None
-    if need_all:
-        # One sort; everything else is window-sized masks over ``uniq``.
-        uniq, inverse = torch.unique(all_cells.reshape(-1), return_inverse=True)
-        verts_per_cell = all_cells.shape[1] if all_cells.ndim > 1 else 1
-        sizes = []
-        offset = 0
-        mask_own = None
-        for r, size in enumerate(cell_sizes):
-            ent = inverse[offset * verts_per_cell : (offset + size) * verts_per_cell]
-            mask = torch.zeros(len(uniq), dtype=torch.bool)
-            mask[ent] = True
-            sizes.append(int(mask.sum()))
-            if r == rank:
-                mask_own, own_ent = mask, ent
-            offset += size
-        point_sizes = tuple(sizes)
-        if cell_window is not None:
-            # The unsharded read compacts onto the window's vertices.
-            referenced = uniq
-        local_ids = uniq[mask_own]
-        remap = torch.cumsum(mask_own, 0) - 1
-        local_cells = remap[own_ent].to(own_cells.dtype).reshape(own_cells.shape)
+    uniq, inverse = torch.unique(all_cells.reshape(-1), return_inverse=True)
+    n_uniq = len(uniq)
+    verts_per_cell = all_cells.shape[1] if all_cells.ndim > 1 else 1
+    own_ent = inverse[start * verts_per_cell : stop * verts_per_cell]
+
+    ref_own = torch.zeros(n_uniq, dtype=torch.bool)
+    ref_own[own_ent] = True
+
+    # Balanced deterministic ownership among referencing ranks: for each
+    # vertex u, pick the referencing rank minimizing (r - u) % world_size.
+    # Guarantees owner[u] actually references u, splits seam vertices evenly
+    # across ranks (avoiding empty shards), and needs zero communication.
+    chunk_of_entry = torch.repeat_interleave(
+        torch.arange(world_size, dtype=torch.long),
+        torch.tensor(cell_sizes, dtype=torch.long) * verts_per_cell,
+    )
+    priority = (chunk_of_entry - inverse) % world_size
+    min_priority = torch.full((n_uniq,), world_size, dtype=torch.long)
+    min_priority.scatter_reduce_(0, inverse, priority, reduce="amin")
+    owner = (min_priority + torch.arange(n_uniq, dtype=torch.long)) % world_size
+
+    owned_ref_counts = torch.bincount(owner, minlength=world_size)
+    # Without a window the unsharded sample keeps every source point; assign
+    # any unreferenced (loose) vertices to rank 0's owned slice so total point
+    # count and POINT_MEAN match the global layout.
+    loose = None
+    n_loose = 0
+    if cell_window is None and n_uniq < n_src_points:
+        loose_mask = torch.ones(n_src_points, dtype=torch.bool)
+        loose_mask[uniq] = False
+        loose = torch.nonzero(loose_mask).squeeze(-1)
+        n_loose = len(loose)
+
+    owned_counts = owned_ref_counts.clone()
+    owned_counts[0] += n_loose
+    owned_sizes = tuple(int(c) for c in owned_counts.tolist())
+    n_points = n_src_points if cell_window is None else n_uniq
+
+    # Order this rank's local vertices as [owned | halo].
+    owned_mask = owner == rank
+    halo_mask = ref_own & ~owned_mask
+    owned_ref_ids = uniq[owned_mask]
+    if rank == 0 and loose is not None:
+        owned_ids = torch.cat([owned_ref_ids, loose])
     else:
-        local_ids, local_cells = compact_cells(own_cells)
-        local_cells = local_cells.to(own_cells.dtype)
-    n_points = n_src_points if referenced is None else len(referenced)
+        owned_ids = owned_ref_ids
+    halo_ids = uniq[halo_mask]
+    local_ids = torch.cat([owned_ids, halo_ids])
+    n_owned = len(owned_ids)
+
+    # Renumber this rank's cells into [0, len(local_ids)).
+    local_pos = torch.empty(n_uniq, dtype=torch.long)
+    local_pos[owned_mask] = torch.arange(len(owned_ref_ids), dtype=torch.long)
+    local_pos[halo_mask] = n_owned + torch.arange(len(halo_ids), dtype=torch.long)
+    local_cells = local_pos[own_ent].to(own_cells.dtype).reshape(own_cells.shape)
+
+    # Global index of every vertex in ``uniq`` within the owned-partitioned
+    # point axis, and this rank's [0, len(local_ids)) -> [0, n_points) table.
+    order = torch.argsort(owner, stable=True)
+    ref_offsets = torch.zeros(world_size, dtype=torch.long)
+    ref_offsets[1:] = torch.cumsum(owned_ref_counts[:-1], dim=0)
+    pos_in_owner = torch.empty(n_uniq, dtype=torch.long)
+    pos_in_owner[order] = torch.arange(
+        n_uniq, dtype=torch.long
+    ) - torch.repeat_interleave(ref_offsets, owned_ref_counts)
+    owned_offsets = torch.zeros(world_size, dtype=torch.long)
+    owned_offsets[1:] = torch.cumsum(owned_counts[:-1], dim=0)
+    global_of_uniq = owned_offsets[owner] + pos_in_owner
+
+    local_to_global = torch.empty(len(local_ids), dtype=own_cells.dtype)
+    local_to_global[:n_owned] = (
+        owned_offsets[rank] + torch.arange(n_owned, dtype=torch.long)
+    ).to(own_cells.dtype)
+    local_to_global[n_owned:] = global_of_uniq[halo_mask].to(own_cells.dtype)
 
     points = _source_rows(src, points_src, local_ids, n_src_points)
 
     stat_values: dict[str, torch.Tensor] = {}
     if POINT_MEAN in stats:
-        # Partial sum over the vertices this rank owns: a vertex belongs to
-        # the lowest rank whose cells reference it, so seam vertices count
-        # once over all ranks. Every rank derives ownership from all_cells.
-        chunk_of_entry = torch.repeat_interleave(
-            torch.arange(world_size),
-            torch.tensor(cell_sizes) * verts_per_cell,
-        )
-        owner = torch.full((len(uniq),), world_size, dtype=torch.long)
-        owner.scatter_reduce_(0, inverse.reshape(-1), chunk_of_entry, reduce="amin")
-        owned_idx = torch.nonzero(owner == rank).squeeze(-1)
-        owned = uniq[owned_idx]
-        rows = remap[owned_idx]
-        point_sum = points[rows].to(torch.float64).sum(dim=0)
-        count = len(owned)
-        if referenced is None and len(uniq) < n_src_points and rank == 0:
-            # Without a window the sample is every source point; rank 0 also
-            # sums the ones no cell references.
-            mask = torch.ones(n_src_points, dtype=torch.bool)
-            mask[uniq] = False
-            loose = torch.nonzero(mask).squeeze(-1)
-            loose_points = _source_rows(src, points_src, loose, n_src_points)
-            point_sum = point_sum + loose_points.to(torch.float64).sum(dim=0)
-            count += len(loose)
-        stat_values[POINT_SUM] = point_sum
-        stat_values[POINT_COUNT] = torch.tensor([float(count)], dtype=torch.float64)
+        # Partial sum over this rank's owned vertices (including any loose
+        # vertices on rank 0): seam vertices count once across all ranks.
+        stat_values[POINT_SUM] = points[:n_owned].to(torch.float64).sum(dim=0)
+        stat_values[POINT_COUNT] = torch.tensor([float(n_owned)], dtype=torch.float64)
 
     cell_selection = (
         slice(start, stop) if cell_window is None else cell_window[start:stop]
@@ -1061,10 +1078,12 @@ def read_local_cell_shard(
             device_mesh=device_mesh,
             rank=rank,
             cell_sizes=cell_sizes,
-            point_sizes=tuple(point_sizes),
+            point_sizes=owned_sizes,
+            local_n_points=len(local_ids),
             n_points=n_points,
         ),
         stats=TensorDict(stat_values, batch_size=[]),
+        local_to_global=local_to_global,
     )
 
 
@@ -1246,10 +1265,8 @@ class MeshReader(_MeshReaderBase):
         self.subsample_n_points = subsample_n_points
         self.subsample_n_cells = subsample_n_cells
         self._init_common(domain_parallel, device_mesh)
-        # "local" layout: statistics the transforms need (request_shard_stats)
-        # and per-rank vertex counts of unwindowed samples.
+        # "local" layout: statistics the transforms need (request_shard_stats).
         self._shard_stats: frozenset[str] = frozenset()
-        self._point_sizes_cache: dict[tuple[int, int], tuple[int, ...]] = {}
 
         if not self._root.exists():
             raise FileNotFoundError(f"Path not found: {self._root}")
@@ -1302,29 +1319,17 @@ class MeshReader(_MeshReaderBase):
         self._shard_stats = frozenset(stats)
 
     def _load_local_shard(self, index: int, prep: _PreparedSubmesh) -> LocalMeshShard:
-        """``"local"`` layout: this rank's cells with exactly their vertices."""
+        """``"local"`` layout: this rank's cells with their owned and halo vertices."""
         device_mesh = self._domain_parallel.device_mesh
         rank, world_size = device_mesh.get_local_rank(0), device_mesh.size(0)
-        cache_key = (index, world_size)
-        shard = read_local_cell_shard(
+        return read_local_cell_shard(
             prep.src,
             device_mesh=device_mesh,
             rank=rank,
             world_size=world_size,
             cell_window=prep.cell_window,
             stats=self._shard_stats,
-            # Without a window the per-rank vertex counts depend on the
-            # sample only; cache them so later epochs read just this rank's
-            # cells.
-            point_sizes=(
-                self._point_sizes_cache.get(cache_key)
-                if prep.cell_window is None
-                else None
-            ),
         )
-        if prep.cell_window is None:
-            self._point_sizes_cache[cache_key] = shard.info.point_sizes
-        return shard
 
     def _load_domain_parallel(self, index: int) -> ShardedProto | LocalMeshShard:
         """Rank-local read: this rank's share of the (windowed) mesh.

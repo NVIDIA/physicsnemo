@@ -17,18 +17,19 @@
 r"""The ``"local"`` domain-parallel layout of a mesh with cells.
 
 Each rank reads its ``torch.chunk``-style share of the (windowed) cells plus
-the vertices they reference, renumbered locally, as a plain
-:class:`LocalMeshShard`. ``MeshDataset`` runs the transforms on it without
-ShardTensor dispatch, then wraps the result into ``Shard(0)`` ShardTensors
-(:func:`wrap_local_sample`, communication-free).
+the vertices they reference, ordered as ``[owned | halo]`` and renumbered
+locally, as a plain :class:`LocalMeshShard`. ``MeshDataset`` runs the local-safe
+transforms on it without ShardTensor dispatch, then wraps the result into
+``Shard(0)`` ShardTensors (:func:`wrap_local_sample`, communication-free).
 
-Cells and per-cell outputs are ``Shard(0)`` over the global cell count. The
-point axis is the concatenation of each rank's referenced vertices (sorted by
-global id): seam vertices appear on every rank holding them, so reductions over
-points count them once per rank. ``cells`` are offset into that axis, so
-``points[cells]`` still resolves locally. Transforms needing whole-mesh
-statistics implement ``required_shard_stats`` / ``apply_local_shard``; point
-normals and random ``SubsampleMesh`` cannot run locally (use ``"global"``).
+Cells and per-cell outputs are ``Shard(0)`` over the global cell count. At wrap
+time, ``points`` and ``point_data`` are sliced to each rank's owned prefix
+``[:n_owned]`` so the sharded point axis has exact global length ``n_points``
+with no seam duplicates (matching the ``"global"`` layout), and ``cells`` are
+remapped through ``local_to_global`` into that owned-partitioned point axis.
+Transforms needing whole-mesh statistics implement ``required_shard_stats`` /
+``apply_local_shard``; point normals and random ``SubsampleMesh`` cannot run
+locally (use ``"global"``).
 """
 
 from __future__ import annotations
@@ -82,10 +83,15 @@ class LocalShardInfo:
     cell_sizes : tuple[int, ...]
         Cells per rank (``torch.chunk``-style split of the global cell count).
     point_sizes : tuple[int, ...]
-        Referenced vertices per rank (seam vertices counted on every rank).
+        Owned vertices per rank (disjoint partition summing to ``n_points``,
+        no seam duplicates).
+    local_n_points : int
+        Number of vertices in this rank's local mesh during local transforms
+        (``point_sizes[rank]`` owned vertices followed by halo vertices).
     n_points : int
         Point count of the unsharded sample (the window's referenced vertices
-        under cell subsampling, else every point of the source).
+        under cell subsampling, else every point of the source); equals
+        ``sum(point_sizes)``.
     interior_axis : {"cells", "points"} or None, default None
         Explicit sharding axis for a point-cloud ``DomainMesh.interior``
         produced by :class:`~physicsnemo.datapipes.transforms.mesh.MeshToDomainMesh`
@@ -96,6 +102,7 @@ class LocalShardInfo:
     rank: int
     cell_sizes: tuple[int, ...]
     point_sizes: tuple[int, ...]
+    local_n_points: int
     n_points: int
     interior_axis: Axis | None = None
 
@@ -112,8 +119,10 @@ class LocalMeshShard:
     Parameters
     ----------
     mesh : Mesh
-        This rank's cells with the vertices they reference; ``cells`` index
-        ``points`` locally. Cell-subsampling measure corrections are applied.
+        This rank's cells with the vertices they reference, ordered as
+        ``[owned | halo]``; ``cells`` index ``points`` locally in
+        ``[0, info.local_n_points)``. Cell-subsampling measure corrections
+        are applied.
     info : LocalShardInfo
         Global sizes needed to wrap the transformed sample.
     stats : TensorDict
@@ -121,24 +130,33 @@ class LocalMeshShard:
         transforms (:data:`POINT_SUM`, ...); after :func:`reduce_shard_stats`
         the whole-mesh statistics (:data:`SHARD_STATS`), identical on every
         rank.
+    local_to_global : torch.Tensor
+        1-D integer lookup table of length ``info.local_n_points`` mapping
+        this rank's local vertex indices to global indices in the
+        owned-partitioned sharded point axis.
     """
 
     mesh: Mesh
     info: LocalShardInfo
     stats: TensorDict
+    local_to_global: torch.Tensor
 
     def to(self, device: torch.device, non_blocking: bool = False) -> LocalMeshShard:
-        r"""Return a copy with the mesh and statistics on *device*."""
+        r"""Return a copy with the mesh, statistics and remap table on *device*."""
         return LocalMeshShard(
             mesh=self.mesh.to(device, non_blocking=non_blocking),
             info=self.info,
             stats=self.stats.to(device, non_blocking=non_blocking),
+            local_to_global=self.local_to_global.to(device, non_blocking=non_blocking),
         )
 
     def pin_memory(self) -> LocalMeshShard:
-        r"""Return a copy with the mesh and statistics in pinned host memory."""
+        r"""Return a copy with the mesh, statistics and remap table in pinned host memory."""
         return LocalMeshShard(
-            mesh=self.mesh.pin_memory(), info=self.info, stats=self.stats.pin_memory()
+            mesh=self.mesh.pin_memory(),
+            info=self.info,
+            stats=self.stats.pin_memory(),
+            local_to_global=self.local_to_global.pin_memory(),
         )
 
 
@@ -178,7 +196,10 @@ def reduce_shard_stats(shard: LocalMeshShard) -> LocalMeshShard:
         key: values[2 * i] / values[2 * i + 1] for i, (key, _, _) in enumerate(present)
     }
     return LocalMeshShard(
-        mesh=shard.mesh, info=shard.info, stats=TensorDict(stats, batch_size=[])
+        mesh=shard.mesh,
+        info=shard.info,
+        stats=TensorDict(stats, batch_size=[]),
+        local_to_global=shard.local_to_global,
     )
 
 
@@ -201,15 +222,22 @@ def _sizes(axis: Axis, info: LocalShardInfo) -> tuple[int, ...]:
     return info.cell_sizes if axis == "cells" else info.point_sizes
 
 
-def _wrap_tree(td: TensorDict, axis: Axis, info: LocalShardInfo) -> TensorDict:
-    """Wrap every leaf on *axis*."""
+def _wrap_tree(
+    td: TensorDict,
+    axis: Axis,
+    info: LocalShardInfo,
+    *,
+    slice_to: int | None = None,
+) -> TensorDict:
+    """Wrap every leaf on *axis*, optionally slicing dim 0 to *slice_to*."""
     sizes = _sizes(axis, info)
     out: dict[str, Any] = {}
     for key, value in td.items():
         if isinstance(value, TensorDict):
-            out[key] = _wrap_tree(value, axis, info)
+            out[key] = _wrap_tree(value, axis, info, slice_to=slice_to)
         else:
-            out[key] = _shard(value, sizes, info)
+            leaf = value if slice_to is None else value[:slice_to]
+            out[key] = _shard(leaf, sizes, info)
     return TensorDict(out, batch_size=[], device=td.device)
 
 
@@ -222,7 +250,7 @@ def _mesh_axes(
 ) -> tuple[Axis, bool]:
     """``(points_axis, cells_sharded)`` of a (sub-)mesh of the transformed sample."""
     if n_cells > 0:
-        cells, points = info.cell_sizes[info.rank], info.point_sizes[info.rank]
+        cells, points = info.cell_sizes[info.rank], info.local_n_points
         if n_cells != cells or n_points != points:
             raise ValueError(
                 f"local mesh layout: {what} has {n_cells} cells and {n_points} "
@@ -240,7 +268,11 @@ def _mesh_axes(
             f'{what}; use domain_parallel={{"mesh_layout": "global"}} for this '
             "transform chain."
         )
-    expected = _sizes(point_cloud_axis, info)[info.rank]
+    expected = (
+        info.cell_sizes[info.rank]
+        if point_cloud_axis == "cells"
+        else info.local_n_points
+    )
     if n_points != expected:
         raise ValueError(
             f"local mesh layout: {what} has {n_points} points, expected "
@@ -256,6 +288,7 @@ def _wrap_parts(
     point_data,
     cell_data,
     info: LocalShardInfo,
+    local_to_global: torch.Tensor,
     what: str,
     point_cloud_axis: Axis | None = None,
 ):
@@ -264,13 +297,17 @@ def _wrap_parts(
     points_axis, cells_sharded = _mesh_axes(
         points.shape[0], n_cells, info, what, point_cloud_axis=point_cloud_axis
     )
-    point_offset = sum(info.point_sizes[: info.rank])
-    points = _shard(points, _sizes(points_axis, info), info)
+    # On the point axis, drop the rank-local halo and keep only owned vertices
+    # so global point count and reductions match the global layout.
+    slice_to = info.point_sizes[info.rank] if points_axis == "points" else None
+    points_local = points if slice_to is None else points[:slice_to]
+    points = _shard(points_local, _sizes(points_axis, info), info)
     if point_data is not None:
-        point_data = _wrap_tree(point_data, points_axis, info)
+        point_data = _wrap_tree(point_data, points_axis, info, slice_to=slice_to)
     if cells_sharded:
-        # Offset into the concatenated point axis.
-        cells = _shard(cells + point_offset, info.cell_sizes, info)
+        # Remap rank-local [owned | halo] vertex ids into the global
+        # owned-partitioned point axis.
+        cells = _shard(local_to_global[cells.long()], info.cell_sizes, info)
         if cell_data is not None:
             cell_data = _wrap_tree(cell_data, "cells", info)
     return points, cells, point_data, cell_data
@@ -279,6 +316,7 @@ def _wrap_parts(
 def _wrap_mesh(
     mesh: Mesh,
     info: LocalShardInfo,
+    local_to_global: torch.Tensor,
     what: str,
     point_cloud_axis: Axis | None = None,
 ) -> Mesh:
@@ -288,6 +326,7 @@ def _wrap_mesh(
         mesh.point_data,
         mesh.cell_data,
         info,
+        local_to_global,
         what,
         point_cloud_axis=point_cloud_axis,
     )
@@ -300,13 +339,20 @@ def _wrap_mesh(
     )
 
 
-def wrap_local_sample(sample: Any, info: LocalShardInfo) -> Any:
+def wrap_local_sample(
+    sample: Any,
+    info: LocalShardInfo,
+    local_to_global: torch.Tensor,
+) -> Any:
     r"""Wrap a transformed local ``Mesh`` or ``DomainMesh`` into ``Shard(0)`` ShardTensors.
 
     Communication-free. Every axis placement is determined structurally
     (never guessed from tensor dim-0 length): a mesh with cells must match
     this rank's shard, a point-cloud ``DomainMesh.interior`` uses
-    ``info.interior_axis``, and ``global_data`` stays plain.
+    ``info.interior_axis``, and ``global_data`` stays plain. Point-axis
+    tensors are sliced to this rank's owned prefix ``[:info.point_sizes[rank]]``
+    and ``cells`` are remapped via *local_to_global* into the owned-partitioned
+    point axis.
 
     Parameters
     ----------
@@ -314,6 +360,8 @@ def wrap_local_sample(sample: Any, info: LocalShardInfo) -> Any:
         Output of the mesh transform chain on the local shard.
     info : LocalShardInfo
         The read's global sizes and optional ``interior_axis``.
+    local_to_global : torch.Tensor
+        Rank-local to global owned-point index lookup table.
 
     Returns
     -------
@@ -335,18 +383,27 @@ def wrap_local_sample(sample: Any, info: LocalShardInfo) -> Any:
         leaf = sample.points if isinstance(sample, Mesh) else sample.interior.points
         if leaf is not None and leaf.device.type != device_type:
             sample = sample.to(device_type)
+            leaf = sample.points if isinstance(sample, Mesh) else sample.interior.points
+        if leaf is not None and local_to_global.device != leaf.device:
+            local_to_global = local_to_global.to(leaf.device)
     if isinstance(sample, Mesh):
-        return _wrap_mesh(sample, info, "the mesh")
+        return _wrap_mesh(sample, info, local_to_global, "the mesh")
     if isinstance(sample, DomainMesh):
         return DomainMesh(
             interior=_wrap_mesh(
                 sample.interior,
                 info,
+                local_to_global,
                 "the interior",
                 point_cloud_axis=info.interior_axis,
             ),
             boundaries={
-                name: _wrap_mesh(sample.boundaries[name], info, f"boundary {name!r}")
+                name: _wrap_mesh(
+                    sample.boundaries[name],
+                    info,
+                    local_to_global,
+                    f"boundary {name!r}",
+                )
                 for name in sample.boundary_names
             },
             global_data=sample.global_data,

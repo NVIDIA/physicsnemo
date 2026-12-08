@@ -256,7 +256,7 @@ class MeshDataset(DatasetBase):
         for i, t in enumerate(self.transforms):
             if isinstance(t, MeshToTensorDict):
                 with torch.profiler.record_function("MeshDataset: wrap local shard"):
-                    data = wrap_local_sample(data, shard.info)
+                    data = wrap_local_sample(data, shard.info, shard.local_to_global)
                 for post_t in self.transforms[i:]:
                     with torch.profiler.record_function(
                         f"MeshDataset: transform {type(post_t).__name__}"
@@ -305,6 +305,7 @@ class MeshDataset(DatasetBase):
                             shard.info, interior_axis=t.local_shard_interior_axis
                         ),
                         stats=shard.stats,
+                        local_to_global=shard.local_to_global,
                     )
                 if (
                     geometry_moved is None
@@ -314,7 +315,7 @@ class MeshDataset(DatasetBase):
                     geometry_moved = type(t).__name__
                 data = out
         with torch.profiler.record_function("MeshDataset: wrap local shard"):
-            return wrap_local_sample(data, shard.info)
+            return wrap_local_sample(data, shard.info, shard.local_to_global)
 
     def __len__(self) -> int:
         return len(self.reader)
