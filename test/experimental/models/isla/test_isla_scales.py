@@ -24,11 +24,12 @@ rank-0 global defines (``defines``). The tests check that:
   leaves every internal state unchanged and scales the outputs by their units, in
   either task;
 - the condition that carries the source, and the scales, can have any name;
+- the unit of the measures changes no output;
 - U, g and L are the same for every draw and under refinement;
-- a model that declares nothing is the release model;
-- the scales take their hand values, and an absent or zero source and bad
-  declarations are refused;
-- ``output_stats`` is the recipe's NormalizeMeshFields;
+- a model that declares nothing is the unscaled model;
+- the scales take their hand values, and an absent or zero source, sources that
+  cancel to within rounding and bad declarations are refused;
+- ``output_stats`` is physicsnemo's ``NormalizeMeshFields``;
 - a global source (an airfoil in a freestream) adds no direction;
 - the public :func:`case_scales` is the model's scales bitwise, invariant under
   orthogonal maps and translations with L covariant with the coordinates, and
@@ -47,6 +48,8 @@ from physicsnemo.experimental.models.isla._geometry import (
     cell_second_moments,
     rms_pairwise_distance,
 )
+from physicsnemo.experimental.models.isla._scales import rms_moments
+from physicsnemo.experimental.models.isla.model import _G_ROUNDING_UNITS
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import cell_measures
 from test.experimental.models.isla._meshes import (
@@ -55,122 +58,24 @@ from test.experimental.models.isla._meshes import (
     live,
     orthogonal,
     outputs,
+    rescale_measures,
     soup,
     transform,
 )
+from test.experimental.models.isla._scales_cases import (
+    GLOBALS,
+    OUTPUTS,
+    RE_Z,
+    RHO,
+    SCHEMAS,
+    _case,
+    _factor,
+    _model,
+    _run,
+    _similar,
+)
 
 D = torch.float64
-
-#: A declaration of an external flow: the inlet's velocity is the source.
-SCHEMAS = {
-    "inlet": {
-        "bc_velocity": {"rank": 1, "units": {"U": 1}, "defines": "U"},
-        "bc_tke": {"rank": 0, "units": {"U": 2}},
-        "bc_omega": {"rank": 0, "units": {"U": 1, "L": -1}},
-        "bc_gamma": {"rank": 0},
-    },
-    "outlet": {"bc_pressure": {"rank": 0, "units": {"U": 2, "rho": 1}}},
-    "wall": {},
-}
-GLOBALS = {
-    "physics.density": {"rank": 0, "defines": "rho"},
-    "re_z": {"rank": 0},  # a dimensionless global, the recipe's standardized log10 Re
-}
-OUTPUTS = {
-    "velocity": {"rank": 1, "units": {"U": 1}},
-    "pressure": {"rank": 0, "units": {"U": 2, "rho": 1}},
-    "nut": {"rank": 0, "units": {"U": 1, "L": 1}},
-    "omega": {"rank": 0, "units": {"U": 1, "L": -1}},
-}
-SIZES = {"inlet": 40, "outlet": 30, "wall": 120}
-OFFSETS = {
-    "inlet": (-6.0, 0.0, 0.0),
-    "outlet": (6.0, 0.0, 0.0),
-    "wall": (0.0, 0.0, 0.0),
-}
-RHO, RE_Z = 1.2, 0.3
-
-
-def _units(declared: dict) -> dict:
-    return {name: f.get("units", {}) for name, f in declared.items()}
-
-
-def _factor(units: dict, s: float, c: float, r: float) -> float:
-    """The similarity's factor on a field of these units: L -> s L, U -> c U, rho -> r rho."""
-    base = {"L": s, "U": c, "rho": r}
-    return math.prod(base[k] ** e for k, e in units.items())
-
-
-def _model(
-    interior=True,
-    schemas=SCHEMAS,
-    globals_=GLOBALS,
-    outputs_=OUTPUTS,
-    **kw,
-):
-    torch.manual_seed(0)
-    m = ISLA(
-        output_schema=outputs_,
-        boundary_schemas=schemas,
-        global_schema=globals_,
-        interior=interior,
-        hidden=32,
-        n_layers=2,
-        n_slices=8,
-        **kw,
-    )
-    m._geo_kernel = "eager"
-    if interior:
-        m.tree_read_theta = 0.0  # the exact boundary read (a surface task has none)
-    return live(m.double().eval())
-
-
-def _case(schemas=SCHEMAS, sizes=SIZES, seed=0):
-    """The boundary meshes (the inlet's velocity about 10 m/s along a direction, its k
-    and omega positive, the outlet's pressure in Pa) and the globals."""
-    g = torch.Generator().manual_seed(seed + 50)
-    meshes = {}
-    for k, (name, n) in enumerate(sizes.items()):
-        pts, nrm, w, _ = cloud(n, seed=seed + k)
-        data = {}
-        for f, spec in schemas[name].items():
-            shape = (n, 3) if spec["rank"] == 1 else (n,)
-            data[f] = torch.rand(shape, dtype=D, generator=g) + 0.5
-        if "bc_velocity" in data:
-            data["bc_velocity"] = (
-                10.0 * torch.tensor([0.6, 0.8, 0.0], dtype=D) + data["bc_velocity"]
-            )
-        meshes[name] = soup(
-            pts + torch.tensor(OFFSETS.get(name, (0.0, 0.0, 0.0)), dtype=D),
-            nrm,
-            w,
-            cell_data=data,
-        )
-    gd = {
-        "physics.density": torch.tensor(RHO, dtype=D),
-        "re_z": torch.tensor(RE_Z, dtype=D),
-    }
-    q = torch.randn(25, 3, dtype=D, generator=g) * 3
-    return meshes, gd, q
-
-
-def _similar(m, meshes, gd, q, schemas, s, c, r, R=None):
-    """The case under the similarity x -> s R x, every field times its units' factor
-    (a vector rotated with the geometry), rho -> r rho and the dimensionless re_z
-    unchanged."""
-    out = {}
-    for name, mesh in meshes.items():
-        moved = transform(mesh, R=R, scale=s, specs=m.boundary_schemas[name])
-        data = moved.cell_data.clone()
-        for f, u in _units(schemas[name]).items():
-            data[f] = data[f] * _factor(u, s, c, r)
-        out[name] = moved.with_data(cell_data=data)
-    gd = {
-        "physics.density": gd["physics.density"] * r,
-        "re_z": gd["re_z"],
-    }
-    R = torch.eye(3, dtype=D) if R is None else R
-    return out, gd, None if q is None else s * q @ R.T
 
 
 def _spy(m):
@@ -197,18 +102,6 @@ def _spy(m):
     return seen
 
 
-def _run(m, meshes, gd, q=None):
-    with torch.no_grad():
-        return outputs(
-            m(
-                boundary_meshes=meshes,
-                prediction_points=q,
-                prediction_boundaries=None if q is not None else list(meshes),
-                global_data=gd,
-            )
-        )
-
-
 @pytest.mark.parametrize(
     "s, c, r",
     [
@@ -228,7 +121,7 @@ def test_similarity_leaves_the_internals_and_scales_the_outputs(s, c, r, interio
     unchanged, and every output is scaled by its units (and rotated by its rank), in
     either task (the surface task predicting on every condition's cells). At
     s = 1e-6 the cells' measures are about 1e-12: the floor on the measure is
-    relative to the case's total, so it binds at no scale. At s = 1e9 and 1e12 the
+    relative to its condition's total, so it binds at no scale. At s = 1e9 and 1e12 the
     winding number that signs the prediction points' distance takes its float32
     moments in a power-of-two unit of the surface, so they do not overflow."""
     m = _model(interior=interior)
@@ -250,6 +143,26 @@ def test_similarity_leaves_the_internals_and_scales_the_outputs(s, c, r, interio
         )
         torch.testing.assert_close(
             moved[name], expected, atol=1e-10 * expected.abs().max(), rtol=1e-9
+        )
+
+
+@pytest.mark.parametrize("task", ["surface", "interior_theta_0", "interior_theta_1"])
+def test_the_unit_of_the_measures_changes_nothing(task):
+    """Every cell's measure times 1e-13 (the measures in another unit; each is then
+    under 1e-12): every output is unchanged, in the surface task and in the interior
+    task with the exact boundary read and at the default opening angle. The tokens'
+    measures are floored relative to their condition's total, not at a constant."""
+    m = _model(interior=task != "surface")
+    if task == "interior_theta_1":
+        m.tree_read_theta = 1.0
+    meshes, gd, q = _case()
+    q = q if m.interior else None
+    scaled = {k: rescale_measures(v, 1e-13) for k, v in meshes.items()}
+    assert all((cell_measures(v) < 1e-12).all() for v in scaled.values())
+    base, out = _run(m, meshes, gd, q), _run(m, scaled, gd, q)
+    for name, want in base.items():
+        torch.testing.assert_close(
+            out[name], want, atol=1e-10 * want.abs().max(), rtol=1e-9
         )
 
 
@@ -375,12 +288,9 @@ def test_the_length_unit_is_exact_under_subdivision(dim):
 
 
 @pytest.mark.parametrize("config", ["default", "dtt"])
-def test_declaring_nothing_is_the_release_model(config):
-    """Keys that declare nothing (``units: {}``) leave the
-    model the unscaled one: bitwise equal to the release configuration with the same
-    parameters, and equal to the release checkpoint's reference outputs at their
-    tolerance (those outputs are bitwise on the recording architecture and differ at
-    the last bits across CPU architectures, BLAS reduction order)."""
+def test_declaring_nothing_is_the_unscaled_model(config):
+    """Keys that declare nothing (``units: {}``) leave the model the unscaled one:
+    bitwise equal to the same configuration without them, with the same parameters."""
     from test.experimental.models.isla._release_cases import (
         CONFIGS,
         _instantiate_model,
@@ -578,6 +488,60 @@ def test_an_absent_or_zero_source_and_bad_declarations_are_refused():
             _model(**kw)
 
 
+@pytest.mark.parametrize("dtype", [D, torch.float32], ids=["f64", "f32"])
+def test_sources_that_cancel_to_rounding_are_refused(dtype):
+    """The inlet's velocity with its measure-weighted mean removed, so that
+    ``sum a v`` is rounding error (as opposed or balanced inlets give): the direction
+    g would be that rounding error's, and the outputs of a rotated case off the
+    rotated outputs by 1e-2 of their size in float64 and 0.13 in float32. It is
+    refused, as an exact zero is. The bound is on the ratio
+    ``|sum a v| / sqrt(sum a  sum a |v|^2)``, ``_G_ROUNDING_UNITS`` rounding units
+    of the field's dtype: a mean of 0.3 of the bound is refused and one of 3 times it
+    accepted, whatever the units of the measures (times 1e-11), of the lengths (times
+    1e-7) and of the field (times 1e-9 and 1e9). An accepted direction is the
+    normalized ``sum a v``, as before."""
+    m = _model(interior=False).to(dtype)
+    meshes, gd, q = _case()
+    inlet = meshes["inlet"]
+    a, v = cell_measures(inlet), inlet.cell_data["bc_velocity"]
+    balanced = v - (a[:, None] * v).sum(0) / a.sum()
+    rms = ((a * balanced.square().sum(-1)).sum() / a.sum()).sqrt()
+    tol = _G_ROUNDING_UNITS * torch.finfo(dtype).eps
+    seen = _spy(m)
+
+    def run(ratio, measures=1.0, lengths=1.0, speed=1.0):
+        """The case with a mean inlet velocity of ``ratio`` times the field's RMS
+        magnitude, in other units, cast to ``dtype``."""
+        data = inlet.cell_data.clone()
+        data["bc_velocity"] = balanced + ratio * rms * torch.tensor(
+            [0.6, 0.0, 0.8], dtype=D
+        )
+        given = dict(meshes, inlet=inlet.with_data(cell_data=data))
+        given, gd2, _ = _similar(m, given, gd, q, SCHEMAS, lengths, speed, 1.0)
+        given = {k: rescale_measures(x, measures).to(dtype) for k, x in given.items()}
+        source = given["inlet"]
+        s0, s2, s1 = rms_moments(
+            [(source.cell_data["bc_velocity"], cell_measures(source))]
+        )
+        return _run(m, given, {k: x.to(dtype) for k, x in gd2.items()}), s0, s2, s1
+
+    units = [
+        {},
+        {"measures": 1e-11},
+        {"lengths": 1e-7},
+        {"speed": 1e-9},
+        {"speed": 1e9},
+    ]
+    for kw in units:
+        for ratio in (0.0, 0.3 * tol):
+            with pytest.raises(ValueError, match="cancel .* below "):
+                run(ratio, **kw)
+        out, s0, s2, s1 = run(3 * tol, **kw)
+        assert 2 * tol < s1.norm() / (s0 * s2).sqrt() < 4 * tol
+        assert torch.equal(seen["g"][-1].flatten(), s1 / s1.norm())
+        assert all(torch.isfinite(o).all() for o in out.values())
+
+
 def test_malformed_scale_keys_and_a_zero_global_source_are_refused():
     """The declarations' ISLA-local keys are checked at construction with the field
     named (the units a mapping of scale names to finite exponents, ``output_stats`` a
@@ -721,7 +685,7 @@ def test_the_scale_names_are_free():
 
 
 def test_output_stats_are_the_dataset_s_normalize_mesh_fields():
-    """With the dataset's NormalizeMeshFields stats the model returns its physical
+    """With ``NormalizeMeshFields`` stats the model returns its physical
     outputs standardized by them (the targets' space, vector mean 0), the inverse gives
     the physical outputs back, and the checkpoint arguments keep the merged declaration."""
     norm = NormalizeMeshFields(

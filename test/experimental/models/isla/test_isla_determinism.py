@@ -14,14 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run-to-run determinism of ISLA's eager paths, as they are.
+"""Run-to-run determinism of ISLA's eager paths, as they are, and of its compiled
+blocks between processes.
 
 No test sets a global deterministic mode (``torch.use_deterministic_algorithms``):
 that would hide what a user meets by default. Each test runs a path twice (or five
 times) in one process on the same inputs and states what repeats:
 
 - bitwise: the fast exact geometry (d, u, both gradients), the fused geometry
-  region, the fused node means and the fused read with their backward passes, and
+  region, the fast forest's tables at a size where ATen's own CUDA scan does not
+  repeat, the fused node means and the fused read with their backward passes, and
   the whole model (the surface task and the interior task with its draw, in 3-D and
   2-D, in float32 and under bfloat16 autocast, forward and backward) on CPU with one
   thread and on CUDA with kernels auto;
@@ -31,7 +33,15 @@ times) in one process on the same inputs and states what repeats:
 
 The draw's line is exact int64 arithmetic, so its CUDA runs are bitwise
 (test_isla_sampling.py); its planted ties are here.
+
+One test compares two processes: a few training steps of a full-size interior model
+on CUDA, the losses and the trained parameters bitwise.
 """
+
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,9 +52,7 @@ from physicsnemo.experimental.models.isla import _fused_read as fused_read
 from physicsnemo.experimental.models.isla import _geo_kernel as geo_kernel
 from physicsnemo.experimental.models.isla import _sampling as sampling
 from physicsnemo.experimental.models.isla import _segment_softmax as segment_softmax
-from physicsnemo.experimental.models.isla import _tree_build as tree_build
 from physicsnemo.experimental.models.isla import _tree_read as tree_read
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.experimental.models.isla._segment_softmax import PairPlan
 from physicsnemo.experimental.models.isla._tree_read import (
     BoundaryForest,
@@ -53,11 +61,11 @@ from physicsnemo.experimental.models.isla._tree_read import (
     kernel_geo_width,
 )
 from physicsnemo.mesh.sampling.systematic_sampling import _cumsum, _systematic_sample
-from physicsnemo.mesh.spatial._point_walk_warp import point_walk
 from test.experimental.models.isla._forced import ran
 from test.experimental.models.isla._geometry_cases import (
     _near_wall,
     _sphere,
+    exact_boundary_geometry,
 )
 from test.experimental.models.isla._kernel_cases import tree_read_pairs
 from test.experimental.models.isla._marks import requires_cuda, requires_cuda_triton
@@ -193,9 +201,7 @@ def test_the_fast_geometry_repeats_on_cuda(dtype):
 
     a, b = run(), run()
     for name, x, y in zip(("d", "u", "dq", "dp"), a, b):
-        if not _bitwise(x, y):
-            print(f"{name}: run-to-run {_rel_max(x, y):.2e}")
-        assert _bitwise(x, y), name
+        assert _bitwise(x, y), (name, _rel_max(x, y))
 
 
 @pytest.mark.cuda
@@ -203,8 +209,8 @@ def test_the_fast_geometry_repeats_on_cuda(dtype):
 @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16_autocast"])
 def test_the_fused_geo_region_repeats_on_cuda(autocast):
     """The fused geometry region twice on CUDA, forward and every input gradient:
-    bitwise (its per-slice reductions are per-tile partial sums reduced by torch, no
-    atomics)."""
+    bitwise (its per-slice reductions are per-program partial sums reduced by torch,
+    no atomics)."""
     g = torch.Generator().manual_seed(0)
     b, n, s = 2, 3000, 64
     x0 = [
@@ -313,6 +319,45 @@ def test_the_fused_read_with_its_node_means_repeats_on_cuda(dtype):
 
 @pytest.mark.cuda
 @requires_cuda
+def test_the_forest_s_tables_repeat_on_cuda():
+    """The forest of 1.2 million cells in six trees, measures spread over decades,
+    built five times on CUDA: every tensor bitwise. The build's sums run in a fixed
+    order with no float atomics, and the nodes' rank-1 means divide range sums of the
+    sorted measures' float64 prefix sums, by the library's ``group_prefix_sums``
+    (ATen's CUDA scan of a 1-D tensor of this size does not repeat)."""
+    n = 1_200_000
+    g = torch.Generator().manual_seed(0)
+    points = torch.randn(n, 3, generator=g).cuda()
+    measure = (2.0 * torch.randn(n, generator=g)).exp().cuda()
+    normals = torch.nn.functional.normalize(torch.randn(n, 3, generator=g), dim=-1)
+    vecs = torch.randn(n, 2, 3, generator=g).cuda()
+    face = torch.arange(n, device="cuda") % 6
+
+    def tensors(o):
+        if isinstance(o, torch.Tensor):
+            yield o
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                yield from tensors(v)
+
+    def build():
+        f = tree_read.BoundaryForest.build(
+            points, measure, normals.cuda(), vecs, theta=1.0, leaf_size=4, groups=face
+        )
+        fields = {k: getattr(f, k) for k in f.__dataclass_fields__ if k != "box_walk"}
+        fields.update(f.box_walk)
+        return {k: list(tensors(v)) for k, v in fields.items()}
+
+    first = build()
+    assert first["measure"] and first["center"] and first["vecs"]
+    for _ in range(4):
+        for name, again in build().items():
+            assert len(again) == len(first[name]), name
+            assert all(map(_bitwise, again, first[name])), name
+
+
+@pytest.mark.cuda
+@requires_cuda
 def test_the_reference_tree_read_on_cuda_spreads_within_its_bound():
     """The reference (unfused) tree read on CUDA in float32 repeats within its bounds
     over five runs of one block's read, each tensor against the first run's, relative
@@ -371,10 +416,6 @@ def test_the_reference_tree_read_on_cuda_spreads_within_its_bound():
     spread = [
         max(_rel_norm(r[i], runs[0][i]) for r in runs[1:]) for i in range(len(names))
     ]
-    print(
-        "reference tree read, five-run spread in norm:",
-        {n: f"{x:.1e}" for n, x in zip(names, spread)},
-    )
     bound = {"out": 1e-5, "kernel.weight": 3.3e-4}
     over = {n: x for n, x in zip(names, spread) if x >= bound.get(n, 3e-5)}
     assert not over, over
@@ -382,10 +423,13 @@ def test_the_reference_tree_read_on_cuda_spreads_within_its_bound():
 
 # --------------------------------------------------------------------------- the whole model
 #: The whole-model cases: the surface task and the interior task (its read live, its
-#: draw keeping 300 of 400 cells), each in 3-D and in 2-D. On CUDA the interior task
-#: also runs with every cell kept (``dtt_every_cell``, the default budget), where the
-#: draw still runs its line over the inclusion probabilities.
-TASKS = ["surface", "dtt"]
+#: draw keeping 300 of 400 cells), each in 3-D and in 2-D, the interior task also with
+#: the output gain's and the carried vectors' matrices awake (``dtt_awake``; they are
+#: zero as built). On CUDA the interior task also runs with every cell
+#: kept (``dtt_every_cell``, the default budget), where the draw still runs its line
+#: over the inclusion probabilities.
+TASKS = ["surface", "dtt", "dtt_awake"]
+DRAWS = ("dtt", "dtt_awake")  # the tasks whose draw keeps 300 cells
 DIMS = [3, 2]
 PRECISIONS = [
     pytest.param(False, id="fp32"),
@@ -406,9 +450,17 @@ def _model(task, dims):
     )
     if task != "surface":
         kw.update(interior=True)
-    if task == "dtt":
+    if task in DRAWS:
         kw.update(n_boundary_tokens=300)
-    return live(ISLA(**kw))
+    model = live(ISLA(**kw))
+    if task == "dtt_awake":
+        ### The two matrices start at zero: awake, the backward pass runs through
+        ### the gain and the carried means as it does after the first optimizer step.
+        gen = torch.Generator().manual_seed(0)
+        with torch.no_grad():
+            for p in (model.head_log_gain.weight, model.head_read_carried.weight):
+                p.copy_(torch.randn(p.shape, generator=gen) * 0.1)
+    return model
 
 
 def _step(model, task, device, autocast, n=400, nq=120):
@@ -443,7 +495,7 @@ def _step(model, task, device, autocast, n=400, nq=120):
     draw = {}
     if draws:
         draw = dict(zip(("draw.kept", "draw.weights"), draws[0]))
-        assert draw["draw.kept"].shape == (300 if task == "dtt" else n,)
+        assert draw["draw.kept"].shape == (300 if task in DRAWS else n,)
     return {
         **{k: v.detach() for k, v in out.items()},
         **{n: p.grad for n, p in model.named_parameters()},
@@ -453,10 +505,7 @@ def _step(model, task, device, autocast, n=400, nq=120):
 
 def _not_bitwise(a, b) -> list:
     assert a.keys() == b.keys()
-    bad = [k for k in a if not _bitwise(a[k], b[k])]
-    for k in bad:
-        print(f"{k}: run-to-run {_rel_max(a[k], b[k]):.2e}")
-    return bad
+    return [(k, _rel_max(a[k], b[k])) for k in a if not _bitwise(a[k], b[k])]
 
 
 @pytest.mark.parametrize("autocast", PRECISIONS)
@@ -506,29 +555,182 @@ def test_the_model_repeats_bitwise_on_cuda_with_kernels_auto(task, dims, autocas
     "auto": one training step twice, the outputs, every parameter gradient and the
     draw (its float64 weights included) bitwise. The test also asserts which kernels run: the
     fused geometry region, and in the interior task the fast exact geometry, the
-    fused read and node means (not the segment softmax read), the fast forest build
-    and the fast walk."""
+    fused read and node means (not the segment softmax read, nor the reference node
+    means, whose atomic ``index_add`` does not repeat: the carried vectors' means
+    too)."""
     model = _model(task, dims).cuda()
     reads = (
         fused_read.fused_kernel_read,
         fused_read.fused_node_means,
         segment_softmax.segment_softmax_read,
+        tree_read.node_means,
     )
-    with ran(tree_build.forest_tables, point_walk, *reads) as r:
+    with ran(*reads) as r:
         a, b = (_step(model, task, "cuda", autocast) for _ in range(2))
     kernels = _resolved(model, task, "cuda")
     if task != "surface":
-        tables, walks = (
-            r.returns(tree_build.forest_tables),
-            r.returns(point_walk),
-        )
-        kernels["build"] = "fast" if tables and None not in tables else "reference"
-        kernels["walk"] = "fast" if walks and None not in walks else "reference"
         kernels["read_ran"] = {f.__name__ for f in reads if r.count(f)}
-    print("resolved:", kernels)
     want = {"geo": "fused"}
     if task != "surface":
-        want.update(geometry="fast", tree_read="fused", build="fast", walk="fast")
+        want.update(geometry="fast", tree_read="fused")
         want["read_ran"] = {"fused_kernel_read", "fused_node_means"}
     assert kernels == want
     assert not _not_bitwise(a, b)
+
+
+# --------------------------------------------------------------------------- two processes
+#: A full-size interior model: four boundary conditions carrying the fields of a
+#: turbulent flow with two transported scalars, a density and a dimensionless global, 512 wide and
+#: 12 deep with compiled blocks, and 40,000 boundary tokens (the default is 200,000)
+#: so that two processes train it in minutes.
+FULL_SIZE = dict(
+    output_schema={
+        "velocity": {"rank": 1, "units": {"U": 1}},
+        "pressure": {"rank": 0, "units": {"U": 2, "rho": 1}},
+        "nut": {"rank": 0, "units": {"U": 1, "L": 1}},
+        "tke": {"rank": 0, "units": {"U": 2}},
+        "omega": {"rank": 0, "units": {"U": 1, "L": -1}},
+        "temperature": {"rank": 0},
+        "concentration": {"rank": 0},
+        "wss": {"rank": 1, "units": {"U": 2, "rho": 1}},
+    },
+    boundary_schemas={
+        "inlet": {
+            "bc_velocity": {"rank": 1, "units": {"U": 1}, "defines": "U"},
+            "bc_tke": {"rank": 0, "units": {"U": 2}},
+            "bc_omega": {"rank": 0, "units": {"U": 1, "L": -1}},
+            "bc_temperature": {"rank": 0},
+            "bc_concentration": {"rank": 0},
+        },
+        "outlet": {
+            "bc_pressure": {"rank": 0, "units": {"U": 2, "rho": 1}},
+            "bc_velocity_reverse": {"rank": 1, "units": {"U": 1}},
+            "bc_tke_reverse": {"rank": 0, "units": {"U": 2}},
+            "bc_omega_reverse": {"rank": 0, "units": {"U": 1, "L": -1}},
+            "bc_temperature_reverse": {"rank": 0},
+            "bc_concentration_reverse": {"rank": 0},
+        },
+        "no_slip": {},
+        "slip": {},
+    },
+    global_schema={
+        "physics.density": {"rank": 0, "defines": "rho"},
+        "re_z": {"rank": 0},
+    },
+    interior=True,
+    n_boundary_tokens=40_000,
+    hidden=512,
+    n_layers=12,
+    n_slices=128,
+    compile_blocks=True,
+)
+#: The cells of the four conditions (more than the tokens, so the draw is active) and
+#: the prediction points, and the optimizer steps of :func:`_train_full_size`.
+FULL_SIZE_CELLS = {"inlet": 6_000, "outlet": 6_000, "no_slip": 40_000, "slip": 8_000}
+FULL_SIZE_POINTS, FULL_SIZE_STEPS = 30_000, 4
+#: The device memory one process of :func:`_train_full_size` takes at its peak, GiB:
+#: 108.7 reserved by its allocator and 110 in all, its CUDA context included, measured
+#: on a compute capability 10.3 GPU. The test runs its two processes one after the other.
+FULL_SIZE_PEAK_GIB = 110
+
+
+def _train_full_size(path):
+    """``FULL_SIZE_STEPS`` optimizer steps (AdamW) of the :data:`FULL_SIZE` model on CUDA
+    under bfloat16 autocast, as a training loop runs them: the prediction points in
+    two chunks (``query_chunks``), on one seeded synthetic case of four conditions
+    with their prescribed fields, toward seeded targets. Saves each step's loss and
+    the trained parameters, by name, to ``path``. From the second step on the
+    gain's and the carried vectors' matrices are nonzero, so the gain and the
+    carried means take gradients."""
+    torch.manual_seed(0)
+    model = ISLA(**FULL_SIZE).cuda()
+    gen = torch.Generator().manual_seed(1)
+    meshes = {}
+    for k, (name, n) in enumerate(FULL_SIZE_CELLS.items()):
+        pts, nrm, w, _ = cloud(n, seed=k, dtype=torch.float32)
+        pts[:, 0] += 4.0 * k
+        data = {
+            field: torch.randn(n, *(3,) * spec["rank"], generator=gen) + 2.0
+            for field, spec in FULL_SIZE["boundary_schemas"][name].items()
+        }
+        meshes[name] = soup(pts, nrm, 1e-3 * w, cell_data=data).to("cuda")
+    q = torch.randn(FULL_SIZE_POINTS, 3, generator=gen) * 3.0
+    q[:, 0] += 6.0
+    case = dict(
+        boundary_meshes=meshes,
+        prediction_points=points_mesh(q.cuda()),
+        global_data={
+            "physics.density": torch.tensor(1.2, device="cuda"),
+            "re_z": torch.tensor(0.3, device="cuda"),
+        },
+    )
+    targets = {
+        name: torch.randn(FULL_SIZE_POINTS, *(3,) * spec["rank"], generator=gen).cuda()
+        for name, spec in FULL_SIZE["output_schema"].items()
+    }
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    half = FULL_SIZE_POINTS // 2
+    state = {}
+    for step in range(FULL_SIZE_STEPS):
+        optimizer.zero_grad()
+        torch.manual_seed(step)  # the draw's start
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            chunks = model.query_chunks(**case)
+        total = 0.0
+        for a, b in ((0, half), (half, FULL_SIZE_POINTS)):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = outputs(chunks(a, b))
+            loss = sum(
+                (out[name].float() - y[a:b]).square().sum() / y.numel()
+                for name, y in targets.items()
+            )
+            loss.backward()
+            total = total + loss.detach()
+        chunks.backward()
+        optimizer.step()
+        state[f"loss.{step}"] = total.cpu()
+    state.update({n: p.detach().cpu() for n, p in model.named_parameters()})
+    torch.save(state, path)
+
+
+@pytest.mark.slow  # two processes, each compiling twelve blocks' forwards and reads
+@pytest.mark.cuda
+@requires_cuda_triton
+def test_two_processes_train_a_full_size_model_bitwise_alike_on_cuda(tmp_path):
+    """Two fresh processes, each with its own empty compiler caches, train a full-size
+    interior model (compiled blocks, bfloat16 autocast) for a few steps on CUDA from the same seeds
+    (:func:`_train_full_size`): every step's loss and every trained parameter are
+    bitwise equal. No environment variable asks for it: the blocks compile in
+    Inductor's deterministic mode, so each process compiles the same kernels. Skipped
+    where the device's free memory is below one process's peak (:data:`FULL_SIZE_PEAK_GIB`)."""
+    free = torch.cuda.mem_get_info()[0] / 2**30
+    if free < FULL_SIZE_PEAK_GIB:
+        pytest.skip(
+            f"needs {FULL_SIZE_PEAK_GIB} GiB of free device memory (one process's measured peak); {free:.1f} GiB free"
+        )
+    root = Path(__file__).resolve().parents[4]
+    code = (
+        "import sys; "
+        "from test.experimental.models.isla.test_isla_determinism import _train_full_size; "
+        "_train_full_size(sys.argv[1])"
+    )
+    runs = []
+    for i in range(2):
+        cache = tmp_path / f"cache{i}"
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                [str(root)] + os.environ.get("PYTHONPATH", "").split(os.pathsep)
+            ).rstrip(os.pathsep),
+            "TORCHINDUCTOR_CACHE_DIR": str(cache / "inductor"),
+            "TRITON_CACHE_DIR": str(cache / "triton"),
+            "WARP_CACHE_PATH": str(cache / "warp"),
+        }
+        path = tmp_path / f"run{i}.pt"
+        subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code, str(path)], cwd=root, env=env, check=True
+        )
+        runs.append(torch.load(path))
+    assert all(torch.isfinite(v).all() for v in runs[0].values())
+    assert len({float(runs[0][f"loss.{i}"]) for i in range(FULL_SIZE_STEPS)}) > 1
+    assert not _not_bitwise(runs[0], runs[1])

@@ -23,31 +23,21 @@ repos:
         exclude: ^examples/
       - id: ruff-format
 
--   repo: local
+-   repo: https://github.com/NVIDIA/physicsnemo-testing
+    rev: v0.1.0
     hooks:
     - id: interrogate
-      name: interrogate
-      entry: python test/ci_tests/check_docstring_coverage.py
-      language: python
-      types: [python]
-      additional_dependencies: ['interrogate==1.7.0']
-      exclude: ^docs/|^physicsnemo/experimental/|^physicsnemo-testing/|^test/
+      args: [--baseline, test/interrogate_baseline.txt]
+      exclude: ^docs/|^physicsnemo/experimental/|^test/
+    - id: license
+      files: \.(py|yaml|yml|ci|release)$|Dockerfile$
+      exclude: ^(physicsnemo/internal/|docs/)
 
 -   repo: https://github.com/igorshubovych/markdownlint-cli
     rev: v0.49.1
     hooks:
     - id: markdownlint
       exclude: ^skills/
-
--   repo: local
-    hooks:
-    - id: license
-      name: license
-      entry: python test/ci_tests/header_check.py
-      language: python
-      additional_dependencies: ['GitPython']
-      files: \.(py|yaml|yml|ci|release)$|Dockerfile$
-      exclude: ^(physicsnemo/internal/|docs/)
 
 -   repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -62,4 +52,5 @@ repos:
       language: python
       additional_dependencies:
       - packaging==26.3
+      - nvidia-physicsnemo-testing @ git+https://github.com/NVIDIA/physicsnemo-testing@v0.1.0
       args: [--verbose]
