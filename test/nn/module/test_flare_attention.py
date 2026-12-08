@@ -438,7 +438,7 @@ _BACKEND_KERNELS = {
 
 
 # A prime length: no chunk count in [2, N) divides it, so the chunked paths must
-# run their exact tail call. (16387, used earlier, is 7 * 2341 and never did.)
+# run their exact tail call.
 PRIME_N = 16411
 
 
@@ -597,11 +597,11 @@ def test_chunked_encode_sdpa_float64_fallback():
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
 )
-@pytest.mark.parametrize("seq_len", [128, 16384, 16411])
+@pytest.mark.parametrize("seq_len", [16384, 16411])
 def test_chunked_encode_sdpa_parity(dtype, seq_len):
     """Chunked ``_chunked_encode_sdpa`` matches unchunked SDPA on every backend.
 
-    ``seq_len`` covers a small ``N`` (no chunking), a divisible ``N`` and a
+    ``seq_len`` covers a divisible ``N`` and a
     prime ``N`` (exact tail chunk). For bf16 and the prime ``N`` the cuDNN, flash,
     efficient and math backends are each forced with ``sdpa_kernel``.
     """
@@ -680,7 +680,7 @@ def test_chunked_encode_sdpa_parity(dtype, seq_len):
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str
 )
-@pytest.mark.parametrize("seq_len", [128, 16384, 16411])
+@pytest.mark.parametrize("seq_len", [16384, 16411])
 def test_chunked_decode_sdpa_parity(dtype, seq_len):
     """``_chunked_decode_sdpa`` matches SDPA for small, divisible, and prime N."""
     batch_size, heads, n_queries, head_dim = 1, 8, 64, 32

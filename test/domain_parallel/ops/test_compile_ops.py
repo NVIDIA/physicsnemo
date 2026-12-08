@@ -876,7 +876,7 @@ def _compile_recording(module: torch.nn.Module, backend: str):
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("large_n", [False, True], ids=["small_n", "large_n"])
-def test_compile_sdpa_plain_q_sharded_kv_flash(
+def test_compile_sdpa_plain_q_sharded_kv_fused(
     distributed_mesh, dtype, backend, large_n
 ):
     r"""Half-precision ``torch.compile`` of plain ``q`` vs Shard(2) ``k``/``v``.
