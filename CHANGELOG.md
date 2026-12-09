@@ -156,13 +156,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
-- `DomainMesh.apply_to_meshes` and `NormalizeMeshFields` no longer copy
-  every tensor: their outputs share unchanged tensors with the input, as
-  `Mesh.with_data` does, which makes data loading faster. Clone a tensor
-  before changing it in place.
-- `MeshReader` and `DomainMeshReader` ask the operating system to read a
-  memory-mapped point cloud's subsampled rows ahead of the gather, so the
-  gather no longer faults them in one page at a time from network storage.
+- `DomainMesh.apply_to_meshes`, and so every `DomainMesh` operation and mesh
+  transform built on it, and `NormalizeMeshFields` no longer clone the tensors
+  they leave unchanged: their outputs share them with the input, as
+  `Mesh.with_data` does. Clone a tensor before changing it in place.
+- On Linux, `MeshReader` and `DomainMeshReader` ask the kernel to start
+  reading a memory-mapped point cloud's subsampled rows before gathering them.
 
 ### Deprecated
 

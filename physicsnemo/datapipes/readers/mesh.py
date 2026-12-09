@@ -34,7 +34,7 @@ import sys
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
 import numpy as np
 import torch
@@ -276,7 +276,7 @@ def _subsample_mesh_cells(
 
 
 @functools.cache
-def _madvise() -> Any:
+def _madvise() -> Callable[[int, int, int], int] | None:
     """libc's ``madvise``, or ``None`` off Linux or without ``MADV_WILLNEED``."""
     if not sys.platform.startswith("linux") or not hasattr(mmap, "MADV_WILLNEED"):
         return None
@@ -294,10 +294,9 @@ def _prefetch_rows(t: torch.Tensor, runs: list[tuple[int, int]]) -> None:
 
     On a memory-mapped file the kernel then starts reading each run ahead in
     large requests (``MADV_WILLNEED``, up to the file's read-ahead limit per
-    call), so the gather that follows does not fault
-    its pages in from storage one at a time, which on NFS is several times
-    slower. It is a hint: the gather reads the same bytes either way, and an
-    error leaves the gather to fault them in.
+    call), so the gather that follows does not fault its pages in from
+    storage one at a time. It is a hint: the gather reads the same bytes
+    either way, and an error leaves the gather to fault them in.
     """
     madvise = _madvise()
     if madvise is None or t.numel() == 0:
