@@ -162,6 +162,23 @@ class TestNormalizeMeshFieldsInverseConsistency:
         torch.testing.assert_close(td_recovered["wss"], flat_recovered[..., 1:4])
 
 
+def test_normalize_mesh_fields_nested_field_leaves_the_source_unchanged():
+    """A nested field gets a new tensor in containers of its own; its sibling is shared."""
+    mesh = Mesh(
+        points=torch.zeros(2, 3),
+        point_data={"sol": {"u": torch.tensor([1.0, 3.0]), "v": torch.ones(2)}},
+    )
+    source_u = mesh.point_data["sol", "u"].clone()
+    result = NormalizeMeshFields(
+        association="point_data",
+        fields={"sol.u": {"type": "scalar", "mean": 1.0, "std": 2.0}},
+    )(mesh)
+    torch.testing.assert_close(result.point_data["sol", "u"], torch.tensor([0.0, 1.0]))
+    torch.testing.assert_close(mesh.point_data["sol", "u"], source_u)
+    assert result.point_data["sol", "v"] is mesh.point_data["sol", "v"]
+    assert result.point_data["sol"] is not mesh.point_data["sol"]
+
+
 def _domain_with_global_fields() -> DomainMesh:
     """A DomainMesh with the same global fields on the domain and both sub-meshes."""
     mesh = _surface_mesh_with_fields()

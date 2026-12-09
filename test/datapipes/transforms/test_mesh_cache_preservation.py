@@ -164,9 +164,10 @@ def test_normalize_mesh_fields_preserves_caches(
 
     torch.testing.assert_close(getattr(result, association)[field_name], expected)
     torch.testing.assert_close(getattr(mesh, association)[field_name], source_value)
-    result_untouched = getattr(result, association)[untouched_field]
-    torch.testing.assert_close(result_untouched, source_untouched)
-    assert result_untouched.data_ptr() != source_untouched.data_ptr()
+    ### The untouched field is shared; the container is the result's own.
+    assert getattr(result, association)[untouched_field] is source_untouched
+    getattr(result, association)["added"] = expected.clone()
+    assert "added" not in getattr(mesh, association)
     _assert_caches_preserved_and_independent(mesh, result)
 
 

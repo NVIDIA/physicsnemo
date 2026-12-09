@@ -760,10 +760,11 @@ class NormalizeMeshFields(MeshTransform):
         return self
 
     def _normalize_td(self, td: TensorDict) -> TensorDict:
-        ### Clone and z-score ``td`` in place; fields absent from `_stats`
-        ### (or absent from ``td``) are left untouched. ``key in td``
-        ### handles nested keys.
-        new_td = td.clone()
+        ### Copy ``td`` (its containers, not its tensors) and write each
+        ### z-scored field as a new tensor; fields absent from `_stats` (or
+        ### absent from ``td``) are shared unchanged. ``key in td`` handles
+        ### nested keys.
+        new_td = td.copy()
         for field_name, stats in self._stats.items():
             if field_name not in new_td:
                 continue

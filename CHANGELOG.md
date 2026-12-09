@@ -156,6 +156,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- `DomainMesh.apply_to_meshes` and `NormalizeMeshFields` no longer copy
+  every tensor: their outputs share unchanged tensors with the input, as
+  `Mesh.with_data` does, which makes data loading faster. Clone a tensor
+  before changing it in place.
 
 ### Deprecated
 
