@@ -156,6 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- Adds type annotations and NumPy-style docstrings to the helpers in
+  `physicsnemo.distributed.utils` (no behavior change).
 
 ### Deprecated
 
@@ -241,6 +243,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- `physicsnemo.distributed.utils.pad_helper` pads the requested `dim`; it
+  previously always padded the last dimension. `split_tensor_along_dim` now
+  formats the values in its too-few-elements error message.
 
 ### Security
 
