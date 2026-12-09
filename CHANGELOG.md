@@ -160,6 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every tensor: their outputs share unchanged tensors with the input, as
   `Mesh.with_data` does, which makes data loading faster. Clone a tensor
   before changing it in place.
+- `MeshReader` and `DomainMeshReader` ask the operating system to read a
+  memory-mapped point cloud's subsampled rows ahead of the gather, so the
+  gather no longer faults them in one page at a time from network storage.
 
 ### Deprecated
 
