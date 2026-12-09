@@ -156,6 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- On Linux, `MeshReader` and `DomainMeshReader` ask the kernel to start
+  reading a memory-mapped point cloud's subsampled rows before gathering them.
 
 ### Deprecated
 

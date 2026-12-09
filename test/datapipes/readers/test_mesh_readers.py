@@ -16,9 +16,14 @@
 
 """Tests for MeshReader, DomainMeshReader, and DomainMesh transform integration."""
 
+import mmap
+
+import numpy as np
 import pytest
 import torch
 
+import physicsnemo.datapipes.readers.mesh as mesh_reader
+from physicsnemo.datapipes._indexing import _cyclic_block_indices
 from physicsnemo.datapipes.mesh_dataset import MeshDataset
 from physicsnemo.datapipes.readers.mesh import (
     DomainMeshReader,
@@ -97,6 +102,71 @@ class TestMeshReader:
             sampled.points.squeeze(-1),
             torch.tensor([8.0, 9.0, 0.0, 1.0]),
         )
+
+    def test_subsample_of_a_memory_mapped_cloud_matches_the_in_memory_cloud(
+        self, tmp_path
+    ):
+        ### The window is read ahead of the gather (madvise); the rows are the in-memory cloud's.
+        n = 100_003
+        points = torch.randn(n, 3)
+        field = torch.randn(n, 5)
+        Mesh(points=points, point_data={"f": field[:, 1:4], "g": field[:, 4]}).save(
+            tmp_path / "m.pmsh"
+        )
+        lazy = Mesh.load(tmp_path / "m.pmsh", mode="r")
+        for seed in range(5):
+            indices = _cyclic_block_indices(
+                n, 20_000, generator=torch.Generator().manual_seed(seed)
+            )
+            sampled = _subsample_mesh_points(
+                lazy, 20_000, generator=torch.Generator().manual_seed(seed)
+            )
+            assert torch.equal(sampled.points, points[indices])
+            assert torch.equal(sampled.point_data["f"], field[indices, 1:4])
+            assert torch.equal(sampled.point_data["g"], field[indices, 4])
+
+    def test_window_prefetch_covers_each_run_of_each_leaf(self, tmp_path, monkeypatch):
+        ### Strided leaves (columns of a memory-mapped array): each madvise range starts on the page that
+        ### holds the run's first row, ends at the last byte of its last row, and the kernel accepts it.
+        if mesh_reader._madvise() is None:
+            pytest.skip("madvise is Linux only")
+        n = 50_000
+        np.save(tmp_path / "p.npy", np.random.rand(n, 5).astype(np.float32))
+        prior = torch.from_numpy(np.load(tmp_path / "p.npy", mmap_mode="c"))
+        real = mesh_reader._madvise()
+        calls = []
+
+        def recording(start, length, advice):
+            calls.append((start, length, real(start, length, advice)))
+            return calls[-1][2]
+
+        monkeypatch.setattr(mesh_reader, "_madvise", lambda: recording)
+        runs = [(n - 7, n), (0, 5), (1234, 1235)]
+        for leaf in (prior[:, 0:3], prior[:, 1:4], prior[:, 4]):
+            calls.clear()
+            mesh_reader._prefetch_rows(leaf, runs)
+            assert len(calls) == len(runs)
+            for (a, b), (start, length, rc) in zip(runs, calls):
+                first = leaf[a].data_ptr()
+                last = leaf[b - 1][-1] if leaf.dim() > 1 else leaf[b - 1]
+                assert start % mmap.PAGESIZE == 0
+                assert first - mmap.PAGESIZE < start <= first
+                assert start + length == last.data_ptr() + leaf.element_size()
+                assert rc == 0
+
+        cloud = Mesh(
+            points=prior[:, 0:3], point_data={"v": prior[:, 1:4], "p": prior[:, 4]}
+        )
+        calls.clear()
+        sampled = _subsample_mesh_points(
+            cloud, 10_000, generator=torch.Generator().manual_seed(3)
+        )
+        assert calls and all(rc == 0 for _, _, rc in calls)
+        indices = _cyclic_block_indices(
+            n, 10_000, generator=torch.Generator().manual_seed(3)
+        )
+        assert torch.equal(sampled.point_data["v"], prior[indices, 1:4])
+        assert torch.equal(sampled.point_data["p"], prior[indices, 4])
 
 
 class TestDomainMeshReader:
