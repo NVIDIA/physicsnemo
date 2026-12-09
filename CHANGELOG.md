@@ -137,6 +137,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
+- `FLARE` and `FLARE++` attention and GeoTransolver's `GALE_FA`
+  self-attention run faster on large point clouds, on one GPU and with
+  `ShardTensor`: their encode and decode passes split the points into chunks
+  that run as extra heads, which keeps the GPU busy when there are few latent
+  queries. With `ShardTensor`, SDPA with sharded queries and short replicated
+  keys and values is chunked the same way for all models. Domain-parallel
+  SDPA with replicated queries and sharded
+  keys/values uses the same chunked encode, on cuDNN or flash attention when
+  PyTorch picks them for plain SDPA, and on memory-efficient attention
+  otherwise (even where PyTorch would pick the math backend).
 - Unified external aero recipe: training freezes the garbage collector's
   survivors once, after the first epoch, so later full collections skip the
   long-lived objects and no longer stall every DDP rank.
