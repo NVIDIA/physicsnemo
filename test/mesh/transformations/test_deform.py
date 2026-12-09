@@ -265,8 +265,8 @@ def test_domain_morph_clones_domain_global_data():
     )
 
     # Every other DomainMesh operation delegates to apply_to_meshes, which
-    # gives global_data a container of its own; morph must not hand back an
-    # aliased TensorDict whose mutation corrupts the source domain.
+    # always clones global_data; morph must not hand back an aliased
+    # TensorDict whose mutation corrupts the source domain.
     assert output.global_data is not domain.global_data
     output.global_data["reynolds"] = torch.tensor(2.0e5)
     torch.testing.assert_close(domain.global_data["reynolds"], torch.tensor(1.0e5))

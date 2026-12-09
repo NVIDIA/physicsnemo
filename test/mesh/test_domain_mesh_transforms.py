@@ -201,13 +201,12 @@ class TestApplyToMeshes:
         assert torch.equal(dm2.global_data["Re"], tet_domain.global_data["Re"])
         assert torch.equal(dm2.global_data["AoA"], tet_domain.global_data["AoA"])
 
-    def test_global_data_is_an_independent_container(self, tet_domain):
-        """The new domain's global_data shares its tensors in its own container."""
+    def test_global_data_is_independent_copy(self, tet_domain):
+        """Mutating transformed domain's global_data must not affect original."""
+        original_re = tet_domain.global_data["Re"].clone()
         dm2 = tet_domain.apply_to_meshes(lambda m: m.translate([1, 0, 0]))
-        assert dm2.global_data["Re"] is tet_domain.global_data["Re"]
-        dm2.global_data["Ma"] = torch.tensor(0.3)
-        del dm2.global_data["Re"]
-        assert set(tet_domain.global_data.keys()) == {"Re", "AoA"}
+        dm2.global_data["Re"].fill_(0.0)
+        assert torch.equal(tet_domain.global_data["Re"], original_re)
 
     def test_works_with_no_boundaries(self, no_boundary_domain):
         dm2 = no_boundary_domain.apply_to_meshes(lambda m: m.translate([1, 0, 0]))

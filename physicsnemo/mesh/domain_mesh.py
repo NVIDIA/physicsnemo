@@ -224,9 +224,8 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
 
         By default, ``fn`` is called on the ``interior`` and on each boundary
         mesh. Use the keyword flags to apply selectively. Components that are
-        skipped are cloned unchanged. Domain-level ``global_data`` is carried
-        over unchanged in a new container that shares its tensors, as
-        :meth:`Mesh.with_data` does.
+        skipped are cloned unchanged. Domain-level ``global_data`` is always
+        cloned unchanged.
 
         All built-in operations (``translate``, ``rotate``, ``subdivide``,
         ``clean``, etc.) delegate here.
@@ -272,7 +271,7 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
                 if boundaries
                 else self.boundaries.clone()
             ),
-            global_data=self.global_data.copy(),
+            global_data=self.global_data.clone(),
         )
 
     def __repr__(self) -> str:
