@@ -25,12 +25,15 @@ use the underlying TensorDict API:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
 from physicsnemo.datapipes._rng import derive_seed
 from physicsnemo.mesh import DomainMesh, Mesh
+
+if TYPE_CHECKING:
+    from physicsnemo.datapipes._local_shard import LocalMeshShard
 
 
 class MeshTransform(ABC):
@@ -41,6 +44,19 @@ class MeshTransform(ABC):
     container (``TensorDict[str, Mesh]``), use the TensorDict API
     directly: ``td.apply(transform, call_on_nested=True)``.
     """
+
+    #: Whether the transform leaves ``points`` and the cells' geometry
+    #: unchanged (field ops, normals, renames). The ``"local"``
+    #: domain-parallel layout consults it: statistics the reader computed
+    #: from the read stay valid only until a transform moves the geometry.
+    preserves_geometry: bool = False
+
+    #: Whether the transform is safe to run per rank on a ``"local"``
+    #: domain-parallel shard (no whole-mesh reductions or cross-rank
+    #: dependencies). Transforms that do not override
+    #: :meth:`apply_local_shard` raise ``NotImplementedError`` under
+    #: ``mesh_layout="local"`` unless this is ``True``.
+    local_shard_safe: bool = False
 
     def __init__(self) -> None:
         self._device: Optional[torch.device] = None
@@ -84,6 +100,52 @@ class MeshTransform(ABC):
             Transformed domain mesh.
         """
         return domain.apply_to_meshes(self)
+
+    def required_shard_stats(self) -> frozenset[str]:
+        """Names of whole-sample statistics :meth:`apply_local_shard` needs.
+
+        Returns
+        -------
+        frozenset[str]
+            Names from ``physicsnemo.datapipes._local_shard.SHARD_STATS``;
+            empty by default.
+        """
+        return frozenset()
+
+    def apply_local_shard(self, data: Any, shard: LocalMeshShard) -> Any:
+        """Apply this transform to one rank's share (``"local"`` layout).
+
+        Requires ``local_shard_safe = True`` on the class (or an explicit
+        override) so transforms with whole-mesh reductions never silently
+        run per rank.
+
+        Parameters
+        ----------
+        data : Mesh or DomainMesh or TensorDict
+            The rank-local sample.
+        shard : LocalMeshShard
+            The read's payload (``info`` and ``stats``).
+
+        Returns
+        -------
+        Any
+            The transformed local sample.
+
+        Raises
+        ------
+        NotImplementedError
+            If ``self.local_shard_safe`` is ``False``.
+        """
+        if not self.local_shard_safe:
+            raise NotImplementedError(
+                f"{type(self).__name__} is not marked local_shard_safe and does not "
+                "override apply_local_shard; set local_shard_safe = True if it has "
+                "no whole-mesh reductions, override apply_local_shard, or use "
+                'domain_parallel={"mesh_layout": "global"}'
+            )
+        if isinstance(data, DomainMesh):
+            return self.apply_to_domain(data)
+        return self(data)
 
     @property
     def stochastic(self) -> bool:

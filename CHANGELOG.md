@@ -90,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Domain-parallel `MeshReader` now supports an opt-in `"local"` layout
+  (`domain_parallel: {mesh_layout: local}`): each rank reads its contiguous
+  cells and their vertices, local-safe transforms run on plain rank-local
+  meshes with no routed gathers, and `CenterMesh` needs one small all-reduce.
+  `"global"` remains the default for both `MeshReader` and `DomainMeshReader`.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
   `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
   `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a

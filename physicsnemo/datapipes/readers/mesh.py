@@ -45,9 +45,21 @@ from physicsnemo.datapipes._domain_parallel import (
     register_proto_kind,
 )
 from physicsnemo.datapipes._indexing import _cyclic_block_indices
+from physicsnemo.datapipes._local_shard import (
+    AREA_MOMENT,
+    AREA_TOTAL,
+    AREA_WEIGHTED_CENTER,
+    POINT_COUNT,
+    POINT_MEAN,
+    POINT_SUM,
+    SHARD_STATS,
+    LocalMeshShard,
+    LocalShardInfo,
+)
 from physicsnemo.datapipes._rng import spawn_generator
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.datapipes.registry import register
+from physicsnemo.distributed.utils import compute_split_shapes
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import (
     EFFECTIVE_MEASURE_KEY,
@@ -387,8 +399,11 @@ def _subsample_mesh(
 # Layout: one batch axis per mesh, always even chunks.
 # - Point cloud (no cells): ``points`` / ``point_data`` chunk over the
 #   (windowed) point range; ``global_data`` replicates. A mesh with zero cells
-#   is laid out the same way, and keeps its empty ``cells`` and ``cell_data``.
-# - Mesh with cells: ``cells`` / ``cell_data`` chunk over the (windowed) cell
+#   is laid out the same way.
+# - Mesh with cells, ``mesh_layout: "local"`` (MeshReader default): see
+#   ``physicsnemo.datapipes._local_shard`` (``read_local_cell_shard``).
+# - Mesh with cells, ``mesh_layout: "global"`` (DomainMeshReader): ``cells``
+#   / ``cell_data`` chunk over the (windowed) cell
 #   range and ``points`` / ``point_data`` chunk over the point range -- after
 #   the same global compaction onto referenced vertices the eager reader
 #   performs when a cell window applies. Cells keep global vertex ids, so
@@ -867,6 +882,211 @@ def _read_prepared(
     return mesh_selection_to_proto(prep.src, plan, prefix)
 
 
+# ---- "local" layout: a rank's cells with exactly their vertices ------------------
+
+
+def _source_rows(
+    src: MeshSource, leaf: Any, selection: IndexSelection | None, n: int
+) -> torch.Tensor:
+    """Rows of one array of a lazy mesh or zarr group (``None``: every row)."""
+    if _is_zarr(src):
+        return _zarr_selection(leaf, slice(None) if selection is None else selection, n)
+    return torch.as_tensor(leaf if selection is None else leaf[selection]).clone()
+
+
+def _source_tree(
+    src: MeshSource, name: str, selection: IndexSelection, n: int
+) -> TensorDict:
+    """Rows of every leaf under ``point_data`` / ``cell_data``."""
+    if _is_zarr(src):
+        return io_zarr._read_tree(
+            src, name, leaf_reader=lambda a: _zarr_selection(a, selection, n)
+        )
+    out = TensorDict({}, batch_size=[])
+    for key, value in getattr(src, name).items(include_nested=True, leaves_only=True):
+        out.set(key, torch.as_tensor(value[selection]).clone())
+    return out
+
+
+def read_local_cell_shard(
+    src: MeshSource,
+    *,
+    device_mesh: DeviceMesh,
+    rank: int,
+    world_size: int,
+    cell_window: torch.Tensor | None = None,
+    stats: frozenset[str] | set[str] = frozenset(),
+) -> LocalMeshShard:
+    r"""Read rank *rank*'s ``"local"``-layout share of a mesh with cells.
+
+    Keeps this rank's contiguous ``torch.chunk`` of the (windowed) cells and
+    the vertices they reference, ordered as ``[owned | halo]`` (see
+    ``physicsnemo.datapipes._local_shard``). Communication-free; requested
+    statistics are returned as per-rank partial sums for
+    :func:`reduce_shard_stats`.
+
+    Parameters
+    ----------
+    src : Mesh or zarr group
+        Lazy memmap ``Mesh`` or zarr mesh group.
+    device_mesh : DeviceMesh
+        1-D device mesh the sample is sharded over.
+    rank, world_size : int
+        This rank and the number of ranks sharing the cells.
+    cell_window : Tensor, optional
+        Cell-subsample cyclic block (identical on every rank).
+    stats : set of str
+        Whole-sample statistics (:data:`SHARD_STATS`) whose float64 partial
+        sums over this rank's owned vertices / own cells to return.
+
+    Returns
+    -------
+    LocalMeshShard
+        Local mesh, global sizes, partial statistics, and local-to-global
+        vertex remap table.
+    """
+    n_src_points, n_src_cells = _mesh_counts(src)
+    cells_src = src["cells"] if _is_zarr(src) else src.cells
+    points_src = src["points"] if _is_zarr(src) else src.points
+    n_cells = n_src_cells if cell_window is None else len(cell_window)
+    if n_cells < world_size:
+        raise ValueError(
+            f"cannot split {n_cells} cells over {world_size} ranks; use a larger "
+            "subsample_n_cells or replicate this mesh"
+        )
+    cell_sizes = tuple(compute_split_shapes(n_cells, world_size))
+    start = sum(cell_sizes[:rank])
+    stop = start + cell_sizes[rank]
+
+    # Every rank derives the same owned-vertex partition and halo remap table
+    # deterministically from the (windowed) connectivity; integers, read
+    # sequentially, with zero cross-rank communication.
+    all_cells = _source_rows(src, cells_src, cell_window, n_src_cells)
+    own_cells = all_cells[start:stop]
+
+    uniq, inverse = torch.unique(all_cells.reshape(-1), return_inverse=True)
+    n_uniq = len(uniq)
+    verts_per_cell = all_cells.shape[1] if all_cells.ndim > 1 else 1
+    own_ent = inverse[start * verts_per_cell : stop * verts_per_cell]
+
+    ref_own = torch.zeros(n_uniq, dtype=torch.bool)
+    ref_own[own_ent] = True
+
+    # Balanced deterministic ownership among referencing ranks: for each
+    # vertex u, pick the referencing rank minimizing (r - u) % world_size.
+    # Guarantees owner[u] actually references u, splits seam vertices evenly
+    # across ranks (avoiding empty shards), and needs zero communication.
+    chunk_of_entry = torch.repeat_interleave(
+        torch.arange(world_size, dtype=torch.long),
+        torch.tensor(cell_sizes, dtype=torch.long) * verts_per_cell,
+    )
+    priority = (chunk_of_entry - inverse) % world_size
+    min_priority = torch.full((n_uniq,), world_size, dtype=torch.long)
+    min_priority.scatter_reduce_(0, inverse, priority, reduce="amin")
+    owner = (min_priority + torch.arange(n_uniq, dtype=torch.long)) % world_size
+
+    owned_ref_counts = torch.bincount(owner, minlength=world_size)
+    # Without a window the unsharded sample keeps every source point; assign
+    # any unreferenced (loose) vertices to rank 0's owned slice so total point
+    # count and POINT_MEAN match the global layout.
+    loose = None
+    n_loose = 0
+    if cell_window is None and n_uniq < n_src_points:
+        loose_mask = torch.ones(n_src_points, dtype=torch.bool)
+        loose_mask[uniq] = False
+        loose = torch.nonzero(loose_mask).squeeze(-1)
+        n_loose = len(loose)
+
+    owned_counts = owned_ref_counts.clone()
+    owned_counts[0] += n_loose
+    owned_sizes = tuple(int(c) for c in owned_counts.tolist())
+    n_points = n_src_points if cell_window is None else n_uniq
+
+    # Order this rank's local vertices as [owned | halo].
+    owned_mask = owner == rank
+    halo_mask = ref_own & ~owned_mask
+    owned_ref_ids = uniq[owned_mask]
+    if rank == 0 and loose is not None:
+        owned_ids = torch.cat([owned_ref_ids, loose])
+    else:
+        owned_ids = owned_ref_ids
+    halo_ids = uniq[halo_mask]
+    local_ids = torch.cat([owned_ids, halo_ids])
+    n_owned = len(owned_ids)
+
+    # Renumber this rank's cells into [0, len(local_ids)).
+    local_pos = torch.empty(n_uniq, dtype=torch.long)
+    local_pos[owned_mask] = torch.arange(len(owned_ref_ids), dtype=torch.long)
+    local_pos[halo_mask] = n_owned + torch.arange(len(halo_ids), dtype=torch.long)
+    local_cells = local_pos[own_ent].to(own_cells.dtype).reshape(own_cells.shape)
+
+    # Global index of every vertex in ``uniq`` within the owned-partitioned
+    # point axis, and this rank's [0, len(local_ids)) -> [0, n_points) table.
+    order = torch.argsort(owner, stable=True)
+    ref_offsets = torch.zeros(world_size, dtype=torch.long)
+    ref_offsets[1:] = torch.cumsum(owned_ref_counts[:-1], dim=0)
+    pos_in_owner = torch.empty(n_uniq, dtype=torch.long)
+    pos_in_owner[order] = torch.arange(
+        n_uniq, dtype=torch.long
+    ) - torch.repeat_interleave(ref_offsets, owned_ref_counts)
+    owned_offsets = torch.zeros(world_size, dtype=torch.long)
+    owned_offsets[1:] = torch.cumsum(owned_counts[:-1], dim=0)
+    global_of_uniq = owned_offsets[owner] + pos_in_owner
+
+    local_to_global = torch.empty(len(local_ids), dtype=own_cells.dtype)
+    local_to_global[:n_owned] = (
+        owned_offsets[rank] + torch.arange(n_owned, dtype=torch.long)
+    ).to(own_cells.dtype)
+    local_to_global[n_owned:] = global_of_uniq[halo_mask].to(own_cells.dtype)
+
+    points = _source_rows(src, points_src, local_ids, n_src_points)
+
+    stat_values: dict[str, torch.Tensor] = {}
+    if POINT_MEAN in stats:
+        # Partial sum over this rank's owned vertices (including any loose
+        # vertices on rank 0): seam vertices count once across all ranks.
+        stat_values[POINT_SUM] = points[:n_owned].to(torch.float64).sum(dim=0)
+        stat_values[POINT_COUNT] = torch.tensor([float(n_owned)], dtype=torch.float64)
+
+    cell_selection = (
+        slice(start, stop) if cell_window is None else cell_window[start:stop]
+    )
+    mesh = Mesh(
+        points=points,
+        cells=local_cells,
+        point_data=_source_tree(src, "point_data", local_ids, n_src_points),
+        cell_data=_source_tree(src, "cell_data", cell_selection, n_src_cells),
+        global_data=(
+            io_zarr._read_tree(src, "global_data")
+            if _is_zarr(src)
+            else _read_leaves(src.global_data)
+        ),
+    )
+    if cell_window is not None:
+        # Horvitz-Thompson factor of the window, as _subsample_mesh_cells.
+        scale_measures(mesh, n_src_cells / n_cells)
+    if AREA_WEIGHTED_CENTER in stats:
+        # Partial sums over this rank's own cells (cells are not duplicated);
+        # the window's uniform measure factor cancels in the ratio.
+        areas = mesh.cell_areas.to(torch.float64)
+        centroids = mesh.cell_centroids.to(torch.float64)
+        stat_values[AREA_MOMENT] = (centroids * areas.unsqueeze(-1)).sum(dim=0)
+        stat_values[AREA_TOTAL] = areas.sum().reshape(1)
+    return LocalMeshShard(
+        mesh=mesh,
+        info=LocalShardInfo(
+            device_mesh=device_mesh,
+            rank=rank,
+            cell_sizes=cell_sizes,
+            point_sizes=owned_sizes,
+            local_n_points=len(local_ids),
+            n_points=n_points,
+        ),
+        stats=TensorDict(stat_values, batch_size=[]),
+        local_to_global=local_to_global,
+    )
+
+
 # ---- rebuild (device side, after the ShardTensor wrap) --------------------------
 
 
@@ -1028,16 +1248,12 @@ class MeshReader(_MeshReaderBase):
         domain_parallel : dict, optional
             Optional dict to configure domain-parallel (rank-local)
             reading; see :mod:`physicsnemo.datapipes._domain_parallel` for
-            the schema. The mesh has two batch axes, ``points`` (points +
-            point_data) and ``cells`` (cell_data), each gated by
-            ``auto_shard_size`` or pinned via ``placements``
-            (``{"points": "shard"}``). Composes with the ``subsample_*``
-            options: a point cloud reads only this rank's chunk of the
-            (rank-consistent) subsample window; a mesh with cells is
-            subsampled in full first, since cell subsampling compacts the
-            point set globally. The sample returns as a proto payload that
-            ``MeshDataset`` assembles into a ShardTensor-backed ``Mesh`` on
-            the GPU.
+            the schema. Sharded cells follow ``mesh_layout`` (``"global"`` by
+            default, for routed-gather ShardTensor meshes; set
+            ``"mesh_layout": "local"`` to opt into rank-local cell shards,
+            see :mod:`physicsnemo.datapipes._local_shard`). The sample
+            returns as a payload that ``MeshDataset`` turns into a
+            ShardTensor-backed ``Mesh`` on the device.
         device_mesh : torch.distributed.device_mesh.DeviceMesh, optional
             1-D device mesh for domain-parallel reading; required with
             ``domain_parallel``. Constructed and injected at runtime.
@@ -1049,6 +1265,8 @@ class MeshReader(_MeshReaderBase):
         self.subsample_n_points = subsample_n_points
         self.subsample_n_cells = subsample_n_cells
         self._init_common(domain_parallel, device_mesh)
+        # "local" layout: statistics the transforms need (request_shard_stats).
+        self._shard_stats: frozenset[str] = frozenset()
 
         if not self._root.exists():
             raise FileNotFoundError(f"Path not found: {self._root}")
@@ -1088,8 +1306,37 @@ class MeshReader(_MeshReaderBase):
         # reach the dataset files, and readers on Lustre take no write locks.
         return Mesh.load(mesh_path, mode="r")
 
-    def _load_domain_parallel(self, index: int) -> ShardedProto:
-        """Rank-local read: this rank's share of the (windowed) mesh as a proto."""
+    def request_shard_stats(self, stats: set[str] | frozenset[str]) -> None:
+        """Compute partial sums for these whole-sample statistics in ``"local"`` reads.
+
+        Called by :class:`~physicsnemo.datapipes.MeshDataset` with the union
+        of its transforms' ``required_shard_stats()``; see
+        :data:`physicsnemo.datapipes._local_shard.SHARD_STATS`.
+        """
+        unknown = set(stats) - SHARD_STATS
+        if unknown:
+            raise ValueError(f"unknown shard statistics {sorted(unknown)}")
+        self._shard_stats = frozenset(stats)
+
+    def _load_local_shard(self, index: int, prep: _PreparedSubmesh) -> LocalMeshShard:
+        """``"local"`` layout: this rank's cells with their owned and halo vertices."""
+        device_mesh = self._domain_parallel.device_mesh
+        rank, world_size = device_mesh.get_local_rank(0), device_mesh.size(0)
+        return read_local_cell_shard(
+            prep.src,
+            device_mesh=device_mesh,
+            rank=rank,
+            world_size=world_size,
+            cell_window=prep.cell_window,
+            stats=self._shard_stats,
+        )
+
+    def _load_domain_parallel(self, index: int) -> ShardedProto | LocalMeshShard:
+        """Rank-local read: this rank's share of the (windowed) mesh.
+
+        A mesh with sharded cells under the ``"local"`` layout returns a
+        :class:`LocalMeshShard`; everything else a :class:`ShardedProto`.
+        """
         mesh_path = self._paths[index]
         sub_kw = dict(
             n_cells_sub=self.subsample_n_cells,
@@ -1108,6 +1355,12 @@ class MeshReader(_MeshReaderBase):
         (shard_points, shard_cells) = resolve_mesh_placements(
             {"": (prep.n_points, prep.n_cells)}, self._domain_parallel
         )[""]
+        if (
+            prep.n_cells > 0
+            and shard_cells
+            and self._domain_parallel.mesh_layout == "local"
+        ):
+            return self._load_local_shard(index, prep)
         tensors, sharded = _read_prepared(prep, shard_points, shard_cells, device_mesh)
         return ShardedProto(
             tensors=tensors, sharded=sharded, device_mesh=device_mesh, kind="mesh"
@@ -1314,7 +1567,8 @@ class DomainMeshReader(_MeshReaderBase):
             ``boundaries.<name>.cells``, or ``boundaries.<name>`` for both.
             ``extra_boundaries`` are pinned to replicate by default (they
             exist for whole-geometry queries such as SDF) but an explicit
-            ``placements`` entry overrides that.
+            ``placements`` entry overrides that. Only the ``"global"``
+            ``mesh_layout`` is supported (the default here).
         device_mesh : torch.distributed.device_mesh.DeviceMesh, optional
             1-D device mesh for domain-parallel reading; required with
             ``domain_parallel``. Constructed and injected at runtime.
@@ -1361,6 +1615,13 @@ class DomainMeshReader(_MeshReaderBase):
             interior_n_points_range = (lo, hi)
         self.interior_n_points_range = interior_n_points_range
         self._init_common(domain_parallel, device_mesh)
+        if (
+            self._domain_parallel is not None
+            and self._domain_parallel.mesh_layout == "local"
+        ):
+            raise NotImplementedError(
+                'DomainMeshReader supports only domain_parallel mesh_layout "global"'
+            )
         self._extra_boundaries = extra_boundaries or {}
 
         if not self._root.exists():
