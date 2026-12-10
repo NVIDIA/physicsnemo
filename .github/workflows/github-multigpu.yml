@@ -58,7 +58,7 @@ permissions:
 
 jobs:
   multigpu:
-    uses: NVIDIA/physicsnemo-testing/.github/workflows/multigpu.yml@v0.1.2
+    uses: NVIDIA/physicsnemo-testing/.github/workflows/multigpu.yml@v0.1.3
     with:
       stream: ${{ inputs.stream || 'both' }}
       publish-coverage: ${{ inputs.publish-coverage || false }}

@@ -33,5 +33,5 @@ permissions:
 
 jobs:
   refresh:
-    uses: NVIDIA/physicsnemo-testing/.github/workflows/testmon-refresh.yml@v0.1.2
+    uses: NVIDIA/physicsnemo-testing/.github/workflows/testmon-refresh.yml@v0.1.3
     secrets: inherit

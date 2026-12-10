@@ -14,37 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Merge queue passthrough only.
-# Posts auto-pass commit statuses for required GPU PR checks on the temporary
-# merge-queue branch to clear branch protection. The real checks already ran
-# on the PR via github-pr.yml (which only triggers on copy-pr-bot's
-# `pull-request/[0-9]+` branches and never fires on `merge_group`).
+# Merge queue passthrough: posts auto-pass commit statuses for required GPU PR
+# checks (`pr / Testmon`, `pr / Coverage`) on the temporary merge-queue branch.
+# The job is in NVIDIA/physicsnemo-testing.
 name: merge-queue-status-passthrough
 
 on:
   merge_group:
 
 permissions:
-  statuses: write
   contents: read
+  statuses: write
 
 jobs:
-  post-merge-queue-statuses:
-    name: Post merge-queue passthrough statuses
-    runs-on: ubuntu-latest
-    steps:
-      - name: Post merge-queue passthrough statuses
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const contexts = ["pr / Coverage", "pr / Testmon"];
-            for (const ctx of contexts) {
-              await github.rest.repos.createCommitStatus({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                sha: context.sha,
-                state: "success",
-                context: ctx,
-                description: "Auto-pass for merge queue"
-              });
-            }
+  passthrough:
+    uses: NVIDIA/physicsnemo-testing/.github/workflows/merge-queue-passthrough.yml@v0.1.3
