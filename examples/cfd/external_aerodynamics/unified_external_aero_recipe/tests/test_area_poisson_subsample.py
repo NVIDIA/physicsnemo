@@ -1,0 +1,302 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""``AreaPoissonSubsampleMesh``, the area-law draw of a surface's cells, and
+``drivaer_ml_surface_area.yaml``, which scores a model on it."""
+
+import re
+import shlex
+from pathlib import Path
+
+import hydra
+import pytest
+import torch
+from collate import build_collate_fn
+from datasets import apply_model_config, build_dataset, load_dataset_config
+from domain_transforms import AreaPoissonSubsampleMesh
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+from output_normalize import normalize_output_to_tensordict, resolve_output_layout
+
+from physicsnemo.datapipes.protocols import DatasetBase
+from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus.measure import cell_measures, scale_measures
+
+_RECIPE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _graded_plate(n: int = 50, ratio: float = 10.0) -> Mesh:
+    """A unit plate of ``2 n^2`` triangles whose x-spacing grows ``ratio``-fold
+    across it, so a cell's area and its share of the cells differ."""
+    t = torch.linspace(0.0, 1.0, n + 1)
+    gx, gy = torch.meshgrid((ratio**t - 1.0) / (ratio - 1.0), t, indexing="ij")
+    points = torch.stack((gx.flatten(), gy.flatten(), torch.zeros(gx.numel())), -1)
+    idx = torch.arange((n + 1) ** 2).reshape(n + 1, n + 1)
+    v00, v10 = idx[:-1, :-1].flatten(), idx[1:, :-1].flatten()
+    v01, v11 = idx[:-1, 1:].flatten(), idx[1:, 1:].flatten()
+    cells = torch.cat(
+        (torch.stack((v00, v10, v11), -1), torch.stack((v00, v11, v01), -1))
+    )
+    return Mesh(points=points, cells=cells)
+
+
+def _draw(mesh: Mesh, n_expected: int, seed: int, device="cpu") -> Mesh:
+    t = AreaPoissonSubsampleMesh(n_cells_expected=n_expected)
+    t.set_generator(torch.Generator(device=device).manual_seed(seed))
+    return t(mesh)
+
+
+def test_inclusion_probabilities_and_weights_are_exact():
+    """Below the cap pi_i = n * a_i / A, so every kept cell's measure is
+    a_i / pi_i = A / n, and a measure the mesh carries already (here 2x, as
+    an earlier subsample records) is multiplied, not replaced. The points no
+    kept cell uses are gone."""
+    mesh = _graded_plate()
+    areas, n_expected = mesh.cell_areas, 500
+    assert n_expected * areas.max() / areas.sum() < 1.0  # no cell is capped
+    scale_measures(mesh, 2.0)
+    sub = _draw(mesh, n_expected, seed=0)
+    assert 0 < sub.n_cells < mesh.n_cells
+    expected = 2.0 * areas.sum() / n_expected
+    torch.testing.assert_close(
+        cell_measures(sub), expected.expand(sub.n_cells), rtol=1e-5, atol=0.0
+    )
+    assert torch.equal(torch.unique(sub.cells), torch.arange(sub.n_points))
+    ### Large cells are kept more often than small ones.
+    kept_small = (sub.cell_areas < areas.median()).float().mean()
+    assert kept_small < 0.4
+
+
+def test_the_measure_sum_is_the_total_area_in_expectation():
+    """Over many draws the mean measure sum is the surface's area and the mean
+    kept count is ``n_cells_expected`` (each draw's relative spread is about
+    1 / sqrt(1000), so 200 draws put the means within 1%)."""
+    mesh = _graded_plate()
+    totals, counts = [], []
+    for seed in range(200):
+        sub = _draw(mesh, 1000, seed)
+        totals.append(float(cell_measures(sub).sum()))
+        counts.append(sub.n_cells)
+    assert len(set(counts)) > 1  # the kept count varies
+    assert sum(totals) / len(totals) == pytest.approx(
+        float(mesh.cell_areas.sum()), rel=0.01
+    )
+    assert sum(counts) / len(counts) == pytest.approx(1000, rel=0.01)
+
+
+def test_the_probability_is_capped_at_one():
+    """With a large expected count the largest cells reach probability one:
+    they are kept in every draw with their own area as measure. The deficit
+    goes to the others, which share one probability per unit area, so their
+    measures are equal, and the expected count stays ``n_cells_expected``."""
+    mesh = _graded_plate()
+    areas, n_expected = mesh.cell_areas, 2000
+    capped = n_expected * areas / areas.sum() >= 1.0
+    assert int(capped.sum()) == 100  # the largest column of cells
+    big = areas[capped].min()
+    counts = []
+    for seed in range(20):
+        sub = _draw(mesh, n_expected, seed)
+        counts.append(sub.n_cells)
+        kept, measure = sub.cell_areas, cell_measures(sub)
+        at_one = torch.isclose(measure, kept, rtol=1e-5)
+        assert int((kept >= big).sum()) == int(capped.sum())
+        assert bool(at_one[kept >= big].all())
+        rest = measure[~at_one]
+        assert rest.numel() > 0 and bool((rest > kept[~at_one]).all())
+        torch.testing.assert_close(rest, rest[0].expand_as(rest), rtol=1e-5, atol=0.0)
+    assert sum(counts) / len(counts) == pytest.approx(n_expected, rel=0.01)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="needs CUDA"
+            ),
+        ),
+    ],
+)
+def test_a_seeded_generator_on_the_samples_device_reproduces_the_draw(device):
+    """The same seed gives the same cells, another seed other cells, and
+    ``set_epoch`` reseeds as the library's transforms do. On CUDA the
+    generator is ``torch.Generator(device="cuda")``, without an index, as
+    ``MeshDataset.set_generator`` makes it, and the sample is on ``cuda:N``."""
+    if device == "cuda":
+        device = f"cuda:{torch.cuda.current_device()}"
+    mesh = _graded_plate().to(device)
+    gen_device = torch.device(device).type
+    a, b = _draw(mesh, 500, 3, gen_device), _draw(mesh, 500, 3, gen_device)
+    assert torch.equal(a.points, b.points) and torch.equal(a.cells, b.cells)
+    assert torch.equal(cell_measures(a), cell_measures(b))
+    assert not torch.equal(a.cells, _draw(mesh, 500, 4, gen_device).cells)
+    t = AreaPoissonSubsampleMesh(n_cells_expected=500)
+    t.set_generator(torch.Generator(device=gen_device).manual_seed(3))
+    t.set_epoch(1)
+    first = t(mesh)
+    t.set_epoch(1)
+    assert torch.equal(t(mesh).cells, first.cells)
+    if gen_device == "cuda":
+        with pytest.raises(RuntimeError, match="generator"):
+            _draw(mesh, 500, 3, "cpu")
+
+
+def test_all_zero_areas_are_refused_and_small_meshes_pass():
+    """A surface without a cell of positive area has no area law: refused. A
+    mesh at or below the expected count passes unchanged."""
+    flat = Mesh(
+        points=torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]]),
+        cells=torch.tensor([[0, 1, 2], [1, 2, 3], [0, 1, 3]]),
+    )
+    with pytest.raises(ValueError, match="positive, finite area"):
+        _draw(flat, 1, seed=0)
+    mesh = _graded_plate(n=4)
+    assert _draw(mesh, mesh.n_cells, seed=0) is mesh
+
+
+def _readme_overrides() -> list[str]:
+    """The overrides of the README's ``drivaer_ml_surface_area`` command."""
+    readme = (_RECIPE_ROOT / "README.md").read_text()
+    match = re.search(
+        r"python src/infer\.py [^\n]*drivaer_ml_surface_area(?:[^\n]*\\\n)*[^\n]*",
+        readme,
+    )
+    assert match, "README has no drivaer_ml_surface_area command"
+    command = match.group(0).replace("<the trained run_id>", "area")
+    return shlex.split(command.replace("\\\n", " "))[2:]
+
+
+def test_the_area_dataset_is_drivaer_ml_surface_with_the_area_draw():
+    """The file is drivaer_ml_surface.yaml with a 1,000,000-cell reader pool
+    and the area draw in SubsampleMesh's place, before SurfaceMeshToDomainMesh."""
+    ours = load_dataset_config(
+        _RECIPE_ROOT / "datasets" / "drivaer_ml_surface_area.yaml"
+    )
+    base = load_dataset_config(_RECIPE_ROOT / "datasets" / "drivaer_ml_surface.yaml")
+    ours, base = OmegaConf.to_container(ours), OmegaConf.to_container(base)
+    assert ours["pipeline"]["reader"].pop("subsample_n_cells") == 1_000_000
+    base["pipeline"]["reader"].pop("subsample_n_cells")
+    ours_steps, base_steps = (
+        ours["pipeline"].pop("transforms"),
+        base["pipeline"].pop("transforms"),
+    )
+    i = next(
+        k for k, t in enumerate(base_steps) if t["_target_"].endswith(":SubsampleMesh}")
+    )
+    assert ours_steps[i] == {
+        "_target_": "${dp:AreaPoissonSubsampleMesh}",
+        "n_cells_expected": "${sampling_resolution}",
+    }
+    assert ours_steps[i + 1]["_target_"].endswith(":SurfaceMeshToDomainMesh}")
+    assert ours_steps[:i] + ours_steps[i + 1 :] == base_steps[:i] + base_steps[i + 1 :]
+    assert ours == base
+
+
+def test_the_readme_command_scores_a_synthetic_case(tmp_path):
+    """The README's infer command composes. On a synthetic case its dataset
+    keeps a varying share of the cells, scored at their centroids, and the
+    batch collates and runs one forward of the model."""
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(config_name="infer", overrides=_readme_overrides())
+    assert (
+        cfg.dataset == "drivaer_ml_surface_area" and cfg.sampling_resolution == 200000
+    )
+    ds_cfg = load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml")
+    draw = OmegaConf.merge(ds_cfg, {"sampling_resolution": cfg.sampling_resolution})
+    assert [
+        t["n_cells_expected"]
+        for t in OmegaConf.to_container(draw.pipeline.transforms, resolve=True)
+        if t["_target_"].endswith(".AreaPoissonSubsampleMesh")
+    ] == [200000]
+
+    vehicle = _graded_plate(n=20)
+    n = vehicle.n_cells
+    g = torch.Generator().manual_seed(0)
+    vehicle = Mesh(
+        points=vehicle.points,
+        cells=vehicle.cells,
+        cell_data={
+            "pMeanTrim": torch.randn(n, generator=g),
+            "wallShearStressMeanTrim": torch.randn(n, 3, generator=g),
+        },
+        global_data={"TimeValue": torch.tensor(0.0)},
+    )
+    case = DomainMesh(
+        interior=Mesh(points=torch.zeros(0, 3)),
+        boundaries={"vehicle": vehicle},
+        global_data={
+            "U_inf": torch.tensor([38.89, 0.0, 0.0]),
+            "rho_inf": torch.tensor(1.205),
+            "p_inf": torch.tensor(0.0),
+            "nu": torch.tensor(1.5e-5),
+            "L_ref": torch.tensor(5.0),
+        },
+    )
+    path = tmp_path / "run_1" / "case.pdmsh"
+    path.parent.mkdir()
+    case.save(path)
+    ### The same command at a count the synthetic case can hold.
+    small = OmegaConf.merge(
+        ds_cfg,
+        {"dataset_paths": {"drivaer_ml": str(tmp_path)}, "sampling_resolution": 200},
+    )
+    ds_cfg = apply_model_config(small, cfg)
+    dataset = build_dataset(ds_cfg, augment=False, device=None, num_workers=1)
+    try:
+        counts = []
+        for seed in range(3):
+            dataset.set_generator(torch.Generator().manual_seed(seed))
+            domain, _ = dataset[0]
+            counts.append(domain.interior.n_points)
+    finally:
+        DatasetBase.close(dataset)
+    assert len(set(counts)) > 1 and all(0 < c < n for c in counts)
+    surface = domain.boundaries["vehicle"]
+    torch.testing.assert_close(domain.interior.points, surface.cell_centroids)
+
+    targets = OmegaConf.to_container(ds_cfg.targets)
+    collate = build_collate_fn(
+        input_type=cfg.input_type,
+        forward_kwargs_spec=OmegaConf.to_container(cfg.forward_kwargs, resolve=True),
+        target_config=targets,
+    )
+    batch = collate([(domain, {})])
+    ### The metrics weight each scored point by its kept cell's measure.
+    torch.testing.assert_close(
+        batch["target_measure"].reshape(-1), cell_measures(surface)
+    )
+    model_cfg = OmegaConf.merge(
+        cfg.model,
+        {"out_dim": 4, "n_layers": 1, "n_hidden": 16, "n_head": 2, "slice_num": 4},
+    )
+    model = hydra.utils.instantiate(model_cfg, _convert_="partial")
+    with torch.no_grad():
+        output = model(**batch["forward_kwargs"])
+    pred = normalize_output_to_tensordict(
+        output,
+        targets,
+        cfg.output_type,
+        targets=batch["targets"],
+        **resolve_output_layout(cfg),
+    )
+    for name in targets:
+        assert pred[name].shape == batch["targets"][name].shape
+        assert bool(torch.isfinite(pred[name]).all())
