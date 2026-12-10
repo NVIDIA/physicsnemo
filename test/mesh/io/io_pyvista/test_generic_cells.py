@@ -1146,6 +1146,25 @@ def test_polygon_vtk_drops_is_fanned_and_the_surface_stays_closed(unstructured):
     assert (_edge_counts(mesh.cells) == 2).all()
 
 
+@pytest.mark.parametrize("unstructured", [False, True])
+@pytest.mark.parametrize("with_triangle", [False, True])
+def test_lone_polygon_vtk_drops_is_fanned(unstructured, with_triangle):
+    """A mesh whose only polygon VTK splits into no triangle is fanned too."""
+    cap = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 0, 0], [0.0, 1, 0]])
+    triangle = np.array([[5.0, 0, 0], [6.0, 0, 0], [5.0, 1, 0]])
+    faces = [5, 0, 1, 2, 3, 4] + ([3, 5, 6, 7] if with_triangle else [])
+    polydata = pv.PolyData(np.concatenate([cap, triangle]), faces=faces)
+    polydata.point_data["p"] = np.arange(8.0)
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    mesh = from_pyvista(source)
+
+    expected = _fan([0, 1, 2, 3, 4], 8) + ([[5, 6, 7]] if with_triangle else [])
+    assert mesh.cells.tolist() == expected
+    assert mesh.points[8].tolist() == pytest.approx([0.4, 0.4, 0.0])
+    assert mesh.point_data["p"][8].item() == pytest.approx(2.0)
+
+
 def test_colliding_vtk_diagonals_are_fanned():
     """Two real faces whose VTK diagonals coincide are fanned, so no edge is non-manifold."""
     ### A quad and a pentagon of an OpenFOAM boundary that share two
