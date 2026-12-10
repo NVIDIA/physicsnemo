@@ -16,6 +16,7 @@
 
 """Focused safety tests for linear generic VTK cell conversion."""
 
+import functools
 import inspect
 import subprocess
 import sys
@@ -1166,6 +1167,50 @@ def test_colliding_vtk_diagonals_are_fanned():
 
     assert mesh.cells.tolist() == _fan([0, 2, 3, 5], 6) + _fan([0, 1, 4, 3, 2], 7)
     assert _edge_counts(mesh.cells).max() == 2
+
+
+@pytest.mark.parametrize("unstructured", [False, True])
+def test_polygon_split_check_does_not_depend_on_chunks(monkeypatch, unstructured):
+    """Checking one polygon at a time gives the same mesh as checking all at once."""
+    ### The closed prism of hanging-node faces, the two faces whose VTK
+    ### diagonals coincide, and a heptagon that VTK splits correctly.
+    prism_points = np.concatenate([_HANGING_NODE_FACE, _HANGING_NODE_FACE - [0, 0, 1]])
+    prism = [[7, *range(7)], [7, *range(13, 6, -1)]]
+    prism += [[4, i, i + 7, (i + 1) % 7 + 7, (i + 1) % 7] for i in range(7)]
+    collision_points = np.array(
+        [
+            [0.80509055, 1.3701948, 1.224843],
+            [0.8024448, 1.3575118, 1.211203],
+            [0.79767466, 1.3812817, 1.2344762],
+            [0.82015, 1.3832408, 1.2359446],
+            [0.8126095, 1.3582656, 1.2087677],
+            [0.81547546, 1.3717744, 1.2234923],
+        ]
+    )
+    collision = [[4, 14, 16, 17, 19], [5, 14, 15, 18, 17, 16]]
+    angles = np.linspace(0.0, 2.0 * np.pi, 7, endpoint=False)
+    heptagon_points = np.stack([np.cos(angles), np.sin(angles), 0 * angles], axis=1)
+    points = np.concatenate(
+        [prism_points, collision_points + [5, 0, 0], heptagon_points + [10, 0, 0]]
+    )
+    faces = np.concatenate(prism + collision + [[7, *range(20, 27)]])
+    polydata = pv.PolyData(points, faces=faces)
+    polydata.cell_data["face"] = np.arange(polydata.n_cells)
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    expected = from_pyvista(source)
+    monkeypatch.setattr(
+        io_pyvista,
+        "_refan_failed_polygons",
+        functools.partial(io_pyvista._refan_failed_polygons, chunk_size=1),
+    )
+    mesh = from_pyvista(source)
+
+    ### Both prism caps and both colliding faces get a center point.
+    assert expected.n_points == len(points) + 4
+    assert torch.equal(mesh.points, expected.points)
+    assert torch.equal(mesh.cells, expected.cells)
+    assert torch.equal(mesh.cell_data["face"], expected.cell_data["face"])
 
 
 def test_repeated_vtk_child_is_fanned(monkeypatch):
