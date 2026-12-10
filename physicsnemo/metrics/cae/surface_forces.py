@@ -108,8 +108,8 @@ def surface_force_moment_coefficients(
         Per-cell :math:`\mathbf{C}_f`, of shape :math:`(N_{cells}, 3)`.
     flow_direction : torch.Tensor
         Freestream velocity of shape :math:`(3,)`, which sets the drag axis.
-        Must be nonzero. This is not checked, since a check would sync, and a
-        zero vector gives zero drag and side coefficients.
+        Must be nonzero: a zero vector gives zero ``CD``, ``CS``, ``CMR`` and
+        ``CMP`` with no error, since a check would sync.
     up_direction : torch.Tensor
         "Up" reference of shape :math:`(3,)`, which sets the lift axis after
         its part along the flow is removed.
