@@ -1341,9 +1341,10 @@ def _polydata_surface_triangles(
             triangulated_faces, face_output_parent_ids = _triangulate_with_parent_ids(
                 faces, face_parent_ids
             )
-            if not triangulated_faces.is_all_triangles:
+            ### No triangle at all is fine if every face is fanned later.
+            if triangulated_faces.n_cells and not triangulated_faces.is_all_triangles:
                 raise ValueError("VTK triangulation left non-triangle PolyData faces.")
-            triangle_parts.append(triangulated_faces.regular_faces)
+            triangle_parts.append(triangulated_faces.regular_faces.reshape(-1, 3))
             parent_parts.append(face_output_parent_ids)
 
     if n_strips > 0:
@@ -1501,11 +1502,8 @@ def _select_and_linearize_unstructured_grid(
     unexpected_types = np.unique(
         linearized.celltypes[linearized.celltypes != simplex_type]
     )
-    if linearized.n_cells == 0 or len(unexpected_types) > 0:
-        output_names = (
-            ", ".join(_vtk_cell_type_name(int(t)) for t in unexpected_types)
-            or "no output cells"
-        )
+    if len(unexpected_types) > 0:
+        output_names = ", ".join(_vtk_cell_type_name(int(t)) for t in unexpected_types)
         raise ValueError(
             f"Could not linearize manifold dimension {target_dim} to "
             f"{simplex_type.name}; VTK returned {output_names}."
@@ -1899,7 +1897,10 @@ def from_pyvista(
             tri_faces = np.asarray(pyvista_mesh.cell_connectivity).reshape(-1, 3).copy()
         elif isinstance(pyvista_mesh, pv.UnstructuredGrid):
             # cells_dict materializes independent regular connectivity arrays.
-            tri_faces = pyvista_mesh.cells_dict[np.uint8(pv.CellType.TRIANGLE)]
+            # It has no triangles if VTK split every polygon into none.
+            tri_faces = pyvista_mesh.cells_dict.get(
+                np.uint8(pv.CellType.TRIANGLE), np.empty((0, 3), dtype=np.int64)
+            )
         else:
             raise NotImplementedError(
                 f"Only PolyData and UnstructuredGrid are supported for manifold dimension 2, got {type(pyvista_mesh)=}."
