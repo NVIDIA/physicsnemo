@@ -18,7 +18,10 @@
 # 1,000,000-cell reader pool and AreaPoissonSubsampleMesh in place of
 # SubsampleMesh. It keeps about `sampling_resolution` cells with probability
 # proportional to their area, so the kept count varies (see the README's
-# "Infer"). The lists are copied, since a merge replaces a list whole.
+# "Infer"). The lists are copied, since a merge replaces a list whole. The
+# pool is the reader's contiguous cell block, as in drivaer_ml_surface.yaml, so
+# it covers the whole surface only on files stored in a spatially mixed cell
+# order, as the DrivAerML files are.
 
 train_datadir: ${dataset_paths.drivaer_ml}
 

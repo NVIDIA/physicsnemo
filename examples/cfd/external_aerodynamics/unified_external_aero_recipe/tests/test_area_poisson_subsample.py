@@ -170,6 +170,15 @@ def test_all_zero_areas_are_refused_and_small_meshes_pass():
     assert _draw(mesh, mesh.n_cells, seed=0) is mesh
 
 
+def test_an_empty_draw_is_refused():
+    """A tiny budget can keep no cell, which no later step can use: refused,
+    naming the budget. The same budget keeps a cell on another seed."""
+    plate = _graded_plate(n=10, ratio=2.0)
+    with pytest.raises(ValueError, match="kept none of 200 cells"):
+        _draw(plate, 1, seed=1)
+    assert _draw(plate, 1, seed=2).n_cells == 1
+
+
 def _readme_overrides() -> list[str]:
     """The overrides of the README's ``drivaer_ml_surface_area`` command."""
     readme = (_RECIPE_ROOT / "README.md").read_text()

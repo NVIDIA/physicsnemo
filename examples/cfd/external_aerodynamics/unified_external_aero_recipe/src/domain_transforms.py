@@ -217,7 +217,10 @@ class AreaPoissonSubsampleMesh(MeshTransform):
     Raises
     ------
     ValueError
-        If a mesh to subsample has no cell of positive, finite area.
+        If a mesh to subsample has no cell of positive, finite area, or if the
+        draw keeps no cell. The chance of an empty draw is about
+        :math:`e^{-n}` for ``n_cells_expected`` :math:`= n`, so only tiny
+        budgets meet it.
     """
 
     def __init__(self, n_cells_expected: int) -> None:
@@ -244,9 +247,15 @@ class AreaPoissonSubsampleMesh(MeshTransform):
         ### The kept count is data-dependent: this nonzero, and the point
         ### compaction after it (as in SubsampleMesh), are the draw's host syncs.
         kept = (u < pi).nonzero(as_tuple=True)[0]
-        if kept.numel() == 0 and not bool(total > 0):
+        if kept.numel() == 0:
+            if not bool(total > 0):
+                raise ValueError(
+                    "AreaPoissonSubsampleMesh: no cell has a positive, finite area"
+                )
             raise ValueError(
-                "AreaPoissonSubsampleMesh: no cell has a positive, finite area"
+                f"AreaPoissonSubsampleMesh: the draw kept none of {n} cells; raise "
+                f"n_cells_expected ({self.n_cells_expected}), since the chance of "
+                "an empty draw is about exp(-n_cells_expected)"
             )
         kept_pi = pi[kept]
         mesh, _ = remove_isolated_points(mesh.slice_cells(kept))

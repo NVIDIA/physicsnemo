@@ -515,7 +515,9 @@ ${output_dir}/${run_id}/
   that on `drivaer_ml_surface` at the same `sampling_resolution` shows how
   much the model depends on the point density it is given. Set
   `sampling_resolution` below 1,000,000: at infer's default, the draw keeps
-  the pool unchanged.
+  the pool unchanged. The pool is the reader's contiguous cell block, as in
+  `drivaer_ml_surface`, so it covers the whole surface only on files whose
+  stored cells are spatially mixed, as the DrivAerML files' are.
 
   ```bash
   python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_area \
