@@ -24,12 +24,14 @@ We currently support the following datasets:
 - [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
   `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
 - DrivaerML
+- [HiLiftAeroML](https://huggingface.co/datasets/nvidia/HiLiftAeroML) surfaces,
+  from your own download, which `tools/convert_highlift.py` converts (see
+  [HiLiftAeroML](#hiliftaeroml))
 - ShiftSUV Estate
 - ShiftSUV Fastback
 
 Support for these datasets is coming imminently:
 - ShiftWING
-- HiftliftAeroML
 
 ## Dataset Handling
 
@@ -64,7 +66,7 @@ python src/train.py precision=bfloat16 training.num_epochs=100
 # 3. Run inference on a trained checkpoint
 #    (writes physical-unit .pdmsh predictions + CD/CL/CM for surface cases)
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=<the trained run_id> infer_split=test
+    run_id=<the trained run_id> train_split=full_train infer_split=full_test
 ```
 
 For the canonical CLI invocations of every named recipe (FA variants,
@@ -455,11 +457,12 @@ either key set.
 ```bash
 # Run a trained checkpoint over a split, writing physical-unit predictions
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=<the trained run_id> infer_split=test
+    run_id=<the trained run_id> train_split=full_train infer_split=full_test
 
 # Point at an explicit checkpoints directory instead of deriving from run_id
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=eval checkpoint_path=/path/to/run/checkpoints
+    run_id=eval checkpoint_path=/path/to/run/checkpoints \
+    train_split=full_train infer_split=full_test
 ```
 
 `infer.py` is the inference companion to `train.py`: it shares
@@ -760,6 +763,7 @@ python src/train.py model=geotransolver_volume dataset=drivaer_ml_volume \
 
 # GeoTransolver + GALE_FA, HiLift surface
 python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val \
     +model.attention_type=GALE_FA training.num_epochs=200 \
     sampling_resolution=100000
 
@@ -802,13 +806,16 @@ python src/train.py model=globe_surface dataset=drivaer_ml_surface \
 python src/train.py model=globe_volume dataset=drivaer_ml_volume \
     training.num_epochs=10000 sampling_resolution=50000
 
-# HiLift surface (vanilla GeoTransolver)
+# HiLift surface (vanilla GeoTransolver; convert the download first, see the
+# HiLiftAeroML section below)
 python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val \
     training.num_epochs=200 sampling_resolution=100000 \
     dataloader.prefetch_factor=4 dataloader.num_workers=4
 
 # HiLift volume
 python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume \
+    train_split=full_train val_split=full_val \
     compile=false training.num_epochs=200 sampling_resolution=100000
 
 # AirfRANS (convert the download first; see the AirfRANS section below)
@@ -974,6 +981,59 @@ split:
 
 ```bash
 python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
+    run_id=<run_id> train_split=full_train infer_split=full_test
+```
+
+### HiLiftAeroML
+
+[HiLiftAeroML](https://huggingface.co/datasets/nvidia/HiLiftAeroML)
+(Ashton et al., 2026) holds 1,800 wall-modeled LES solutions around 180
+variants of the NASA CRM-HL high-lift aircraft, each at 10 angles of attack,
+under the Creative Commons Attribution 4.0 licence (CC BY 4.0). The recipe
+ships no HiLiftAeroML data. `tools/convert_highlift.py` turns your download
+into the case files that `highlift_surface.yaml` reads. It needs each case's
+surface archive and reference values, and the split file:
+
+```bash
+hf download nvidia/HiLiftAeroML --repo-type dataset --local-dir <download> \
+    --include "geo_LHC*_AoA_*/boundary_*.vtu.tgz" \
+    --include "geo_LHC*_AoA_*/ref_values_*.csv" \
+    --include "splits/manifest.json"
+python tools/convert_highlift.py <download> <out_dir>
+```
+
+The patterns above fetch all 1,800 cases, about 22 TB. To fetch fewer,
+narrow both `geo_LHC*_AoA_*` patterns, for example to `geo_LHC001_AoA_*`
+for one geometry at its ten angles. Each surface archive is about 12 GB,
+and 21 GB unpacked. The converter unpacks one archive at a time into a
+temporary folder in `<out_dir>`. A case took 45 to 62 minutes and about
+140 GB of memory on a CPU node, and gives a 20 GB case file.
+Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh`:
+
+- `vehicle`, the half model's wall as triangles, with the release's seven
+  surface fields as cell data. It is closed except at the symmetry plane
+  `y = 0`, and its normals point into the aircraft.
+- `global_data`, the case's freestream (`U_inf`, `rho_inf`, `p_inf`,
+  `T_inf`, `L_ref`) in slug-inch-second-Rankine units.
+- An empty interior: the volume solutions are not converted, so
+  `highlift_volume.yaml` cannot read these files. The converter writes no
+  far field or symmetry plane either.
+
+The converter writes `manifest.json` beside the cases, listing only the
+cases it converted. Set `highlift_aero_ml: <out_dir>` in
+`datasets/dataset_paths.yaml` and train:
+
+```bash
+python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val
+```
+
+The manifest's splits come in families (`full`, `medium`, `scarce`,
+`geometry`, `aoa`, `stall`, ...), each with `_train`, `_val` and `_test`
+lists. To score a run on the test split:
+
+```bash
+python src/infer.py model=geotransolver_surface dataset=highlift_surface \
     run_id=<run_id> train_split=full_train infer_split=full_test
 ```
 

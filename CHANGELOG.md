@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: `tools/convert_highlift.py` converts a user's
+  HiLiftAeroML download from Hugging Face into the surface case files that
+  `dataset=highlift_surface` reads, so that dataset can be trained on without
+  a pre-converted copy.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
