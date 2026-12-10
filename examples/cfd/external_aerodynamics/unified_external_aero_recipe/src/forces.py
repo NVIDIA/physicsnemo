@@ -213,8 +213,9 @@ def enclosed_volume_evidence(
     one cavity, can enclose the opposite sign. A ``point_sets`` read with
     ``retain_cells_as`` carries them even when it keeps every cell.
 
-    The vehicle's cached geometry is left as it was, so the force integral that
-    follows computes the same values as without this check.
+    The check reuses the vehicle's cached cell geometry and leaves its caches as
+    they were, so the force integral that follows computes the same values as
+    without this check.
     """
     dtype = torch.float64
     device = vehicle.points.device
@@ -223,7 +224,10 @@ def enclosed_volume_evidence(
             [torch.zeros((), dtype=dtype, device=device)]
             + [torch.full((), math.inf, dtype=dtype, device=device)]
         )
-    vehicle = vehicle.strip_caches()
+    ### What the check computes stays in the copy's own cache containers.
+    vehicle = vehicle.strip_caches(
+        keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
+    )
     area_vectors = vehicle.cell_normals.to(dtype) * vehicle.cell_areas.to(
         dtype
     ).unsqueeze(-1)  # (C, 3)

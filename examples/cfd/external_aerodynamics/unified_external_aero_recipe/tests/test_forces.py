@@ -416,6 +416,20 @@ def test_a_symmetry_boundary_without_cells_counts_as_no_plane():
     )
 
 
+def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
+    """The evidence is the same with the vehicle's geometry cached or not, and the
+    check adds nothing to the vehicle's cache."""
+    vehicle = _sphere()
+    cold = forces.enclosed_volume_evidence(vehicle)
+    assert len(vehicle._cache.keys(include_nested=True, leaves_only=True)) == 0
+    _ = vehicle.cell_normals, vehicle.cell_areas, vehicle.cell_centroids
+    cached = dict(vehicle._cache.items(include_nested=True, leaves_only=True))
+    assert torch.equal(forces.enclosed_volume_evidence(vehicle), cold)
+    after = dict(vehicle._cache.items(include_nested=True, leaves_only=True))
+    assert after.keys() == cached.keys()
+    assert all(after[key] is value for key, value in cached.items())
+
+
 def test_force_context_checks_the_samples_orientation():
     """A correct declaration gives the same coefficients as integrating without the
     check, bit for bit, and a wrong one raises, about the ``symmetry`` boundary too."""
