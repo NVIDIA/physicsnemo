@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import importlib
+import warnings
 from typing import List, Tuple, Union
 
 import numpy as np
@@ -22,6 +23,7 @@ import torch
 from numpy.fft import fft, fftfreq
 
 from physicsnemo.core.version_check import check_version_spec
+from physicsnemo.core.warnings import LegacyFeatureWarning
 
 PV_AVAILABLE = check_version_spec("pyvista", hard_fail=False)
 
@@ -93,8 +95,19 @@ if PV_AVAILABLE:
         force_direction: np.ndarray = np.array([1, 0, 0]),
     ):
         """
-        Computes force coefficients for a given mesh. Output includes the pressure and skin
-        friction components. Can be used to compute lift and drag.
+        Computes force coefficients for a given mesh.
+
+        .. deprecated:: 2.4.0
+            Use
+            :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+            with ``surface_normals_point="inward"`` and ``wall_shear_acts_on="fluid"``
+            for the conventions of this function. It takes ``p`` and ``wss``
+            divided by the dynamic pressure, on a ``Mesh``. It returns the total
+            force only: for this function's pressure and friction parts, call it
+            once with a zero ``shear_coeff`` and once with a zero ``pressure_coeff``.
+
+        Output includes the pressure and skin friction components. Can be used to
+        compute lift and drag.
         For drag, use the `force_direction` as the direction of the motion,
         e.g. [1, 0, 0] for flow in x direction.
         For lift, use the `force_direction` as the direction perpendicular to the motion,
@@ -123,7 +136,20 @@ if PV_AVAILABLE:
             Computed pressure force coefficient
         c_f: float
             Computed skin friction coefficient
+
+        See Also
+        --------
+        physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients
+            Force and moment coefficients of a ``physicsnemo.mesh.Mesh`` surface,
+            on any device.
         """
+        warnings.warn(
+            "`compute_force_coefficients` is deprecated and will be removed in a future "
+            "release. Use `physicsnemo.metrics.cae.surface_forces."
+            "surface_force_moment_coefficients` instead.",
+            LegacyFeatureWarning,
+            stacklevel=2,
+        )
 
         # Compute coefficients
         c_p = coeff * np.sum(np.dot(normals, force_direction) * area * p)
@@ -306,7 +332,11 @@ else:
         raise_missing_pyvista()
 
     def compute_force_coefficients(*args, **kwargs):
-        raise_missing_pyvista()
+        raise ImportError(
+            "pyvista is not installed, and `compute_force_coefficients` is deprecated. "
+            "Use `physicsnemo.metrics.cae.surface_forces."
+            "surface_force_moment_coefficients`, which does not need pyvista."
+        )
 
     def dominant_freq_calc(*args, **kwargs):
         raise_missing_pyvista()

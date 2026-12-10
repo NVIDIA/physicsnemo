@@ -72,7 +72,7 @@ docs/api/datapipes/physicsnemo.datapipes.transforms.rst @megnvidia @coreyjadams
 docs/api/mesh/ @megnvidia @peterdsharpe
 
 # Metrics documentation
-docs/api/physicsnemo.metrics.rst @megnvidia @dallasfoster @nickgeneva
+docs/api/physicsnemo.metrics.rst @megnvidia @dallasfoster @nickgeneva @mnabian @peterdsharpe
 
 # Diffusion documentation
 docs/api/diffusion/ @megnvidia @CharlelieLrt

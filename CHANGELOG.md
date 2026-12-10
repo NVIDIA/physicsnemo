@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
+  integrates surface pressure and skin-friction coefficients into drag, lift,
+  side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
+  The unified external aero recipe now computes its force coefficients with it.
 
 ### Changed
 
@@ -156,8 +160,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- Unified external aero recipe: a NaN in any surface cell now gives that
+  sample NaN force coefficients, where it used to skip the cell. The force
+  summary leaves such samples out, as the field metrics do, and counts them.
 
 ### Deprecated
+
+- `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
+  favor of
+  `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+  which also gives moments and runs on a `physicsnemo.mesh` surface on any
+  device. It still works and warns.
 
 ### Removed
 
