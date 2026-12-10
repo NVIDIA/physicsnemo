@@ -58,6 +58,11 @@ pipeline:
       fields:
         U_inf_mag: {type: scalar, mean: 62.116, std: 17.914}
 
+# The stored velocity keeps the release's three components, z about 0, so the
+# per-component metrics stop at x and y. The joint velocity metric and the loss
+# still cover all three.
+metric_spatial_dims: 2
+
 targets:
   velocity: vector
   pressure: scalar
