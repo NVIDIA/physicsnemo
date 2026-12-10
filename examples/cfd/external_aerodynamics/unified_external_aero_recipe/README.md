@@ -509,7 +509,7 @@ ${output_dir}/${run_id}/
   feeds the model cells drawn with probability proportional to their area,
   so its input points sample the surface uniformly whatever the mesher's
   refinement. `AreaPoissonSubsampleMesh` keeps about `sampling_resolution`
-  cells from a uniform 1,000,000-cell reader pool, which bounds memory, and
+  cells from a 1,000,000-cell reader pool, which bounds memory, and
   divides each kept cell's measure by its inclusion probability. The metrics
   are measure-weighted on both dataset files, so comparing the error with
   that on `drivaer_ml_surface` at the same `sampling_resolution` shows how
