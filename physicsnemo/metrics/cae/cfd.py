@@ -95,17 +95,19 @@ if PV_AVAILABLE:
         force_direction: np.ndarray = np.array([1, 0, 0]),
     ):
         """
-        Deprecated: use
-        :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
-        with ``surface_normals_point="inward"`` and ``wall_shear_acts_on="fluid"`` for
-        the conventions of this function.
-        It takes ``p`` and ``wss`` divided by the dynamic pressure, on a ``Mesh``.
-        It returns the total force only: for this function's pressure and friction
-        parts, call it once with a zero ``shear_coeff`` and once with a zero
-        ``pressure_coeff``.
+        Computes force coefficients for a given mesh.
 
-        Computes force coefficients for a given mesh. Output includes the pressure and skin
-        friction components. Can be used to compute lift and drag.
+        .. deprecated:: 2.4.0
+            Use
+            :func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+            with ``surface_normals_point="inward"`` and ``wall_shear_acts_on="fluid"``
+            for the conventions of this function. It takes ``p`` and ``wss``
+            divided by the dynamic pressure, on a ``Mesh``. It returns the total
+            force only: for this function's pressure and friction parts, call it
+            once with a zero ``shear_coeff`` and once with a zero ``pressure_coeff``.
+
+        Output includes the pressure and skin friction components. Can be used to
+        compute lift and drag.
         For drag, use the `force_direction` as the direction of the motion,
         e.g. [1, 0, 0] for flow in x direction.
         For lift, use the `force_direction` as the direction perpendicular to the motion,
@@ -135,8 +137,8 @@ if PV_AVAILABLE:
         c_f: float
             Computed skin friction coefficient
 
-        See Also:
-        ---------
+        See Also
+        --------
         physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients
             Force and moment coefficients of a ``physicsnemo.mesh.Mesh`` surface,
             on any device.

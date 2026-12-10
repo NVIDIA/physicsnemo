@@ -100,22 +100,26 @@ def surface_force_moment_coefficients(
     Parameters
     ----------
     surface : Mesh
-        Triangulated surface of the body in 3-D. Its dtype is the compute dtype.
+        Triangulated surface of the body in 3-D. Its dtype, promoted to at least
+        float32, is the compute dtype.
     pressure_coeff : torch.Tensor
         Per-cell :math:`C_p`, of shape :math:`(N_{cells},)` or :math:`(N_{cells}, 1)`.
     shear_coeff : torch.Tensor
         Per-cell :math:`\mathbf{C}_f`, of shape :math:`(N_{cells}, 3)`.
     flow_direction : torch.Tensor
         Freestream velocity of shape :math:`(3,)`, which sets the drag axis.
+        Must be nonzero. This is not checked, since a check would sync, and a
+        zero vector gives zero drag and side coefficients.
     up_direction : torch.Tensor
         "Up" reference of shape :math:`(3,)`, which sets the lift axis after
         its part along the flow is removed.
     moment_center : torch.Tensor
         Moment reference point of shape :math:`(3,)`.
     reference_area : float
-        :math:`A_\text{ref}`, which divides the forces and moments.
+        :math:`A_\text{ref}`, which divides the forces and moments. Must be
+        positive.
     reference_length : float
-        :math:`L_\text{ref}`, which also divides the moments.
+        :math:`L_\text{ref}`, which also divides the moments. Must be positive.
     surface_normals_point : {"outward", "inward"}
         Where the cell normals point: out of the body or into it. Required,
         since stored surfaces differ and the wrong one reverses the pressure
@@ -179,7 +183,18 @@ def surface_force_moment_coefficients(
                 f"shape {tuple(value.shape)}. For point data, use "
                 "Mesh.point_data_to_cell_data."
             )
-    dtype, device = surface.points.dtype, surface.points.device
+    for name, value in (
+        ("reference_area", reference_area),
+        ("reference_length", reference_length),
+    ):
+        if not value > 0:  # Python floats, so no sync; also rejects NaN
+            raise ValueError(f"{name} must be positive, got {value}.")
+    ### Half precision would round small cells' areas away and sum in a narrow
+    ### dtype, so compute in at least float32, as _transfer_cell_measures does.
+    dtype = torch.promote_types(surface.points.dtype, torch.float32)
+    if surface.points.dtype != dtype:
+        surface = surface.to(dtype)
+    device = surface.points.device
     normal_sign = 1 if surface_normals_point == "outward" else -1
     shear_sign = 1 if wall_shear_acts_on == "body" else -1
 

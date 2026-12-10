@@ -240,6 +240,16 @@ def test_rejects_point_data_and_a_flat_shear():
             _coefficients(square, cp, cf)
 
 
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.nan])
+@pytest.mark.parametrize("key", ["reference_area", "reference_length"])
+def test_rejects_a_reference_that_is_not_positive(key, bad):
+    """A zero, negative or NaN reference raises, where it would give inf or NaN."""
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    with pytest.raises(ValueError, match=f"{key} must be positive"):
+        _coefficients(surface, torch.zeros(n), torch.zeros(n, 3), **{key: bad})
+
+
 def test_conventions_are_required():
     """Each caller states its normal orientation and shear side."""
     surface = _closed_tetrahedron()
@@ -332,13 +342,29 @@ def test_no_cuda_sync():
         surface_force_moment_coefficients(fresh[1], cp, cf, **common)
 
 
-def test_computes_in_the_surface_dtype():
-    """A float64 surface gives float64 coefficients, from float32 inputs too."""
+@pytest.mark.parametrize(
+    "dtype, compute_dtype",
+    [
+        (torch.float64, torch.float64),
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+def test_computes_in_the_surface_dtype_or_float32(dtype, compute_dtype):
+    """A float64 surface gives float64 coefficients, from float32 inputs too.
+
+    A half-precision surface computes in float32, so its geometry and sums do
+    not round in half precision. The tetrahedron's vertices are exact in both.
+    """
     tet = _closed_tetrahedron()
-    surface = Mesh(points=tet.points.double(), cells=tet.cells)
+    surface = Mesh(points=tet.points.to(dtype), cells=tet.cells)
     cf = torch.tensor([[2.0, 0.0, 0.0]]).repeat(surface.n_cells, 1)
     result = surface_force_moment_coefficients(
         surface, torch.zeros(surface.n_cells), cf, **_COMMON
     )
-    assert all(value.dtype == torch.float64 for value in result.values())
-    torch.testing.assert_close(result["CD"], 2.0 * surface.cell_areas.sum())
+    assert all(value.dtype == compute_dtype for value in result.values())
+    expected = (
+        2.0 * Mesh(points=tet.points.to(compute_dtype), cells=tet.cells).cell_areas
+    )
+    torch.testing.assert_close(result["CD"], expected.sum())
+    assert surface.points.dtype == dtype  # the caller's mesh is not cast
