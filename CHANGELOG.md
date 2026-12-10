@@ -180,6 +180,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve negative ensemble-axis indices in histogram-based CRPS.
+
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
