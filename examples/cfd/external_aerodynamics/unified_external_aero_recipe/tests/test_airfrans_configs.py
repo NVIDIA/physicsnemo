@@ -233,6 +233,7 @@ def test_training_and_inference_report_no_out_of_plane_metrics(case_root, tmp_pa
     import json
     import shutil
 
+    pytest.importorskip("tensorboard")
     import train
 
     root = tmp_path / "data"
