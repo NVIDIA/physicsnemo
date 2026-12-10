@@ -191,9 +191,10 @@ def surface_force_moment_coefficients(
             raise ValueError(f"{name} must be positive, got {value}.")
     ### Half precision would round small cells' areas away and sum in a narrow
     ### dtype, so compute in at least float32, as _transfer_cell_measures does.
+    ### Strip the caches first: a cast keeps cached half-precision geometry.
     dtype = torch.promote_types(surface.points.dtype, torch.float32)
     if surface.points.dtype != dtype:
-        surface = surface.to(dtype)
+        surface = surface.strip_caches().to(dtype)
     device = surface.points.device
     normal_sign = 1 if surface_normals_point == "outward" else -1
     shear_sign = 1 if wall_shear_acts_on == "body" else -1

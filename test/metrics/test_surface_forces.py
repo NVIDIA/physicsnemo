@@ -354,10 +354,12 @@ def test_computes_in_the_surface_dtype_or_float32(dtype, compute_dtype):
     """A float64 surface gives float64 coefficients, from float32 inputs too.
 
     A half-precision surface computes in float32, so its geometry and sums do
-    not round in half precision. The tetrahedron's vertices are exact in both.
+    not round in half precision, even with its areas already cached. The
+    tetrahedron's vertices are exact in both.
     """
     tet = _closed_tetrahedron()
     surface = Mesh(points=tet.points.to(dtype), cells=tet.cells)
+    _ = surface.cell_areas  # cached in the surface's dtype
     cf = torch.tensor([[2.0, 0.0, 0.0]]).repeat(surface.n_cells, 1)
     result = surface_force_moment_coefficients(
         surface, torch.zeros(surface.n_cells), cf, **_COMMON
