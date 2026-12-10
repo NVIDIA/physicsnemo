@@ -30,7 +30,13 @@ import pytest
 import torch
 from collate import build_collate_fn
 from datasets import apply_model_config, build_dataset, load_dataset_config
-from domain_transforms import AddBoxBoundaries, AddHemisphereBoundaries
+from domain_transforms import (
+    AddBoxBoundaries,
+    AddHemisphereBoundaries,
+    far_field_hemisphere,
+    root_outline,
+    symmetry_plane,
+)
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
@@ -383,11 +389,12 @@ def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():
 
 def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
     """isla_surface_highlift.yaml adds the dataset file's far field as the first
-    transform, before the dataset's own. Through the whole chain, augmentations
-    included, the far field undergoes the wing's rigid motion and scaling, its
-    inlet stays upstream of the rotated freestream, and one ISLA forward reads
-    it. Without the model config, the sample holds the same wing and nothing
-    else (compared without the random draws)."""
+    transform, before the dataset's own, and reads the stored symmetry plane.
+    Through the whole chain, augmentations included, both undergo the wing's
+    rigid motion and scaling, the plane's rim stays on the far field's equator,
+    the inlet stays upstream of the rotated freestream, and one ISLA forward
+    reads them. Without the model config, the sample holds the same wing and
+    nothing else (compared without the random draws)."""
     wing = _hl_wing(n_cells=2000)
     source = DomainMesh(
         interior=Mesh(points=torch.zeros(0, 3)),
@@ -401,6 +408,12 @@ def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
     path = tmp_path / "geo_LHC001_AoA_10" / "domain_LHC001_AoA_10.pdmsh"
     path.parent.mkdir(parents=True)
     source.save(path)
+    ### The plane as tools/build_symmetry_plane.py writes it, here around a
+    ### dome's root, since the random wing has none.
+    plane = symmetry_plane(
+        far_field_hemisphere(HL_RADIUS), root_outline(far_field_hemisphere(300.0))
+    )
+    plane.save(path / "_tensordict" / "boundaries" / "symmetry")
     plain = OmegaConf.merge(
         load_dataset_config(_RECIPE_ROOT / "datasets" / "highlift_surface.yaml"),
         {
@@ -437,7 +450,7 @@ def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
     theirs = _sample(plain, augment=False)
     ours = _sample(adapted, augment=False)
     assert theirs.boundary_names == ["vehicle"]
-    assert set(ours.boundary_names) == {"vehicle", "inlet", "outlet"}
+    assert set(ours.boundary_names) == {"vehicle", "inlet", "outlet", "symmetry"}
     assert torch.equal(ours.interior.points, theirs.interior.points)
     for k, v in theirs.interior.point_data.items():
         assert torch.equal(ours.interior.point_data[k], v), k
@@ -456,8 +469,11 @@ def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
     names = ["inlet", "outlet"]
     for n in names:
         assert domain.boundaries[n].n_cells == raw.boundaries[n].n_cells
-    src = torch.cat([raw.boundaries[n].points for n in names]).double()
-    out = torch.cat([domain.boundaries[n].points for n in names]).double()
+    out_plane = domain.boundaries["symmetry"]
+    assert torch.equal(out_plane.cells, plane.cells)
+    src = torch.cat([*(raw.boundaries[n].points for n in names), plane.points])
+    out = torch.cat([*(domain.boundaries[n].points for n in names), out_plane.points])
+    src, out = src.double(), out.double()
     ### The similarity out = s R src + t, fitted on the far field (Kabsch with scale).
     rc, oc = src - src.mean(0), out - out.mean(0)
     u, sv, vt = torch.linalg.svd(rc.T @ oc)
@@ -471,6 +487,12 @@ def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
     mapped = scale * wing.points.double() @ rot.T + shift
     nearest = torch.cdist(out_wing.points.double(), mapped).min(dim=1).values
     assert nearest.max() < 1e-4
+    ### The plane's rim is the far field's equator, point for point.
+    equator = domain.boundaries["inlet"].points[
+        raw.boundaries["inlet"].points[:, 1] == 0
+    ]
+    rim = out_plane.points[: equator.shape[0]]
+    assert torch.equal(rim, equator)
     ### The freestream turned with the far field, so the inlet is still upstream.
     centre = shift.to(out.dtype)
     along = domain.global_data["U_inf"].double()

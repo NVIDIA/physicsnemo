@@ -102,7 +102,9 @@ pipeline:
 # volume meshes, in inches. A model that reads the far field adds it with
 # AddHemisphereBoundaries in dataset_prepend_transforms, in the files' raw
 # coordinates (see conf/model/isla_surface_highlift.yaml). The other models'
-# samples hold the wing alone.
+# samples hold the wing alone. tools/build_symmetry_plane.py meshes the
+# symmetry plane y = 0 to fit this far field's equator, so rerun it after a
+# change here.
 domain_hemisphere:
   radius: 24533.41796875
   theta_resolution: 64   # points around the equator

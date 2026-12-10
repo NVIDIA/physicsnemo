@@ -20,19 +20,23 @@
 # Pair with `dataset=highlift_surface`. isla_surface.yaml is the same model on
 # DrivAerML.
 #
-# The model reads the wing and the far field of the flow domain, which most
-# case files do not store. The first transform builds the far field from the
-# dataset file's `domain_hemisphere` constants, in the files' raw inches, split
-# into `inlet` and `outlet` by each case's freestream, so the dataset's
-# transforms move it with the wing and its terminal SurfaceMeshToDomainMesh
-# keeps it beside `boundaries.vehicle`. The symmetry plane y = 0, the domain's
-# third boundary, is not read. The model predicts at the wing's cells only.
-# The other models read the dataset as before.
+# The model reads the whole boundary of the flow domain: the wing, the far
+# field and the symmetry plane y = 0. The reader loads the plane beside the
+# wing, from the `symmetry` that tools/build_symmetry_plane.py writes into each
+# case once. The first transform builds the far field from the dataset file's
+# `domain_hemisphere` constants, in the files' raw inches, split into `inlet`
+# and `outlet` by each case's freestream. The dataset's transforms move both
+# with the wing, and its terminal SurfaceMeshToDomainMesh keeps them beside
+# `boundaries.vehicle`. The model predicts at the wing's cells only. The other
+# models read the dataset as before.
 defaults:
   - override /scheduler@training.scheduler: warmup_cosine
 
 input_type: mesh
 output_type: mesh
+
+dataset_reader_overrides:
+  domain_boundaries: [symmetry]
 
 # `oc.select` reads `domain_hemisphere` from the dataset file once this block
 # joins it (and gives null in the recipe config, which holds none).
@@ -65,6 +69,7 @@ forward_kwargs:
     vehicle: boundaries.vehicle       # the subsampled wing surface
     inlet: boundaries.inlet           # the far field's upstream half
     outlet: boundaries.outlet         # and its downstream half
+    symmetry: boundaries.symmetry     # the plane y = 0 around the wing's root
   prediction_boundaries: {literal: [vehicle]}   # names, passed as they are
   global_data: global_data            # the model selects the leaves it declares
 
@@ -80,6 +85,7 @@ model:
     vehicle: {}
     inlet: {}
     outlet: {}
+    symmetry: {}
   global_schema:
     U_inf: {rank: 1}             # the freestream velocity; the model reads its direction
   hidden: 512

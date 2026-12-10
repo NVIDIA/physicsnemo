@@ -933,7 +933,21 @@ the dataset files and the other models' samples stay as they are.
   hemisphere as `domain_hemisphere` constants, and the config's
   `dataset_prepend_transforms: [AddHemisphereBoundaries]` builds it in the
   files' raw inches, split into `inlet` and `outlet` by each case's
-  `U_inf`. The model does not read the symmetry plane `y = 0`.
+  `U_inf`. The config also reads the symmetry plane `y = 0` as `symmetry`
+  (`dataset_reader_overrides: {domain_boundaries: [symmetry]}`), which the
+  case files do not store either. Build it into each case once:
+
+  ```bash
+  python tools/build_symmetry_plane.py <highlift_aero_ml dir> [--jobs N]
+  ```
+
+  For each case the tool reads the whole stored wing and takes the loops
+  where its root meets `y = 0`. It meshes the plane between them and the far
+  field's equator with no point of its own, so the plane shares every edge
+  with both, and writes it beside the wing as `boundaries/symmetry`. It
+  needs wings that are closed except at their root, and refuses any other
+  case by name. After a change to `domain_hemisphere`, rerun it with
+  `--overwrite`. The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
 DrivAerML and HiLift files wind the vehicle with its normals into the body,

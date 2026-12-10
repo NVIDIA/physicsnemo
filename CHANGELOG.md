@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ISLA on HiLift with its hemisphere far field as `inlet` and `outlet`, built
   from constants and split by each case's freestream. Other models' HiLift
   samples are unchanged.
+- Unified external aero recipe: `tools/build_symmetry_plane.py` writes HiLift's
+  symmetry plane into each case once, meshed to share its edges with the wing's
+  root and the far field, and `isla_surface_highlift` reads it as `symmetry`.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights over a fixed number of steps (`decay`) or a fixed fraction of the run
   so far (`relative_std`), that checkpoints as a file of its own next to the
