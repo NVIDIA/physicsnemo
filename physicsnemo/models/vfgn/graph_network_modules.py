@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import random
+import warnings
 from dataclasses import dataclass
 from typing import Literal
 
@@ -224,6 +225,16 @@ class EdgeBlock(Module):
     -------
     Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ``(node_attr, updated_edge_attr, receivers, senders)``.
+
+    Notes
+    -----
+    Legacy checkpoints stored an edge MLP whose first layer saw edge features
+    and sender features only. When both endpoints are enabled and the live
+    first layer has width ``3 * F``, ``load_state_dict`` inserts a zero
+    receiver block only if the saved width is exactly ``2 * F``. ``F`` is the
+    node and edge feature size and can differ from the MLP output size. Any
+    other saved width, including one whose feature size is not yet known, is
+    loaded unchanged.
     """
 
     def __init__(
@@ -241,6 +252,91 @@ class EdgeBlock(Module):
 
         self.use_receiver_nodes = use_receiver_nodes
         self.use_sender_nodes = use_sender_nodes
+        # Following the state-dict migration used by other models: rewrite a
+        # legacy first-layer matrix before its parameters are copied in.
+        self.register_load_state_dict_pre_hook(self._migrate_legacy_receiver_state_dict)
+
+    @staticmethod
+    def _migrate_legacy_receiver_state_dict(
+        module,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        r"""Insert zero receiver columns into a legacy edge-MLP state dict.
+
+        The fixed block concatenates edge, receiver, and sender features, so
+        the current input width is ``3 * F``. A checkpoint that omitted
+        receivers has width ``2 * F``. ``F`` is taken from the live ``lin_s``
+        layer. It is not the MLP output size, and the two widths are not
+        inferred when that layer does not exist yet.
+
+        Parameters
+        ----------
+        module : EdgeBlock
+            Block whose state dict is being loaded.
+        state_dict : dict
+            State dict being loaded. The legacy weight is replaced in place.
+        prefix : str
+            Prefix of this module's keys in ``state_dict``.
+        local_metadata : dict
+            Metadata passed by ``load_state_dict``. Unused.
+        strict : bool
+            Whether strict loading was requested. Unused.
+        missing_keys : list
+            Keys missing from ``state_dict``. Unused.
+        unexpected_keys : list
+            Keys the module does not own. Unused.
+        error_msgs : list
+            Error messages collected by ``load_state_dict``. Unused.
+
+        Returns
+        -------
+        None
+            Modifies ``state_dict`` and, when needed, creates ``lin_s``.
+        """
+        if not (module.use_receiver_nodes and module.use_sender_nodes):
+            return
+        weight_key = prefix + "_edge_model.lin_s.weight"
+        if weight_key not in state_dict:
+            return
+        weight = state_dict[weight_key]
+        hidden = module._edge_model.mlp_hidden_size
+        if weight.ndim != 2 or weight.shape[0] != hidden:
+            return
+
+        layouts = _receiver_input_layouts(module)
+        if layouts is not None:
+            legacy_in, current_in = layouts
+        else:
+            legacy_in, current_in = None, None
+        if legacy_in is not None and weight.shape[1] == legacy_in:
+            feature_size = current_in // 3
+            # Columns are [edge | sender]. Insert zeros for the receiver
+            # features so the layout matches [edge | receiver | sender].
+            expanded = weight.new_zeros(hidden, current_in)
+            expanded[:, :feature_size] = weight[:, :feature_size]
+            expanded[:, 2 * feature_size :] = weight[:, feature_size:]
+            state_dict[weight_key] = expanded
+            _ensure_edge_input_layer(module, expanded)
+            warnings.warn(
+                "Loading a legacy EdgeBlock checkpoint that omitted receiver "
+                "node features. Zero columns were inserted for those features "
+                "so this checkpoint reproduces its original outputs.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return
+
+        # Not the legacy layout. Keep the saved width, including when ``lin_s``
+        # does not exist yet. ``2 * latent_size`` is a valid current width for
+        # a different feature size and must not be widened.
+        if not hasattr(module._edge_model, "lin_s"):
+            _ensure_edge_input_layer(module, weight)
 
     def forward(self, node_attr, edge_attr, receivers, senders):
         if not torch.compiler.is_compiling():
@@ -270,6 +366,69 @@ class EdgeBlock(Module):
         updated_edges = self._edge_model(collected_edges)
 
         return node_attr, updated_edges, receivers, senders
+
+
+def _receiver_input_layouts(module):
+    r"""Return the exact legacy and current edge-MLP input widths.
+
+    Both endpoints contribute one block of width ``F``, and the edge features
+    contribute another. The current layout is therefore ``3 * F`` and the
+    legacy layout, which omitted receivers, is ``2 * F``. ``F`` is the input
+    feature size of the live ``lin_s`` layer. It is not ``lin_e``'s output
+    size, so the layouts are unknown until that layer exists.
+
+    Parameters
+    ----------
+    module : EdgeBlock
+        Block being loaded. Both endpoints must be enabled.
+
+    Returns
+    -------
+    tuple of int or None
+        ``(legacy_in, current_in)`` when ``lin_s`` width is exactly ``3 * F``,
+        otherwise ``None``.
+    """
+    if not (module.use_receiver_nodes and module.use_sender_nodes):
+        return None
+    lin = getattr(module._edge_model, "lin_s", None)
+    if lin is None or lin.in_features <= 0 or lin.in_features % 3 != 0:
+        return None
+    feature_size = lin.in_features // 3
+    if feature_size <= 0:
+        return None
+    # Edge features are always present. The legacy InteractionNet call kept
+    # senders and dropped receivers, so the old width is two blocks.
+    legacy_blocks = 1 + int(bool(module.use_sender_nodes))
+    current_blocks = legacy_blocks + int(bool(module.use_receiver_nodes))
+    return legacy_blocks * feature_size, current_blocks * feature_size
+
+
+def _ensure_edge_input_layer(module, weight):
+    r"""Create ``lin_s`` when the checkpoint is loaded before the first forward.
+
+    Parameters
+    ----------
+    module : EdgeBlock
+        Block that owns the edge MLP.
+    weight : torch.Tensor
+        Weight tensor whose shape and device the new layer must match.
+
+    Returns
+    -------
+    None
+        Adds ``lin_s`` when it is missing or has a different shape.
+    """
+    out_features, in_features = weight.shape
+    lin = getattr(module._edge_model, "lin_s", None)
+    if (
+        lin is not None
+        and lin.in_features == in_features
+        and lin.out_features == out_features
+    ):
+        return
+    layer = torch.nn.Linear(in_features, out_features, bias=True)
+    layer = layer.to(device=weight.device, dtype=weight.dtype)
+    module._edge_model.add_module("lin_s", layer)
 
 
 class NodeBlock(Module):
@@ -390,6 +549,8 @@ class InteractionNet(torch.nn.Module):
         Latent feature size.
     aggr : Literal["add", "sum", "mean", "min", "max", "mul"], optional, default="add"
         Aggregation operation for edges per node.
+    node_dim : int, optional, default=0
+        Feature dimension corresponding to nodes in the node update.
 
     Forward
     -------
@@ -406,6 +567,14 @@ class InteractionNet(torch.nn.Module):
     -------
     Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         Updated ``(x, edge_attr, receivers, senders)``.
+
+    Notes
+    -----
+    The edge update consumes the edge features and both endpoint node
+    features. :class:`EdgeBlock` does not take ``aggr``; that argument belongs
+    to :class:`NodeBlock` only. A checkpoint whose edge MLP was trained
+    without receiver features still loads, with zero columns inserted for
+    those features, and matches that checkpoint's outputs.
     """
 
     def __init__(
@@ -417,8 +586,17 @@ class InteractionNet(torch.nn.Module):
         node_dim=0,
     ):
         super(InteractionNet, self).__init__()
+        # EdgeBlock's 4th parameter is node_dim, not aggr. Passing aggr
+        # positionally bound node_dim to the aggregation name and set
+        # use_receiver_nodes to the integer node_dim (0), which dropped
+        # receiver features on every message-passing step.
         self._edge_block = EdgeBlock(
-            mlp_hidden_size, mlp_num_hidden_layers, latent_size, aggr, node_dim
+            mlp_hidden_size,
+            mlp_num_hidden_layers,
+            latent_size,
+            node_dim=node_dim,
+            use_receiver_nodes=True,
+            use_sender_nodes=True,
         )
         self._node_block = NodeBlock(
             mlp_hidden_size, mlp_num_hidden_layers, latent_size, aggr, node_dim
@@ -708,7 +886,8 @@ class VFGNLearnedSimulator(Module):
     Forward
     -------
     next_positions : torch.Tensor
-        Target next positions :math:`(N_{nodes}, D)`.
+        Target next positions :math:`(N_{nodes}, \mathrm{predict\_length}, D)`.
+        One step may also be :math:`(N_{nodes}, D)` when ``predict_length`` is 1.
     position_sequence_noise : torch.Tensor
         Noise to apply to input positions :math:`(N_{nodes}, T, D)`.
     position_sequence : torch.Tensor
@@ -1151,15 +1330,37 @@ class VFGNLearnedSimulator(Module):
                     f"(N_nodes, T, D), got {tuple(position_sequence.shape)} and "
                     f"{tuple(position_sequence_noise.shape)}"
                 )
-            if next_positions.ndim != 2:
+            if next_positions.ndim == 3:
+                if next_positions.shape[1] != predict_length:
+                    raise ValueError(
+                        "Expected next_positions of shape "
+                        f"(N_nodes, {predict_length}, D), got "
+                        f"{tuple(next_positions.shape)}"
+                    )
+            elif next_positions.ndim == 2:
+                if predict_length != 1:
+                    raise ValueError(
+                        "Expected next_positions of shape "
+                        f"(N_nodes, {predict_length}, D) when predict_length "
+                        f"is {predict_length}, got {tuple(next_positions.shape)}"
+                    )
+            else:
                 raise ValueError(
-                    f"Expected next_positions to be 2D (N_nodes, D), got {tuple(next_positions.shape)}"
+                    "Expected next_positions of shape "
+                    "(N_nodes, predict_length, D), or (N_nodes, D) when "
+                    f"predict_length is 1, got {tuple(next_positions.shape)}"
                 )
             if senders.ndim != 1 or receivers.ndim != 1:
                 raise ValueError(
                     f"Expected 1D index tensors for receivers/senders, got "
                     f"{tuple(receivers.shape)} and {tuple(senders.shape)}"
                 )
+
+        # A single step may be (N, D). The noise tile and the inverse decoder
+        # both use a time axis, so promote that layout to (N, 1, D). Without
+        # this, (N, D) + (N, 1, D) broadcasts to (N, N, D).
+        if next_positions.ndim == 2:
+            next_positions = torch.unsqueeze(next_positions, 1)
 
         # Add noise to the input position sequence.
         noisy_position_sequence = position_sequence + position_sequence_noise
