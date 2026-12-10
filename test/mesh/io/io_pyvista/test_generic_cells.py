@@ -826,8 +826,29 @@ def test_mixed_selection_force_copy_detaches_all_data():
 
 
 def test_supported_parent_provenance_rejects_vanished_parent(monkeypatch):
-    """A supported linear parent cannot disappear during triangulation."""
-    grid = _make_two_quad_grid()
+    """A supported linear parent cannot disappear during triangulation.
+
+    Polygons and quads are exempt, since ``from_pyvista`` fans those itself, so
+    the parents here are two hexahedra.
+    """
+    cube = np.array(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ],
+        dtype=float,
+    )
+    grid = pv.UnstructuredGrid(
+        np.array([8, *range(8), 8, *range(8, 16)]),
+        np.array([pv.CellType.HEXAHEDRON] * 2),
+        np.concatenate([cube, cube + [2, 0, 0]]),
+    )
     grid.cell_data["__physicsnemo_parent_cell_id"] = np.array([100, 200])
     grid.cell_data["__physicsnemo_parent_cell_id_1"] = np.array([300, 400])
     original_collision_field = grid.cell_data["__physicsnemo_parent_cell_id"].copy()
@@ -843,7 +864,7 @@ def test_supported_parent_provenance_rejects_vanished_parent(monkeypatch):
 
     monkeypatch.setattr(pv.UnstructuredGrid, "triangulate", drop_second_parent)
 
-    with pytest.raises(ValueError, match=r"parent 1.*QUAD"):
+    with pytest.raises(ValueError, match=r"parent 1.*HEXAHEDRON"):
         from_pyvista(grid)
     np.testing.assert_array_equal(
         grid.cell_data["__physicsnemo_parent_cell_id"],
@@ -1093,6 +1114,34 @@ def test_closed_polygon_surface_with_failed_split_stays_closed():
 
     mesh = from_pyvista(polydata)
 
+    assert (_edge_counts(mesh.cells) == 2).all()
+
+
+@pytest.mark.parametrize("unstructured", [False, True])
+def test_polygon_vtk_drops_is_fanned_and_the_surface_stays_closed(unstructured):
+    """A polygon that VTK splits into no triangle at all is fanned, not refused.
+
+    Each cap of this prism is a pentagon whose 4th vertex sits on its 1st (two
+    triangles that touch at a corner), and VTK's ear cutting gives it no
+    triangle. Each cap becomes the 5 triangles of its fan around a new center.
+    """
+    cap = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 0, 0], [0.0, 1, 0]])
+    points = np.concatenate([cap, cap - [0, 0, 1]])
+    caps = [[0, 1, 2, 3, 4], [9, 8, 7, 6, 5]]
+    sides = [[i, i + 5, (i + 1) % 5 + 5, (i + 1) % 5] for i in range(5)]
+    faces = np.concatenate([[len(f), *f] for f in caps + sides])
+    polydata = pv.PolyData(points, faces=faces)
+    assert pv.PolyData(points, faces=[5, *caps[0]]).triangulate().n_cells == 0
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    mesh = from_pyvista(source)
+
+    assert mesh.n_points == 10 + 2
+    assert mesh.n_cells == 2 * 5 + 5 * 2
+    assert mesh.cells[:5].tolist() == _fan(caps[0], 10)
+    assert sorted(map(sorted, mesh.cells[5:10].tolist())) == sorted(
+        map(sorted, _fan(caps[1], 11))
+    )
     assert (_edge_counts(mesh.cells) == 2).all()
 
 

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import torch
-from jaxtyping import Int
+from jaxtyping import Bool, Int
 from tensordict import TensorDict
 
 from physicsnemo.core.version_check import (
@@ -1134,6 +1134,22 @@ def _polygon_cycles(
     )
 
 
+def _is_refanned(
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    rows: Int[np.ndarray, " n_rows"],
+) -> Bool[np.ndarray, " n_rows"]:
+    """Which polygons :func:`_refan_failed_polygons` splits again if VTK fails.
+
+    These are the polygons of more than 3 vertices that keep at least 3 once a
+    vertex that repeats the next one is ignored.
+    """
+    many = offsets[rows + 1] - offsets[rows] > 3
+    if not many.any():
+        return many
+    return many & np.isin(rows, _polygon_cycles(offsets, connectivity, rows[many])[0])
+
+
 def _refan_failed_polygons(
     triangles: Int[np.ndarray, "n_triangles 3"],
     parent_ids: Int[np.ndarray, " n_triangles"],
@@ -1363,9 +1379,12 @@ def _polydata_surface_triangles(
         first_face_parent + n_faces + n_strips,
         dtype=np.int64,
     )
-    missing_parent_ids = selected_surface_parents[
-        ~np.isin(selected_surface_parents, output_parent_ids)
-    ]
+    ### A face that VTK leaves out is fanned later, if it can be; every other
+    ### parent must have a triangle.
+    missing = ~np.isin(selected_surface_parents, output_parent_ids)
+    faces = np.flatnonzero(missing[:n_faces])
+    missing[faces[_is_refanned(face_offsets, face_connectivity, faces)]] = False
+    missing_parent_ids = selected_surface_parents[missing]
     if len(missing_parent_ids) > 0:
         raise ValueError(
             "VTK triangulation dropped selected PolyData surface parents "
@@ -1453,10 +1472,21 @@ def _select_and_linearize_unstructured_grid(
     )
     linearized = cast("pv.UnstructuredGrid", linearized_mesh)
 
-    ### Every selected parent must generate at least one output simplex.
-    missing_parent_ids = selected_parent_ids[
-        ~np.isin(selected_parent_ids, output_parent_ids)
-    ]
+    ### Every selected parent must generate at least one output simplex, except
+    ### the polygons that from_pyvista fans later.
+    missing = ~np.isin(selected_parent_ids, output_parent_ids)
+    if target_dim == 2:
+        rows = selected_parent_ids[missing]
+        rows = rows[np.isin(cell_types[rows], [pv.CellType.POLYGON, pv.CellType.QUAD])]
+        refanned = rows[
+            _is_refanned(
+                np.asarray(pyvista_mesh.cell_offsets),
+                np.asarray(pyvista_mesh.cell_connectivity),
+                rows,
+            )
+        ]
+        missing &= ~np.isin(selected_parent_ids, refanned)
+    missing_parent_ids = selected_parent_ids[missing]
     if len(missing_parent_ids) > 0:
         missing_details = ", ".join(
             f"parent {int(parent_id)} "
