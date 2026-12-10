@@ -34,7 +34,13 @@ Conventions and assumptions:
   its surface's normals point with the top-level key
   ``surface_normals_point``: ``outward`` (the default) or ``inward``.
   With the wrong orientation the pressure force has the wrong sign. The
-  surface must be wound consistently.
+  surface must be wound consistently. :meth:`ForceContext.coefficients`
+  checks the declaration against the sign of the vehicle's enclosed volume
+  (:func:`enclosed_volume_evidence`) and raises when the measurement is
+  conclusive and disagrees. A half model is measured about its
+  ``symmetry`` boundary, when the sample has one. A vehicle that carries
+  effective cell measures draws no conclusion: any subsample, and any
+  ``point_sets`` read with ``retain_cells_as``, even one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
   exerts on the fluid, so the friction force on the body is its negative.
@@ -101,6 +107,7 @@ from utils import by_source_fields
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus import EFFECTIVE_MEASURE_KEY
 from physicsnemo.metrics.cae.surface_forces import (
     NormalsOrientation,
     WallShearSide,
@@ -176,6 +183,86 @@ def force_moment_coefficients(
     ### Batched D2H: one .tolist() for all six coefficients.
     values = torch.stack([coefficients[name] for name in COEFFICIENT_NAMES])
     return dict(zip(COEFFICIENT_NAMES, values.tolist()))
+
+
+def enclosed_volume_evidence(
+    vehicle: Mesh, symmetry_plane: Mesh | None = None
+) -> Float[torch.Tensor, "2"]:
+    r"""The vehicle's signed enclosed volume and the margin its sign must clear.
+
+    Returns :math:`(V, B)` as one float64 tensor on the vehicle's device, without
+    a host sync. :math:`V = \tfrac13 \sum_c (\mathbf{x}_c - \mathbf{x}_0) \cdot
+    \mathbf{n}_c A_c`, with :math:`A_c` the cell areas. :math:`V > 0` on a closed
+    surface with outward normals. Moving :math:`\mathbf{x}_0` changes :math:`V` by
+    :math:`\tfrac13 \Delta\mathbf{x} \cdot \mathbf{S}`, with :math:`\mathbf{S} =
+    \sum_c \mathbf{n}_c A_c` the net vector area, which is zero on a closed
+    surface. :math:`B = \tfrac13 L |\mathbf{S}|`, with :math:`L` the diagonal of
+    the vehicle's bounding box, so :math:`|V| > B` gives one sign for every
+    :math:`\mathbf{x}_0` in the box. That is the only conclusive case: the normals
+    point outward if :math:`V > B` and inward if :math:`V < -B`. An open surface
+    draws a conclusion only when its holes are small next to its enclosed volume.
+
+    A half model is open at its symmetry plane. Given ``symmetry_plane``,
+    :math:`\mathbf{x}_0` is the box center projected onto the plane, where the
+    missing cap adds nothing to :math:`V`. Moving :math:`\mathbf{x}_0` within the
+    plane changes :math:`V` only through :math:`\mathbf{S}`'s in-plane part, so
+    :math:`B` uses that part. A plane without cells counts as no plane.
+
+    A subsampled vehicle, one that carries effective cell measures, draws no
+    conclusion (:math:`V = 0`, :math:`B = \infty`): a patch of a surface, such as
+    one cavity, can enclose the opposite sign. A ``point_sets`` read with
+    ``retain_cells_as`` carries them even when it keeps every cell.
+
+    The vehicle's cached geometry is left as it was, so the force integral that
+    follows computes the same values as without this check.
+    """
+    dtype = torch.float64
+    device = vehicle.points.device
+    if EFFECTIVE_MEASURE_KEY in vehicle.cell_data:
+        return torch.stack(
+            [torch.zeros((), dtype=dtype, device=device)]
+            + [torch.full((), math.inf, dtype=dtype, device=device)]
+        )
+    vehicle = vehicle.strip_caches()
+    area_vectors = vehicle.cell_normals.to(dtype) * vehicle.cell_areas.to(
+        dtype
+    ).unsqueeze(-1)  # (C, 3)
+    net = area_vectors.sum(0)  # (3,)
+    lower, upper = torch.aminmax(vehicle.points.to(dtype), dim=0)
+    x0 = (lower + upper) / 2
+    if symmetry_plane is not None and symmetry_plane.n_cells > 0:
+        ### Align each cell's normal with the first one's, so the plane's
+        ### winding does not matter.
+        normals = symmetry_plane.cell_normals.to(dtype)
+        normal = (normals * torch.sign(normals @ normals[0]).unsqueeze(-1)).sum(0)
+        normal = normal / normal.norm()
+        on_plane = symmetry_plane.cell_centroids.to(dtype).mean(0)
+        x0 = x0 - ((x0 - on_plane) @ normal) * normal
+        net = net - (net @ normal) * normal
+    centroids = vehicle.cell_centroids.to(dtype)
+    volume = ((centroids - x0) * area_vectors).sum() / 3
+    return torch.stack([volume, (upper - lower).norm() * net.norm() / 3])
+
+
+def check_surface_normals_point(
+    volume: float, margin: float, declared: NormalsOrientation
+) -> None:
+    """Raise if :func:`enclosed_volume_evidence` is conclusive and disagrees.
+
+    Raises:
+        ValueError: If ``abs(volume) > margin`` and the sign of ``volume``
+            contradicts ``declared``.
+    """
+    if not abs(volume) > margin:  # also inconclusive for NaN
+        return
+    measured = "outward" if volume > 0 else "inward"
+    if measured != declared:
+        raise ValueError(
+            f"The dataset declares surface_normals_point: {declared}, but the "
+            f"vehicle's enclosed volume says {measured} (signed volume {volume:.4g}, "
+            f"beyond its margin {margin:.4g}). Correct the dataset YAML's "
+            "surface_normals_point, or the model config's dataset_overrides."
+        )
 
 
 def surface_force_fields(
@@ -317,6 +404,9 @@ class ForceContext:
         *target_sources*, the pressure and shear targets are integrated on
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
+        A conclusive enclosed volume that contradicts ``surface_normals_point``
+        raises (see :func:`check_surface_normals_point`). A half model is
+        measured about the sample's ``symmetry`` boundary, when it has one.
         """
         if "vehicle" not in domain.boundary_names:
             return None
@@ -349,7 +439,19 @@ class ForceContext:
         true_coeff = by_source_fields(true_pts.float(), target_sources, unnorm)
 
         gd = domain.global_data
-        length_scale = float(gd["L_ref"].item()) if "L_ref" in gd else 1.0
+        symmetry = (
+            domain.boundaries["symmetry"]
+            if "symmetry" in domain.boundary_names
+            else None
+        )
+        evidence = enclosed_volume_evidence(vehicle, symmetry)
+        ### One read for the orientation check and the length scale.
+        reads = [evidence] + (
+            [gd["L_ref"].reshape(1).to(evidence)] if "L_ref" in gd else []
+        )
+        volume, margin, *l_ref = torch.cat(reads).tolist()
+        check_surface_normals_point(volume, margin, self.surface_normals_point)
+        length_scale = l_ref[0] if l_ref else 1.0
         ref_len = (
             self.reference_length if self.reference_length is not None else length_scale
         )

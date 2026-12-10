@@ -35,6 +35,8 @@ from omegaconf import OmegaConf
 
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus import set_cell_measures
+from physicsnemo.mesh.primitives.surfaces import hemisphere, plane, sphere_icosahedral
 from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
 
 
@@ -267,11 +269,196 @@ def test_flip_with_dataset_override_keeps_the_coefficients():
 
     reference = integrated(stored_cfg, stored)
     ours = integrated(flipped_cfg, flipped)
-    undeclared = integrated(stored_cfg, flipped)
     for name in ("CD", "CL"):
         assert ours[name] == pytest.approx(reference[name], abs=1e-5)
-    ### Without the override the pressure part, and so CD, would change.
-    assert undeclared["CD"] != pytest.approx(reference["CD"], abs=1e-3)
+    ### Without the override the pressure part, and so CD, would change sign,
+    ### so the orientation check refuses it.
+    with pytest.raises(ValueError, match="surface_normals_point: inward"):
+        integrated(stored_cfg, flipped)
+
+
+### ---------------------------------------------------------------------------
+### Orientation check
+### ---------------------------------------------------------------------------
+
+
+def _reversed(mesh: Mesh) -> Mesh:
+    return Mesh(points=mesh.points, cells=mesh.cells[:, [0, 2, 1]])
+
+
+def _conclusion(vehicle: Mesh, symmetry_plane: Mesh | None = None) -> str | None:
+    volume, margin = forces.enclosed_volume_evidence(vehicle, symmetry_plane).tolist()
+    if not abs(volume) > margin:
+        return None
+    return "outward" if volume > 0 else "inward"
+
+
+def _check_both_declarations(vehicle, symmetry_plane, measured):
+    """The measured declaration passes, and the other raises only when conclusive."""
+    volume, margin = forces.enclosed_volume_evidence(vehicle, symmetry_plane).tolist()
+    for declared in ("outward", "inward"):
+        if measured is None or declared == measured:
+            forces.check_surface_normals_point(volume, margin, declared)
+        else:
+            with pytest.raises(ValueError, match=f"surface_normals_point: {declared}"):
+                forces.check_surface_normals_point(volume, margin, declared)
+
+
+def _sphere() -> Mesh:
+    """A closed sphere wound outward, away from the origin."""
+    return sphere_icosahedral.load(radius=2.0, subdivisions=3).translate(
+        torch.tensor([5.0, -3.0, 1.0])
+    )
+
+
+def _half_model() -> tuple[Mesh, Mesh]:
+    """A hemisphere wound outward, open at z = 0, and a patch of that plane."""
+    body = hemisphere.load(radius=2.0, theta_resolution=48, phi_resolution=24)
+    body = body.translate(torch.tensor([5.0, -3.0, 0.0]))
+    return body, plane.load(size=1.0, subdivisions=2)  # winding is irrelevant
+
+
+def test_a_closed_surface_reads_its_winding():
+    """A closed surface concludes its winding, so the wrong declaration raises."""
+    sphere = _sphere()
+    assert _conclusion(sphere) == "outward"
+    assert _conclusion(_reversed(sphere)) == "inward"
+    _check_both_declarations(sphere, None, "outward")
+    _check_both_declarations(_reversed(sphere), None, "inward")
+
+
+def test_an_open_surface_is_inconclusive():
+    """A half model without its plane draws no conclusion, so both declarations pass."""
+    body, _ = _half_model()
+    for surface in (body, _reversed(body)):
+        assert _conclusion(surface) is None
+        _check_both_declarations(surface, None, None)
+
+
+def test_a_half_model_is_measured_about_its_symmetry_plane():
+    """About its plane, whatever the plane's winding, a half model concludes."""
+    body, symmetry = _half_model()
+    for plane_winding in (symmetry, _reversed(symmetry)):
+        assert _conclusion(body, plane_winding) == "outward"
+        assert _conclusion(_reversed(body), plane_winding) == "inward"
+    _check_both_declarations(body, symmetry, "outward")
+    _check_both_declarations(_reversed(body), symmetry, "inward")
+
+
+def _subsampled(mesh: Mesh, kept: torch.Tensor) -> Mesh:
+    """The kept cells with Horvitz-Thompson measures n_before / n_kept."""
+    sub = mesh.slice_cells(kept)
+    set_cell_measures(sub, sub.cell_areas * (mesh.n_cells / kept.numel()))
+    return sub
+
+
+def test_a_subsampled_vehicle_is_inconclusive():
+    """A uniform cell subsample draws no conclusion, so neither declaration raises."""
+    generator = torch.Generator().manual_seed(0)
+    body, symmetry = _half_model()
+    for mesh, symmetry_plane in (
+        (_sphere(), None),
+        (_reversed(_sphere()), None),
+        (body, None),
+        (body, symmetry),
+        (_reversed(body), symmetry),
+    ):
+        kept = torch.randperm(mesh.n_cells, generator=generator)[: mesh.n_cells // 4]
+        sub = _subsampled(mesh, kept)
+        assert _conclusion(sub, symmetry_plane) is None
+        _check_both_declarations(sub, symmetry_plane, None)
+
+
+def _cavity(radius: float = 1.0, depth: float = 2.0) -> Mesh:
+    """A cup open at z = 0, wound with its normals into the cavity: a wheel well or
+    duct of a body whose normals point outward."""
+    n_theta, n_z = 64, 32
+    theta = torch.linspace(0, 2 * torch.pi, n_theta + 1)[:-1]
+    rings = [
+        torch.stack([radius * theta.cos(), radius * theta.sin(), z.expand(n_theta)], 1)
+        for z in torch.linspace(0, -depth, n_z + 1)
+    ]
+    points = torch.cat(rings + [torch.tensor([[0.0, 0.0, -depth]])])
+    i = torch.arange(n_theta)
+    j = torch.arange(n_z).unsqueeze(-1) * n_theta
+    a, b = j + i, j + (i + 1) % n_theta  # (n_z, n_theta)
+    c, d = a + n_theta, b + n_theta
+    wall = torch.cat([torch.stack([a, b, c], -1), torch.stack([b, d, c], -1)])
+    bottom = torch.stack([c[-1], d[-1], torch.full_like(i, len(points) - 1)], -1)
+    cup = Mesh(points=points, cells=torch.cat([wall.reshape(-1, 3), bottom]))
+    ### Guard the winding: the wall's normals point to the axis, the bottom's up.
+    n, x = cup.cell_normals, cup.cell_centroids
+    on_wall = x[:, 2] > -depth + 1e-4
+    assert ((n[:, :2] * x[:, :2]).sum(-1)[on_wall] < 0).all()
+    assert (n[~on_wall, 2] > 0).all()
+    return cup
+
+
+def test_a_subsampled_cavity_does_not_raise_on_a_correct_declaration():
+    """The reader's subsample keeps one contiguous cell block. A block that is one
+    deep cavity of an outward body encloses the inward sign beyond its margin, so a
+    measured conclusion there would reject the correct declaration."""
+    cup = _cavity()
+    volume, margin = forces.enclosed_volume_evidence(cup).tolist()
+    assert volume < -margin  # what the cavity alone would conclude: inward
+    block = _subsampled(cup, torch.arange(cup.n_cells))
+    volume, margin = forces.enclosed_volume_evidence(block).tolist()
+    forces.check_surface_normals_point(volume, margin, "outward")
+
+
+def test_a_symmetry_boundary_without_cells_counts_as_no_plane():
+    """An empty ``symmetry`` boundary gives the evidence without a plane."""
+    body, _ = _half_model()
+    empty = Mesh(points=torch.zeros(0, 3), cells=torch.zeros(0, 3, dtype=torch.long))
+    assert torch.equal(
+        forces.enclosed_volume_evidence(body, empty),
+        forces.enclosed_volume_evidence(body),
+    )
+
+
+def test_force_context_checks_the_samples_orientation():
+    """A correct declaration gives the same coefficients as integrating without the
+    check, bit for bit, and a wrong one raises, about the ``symmetry`` boundary too."""
+    torch.manual_seed(0)
+    ft = {"pressure": "pressure", "wss": "stress"}
+    body, symmetry = _half_model()
+    for vehicle, declared, boundaries in (
+        (_reversed(_sphere()), "inward", {}),
+        (body, "outward", {"symmetry": symmetry}),
+    ):
+        domain = make_surface_domain_mesh(n_cells=vehicle.n_cells)
+        domain = DomainMesh(
+            interior=domain.interior,
+            boundaries={"vehicle": vehicle, **boundaries},
+            global_data=domain.global_data,
+        )
+        coeff = domain.interior.point_data.select("pressure", "wss")
+        expected = forces.force_moment_coefficients(
+            vehicle,
+            coeff["pressure"],
+            coeff["wss"],
+            flow_direction=domain.global_data["U_inf"],
+            up_direction=torch.tensor([0.0, 0.0, 1.0]),
+            moment_center=torch.zeros(3),
+            reference_area=1.0,
+            reference_length=5.0,
+            length_scale=float(domain.global_data["L_ref"].item()),
+            surface_normals_point=declared,
+            wall_shear_acts_on="body",
+        )
+        right, wrong = (
+            forces.ForceContext.from_config(
+                _force_cfg(),
+                ft,
+                "cpu",
+                dataset_cfg=OmegaConf.create({"surface_normals_point": point}),
+            )
+            for point in (declared, {"inward": "outward"}.get(declared, "inward"))
+        )
+        pred, true = right.coefficients(domain, coeff, coeff, normalizer=None)
+        assert pred == true == expected
+        with pytest.raises(ValueError, match="surface_normals_point"):
+            wrong.coefficients(domain, coeff, coeff, normalizer=None)
 
 
 ### ---------------------------------------------------------------------------
