@@ -15,10 +15,13 @@
 # limitations under the License.
 
 """
-Boundaries of the flow domain that a case file does not store.
+Transforms of a whole flow domain.
 
 - :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
-  CFD box), built from constants.
+  CFD box), built from constants, for datasets whose case files do not store
+  them.
+- :class:`FixedRandomPose`: a random rotation of each case that is the same on
+  every read, for scoring a model on cases in poses it was not trained in.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
@@ -28,9 +31,14 @@ YAML configs. Import this module before Hydra instantiation
 
 from __future__ import annotations
 
+import math
+import zlib
 from collections.abc import Sequence
+from typing import Literal
 
 import torch
+from merge_global_data import CASE_NAME
+from tensordict import TensorDict
 
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
@@ -182,3 +190,102 @@ class AddBoxBoundaries(MeshTransform):
             f"bounds={self.bounds.tolist()}, faces={self.faces}, "
             f"n_per_side={self.n_per_side}"
         )
+
+
+@register()
+class FixedRandomPose(MeshTransform):
+    r"""Rotate each case by a random rotation of its own, the same on every read.
+
+    An evaluation protocol: it scores a model on cases in poses that it was
+    not trained in, the same poses for every model and run. Each case's
+    rotation comes from a CPU generator seeded by ``salt`` and the case's
+    name, which the reader stores in ``global_data`` (``store_case_name`` of
+    ``MeshReaderWithGlobalData``, or ``CaseNameDomainMeshReader``). So it does
+    not depend on the epoch, the shuffle order, the number of ranks or the
+    device. The name is a string on the host, so reading it costs no device
+    synchronization, and the transform removes it from the sample.
+
+    With 3-D points the rotation is uniform over SO(3), or uniform in angle
+    about ``axis`` when it is given (``z`` for a planar case stored in
+    ``z = 0``). 2-D points rotate in their plane. The ``transform_*`` flags
+    select the fields that rotate with the points, as they do for
+    ``RandomRotateMesh``: give the dataset file's. Apply it to the sample as
+    read, before ``CenterMesh``, as the run key ``dataset_protocol_transforms``
+    does.
+
+    Parameters
+    ----------
+    salt : int, default 0
+        Another value draws another set of poses.
+    axis : {"x", "y", "z"} or sequence of float or None, default None
+        The axis of a rotation about one axis, for 3-D points.
+    transform_point_data, transform_cell_data, transform_global_data : bool
+        Rotate the vector and tensor fields of ``point_data``, ``cell_data``
+        and ``global_data`` (domain-level too) with the points.
+
+    Raises
+    ------
+    KeyError
+        If the sample's ``global_data`` holds no case name.
+    """
+
+    def __init__(
+        self,
+        salt: int = 0,
+        axis: Literal["x", "y", "z"] | Sequence[float] | None = None,
+        transform_point_data: bool = False,
+        transform_cell_data: bool = False,
+        transform_global_data: bool = False,
+    ) -> None:
+        super().__init__()
+        self.salt = int(salt)
+        self.axis = axis if axis is None or isinstance(axis, str) else list(axis)
+        self.flags = dict(
+            transform_point_data=transform_point_data,
+            transform_cell_data=transform_cell_data,
+            transform_global_data=transform_global_data,
+        )
+
+    def _rotation(
+        self, global_data: TensorDict, n_spatial_dims: int
+    ) -> tuple[float, str | list[float] | None]:
+        """The case's rotation, as the angle and axis that ``rotate`` takes."""
+        if CASE_NAME not in global_data.keys():
+            raise KeyError(
+                f"FixedRandomPose: the sample's global_data holds no {CASE_NAME!r}; "
+                f"read it with store_case_name=true (MeshReaderWithGlobalData) "
+                f"or with CaseNameDomainMeshReader (domain-parallel reads drop it)"
+            )
+        key = f"{self.salt}/{global_data[CASE_NAME]}"
+        g = torch.Generator().manual_seed(zlib.crc32(key.encode()))
+        if n_spatial_dims == 3 and self.axis is None:
+            ### A uniform rotation is a uniform unit quaternion (w, v), here from
+            ### an isotropic Gaussian: the angle 2 atan2(|v|, w) about v.
+            q = torch.randn(4, generator=g, dtype=torch.float64)
+            return 2 * math.atan2(float(q[1:].norm()), float(q[0])), q[1:].tolist()
+        angle = 2 * math.pi * float(torch.rand((), generator=g, dtype=torch.float64))
+        return angle, self.axis
+
+    def __call__(self, mesh: Mesh) -> Mesh:
+        """The mesh in its case's pose, without the case name."""
+        angle, axis = self._rotation(mesh.global_data, mesh.n_spatial_dims)
+        mesh = mesh.with_data(global_data=mesh.global_data.exclude(CASE_NAME))
+        return mesh.rotate(angle, axis, **self.flags)
+
+    def apply_to_domain(self, domain: DomainMesh) -> DomainMesh:
+        """The domain in its case's pose, without the case name."""
+        interior = domain.interior
+        angle, axis = self._rotation(domain.global_data, interior.n_spatial_dims)
+        domain = DomainMesh(
+            interior=interior.with_data(
+                global_data=interior.global_data.exclude(CASE_NAME)
+            ),
+            boundaries={n: domain.boundaries[n] for n in domain.boundary_names},
+            global_data=domain.global_data.exclude(CASE_NAME),
+        )
+        return domain.rotate(angle, axis, **self.flags)
+
+    def extra_repr(self) -> str:
+        """The salt, the axis and the field flags."""
+        flags = ", ".join(f"{k}={v}" for k, v in self.flags.items())
+        return f"salt={self.salt}, axis={self.axis}, {flags}"

@@ -32,6 +32,10 @@ the tensordict it points at, and merges its keys into the boundary
 ``transform_global_data: true``, ...) can read them straight off the
 loaded sample.
 
+With ``store_case_name`` the reader also stores the case's name in
+``global_data``, for :class:`FixedRandomPose` (``src/domain_transforms.py``);
+:class:`CaseNameDomainMeshReader` does the same for ``DomainMeshReader``.
+
 With ``domain_boundaries`` the reader also loads the other boundaries of
 the flow domain that a case file stores beside the surface (DrivAerML's
 tunnel: ``inlet``, ``outlet``, ``slip``, ``no_slip``), for a model that
@@ -47,22 +51,42 @@ module before Hydra instantiation.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
+import torch
 from tensordict import TensorDict
 
 from physicsnemo.datapipes.keys import key_to_str, leaf_keys
-from physicsnemo.datapipes.readers.mesh import MeshReader
+from physicsnemo.datapipes.readers.mesh import DomainMeshReader, MeshReader
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh import MeshToDomainMesh
 from physicsnemo.mesh import DomainMesh, Mesh
+
+#: The ``global_data`` entry that holds a case's name, with ``store_case_name``.
+CASE_NAME = "case_name"
+
+
+def with_case_name(global_data: TensorDict, root: Path, path: Path) -> TensorDict:
+    """A copy of ``global_data`` with the case's name under :data:`CASE_NAME`.
+
+    The name is the first component of the sample's ``path`` below the reader's
+    ``root`` (``run_1`` for ``run_1/domain_1.pdmsh``), so a case's surface and
+    volume files share it. It is a string, not a tensor, so it stays on the host
+    when the sample moves to the device.
+    """
+    if CASE_NAME in global_data.keys():
+        raise ValueError(f"global_data of {path} already holds {CASE_NAME!r}")
+    out = global_data.clone()
+    out.set_non_tensor(CASE_NAME, path.relative_to(root).parts[0])
+    return out
 
 
 @register()
 class MeshReaderWithGlobalData(MeshReader):
     r"""MeshReader that merges an external tensordict into each Mesh's ``global_data``.
 
-    Like :class:`MeshReader`, with two more parameters. With
+    Like :class:`MeshReader`, with three more parameters. With
     ``domain_boundaries`` it returns a :class:`~physicsnemo.mesh.DomainMesh`
     instead of a :class:`Mesh` (see below). ``merge_global_data_from`` names
     a path *relative to each matched sample* pointing to a saved
@@ -109,6 +133,9 @@ class MeshReaderWithGlobalData(MeshReader):
         centering, scaling) then moves them with the surface. End such a
         chain with :class:`SurfaceMeshToDomainMesh`. When empty, the sample
         is a ``Mesh``, as before.
+    store_case_name : bool, default False
+        Store the case's name in ``global_data`` (see :func:`with_case_name`),
+        for :class:`FixedRandomPose`, which removes it again.
     **kwargs
         Forwarded to :class:`MeshReader`.
 
@@ -117,7 +144,8 @@ class MeshReaderWithGlobalData(MeshReader):
     ValueError
         If ``domain_boundaries`` names a boundary twice, or is set with
         domain parallelism. At load time, if a ``global_data`` key is both
-        on the sample and in the ``merge_global_data_from`` tensordict.
+        on the sample and in the ``merge_global_data_from`` tensordict, or
+        if ``global_data`` already holds the case name.
     FileNotFoundError
         At load time, if the ``merge_global_data_from`` path or a boundary
         of ``domain_boundaries`` is missing.
@@ -128,10 +156,12 @@ class MeshReaderWithGlobalData(MeshReader):
         *args: Any,
         merge_global_data_from: str | None = None,
         domain_boundaries: Sequence[str] = (),
+        store_case_name: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._merge_rel_path = merge_global_data_from
+        self._store_case_name = bool(store_case_name)
         self._domain_boundaries = [str(name) for name in domain_boundaries]
         if len(set(self._domain_boundaries)) != len(self._domain_boundaries):
             raise ValueError(
@@ -146,6 +176,14 @@ class MeshReaderWithGlobalData(MeshReader):
             )
 
     def _load_sample(self, index: int) -> Mesh:
+        mesh = self._load_merged(index)
+        if not self._store_case_name:
+            return mesh
+        return mesh.with_data(
+            global_data=with_case_name(mesh.global_data, self._root, self._paths[index])
+        )
+
+    def _load_merged(self, index: int) -> Mesh:
         mesh = super()._load_sample(index)
         if self._merge_rel_path is None:
             return mesh
@@ -254,4 +292,28 @@ class SurfaceMeshToDomainMesh(MeshToDomainMesh):
                 **{name: domain.boundaries[name] for name in domain.boundary_names},
             },
             global_data=domain.global_data,
+        )
+
+
+@register()
+class CaseNameDomainMeshReader(DomainMeshReader):
+    r""":class:`DomainMeshReader` that stores the case's name in ``global_data``.
+
+    The ``store_case_name`` of :class:`MeshReaderWithGlobalData`, for the files
+    that ``DomainMeshReader`` reads (see :func:`with_case_name`).
+    """
+
+    def _load_sample(
+        self,
+        index: int,
+        generator: torch.Generator | None = None,
+        interior_n_points: int | None = None,
+    ) -> DomainMesh:
+        domain = super()._load_sample(index, generator, interior_n_points)
+        return DomainMesh(
+            interior=domain.interior,
+            boundaries={n: domain.boundaries[n] for n in domain.boundary_names},
+            global_data=with_case_name(
+                domain.global_data, self._root, self._paths[index]
+            ),
         )

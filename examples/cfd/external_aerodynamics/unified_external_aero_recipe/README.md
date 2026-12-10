@@ -506,6 +506,46 @@ ${output_dir}/${run_id}/
 - Inference runs at full mesh resolution by default (a large
   `sampling_resolution` makes the reader's subsample a no-op).
 
+### Posed evaluation
+
+To score a model on cases in poses it was not trained in, rotate each case
+by a random rotation of its own. `FixedRandomPose` seeds each case's
+rotation by the case's name, so the poses are the same on every read, for
+every model, shuffle order and number of GPUs:
+
+```bash
+python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
+    run_id=<the trained run_id> \
+    ++dataset_reader_overrides.store_case_name=true \
+    '+dataset_protocol_transforms=[{_target_: "${dp:FixedRandomPose}", transform_cell_data: true, transform_global_data: true}]'
+```
+
+- `store_case_name` makes the reader store the case's name (its directory,
+  such as `run_1`) in `global_data`. The files that `DomainMeshReader`
+  reads (the volume, point-set and AirfRANS files) take
+  `++dataset_reader_overrides._target_='${dp:CaseNameDomainMeshReader}'`
+  instead.
+- `dataset_protocol_transforms` runs after the model config's
+  `dataset_prepend_transforms` and before the dataset's own transforms, so
+  a model's own steps (such as SHIFT-SUV's box) are kept and turn with the
+  case.
+- The `transform_*` flags select the fields that turn with the points:
+  copy those of the dataset file's `RandomRotateMesh`. AirfRANS, which has
+  none, takes `axis: z, transform_point_data: true, transform_global_data:
+  true`, to turn each case in its plane. The point-set files, which have
+  none either, take the same flags without `axis`.
+- The rotation is uniform over all 3-D rotations, or about `axis` when it
+  is given. `salt: <int>` draws another set of poses.
+- The force coefficients keep `force_coefficients.up_direction`, so a posed
+  case's lift and side axes are not its own. The predicted and reference
+  coefficients still share them.
+- There is no translation. The dataset files that run `CenterMesh` would
+  remove it. AirfRANS, `highlift_volume` and the point-set files do not
+  center, so a posed translation there would need a `RandomTranslateMesh`
+  keyed like the rotation.
+- Domain parallelism (`domain_parallelism.domain_size > 1`) reads no case
+  name, so `FixedRandomPose` refuses those samples.
+
 ### Benchmark datapipe throughput
 
 ```bash
