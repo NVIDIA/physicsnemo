@@ -165,6 +165,13 @@ def predict_from_state(model, forcing, state, target_times, *, history=None):
     the first available report fills the missing slots. Pack the channels on
     their original cells before applying any fixed grid mapping.
     """
+    if hasattr(model, "mionet_inputs"):
+        if model.mionet_inputs is None:
+            raise ValueError(
+                "MIONet forecasting requires branch inputs bound to a prepared dataset"
+            )
+        primary, secondary = model.mionet_inputs.select(forcing, state)
+        return model(primary, x_branch2=secondary, target_times=target_times)
     if getattr(model, "previous_state_in_primary", False):
         packed = torch.cat((forcing, state), dim=-1)
         if history is None:

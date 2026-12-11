@@ -68,6 +68,24 @@ class FieldOperator(DeepONet):
         query_coordinates: Tensor | None = None,
     ) -> Tensor:
         """Forecast fields on the input grid at the requested query times."""
+        if getattr(self, "requires_target_times", False):
+            if target_times is None or target_times.shape not in ((1,), (1, 1)):
+                raise ValueError(
+                    "MIONet requires one explicit scheduled target time per call"
+                )
+            if x.ndim != self.dimension + 3 or x.shape[-2] != 1:
+                raise ValueError(
+                    "MIONet branch1 requires exactly one input report on its grid"
+                )
+            if x_branch2 is not None and (
+                x_branch2.ndim not in (self.dimension + 2, self.dimension + 3)
+                or x_branch2.shape[: self.dimension + 1]
+                != x.shape[: self.dimension + 1]
+                or (x_branch2.ndim == x.ndim and x_branch2.shape[-2] != 1)
+            ):
+                raise ValueError(
+                    "MIONet branch2 requires one input report on the same grid"
+                )
         if self.has_branch2 != (x_branch2 is not None):
             raise ValueError(
                 "Supply x_branch2 exactly when a secondary branch is configured."

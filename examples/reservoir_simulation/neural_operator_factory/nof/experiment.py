@@ -91,13 +91,18 @@ def _models(case, spec, dataset, device):
     field = build_field_operator(
         spec["arch"],
         dataset,
-        feedback_channels=len(feedback_channels),
+        feedback_channels=feedback_channels,
         **spec["mapping"],
     ).to(device)
     if spec["mapping"]["mode"] == "fixed_hydraulic":
         identity["hydraulic_mapping"] = field.hydraulic_contract
     if dataset.manifest.geometry_policy == "per_realization":
         identity["case_geometry"] = field.geometry_contract
+    if (binding := getattr(field, "mionet_inputs", None)) is not None:
+        identity["mionet_inputs"] = {
+            "branch1": list(binding.channels[0]),
+            "branch2": list(binding.channels[1]),
+        }
     if getattr(field, "previous_state_in_primary", False):
         identity["forcing_order"] = [*dataset.input_channel_names, *feedback_channels]
     if mode == "off":
@@ -358,9 +363,12 @@ def _initialize_lifts(field, forcing_width, target_width):
     primary_width = forcing_width + (
         target_width if getattr(core, "previous_state_in_primary", False) else 0
     )
+    secondary_width = target_width
+    if (binding := getattr(core, "mionet_inputs", None)) is not None:
+        primary_width, secondary_width = map(len, binding.channels)
     for branch, channels in (
         (core.branch1, primary_width),
-        (getattr(core, "branch2", None), target_width),
+        (getattr(core, "branch2", None), secondary_width),
     ):
         if branch is None:
             continue

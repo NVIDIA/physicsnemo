@@ -31,6 +31,7 @@ from nof.distributed import rank
 from nof.geometry import build_field_map, compose_field_mapping
 from nof.geometry.field_mapping import CaseFieldOperator
 from nof.models import build_field_model
+from nof.models.mionet_inputs import resolve_mionet_inputs
 
 
 def _layout(mode: str) -> str:
@@ -93,17 +94,17 @@ def build_field_operator(
     dataset: PreparedReservoirDataset,
     *,
     mode: str,
-    feedback_channels: int = 0,
+    feedback_channels: int | Sequence[str] = (),
     latent_shape: Sequence[int] | None = None,
     transmissibility_cutoff: float = 0.0,
     logical_shape: Sequence[int] | None = None,
 ) -> nn.Module:
     """Build the field operator with the prepared field order and geometry policy.
 
-    A spatial or space-time FNO packs known forcing, any feedback channels,
-    and previous state in manifest target order at each input report. A two-branch forecast receives state history
-    on its second branch. Dense outputs use logical IJK order and fixed-map
-    outputs use prepared active-cell order.
+    An FNO packs forcing, feedback and previous state at each input report.
+    The default two-branch operator receives the previous state on branch two.
+    MIONet selects each branch's inputs by name. Dense outputs use logical IJK
+    order and fixed-map outputs use prepared active-cell order.
     """
     if dataset.layout != _layout(mode):
         raise ValueError(
@@ -113,8 +114,19 @@ def build_field_operator(
         raise ValueError(
             "arch.dimension must match the spatial rank of the prepared grid"
         )
-    if type(feedback_channels) is not int or feedback_channels < 0:
-        raise ValueError("feedback_channels must be a nonnegative integer")
+    if type(feedback_channels) is int and feedback_channels >= 0:
+        feedback_width, feedback_names = feedback_channels, ()
+    elif isinstance(feedback_channels, (tuple, list)) and all(
+        isinstance(name, str) and name for name in feedback_channels
+    ):
+        feedback_width, feedback_names = (
+            len(feedback_channels),
+            tuple(feedback_channels),
+        )
+    else:
+        raise ValueError(
+            "feedback_channels requires an ordered list of names or a nonnegative width"
+        )
     fields = dataset.num_output_channels
     if "out_channels" in arch and arch["out_channels"] != fields:
         raise ValueError("arch.out_channels differs from the prepared target fields")
@@ -135,8 +147,25 @@ def build_field_operator(
         raise ValueError("dense input uses its native grid shape")
     core = build_field_model(
         {**arch, "out_channels": fields},
-        in_channels=dataset.num_channels + feedback_channels + fields,
+        in_channels=dataset.num_channels + feedback_width + fields,
     )
+    if arch.get("kind") == "mionet":
+        if len(feedback_names) != feedback_width:
+            raise ValueError(
+                "MIONet needs named feedback channels to bind its branch inputs"
+            )
+        binding = resolve_mionet_inputs(
+            arch,
+            (*dataset.input_channel_names, *feedback_names),
+            dataset.output_channel_names,
+        )
+        used = set(binding.channels[0]) | set(binding.channels[1])
+        for name in feedback_names:
+            if f"forcing:{name}" not in used:
+                raise ValueError(
+                    f"Enabled well feedback channel {name!r} is missing from both MIONet branches"
+                )
+        core.mionet_inputs = binding
     if mode == "fixed_hydraulic" or variable:
         if variable and logical_shape is None:
             logical_shape = dataset.training_grid_shape

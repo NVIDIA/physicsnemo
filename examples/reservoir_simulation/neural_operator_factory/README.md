@@ -377,6 +377,28 @@ its prediction to the original active cells before sampling well completions.
 Use `mapping.mode=dense` for a native-grid run. Evaluation restores the
 training choices from the selected checkpoint.
 
+To choose the two grid inputs to xDeepONet independently, select
+[the MIONet configuration](config/model/mionet.yaml). Set
+`arch.branch1.inputs` and `arch.branch2.inputs` in the order each branch
+should receive its channels. By default, the first branch receives all known
+forcing (`forcing:*`), and the second receives the preceding field state
+(`state:*`). The initial report seeds that state. Later reports use the
+model's own predictions.
+
+Use the names in your prepared case profile. For example, to give the second
+branch permeability alongside its state on Norne:
+
+```bash
+python train.py model=mionet 'arch.branch2.inputs=[state:*,forcing:PERMX_log10]' case.run_root=./mionet_run
+python evaluate.py case.run_root=./mionet_run
+```
+
+With analytic well feedback, include both `forcing:WBHP_PRD` and
+`forcing:WBHP_INJ` across the branches. The default `forcing:*` includes
+both. Fixed mapping encodes the selected channels on each realization's grid.
+Checkpoints record the resolved channel names and their order for evaluation
+and resume.
+
 Each completed epoch writes training and validation metrics to `epochs.jsonl`.
 The lowest validation field loss selects `best.pt` for evaluation. Training also
 saves `latest.pt` with the field and well weights, optimizer, scheduler, and
