@@ -25,6 +25,13 @@ import torch
 from torch import nn
 
 from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.distributed import rank, world_size
+from nof.distributed_epoch import (
+    epoch_cases,
+    gather_case_reports,
+    sync_running_statistics,
+)
+from physicsnemo.distributed import fused_all_reduce
 
 
 def _report_metrics(names, sums):
@@ -103,7 +110,8 @@ def run_forecast_epoch(
 ) -> dict:
     """Train or score one split using only its initial field and known forcing.
 
-    Each training realization contributes one optimizer update. Detached predictions
+    Each update uses the mean case objective over one realization per participating
+    rank. The final group can contain fewer cases. Detached predictions
     seed the next report. The current report's well loss can differentiate through
     its predicted completion fields. Each nonempty response channel is weighted
     equally after averaging over its eligible observations within the realization.
@@ -179,9 +187,25 @@ def run_forecast_epoch(
     mask = dataset.get_static_mask()
     if mask is not None:
         mask = mask.to(device)
+    size = world_size()
+    if (
+        training
+        and size > 1
+        and any(
+            isinstance(layer, nn.SyncBatchNorm)
+            for net in (model, well_model)
+            if net is not None
+            for layer in net.modules()
+        )
+    ):
+        raise ValueError(
+            "Synchronized BatchNorm requires matching forwards across ranks"
+        )
+    local_ids = []
     with torch.set_grad_enabled(training):
-        for index in order:
+        for index in epoch_cases(order, rank(), size, optimizer, grad_clip_norm):
             name = dataset.case_names[index]
+            local_ids.append(name)
             inputs, targets, physical_times = dataset.load_forecast_case(index)
             inputs, targets = inputs.to(device), targets.to(device)
             if len(keywords) == 1:
@@ -237,8 +261,6 @@ def run_forecast_epoch(
                             delta_time_days=seed_days,
                             history=history,
                         )
-            if training:
-                optimizer.zero_grad(set_to_none=True)
             for lead in range(1, len(report_ids)):
                 forcing = inputs[..., lead - 1 : lead, :]
                 if case_feedback is not None:
@@ -334,21 +356,31 @@ def run_forecast_epoch(
                     w: _report_metrics(well_names, by_name[row])
                     for w, row in well_index.items()
                 }
-            if training:
-                if grad_clip_norm is not None:
-                    parameters = [
-                        p for group in optimizer.param_groups for p in group["params"]
-                    ]
-                    torch.nn.utils.clip_grad_norm_(
-                        parameters, grad_clip_norm, error_if_nonfinite=True
-                    )
-                optimizer.step()
+    case_ids = [dataset.case_names[i] for i in order]
+    if size > 1:
+        if training:
+            sync_running_statistics(model, well_model)
+        # Keep the raw physical numerators and sample counts until every shard is in.
+        totals = torch.cat(
+            (
+                torch.stack((field_objective, well_objective)),
+                field_leads.new_tensor([well_cases_scored, *coverage.values()]),
+            )
+        )
+        field_leads, well_leads, totals = fused_all_reduce(
+            (field_leads, well_leads, totals)
+        )
+        field_objective, well_objective, well_cases_scored, *counts = totals.tolist()
+        coverage = dict(zip(coverage, map(int, counts), strict=True))
+        per_case_wells, feedback_counts = gather_case_reports(
+            case_ids, local_ids, per_case_wells, feedback_counts
+        )
     field_sums = field_leads.sum(dim=0)
     well_sums = well_leads.sum(dim=0)
     coverage["eligible_responses"] = int(well_sums[2].sum())
     return {
         "split": dataset.mode,
-        "case_ids": [dataset.case_names[i] for i in order],
+        "case_ids": case_ids,
         "seed_report_id": report_ids[0],
         "forecast_report_ids": report_ids[1:],
         "field": _report_metrics(field_names, field_sums),
@@ -368,5 +400,5 @@ def run_forecast_epoch(
         else None,
         "well_coverage": coverage,
         "bhp_feedback": dict(feedback_counts) if feedback is not None else None,
-        "optimizer_updates": len(order) if training else 0,
+        "optimizer_updates": (len(order) + size - 1) // size if training else 0,
     }

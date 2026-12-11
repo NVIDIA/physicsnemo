@@ -371,9 +371,13 @@ def load_prepared_manifest(path: Path) -> PreparedDatasetManifest:
 
 
 def verify_prepared_case_artifacts(
-    root: Path, manifest: PreparedDatasetManifest, *, split: str | None = None
+    root: Path,
+    manifest: PreparedDatasetManifest,
+    *,
+    split: str | None = None,
+    verify_hashes: bool = True,
 ) -> Tuple[Path, ...]:
-    """Check recorded case files, optionally restricting I/O to one declared split."""
+    """Check paths and optionally their byte digests over the selected cases."""
     root = Path(root).resolve()
     selected = None if split is None else set(manifest.splits[split])
     verified = []
@@ -389,7 +393,7 @@ def verify_prepared_case_artifacts(
             raise FileNotFoundError(
                 f"prepared case {case.case_id} artifact does not exist: {path}"
             )
-        if file_sha256(path) != case.artifact_sha256:
+        if verify_hashes and file_sha256(path) != case.artifact_sha256:
             raise ValueError(
                 f"prepared case {case.case_id} artifact digest does not match"
             )

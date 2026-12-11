@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configures Norne grid, time and scheduled well inputs in a shared case profile.
 - Adds configurable field operators to the reservoir recipe, with independent
   U-Net selection per branch and dense or fixed active-cell mapping.
+- The reservoir recipe can train and evaluate across local workers and resume
+  from a completed epoch with the original worker count and training schedule.
 - The reservoir recipe prepares case-local well controls, completions and responses
   from simulator outputs and fits well scalers on training realizations.
 - The reservoir recipe trains free-running field and temporal well forecasts and

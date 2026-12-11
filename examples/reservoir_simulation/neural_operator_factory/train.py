@@ -19,6 +19,7 @@
 import json
 
 import hydra
+from nof.distributed import launch_cli
 from nof.experiment import train
 from omegaconf import DictConfig, OmegaConf
 
@@ -31,4 +32,4 @@ def main(cfg: DictConfig) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    launch_cli(main)

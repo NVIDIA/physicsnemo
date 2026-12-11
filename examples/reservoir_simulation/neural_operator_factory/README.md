@@ -265,10 +265,49 @@ your case profile.
 python train.py well=off case.run_root=./field_only_run
 ```
 
-Each epoch writes training and
-validation metrics to `epochs.jsonl`. The lowest normalized validation field
-loss selects `best.pt`, which stores the selected architecture and weights.
-Choose a new run directory for each experiment.
+Each completed epoch writes training and validation metrics to `epochs.jsonl`.
+The lowest validation field loss selects `best.pt` for evaluation. Training also
+saves `latest.pt` with the field and well weights, optimizer, scheduler, and
+random state needed to continue from that epoch.
+
+#### Train and resume on one machine
+
+The usual `python train.py` and `python evaluate.py` commands use one device.
+The default `device=auto` uses CUDA when available and otherwise uses CPU.
+To use two local workers, launch the same entry points with `torchrun`. It
+starts both processes and connects them on the same machine. The paths in
+your case profile must be accessible to both workers.
+If an offline container cannot resolve its own hostname, add
+`--local-addr=127.0.0.1` before the script name to use the loopback address.
+
+```bash
+torchrun --standalone --nproc-per-node=2 train.py case.run_root=./parallel_run \
+  training.epochs=300 training.stop_after_epoch=20
+torchrun --standalone --nproc-per-node=2 train.py case.run_root=./parallel_run \
+  training.epochs=300 training.resume=true
+torchrun --standalone --nproc-per-node=2 evaluate.py case.run_root=./parallel_run
+```
+
+With two workers, automatic selection uses GPUs when NCCL and two visible GPUs
+are available. Otherwise both workers use CPU. Set `device=cpu` to explicitly
+use CPU, or `device=cuda` to require one GPU per worker.
+
+The example stops after epoch 20 and resumes at epoch 21. Choose a fresh run
+directory on the first launch. On restart use the same directory, prepared
+inputs, training configuration, total epoch budget, device type and worker
+count. The same overrides work with the single-process commands. After an
+interruption, `training.resume=true` restores the last completed epoch and
+reconciles its selected weights and metric log. Each worker resumes its own
+random state. A run that has only `best.pt` can still be evaluated.
+
+Each optimizer step averages gradients over the participating realizations,
+one per worker, then clips the gradient and updates the weights. A final
+partial batch counts each remaining realization once. BatchNorm uses local
+batch statistics during training and the primary worker's running statistics
+during evaluation. Held-out MAE and RMSE pool physical error sums and counts
+across workers, including for uneven splits. The primary worker writes the
+checkpoints and reports. You can evaluate its selected checkpoint on one
+device or with multiple workers.
 
 #### Analytic BHP feedback
 

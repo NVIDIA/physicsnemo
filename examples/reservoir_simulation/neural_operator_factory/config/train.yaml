@@ -23,6 +23,8 @@ device: auto
 training:
   seed: 42
   epochs: 300
+  resume: false
+  stop_after_epoch: null  # Optional absolute epoch for this invocation.
   learning_rate: 0.001
   grad_clip_norm: 1.0
   field_weights: {PRESSURE: 1.25, SWAT: 1.0, SGAS: 1.0}
