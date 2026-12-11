@@ -37,10 +37,10 @@ from nof.models.mionet_inputs import resolve_mionet_inputs
 def _layout(mode: str) -> str:
     if mode == "dense":
         return "dense"
-    if mode in {"fixed_native", "fixed_geometric", "fixed_hydraulic"}:
+    if mode in {"direct_points", "fixed_native", "fixed_geometric", "fixed_hydraulic"}:
         return "points"
     raise ValueError(
-        f"Unknown field mapping {mode!r}; use dense, fixed_native, fixed_geometric, or fixed_hydraulic"
+        f"Unknown field mapping {mode!r}; use dense, direct_points, fixed_native, fixed_geometric, or fixed_hydraulic"
     )
 
 
@@ -143,12 +143,22 @@ def build_field_operator(
         raise ValueError(
             "mapping.logical_shape applies only to per-realization geometry"
         )
-    if mode == "dense" and latent_shape is not None:
-        raise ValueError("dense input uses its native grid shape")
-    core = build_field_model(
-        {**arch, "out_channels": fields},
-        in_channels=dataset.num_channels + feedback_width + fields,
-    )
+    if mode in {"dense", "direct_points"} and latent_shape is not None:
+        raise ValueError(f"{mode} input uses its native grid shape")
+    settings = {**arch, "out_channels": fields}
+    sensor_model = arch.get("kind") in {"deeponet_sensors", "mionet_sensors"}
+    if sensor_model:
+        from nof.models.sensor_field import SensorField
+
+        if len(feedback_names) != feedback_width:
+            raise ValueError("Sensor branches require named feedback channels")
+        core = SensorField(settings, dataset, feedback_names, mode)
+    else:
+        if mode == "direct_points":
+            raise ValueError("direct_points requires an ordered-sensor vector model")
+        core = build_field_model(
+            settings, in_channels=dataset.num_channels + feedback_width + fields
+        )
     if arch.get("kind") == "mionet":
         if len(feedback_names) != feedback_width:
             raise ValueError(
@@ -169,7 +179,7 @@ def build_field_operator(
     if mode == "fixed_hydraulic" or variable:
         if variable and logical_shape is None:
             logical_shape = dataset.training_grid_shape
-        return CaseFieldOperator(
+        field = CaseFieldOperator(
             core,
             mode,
             None if variable else dataset.records[0].geometry_fingerprint,
@@ -177,5 +187,10 @@ def build_field_operator(
             latent_shape,
             transmissibility_cutoff,
         )
+        if sensor_model:
+            field.verify_sensor_support(dataset)
+        return field
     mapper = build_field_map(mode, dataset.grid, latent_shape=latent_shape)
+    if sensor_model:
+        return core.bind_grid(dataset.grid, mapper, mode, None)
     return compose_field_mapping(core, mapper)

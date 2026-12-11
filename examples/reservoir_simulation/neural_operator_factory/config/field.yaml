@@ -19,7 +19,7 @@ defaults:
   - _self_
 
 mapping:
-  mode: fixed_native  # dense, fixed_native, fixed_geometric, or fixed_hydraulic
+  mode: fixed_native  # dense, fixed_native, fixed_geometric, fixed_hydraulic, or direct_points (vector models).
   latent_shape: null  # Defaults to the prepared grid dimensions.
   logical_shape: null  # Common IJK envelope for variable geometry. Defaults to the training extents.
   transmissibility_cutoff: 0.0  # Hydraulic mapping uses connections above this value in raw METRIC units.

@@ -29,9 +29,11 @@ def main(cfg: DictConfig) -> None:
     """Run a field-model forward pass and report the active prediction dimensions."""
     if not cfg.case.corpus_root:
         raise ValueError("Set case.corpus_root to a prepared reservoir corpus")
+    sensors = cfg.arch.get("kind") in {"deeponet_sensors", "mionet_sensors"}
     secondary = cfg.arch.get("branch2")
     if (
         secondary is not None
+        and not sensors
         and cfg.arch.get("kind") != "mionet"
         and secondary.get("source") != "previous_state"
     ):
@@ -39,7 +41,7 @@ def main(cfg: DictConfig) -> None:
             "Select model=mionet for named secondary inputs, or use previous_state; "
             "pass independent second inputs directly to the field operator"
         )
-    if (cfg.arch.get("trunk") or {}).get("query_layout") is not None:
+    if not sensors and (cfg.arch.get("trunk") or {}).get("query_layout") is not None:
         raise ValueError(
             "This prepared-data check uses shared report times; pass explicit "
             "query_coordinates directly to the field operator"

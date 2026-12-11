@@ -334,9 +334,9 @@ def build_field_map(
     logical_shape: Sequence[int] | None = None,
 ) -> NativeGridMap | FixedGridMap | None:
     """Prepare a fixed map from a case grid or use the existing dense layout."""
-    if mode == "dense":
+    if mode in {"dense", "direct_points"}:
         if latent_shape is not None:
-            raise ValueError("dense input uses its native grid shape")
+            raise ValueError(f"{mode} input uses its native grid shape")
         return None
     if mode == "fixed_native":
         shape = (
@@ -451,6 +451,7 @@ class CaseFieldOperator(nn.Module):
         self.previous_state_in_primary = getattr(
             core, "previous_state_in_primary", False
         )
+        self.sensor_contract = getattr(core, "sensor_contract", None)
         self._mode = mode
         self._geometry_fingerprint = geometry_fingerprint
         self._logical_shape = (
@@ -490,6 +491,19 @@ class CaseFieldOperator(nn.Module):
         self._resident_bytes = 0
         return super()._apply(fn, recurse)
 
+    def verify_sensor_support(self, dataset):
+        """Check each distinct transfer on this split before its first forecast."""
+        seen = set()
+        for case in dataset.records:
+            key = (
+                case.hydraulic_fingerprint
+                if self._mode == "fixed_hydraulic"
+                else case.geometry_fingerprint
+            )
+            if key not in seen:
+                self.for_case(dataset, case.case_id)
+                seen.add(key)
+
     def for_case(self, dataset, case_id):
         """Return a view with a fixed map for this case on the current device."""
         from .hydraulic import HydraulicGridMap
@@ -506,7 +520,8 @@ class CaseFieldOperator(nn.Module):
                 raise ValueError(
                     "Dense mapping needs identical native dimensions; use a fixed mapping for different grid shapes"
                 )
-            return self.model
+            if self.sensor_contract is None:
+                return self.model
         key = (
             case.hydraulic_key(case_id)
             if self._mode == "fixed_hydraulic"
@@ -514,7 +529,7 @@ class CaseFieldOperator(nn.Module):
         )
         if key in self._maps:
             self._maps.move_to_end(key)
-            mapping, _ = self._maps[key]
+            view, _ = self._maps[key]
         else:
             if self._mode == "fixed_hydraulic":
                 pore_volume, transmissibility = case.hydraulic_properties(case_id)
@@ -533,15 +548,28 @@ class CaseFieldOperator(nn.Module):
                     latent_shape=self._latent_shape,
                     logical_shape=self._logical_shape,
                 )
-            mapping = mapping.to(self._device_anchor.device)
-            size = sum(buffer.nbytes for buffer in mapping.buffers())
+            if mapping is not None:
+                mapping = mapping.to(self._device_anchor.device)
+            if self.sensor_contract is None:
+                view = FixedPointCloudOperator(self.model, mapping)
+                size = sum(buffer.nbytes for buffer in mapping.buffers())
+            else:
+                view = self.model.bind_grid(
+                    case.grid, mapping, self._mode, self._logical_shape
+                )
+                # The core is shared. Only the transfer, query lattice and sensor indices
+                # are allocated per geometry.
+                size = sum(
+                    b.nbytes
+                    for name, b in view.named_buffers()
+                    if not name.startswith("core.")
+                )
             if size <= self._cache_limit:
                 while self._resident_bytes + size > self._cache_limit:
                     _, (_, evicted) = self._maps.popitem(last=False)
                     self._resident_bytes -= evicted
-                self._maps[key] = (mapping, size)
+                self._maps[key] = (view, size)
                 self._resident_bytes += size
-        view = FixedPointCloudOperator(self.model, mapping)
         view.training = self.training
         return view
 
