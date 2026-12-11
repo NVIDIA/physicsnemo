@@ -95,6 +95,7 @@ class BoundSensorField(nn.Module):
         shape = grid.grid_shape if mapping is None else mapping.shape
         rows = grid.logical_indices if mode == "direct_points" else None
         support = grid.active_mask if mapping is None else mapping.support
+        self.query_logical_shape = tuple(logical_shape or grid.grid_shape)
         self.input_shape = grid.grid_shape if mode == "dense" else (grid.num_active,)
         self.query_shape = self.input_shape if mapping is None else shape
         if rows is not None:
@@ -121,8 +122,8 @@ class BoundSensorField(nn.Module):
             )
             self.selectors.append(selector)
 
-    def forward(self, history, *, target_times):
-        """Return one report with all field channels on the original geometry."""
+    def forward(self, history, *, target_times, query_points=None):
+        """Forecast the full native field and optionally read the trunk at extra points."""
         if history.shape[1:] != (
             *self.input_shape,
             self.input_window,
@@ -145,4 +146,16 @@ class BoundSensorField(nn.Module):
         output = output.reshape(
             history.shape[0], *self.query_shape, 1, output.shape[-1]
         )
-        return output if self.mapping is None else self.mapping.decode(output)
+        field = output if self.mapping is None else self.mapping.decode(output)
+        if query_points is None:
+            return field
+        # A separate native call keeps the full-field query batch identical. The
+        # sensor vectors and their optional fixed encoding are shared by both.
+        readout = predict_sensor_field(
+            self.core.model,
+            vectors[0],
+            vectors[1] if len(vectors) == 2 else None,
+            query_points,
+            target_times,
+        )
+        return field, readout

@@ -434,6 +434,40 @@ the history at startup; later reports use the model's own predictions and any
 enabled BHP feedback. Resume and evaluation check the ordered locations,
 channel order and prepared geometry against the checkpoint.
 
+#### Query additional forecast locations
+
+With either vector-input model, branch sensors determine what the operator
+reads. Use `case.query_locations` to choose where to read additional field
+predictions. For example, to evaluate an existing sensor-model checkpoint at
+a cell and halfway along the I axis:
+
+```bash
+python evaluate.py case.run_root=./sensor_run \
+  'case.query_locations=[{name:cell,ijk:[1,0,0]},{name:midpoint,ijk:[0.5,0,0]}]'
+```
+
+Give each location a unique name and zero-based logical IJK coordinates in
+the training grid's coordinate frame. The same list applies to every case.
+Each case supplies its own scheduled report times. The ordered predictions
+in `queries.by_case` use simulator units and follow the channel order in
+`queries.fields`. An integer address contributes to `queries.field` MAE and RMSE
+only when the cell is active for that realization. A fractional address or
+an inactive cell has a prediction and a null reference row. A field with no
+eligible references has count zero and null errors.
+
+With fixed mapping, xDeepONet evaluates its trunk and output head at the
+requested locations before the fixed map decodes the grid forecast. The full-field and
+well metrics continue to use the decoded active-cell forecast, which can
+differ even at the same address.
+Field feedback, well inputs and the training loss use the full field.
+
+Set the list in your case profile to check the locations during preparation
+and report pooled query errors during validation. Resume with the same list
+and order to keep the validation history comparable. Evaluation uses the
+saved list by default; supplying a different list evaluates the same weights
+on those sites. Existing prepared data and vector checkpoints can be used
+without repeating preparation or training.
+
 Each completed epoch writes training and validation metrics to `epochs.jsonl`.
 The lowest validation field loss selects `best.pt` for evaluation. Training also
 saves `latest.pt` with the field and well weights, optimizer, scheduler, and

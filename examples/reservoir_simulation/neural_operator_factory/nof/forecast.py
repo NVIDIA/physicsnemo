@@ -158,13 +158,19 @@ def field_for_case(model, dataset, case_id):
     return model if bind is None else bind(dataset, case_id)
 
 
-def predict_from_state(model, forcing, state, target_times, *, history=None):
+def predict_from_state(
+    model, forcing, state, target_times, *, history=None, query_points=None
+):
     """Forecast one lead using known forcing and the preceding field state.
 
     Space-time FNOs and ordered sensors retain history per realization. At startup
     the first available report fills the missing slots. Pack the channels on
     their original cells before applying any fixed grid mapping.
     """
+    if query_points is not None and getattr(model, "sensor_contract", None) is None:
+        raise ValueError(
+            "External query locations require an ordered-sensor vector operator"
+        )
     if hasattr(model, "mionet_inputs"):
         if model.mionet_inputs is None:
             raise ValueError(
@@ -181,8 +187,56 @@ def predict_from_state(model, forcing, state, target_times, *, history=None):
                 history.extend([packed] * (history.maxlen - 1))
             history.append(packed)
             packed = torch.cat(tuple(history), dim=-2)
+        if query_points is not None:
+            return model(packed, target_times=target_times, query_points=query_points)
         return model(packed, target_times=target_times)
     return model(forcing, x_branch2=state, target_times=target_times)
+
+
+class _CaseQueryReadout:
+    """Bind observation locations to a single grid and score exact simulator rows."""
+
+    def __init__(self, locations, dataset, field, sums, export):
+        from nof.data.query_locations import bind_query_locations
+
+        points, rows = bind_query_locations(
+            locations, dataset.grid, field.query_logical_shape
+        )
+        self.points = points.to(sums.device)
+        self.query_indices = torch.tensor(
+            [i for i, row in enumerate(rows) if row is not None],
+            dtype=torch.long,
+            device=sums.device,
+        )
+        self.active_rows = torch.tensor(
+            [row for row in rows if row is not None],
+            dtype=torch.long,
+            device=sums.device,
+        )
+        self.sums = sums
+        self.report = {"reference_rows": list(rows), "reports": []} if export else None
+
+    def observe(self, case_data, values, truth, report_id, days):
+        """Record direct predictions in physical units and pool errors on matching rows."""
+        physical = case_data.restore_target_units(values[0, :, 0, :])
+        if not torch.isfinite(physical).all():
+            raise ValueError("Nonfinite external query prediction")
+        if self.active_rows.numel():
+            delta = (
+                physical[self.query_indices].double()
+                - case_data.restore_target_units(truth[self.active_rows]).double()
+            )
+            self.sums[0] += delta.abs().sum(dim=0)
+            self.sums[1] += delta.square().sum(dim=0)
+            self.sums[2] += delta.shape[0]
+        if self.report is not None:
+            self.report["reports"].append(
+                {
+                    "report_id": report_id,
+                    "time_days": float(days),
+                    "predictions": physical.tolist(),
+                }
+            )
 
 
 def run_forecast_epoch(
@@ -201,6 +255,8 @@ def run_forecast_epoch(
     min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
     score_well_ratios: bool = False,
+    query_locations: Sequence[Mapping] | None = None,
+    export_queries: bool = False,
 ) -> dict:
     """Train or score one split using only its initial field and known forcing.
 
@@ -218,6 +274,15 @@ def run_forecast_epoch(
         raise ValueError(
             "Supplemental well ratios require a validation or test forecast"
         )
+    if query_locations is not None:
+        if training or dataset.mode not in {"val", "test"}:
+            raise ValueError(
+                "External query readouts require validation or test forecasts"
+            )
+        if getattr(model, "sensor_contract", None) is None:
+            raise ValueError(
+                "External query locations require an ordered-sensor vector operator"
+            )
     if grad_clip_norm is not None and (
         not math.isfinite(grad_clip_norm) or grad_clip_norm <= 0
     ):
@@ -282,6 +347,8 @@ def run_forecast_epoch(
     well_leads = field_sums.new_zeros((lead_count, 3, len(well_names)))
     well_sums = field_sums.new_zeros((3, len(well_names)))
     ratio_sums = field_sums.new_zeros((4, len(ratio_names)))
+    query_sums = torch.zeros_like(field_sums) if query_locations is not None else None
+    per_case_queries = {}
     field_objective = field_sums.new_zeros(())
     well_objective = field_sums.new_zeros(())
     coverage = {
@@ -328,6 +395,13 @@ def run_forecast_epoch(
             local_ids.append(name)
             case_data = dataset.for_case(name) if variable else dataset
             case_field = field_for_case(model, case_data, name)
+            queries = None
+            if query_locations is not None:
+                queries = _CaseQueryReadout(
+                    query_locations, case_data, case_field, query_sums, export_queries
+                )
+                if export_queries:
+                    per_case_queries[name] = queries.report
             field_history = deque(maxlen=getattr(case_field, "input_window", 1))
             mask = case_data.get_static_mask() if variable else shared_mask
             if variable and mask is not None:
@@ -401,7 +475,10 @@ def run_forecast_epoch(
                     state.unsqueeze(0),
                     times[lead : lead + 1],
                     history=field_history,
+                    query_points=queries.points if queries is not None else None,
                 )
+                if queries is not None:
+                    prediction, readout = prediction
                 if prediction.shape != (1, *state.shape):
                     raise ValueError(
                         f"Expected one forecast for every field and cell at report {report_ids[lead]}"
@@ -415,6 +492,14 @@ def run_forecast_epoch(
                 truth = case_data.project_to_active_cells(
                     targets[..., lead, :], batched=False
                 )
+                if queries is not None:
+                    queries.observe(
+                        case_data,
+                        readout,
+                        truth,
+                        report_ids[lead],
+                        physical_times[lead],
+                    )
                 field_term = _field_loss(
                     active, truth, field_loss_types, weights, min_reference_norm
                 ) / (len(report_ids) - 1)
@@ -510,6 +595,12 @@ def run_forecast_epoch(
         per_case_wells, feedback_counts = gather_case_reports(
             case_ids, local_ids, per_case_wells, feedback_counts
         )
+        if query_sums is not None:
+            (query_sums,) = fused_all_reduce((query_sums,))
+            if export_queries:
+                per_case_queries, _ = gather_case_reports(
+                    case_ids, local_ids, per_case_queries, {}
+                )
     field_sums = field_leads.sum(dim=0)
     well_sums = well_leads.sum(dim=0)
     coverage["eligible_responses"] = int(well_sums[2].sum())
@@ -547,4 +638,14 @@ def run_forecast_epoch(
                     int(eligible) - ratios[name]["count"]
                 )
             report["well_ratios"] = ratios
+    if query_sums is not None:
+        report["queries"] = {
+            "frame": "logical_ijk",
+            "prediction_source": "direct_trunk",
+            "locations": query_locations,
+            "fields": list(field_names),
+            "field": _report_metrics(field_names, query_sums),
+        }
+        if export_queries:
+            report["queries"]["by_case"] = per_case_queries
     return report

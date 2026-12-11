@@ -89,6 +89,26 @@ def open_field_dataset(
     return dataset
 
 
+def forecast_query_locations(value, arch, dataset, mapping):
+    """Validate readouts in the training coordinate frame before a forecast starts."""
+    if value is None:
+        return None
+    if arch.get("kind") not in {"deeponet_sensors", "mionet_sensors"}:
+        raise ValueError(
+            "Independent query locations require a vector-input DeepONet or MIONet"
+        )
+    from nof.data.query_locations import (
+        normalize_query_locations,
+        validate_query_bounds,
+    )
+
+    locations = normalize_query_locations(value)
+    shape = mapping.get("logical_shape") or dataset.training_grid_shape
+    # The envelope is shared; reference eligibility is resolved on each case's grid.
+    validate_query_bounds(locations, shape)
+    return locations
+
+
 def build_field_operator(
     arch: Mapping[str, Any],
     dataset: PreparedReservoirDataset,

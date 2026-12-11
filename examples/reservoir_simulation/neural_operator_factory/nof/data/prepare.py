@@ -55,6 +55,7 @@ from nof.data.prepared_case import (
     write_prepared_case,
 )
 from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.data.query_locations import normalize_query_locations, validate_query_bounds
 from nof.data.reservoir_grid import (
     DEFAULT_GEOMETRY_TOLERANCE,
     select_grid_representation,
@@ -333,6 +334,9 @@ def prepare_reservoir_corpus(
     """
     if not isinstance(config, Mapping):
         raise TypeError("preparation config must be a mapping")
+    query_locations = normalize_query_locations(
+        config.get("case", {}).get("query_locations")
+    )
     source_cfg = config.get("source", {})
     artifact_cfg = config.get("artifact", {})
     channel_cfg = config.get("channels", {})
@@ -567,6 +571,11 @@ def prepare_reservoir_corpus(
             target_channel_names=tuple(channel.name for channel in target_channels),
             simulator_format=str(config.get("simulator_format", "OPM/ECLIPSE")),
         )
+        if query_locations is not None:
+            validate_query_bounds(
+                query_locations,
+                manifest.training_grid_shape or native_shapes[reference_id],
+            )
         if not case_geometry:
             manifest.require_shared_geometry()
         write_prepared_manifest(stage / "manifest.json", manifest)
