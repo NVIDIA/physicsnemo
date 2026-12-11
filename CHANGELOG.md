@@ -10,6 +10,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reservoir training can select individual or joint field targets from one
+  prepared corpus and reuse their train-only normalization statistics.
+- Vector-input reservoir operators can report field forecasts at named logical IJK
+  locations and score them where simulator observations exist.
+- Vector-input DeepONet and MIONet reservoir forecasts can sample ordered native
+  or fixed-grid locations with independent forcing and state histories per branch.
+- The reservoir recipe can route named forcing and prior field channels to each
+  spatial MIONet branch independently.
+- The reservoir recipe can use a space-time FNO over a rolling report history
+  for free-running field and well forecasts.
+- The reservoir recipe supports different static grids across realizations
+  and joins learned well responses and BHP feedback to each case's completion cells.
+- Adds conservative hydraulic point-cloud mapping to the reservoir recipe.
+  Realizations can share a grid and use their own connection transmissibilities
+  and pore volumes for field forecasts and well responses.
+- The reservoir recipe can train a four-layer spatial FNO on single or joint
+  field targets using dense or fixed point-cloud mapping.
+- The spatial FNO supports the learned reservoir well head with optional analytic
+  bottom-hole pressure feedback for oil/water and oil/water/gas forecasts.
+- The reservoir Neural Operator Factory example prepares active-cell field
+  datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
+- Reads case-local well restart and summary records for reservoir simulations.
+- Adds an analytic bottomhole pressure solver for reservoir well controls.
+- Configures Norne grid, time and scheduled well inputs in a shared case profile.
+- Adds configurable field operators to the reservoir recipe, with independent
+  U-Net selection per branch and dense or fixed active-cell mapping.
+- The reservoir recipe can train and evaluate across local workers and resume
+  from a completed epoch with the original worker count and training schedule.
+- The reservoir recipe supports selecting relative L2, L1 or MSE for each
+  predicted field and restores its loss settings on resume and evaluation.
+- The Norne recipe configures field and well Adam weight decay separately
+  and resumes its epoch-based cosine learning-rate schedule.
+- The reservoir recipe prepares case-local well controls, completions and responses
+  from simulator outputs and fits well scalers on training realizations.
+- The reservoir recipe trains free-running field and temporal well forecasts and
+  evaluates held-out active cells and free well responses for either phase setup.
+  Evaluation also reports water cut and, when gas is present, gas–oil ratio.
+- Reservoir forecasts can feed analytically solved producer and injector pressures
+  into the next field step while reporting learned well responses.
+- `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
+  trailing output channel removed while preserving batch, spatial, and query axes.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
@@ -17,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all allow this, such as Muon with fused AdamW. The unified external
   aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
   path.
+- Experimental `DeepONet` accepts per-sample space-time queries for vector
+  branches and per-cell queries for spatial branches.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
@@ -42,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
   path or its reference, and on CUDA a reference path warns once with its
   reason (`ISLAReferencePathWarning`).
+- Packed xDeepONet models can pad to the minimum grid extent required by their
+  Fourier modes and U-Net pooling stages.
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
