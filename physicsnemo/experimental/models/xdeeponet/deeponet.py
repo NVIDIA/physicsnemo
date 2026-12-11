@@ -618,7 +618,8 @@ class DeepONet(Module):
         *args: Float[Tensor, "..."],
         x_branch2: Float[Tensor, "..."] | None = None,
         target_times: Float[Tensor, "..."] | None = None,
-        query_coordinates: Float[Tensor, "batch *spatial queries coordinates"] | None = None,
+        query_coordinates: Float[Tensor, "batch *spatial queries coordinates"]
+        | None = None,
     ) -> Float[Tensor, "..."]:
         r"""Evaluate the operator using the layouts documented on :class:`DeepONet`."""
         output = self._dispatch_forward(
@@ -781,9 +782,12 @@ class DeepONet(Module):
         independent = self.query_layout == "independent"
         rank = 2 if independent else self._spatial_branch_ndim + int(self.auto_pad)
         if x.ndim != rank or (self.auto_pad and x.shape[-2] == 0):
+            layout = "(B, C)" if independent else "(B, *spatial, C)"
+            if self.auto_pad:
+                layout = "(B, *spatial, T, C) with nonempty history T"
             raise ValueError(
-                f"Expected rank {rank} branch input with nonempty packed history, "
-                f"got shape {tuple(x.shape)}."
+                f"Primary branch: Expected tensor of shape {layout} "
+                f"but got tensor of shape {tuple(x.shape)}. Expected rank {rank}."
             )
         prefix = x.shape[:1] if independent else x.shape[: 1 + self.dimension]
         if (
@@ -794,13 +798,14 @@ class DeepONet(Module):
         ):
             axes = ", ".join(str(size) for size in prefix)
             raise ValueError(
-                f"Expected query_coordinates of shape ({axes}, Q, {self.dimension + 1}) "
-                f"with Q > 0, got {tuple(coords.shape)}."
+                f"query_coordinates: Expected tensor of shape ({axes}, Q, {self.dimension + 1}) "
+                f"but got tensor of shape {tuple(coords.shape)}. Q must be positive."
             )
         if self._temporal_projection and not independent and coords.shape[-2] != 1:
             raise ValueError(
-                f"Temporal projection requires one reference time per cell, "
-                f"got {coords.shape[-2]}."
+                f"query_coordinates: Expected tensor of shape {(*prefix, 1, self.dimension + 1)} "
+                f"but got tensor of shape {tuple(coords.shape)}. "
+                "Temporal projection requires one reference time per cell."
             )
         if (
             coords.device != x.device
@@ -822,8 +827,8 @@ class DeepONet(Module):
             if self._branch2_is_mlp:
                 if x_branch2.ndim != 2 or x_branch2.shape[0] != x.shape[0]:
                     raise ValueError(
-                        f"Expected global x_branch2 of shape ({x.shape[0]}, C), "
-                        f"got {tuple(x_branch2.shape)}."
+                        f"global x_branch2: Expected tensor of shape ({x.shape[0]}, C) "
+                        f"but got tensor of shape {tuple(x_branch2.shape)}."
                     )
             elif (
                 x_branch2.ndim not in (self._spatial_branch_ndim, rank)
@@ -833,10 +838,13 @@ class DeepONet(Module):
                     and x_branch2.shape[-2] == 0
                 )
             ):
+                axes = ", ".join(str(size) for size in prefix)
+                layout = f"({axes}, C)"
+                if self.auto_pad:
+                    layout += f" or ({axes}, T, C) with nonempty history T"
                 raise ValueError(
-                    f"Expected spatial x_branch2 on grid {tuple(prefix)} with a "
-                    f"channel axis and optional nonempty packed history, "
-                    f"got {tuple(x_branch2.shape)}."
+                    f"spatial x_branch2: Expected tensor of shape {layout} "
+                    f"but got tensor of shape {tuple(x_branch2.shape)}."
                 )
 
     def _decode_queries(
@@ -863,8 +871,8 @@ class DeepONet(Module):
             self.width,
         ):
             raise ValueError(
-                f"Expected primary branch output of shape {(*coords.shape[:-2], self.width)}, "
-                f"got {tuple(branch.shape)}."
+                f"primary branch output: Expected tensor of shape {(*coords.shape[:-2], self.width)} "
+                f"but got tensor of shape {tuple(branch.shape)}."
             )
         if second is not None:
             if self._branch2_is_mlp:
@@ -873,16 +881,16 @@ class DeepONet(Module):
                     self.width,
                 ):
                     raise ValueError(
-                        f"Expected secondary vector output of shape {(branch.shape[0], self.width)}, "
-                        f"got {tuple(second.shape)}."
+                        f"secondary vector output: Expected tensor of shape {(branch.shape[0], self.width)} "
+                        f"but got tensor of shape {tuple(second.shape)}."
                     )
                 second = second.reshape(
                     branch.shape[0], *([1] * (branch.ndim - 2)), self.width
                 )
             elif not torch.compiler.is_compiling() and second.shape != branch.shape:
                 raise ValueError(
-                    f"Expected secondary spatial output of shape {tuple(branch.shape)}, "
-                    f"got {tuple(second.shape)}."
+                    f"secondary spatial output: Expected tensor of shape {tuple(branch.shape)} "
+                    f"but got tensor of shape {tuple(second.shape)}."
                 )
             branch = branch * second
         flat = coords.reshape(-1, self.dimension + 1)
@@ -892,8 +900,8 @@ class DeepONet(Module):
             self.width,
         ):
             raise ValueError(
-                f"Expected trunk output of shape {(flat.shape[0], self.width)}, "
-                f"got {tuple(features.shape)}."
+                f"trunk output: Expected tensor of shape {(flat.shape[0], self.width)} "
+                f"but got tensor of shape {tuple(features.shape)}."
             )
         # Broadcast each branch vector over its own queries only. Restore the
         # branch lattice so a singleton batch or spatial axis cannot be shared.
