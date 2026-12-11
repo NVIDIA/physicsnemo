@@ -19,7 +19,7 @@ import torch
 
 from physicsnemo.mesh.functional import MeshLSQGradient, mesh_lsq_gradient
 from physicsnemo.testing.pytest_plugin import requires_module
-from test.nn.functional._parity_utils import clone_case
+from test.mesh.functional._parity_utils import clone_case
 
 
 # Build deterministic KNN-CSR test data on random points.
