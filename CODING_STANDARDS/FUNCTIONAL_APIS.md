@@ -198,11 +198,10 @@ def my_op(x):
 **Description:**
 
 Functionals live under `physicsnemo/nn/functional` and must be re-exported from
-`physicsnemo/nn/functional/__init__.py`. Functionals that only meshes use live
-instead as private modules in the `physicsnemo.mesh` module that uses them,
-behind its functions that take a `Mesh`. Expose a new capability as an argument
-of such a function, such as `adjacency=` or `implementation=`, rather than as a
-new public functional.
+`physicsnemo/nn/functional/__init__.py`. Functionals that belong to
+`physicsnemo.mesh` are re-exported from `physicsnemo/mesh/functional/__init__.py`
+(pure `torch.Tensor` interfaces), alongside higher-level `Mesh` operations in
+the corresponding `physicsnemo.mesh` submodules where applicable.
 
 **Rationale:**
 

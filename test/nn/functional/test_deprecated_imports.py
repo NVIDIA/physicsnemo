@@ -23,9 +23,9 @@ import sys
 
 import pytest
 
+import physicsnemo.mesh.functional
 import physicsnemo.utils
 from physicsnemo.core.warnings import LegacyFeatureWarning
-from physicsnemo.mesh.calculus import _lsq_gradient
 from physicsnemo.nn import functional
 from physicsnemo.nn.functional._moved_to_mesh import MOVED_TO_MESH
 
@@ -67,7 +67,7 @@ def test_moved_to_mesh_name_warns_and_returns_mesh_object(module, name):
     caller = next(w for w in record if issubclass(w.category, LegacyFeatureWarning))
     assert caller.filename == __file__
     assert legacy.__module__.startswith("physicsnemo.mesh.")
-    assert getattr(importlib.import_module(legacy.__module__), name) is legacy
+    assert getattr(physicsnemo.mesh.functional, name) is legacy
 
 
 @pytest.mark.parametrize(
@@ -75,24 +75,39 @@ def test_moved_to_mesh_name_warns_and_returns_mesh_object(module, name):
     [
         (
             "mesh_lsq_gradient",
-            "physicsnemo.mesh.calculus.compute_gradient_points_lsq on a Mesh",
+            "physicsnemo.mesh.functional.mesh_lsq_gradient"
+            " (or physicsnemo.mesh.calculus.compute_gradient_points_lsq on a Mesh",
         ),
-        ("morph_points", "physicsnemo.mesh.transformations.deform.morph on a Mesh"),
-        ("remeshing", "physicsnemo.mesh.remeshing.remesh on a Mesh"),
+        (
+            "morph_points",
+            "physicsnemo.mesh.functional.morph_points"
+            " (or physicsnemo.mesh.transformations.deform.morph on a Mesh)",
+        ),
+        (
+            "remeshing",
+            "physicsnemo.mesh.functional.remeshing"
+            " (or physicsnemo.mesh.remeshing.remesh on a Mesh)",
+        ),
+        (
+            "ray_mesh_intersect",
+            "physicsnemo.mesh.functional.ray_mesh_intersect",
+        ),
     ],
 )
 def test_moved_to_mesh_warning_names_the_replacement(name, use_instead):
-    """Names with a public replacement say what to use instead."""
+    """Moved names point to physicsnemo.mesh.functional (and any Mesh wrapper)."""
     with pytest.warns(LegacyFeatureWarning, match=re.escape(f"Use {use_instead}")):
         getattr(functional, name)
 
 
 def test_from_import_of_moved_mesh_name_warns():
     """The import that the DoMINO examples used still works, with a warning."""
-    with pytest.warns(LegacyFeatureWarning, match="compute_gradient_points_lsq"):
+    with pytest.warns(
+        LegacyFeatureWarning, match="physicsnemo.mesh.functional.mesh_lsq_gradient"
+    ):
         from physicsnemo.nn.functional.derivatives import mesh_lsq_gradient
 
-    assert mesh_lsq_gradient is _lsq_gradient.mesh_lsq_gradient
+    assert mesh_lsq_gradient is physicsnemo.mesh.functional.mesh_lsq_gradient
 
 
 def test_wildcard_import_keeps_moved_names():

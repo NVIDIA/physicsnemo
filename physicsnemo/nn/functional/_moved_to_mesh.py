@@ -16,11 +16,11 @@
 
 """Deprecated ``physicsnemo.nn.functional`` names of the mesh functionals.
 
-These functionals moved into the ``physicsnemo.mesh`` modules that use them,
-as private kernels, most of them behind a ``Mesh`` operation. ``nn`` must not
-import ``mesh``, so the old names resolve lazily, on first access. Remove this
-module, the ``__getattr__`` hooks that call it, and its ``.importlinter``
-exception when ``physicsnemo.mesh`` becomes its own library.
+These functionals moved to ``physicsnemo.mesh.functional`` (with higher-level
+``Mesh`` operations in the corresponding ``physicsnemo.mesh`` submodules).
+``nn`` must not import ``mesh``, so the old names resolve lazily, on first
+access. Remove this module, the ``__getattr__`` hooks that call it, and its
+``.importlinter`` exception when ``physicsnemo.mesh`` becomes its own library.
 """
 
 import warnings
@@ -90,7 +90,7 @@ MOVED_TO_MESH = {
 
 
 def moved_to_mesh(module: str, name: str):
-    """Return ``name`` from the mesh module that now holds it, with a warning.
+    """Return ``name`` from ``physicsnemo.mesh.functional``, with a warning.
 
     For a module ``__getattr__``: raises ``AttributeError`` for names that did
     not move.
@@ -98,30 +98,16 @@ def moved_to_mesh(module: str, name: str):
     if name not in MOVED_TO_MESH[module]:
         raise AttributeError(f"module {module!r} has no attribute {name!r}")
 
-    from physicsnemo.mesh.calculus import _green_gauss_gradient, _lsq_gradient
-    from physicsnemo.mesh.deformation import _kernels as energies
-    from physicsnemo.mesh.remeshing import _kernels as remeshing
-    from physicsnemo.mesh.sampling import _poisson_disk
-    from physicsnemo.mesh.spatial import _ray_mesh_intersect, _voxel_fraction
-    from physicsnemo.mesh.transformations.deform import _kernels as deform
+    import physicsnemo.mesh.functional as mesh_functional
 
-    homes = (
-        _green_gauss_gradient,
-        _lsq_gradient,
-        deform,
-        energies,
-        remeshing,
-        _poisson_disk,
-        _ray_mesh_intersect,
-        _voxel_fraction,
-    )
-    home = next(home for home in homes if name in home.__all__)
-    use_instead = _USE_INSTEAD.get(name)
+    mesh_api = _USE_INSTEAD.get(name)
+    replacement = f"physicsnemo.mesh.functional.{name}"
+    if mesh_api:
+        replacement = f"{replacement} (or {mesh_api})"
     warnings.warn(
         f"Importing {name!r} from {module!r} is deprecated and will stop working "
-        "in a future release."
-        + (f" Use {use_instead} instead." if use_instead else ""),
+        f"in a future release. Use {replacement} instead.",
         LegacyFeatureWarning,
         stacklevel=3,
     )
-    return getattr(home, name)
+    return getattr(mesh_functional, name)
