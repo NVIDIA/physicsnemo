@@ -26,10 +26,15 @@ from nof.data.prepare import discover_simulator_cases
 from nof.data.prepare_wells import load_well_case
 from nof.data.prepared_artifact import file_sha256, load_prepared_manifest
 from nof.data.prepared_case import load_reservoir_grid
+from nof.experiment import _models, evaluate, train
+from nof.field import open_field_dataset
+from nof.forecast import run_forecast_epoch
 
 from .analytic_fixture import fluid_spec
 from .test_experiment import _cli, _small
+from .test_fno3d import _small_fno
 from .test_prepare_wells import _fields, _run, _sources
+from .test_prepared_field import _compose
 
 
 @pytest.fixture(
@@ -132,6 +137,113 @@ def test_learned_reports_with_feedback_cli(material_corpus, tmp_path, feedback):
             measured["identity"]["bhp_feedback"]["connection_policy"]
             == "declared_ijk_v1"
         )
+
+
+def _fno_well_options(fields, wells, run, mode, feedback):
+    options = [
+        *_small_fno(),
+        "well=temporal",
+        f"well.feedback={feedback}",
+        "well.feedback_control_policy=declared",
+        "case.feedback_scaling=observed_role",
+        "well.head.width=4",
+        "well.head.modes=2",
+        "well.head.history=4",
+        "well.head.decoder_width=4",
+        f"case.corpus_root={fields}",
+        f"case.well_root={wells}",
+        f"case.run_root={run}",
+        f"mapping.mode={mode}",
+    ]
+    if mode == "fixed_geometric":
+        options.append("mapping.latent_shape=[3,3,3]")
+    return _compose("train", options)
+
+
+@pytest.mark.parametrize("feedback", ["off", "analytic"])
+@pytest.mark.parametrize("mode", ["dense", "fixed_native", "fixed_geometric"])
+def test_fno3d_learned_wells(material_corpus, tmp_path, mode, feedback):
+    """Fit and restore joint fields and learned free responses on the original cells."""
+    _, fields, wells, gas = material_corpus
+    run = tmp_path / "run"
+    cfg = _fno_well_options(fields, wells, run, mode, feedback)
+    trained = train(cfg)
+    epoch = json.loads((run / "epochs.jsonl").read_text())
+    report = evaluate({"case": cfg["case"], "device": "cpu", "split": "test"})
+    assert trained["best_epoch"] == report["epoch"] == 1
+    assert report["forecast_report_ids"] == [2, 3, 4, 5]
+    assert report["seed_report_id"] == 1
+    targets = ["pressure", "swat", "sgas"] if gas else ["pressure", "swat"]
+    assert report["identity"]["target_order"] == targets
+    forcing = ["log_permx", "time"]
+    if feedback == "analytic":
+        forcing += ["WBHP_PRD", "WBHP_INJ"]
+    assert report["identity"]["forcing_order"] == forcing
+    manifest = load_prepared_manifest(fields / "manifest.json")
+    for result, case_id in (
+        (epoch["train"], "case1"),
+        (epoch["validation"], "case0"),
+        (report, "case2"),
+    ):
+        assert result["case_ids"] == [case_id]
+        assert result["optimizer_updates"] == int(result is epoch["train"])
+        assert result["reported_bhp_source"] == "learned"
+        assert result["bhp_feedback_source"] == feedback
+        assert list(result["field"]) == targets
+        assert all(v["count"] == 28 for v in result["field"].values())
+        responses = ["BHP", "WOPR", "WWPR"] + (["WGPR"] if gas else [])
+        assert list(result["wells"]) == responses
+        steps = load_well_case(wells, manifest, case_id)["steps"][1:]
+        for name in responses:
+            key = "wbhp" if name == "BHP" else name.lower()
+            count = sum(
+                w["response_eligible"][key] for step in steps for w in step["wells"]
+            )
+            metric = result["wells"][name]
+            assert metric["count"] == count
+            if count:
+                assert 0 <= metric["mae"] <= metric["rmse"] + 1e-8
+            else:
+                assert metric["mae"] is None and metric["rmse"] is None
+        if feedback == "analytic":
+            assert result["bhp_feedback"]["accepted"] > 0
+        else:
+            assert result["bhp_feedback"] is None
+    assert report["wells"]["BHP"]["count"] > 0
+    assert report["wells"]["WWPR"]["count"] > 0
+
+
+def test_well_loss_reaches_spatial_fno(material_corpus, tmp_path):
+    """Adding well loss changes field Fourier gradients through the decoded completion fields."""
+    _, fields, wells, _ = material_corpus
+    cfg = _fno_well_options(
+        fields, wells, tmp_path / "run", "fixed_geometric", "analytic"
+    )
+    data = open_field_dataset(fields, "fixed_geometric")
+    torch.manual_seed(cfg["training"]["seed"])
+    field, head, read_case, feedback, _ = _models(cfg["case"], cfg, data, "cpu")
+    # Keep parameters fixed and compare gradients on exactly the same case.
+    optimizer = torch.optim.SGD([*field.parameters(), *head.parameters()], lr=0.0)
+    spectral = next(field.model.branch1.spectral_convs.parameters())
+    gradients = []
+    for weight in (0.0, 1.0):
+        run_forecast_epoch(
+            field,
+            data,
+            device="cpu",
+            optimizer=optimizer,
+            well_model=head,
+            well_cases=read_case,
+            feedback=feedback,
+            well_loss_weight=weight,
+        )
+        gradients.append(spectral.grad.detach().clone())
+        if weight:
+            assert any(
+                p.grad is not None and p.grad.abs().sum() > 0 for p in head.parameters()
+            )
+    assert torch.isfinite(gradients[1]).all()
+    assert not torch.equal(*gradients)
 
 
 def test_missing_material_input_is_explicit(tmp_path):

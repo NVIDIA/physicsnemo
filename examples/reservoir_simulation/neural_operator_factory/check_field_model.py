@@ -20,6 +20,7 @@ import json
 import hydra
 import torch
 from nof.field import build_field_operator, open_field_dataset
+from nof.forecast import predict_from_state
 from omegaconf import DictConfig, OmegaConf
 
 
@@ -34,7 +35,7 @@ def main(cfg: DictConfig) -> None:
             "This prepared-data check accepts previous_state or no second branch; "
             "pass independent second inputs directly to the field operator"
         )
-    if cfg.arch.trunk.get("query_layout") is not None:
+    if (cfg.arch.get("trunk") or {}).get("query_layout") is not None:
         raise ValueError(
             "This prepared-data check uses shared report times; pass explicit "
             "query_coordinates directly to the field operator"
@@ -59,7 +60,9 @@ def main(cfg: DictConfig) -> None:
         i for i, c in enumerate(dataset.input_channel_specs) if c.source == "time"
     ]
     if len(time_channels) != 1:
-        raise ValueError("The time trunk requires one prepared simulation-time feature")
+        raise ValueError(
+            "The report sequence requires one prepared simulation-time feature"
+        )
     inputs, targets = dataset[0]
     # Read the query from an active cell. IJK (0,0,0) may be inactive.
     times = inputs[..., 1 : horizon + 1, time_channels[0]]
@@ -67,13 +70,13 @@ def main(cfg: DictConfig) -> None:
     if dataset.num_output_channels == 1:
         targets = targets.unsqueeze(-1)
     with torch.inference_mode():
-        prediction = model(
-            inputs[None, ..., :1, :].to(cfg.device),
-            target_times=times.to(cfg.device),
-            x_branch2=None
-            if secondary is None
-            else targets[None, ..., :1, :].to(cfg.device),
-        )
+        forcing = inputs[None, ..., :1, :].to(cfg.device)
+        times = times.to(cfg.device)
+        if model.consumes_previous_state:
+            seed = targets[None, ..., :1, :].to(cfg.device)
+            prediction = predict_from_state(model, forcing, seed, times)
+        else:
+            prediction = model(forcing, target_times=times)
         active = dataset.project_to_active_cells(prediction)
     shape = (1, dataset.grid.num_active, horizon, dataset.num_output_channels)
     if tuple(active.shape) != shape or not torch.isfinite(active).all():

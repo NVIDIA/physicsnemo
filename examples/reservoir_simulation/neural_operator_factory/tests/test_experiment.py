@@ -27,6 +27,7 @@ import torch
 from nof.data.prepare_wells import prepare_well_corpus
 from nof.experiment import evaluate, train
 
+from .test_fno3d import _small_fno
 from .test_prepare_wells import _fields, _sources
 from .test_prepared_field import _compose
 
@@ -227,7 +228,8 @@ def test_selects_first_lowest_validation_field_loss(tmp_path, prepared, monkeypa
     assert result["validation_field_loss"] == checkpoint["validation_field_loss"] == 1.0
 
 
-def test_empty_training_uses_field_only_path(tmp_path):
+@pytest.mark.parametrize("model_options", [_small, _small_fno], ids=["tno", "fno3d"])
+def test_empty_training_uses_field_only_path(tmp_path, model_options):
     """Automatic fallback produces the same field parameters and forecasts as well=off."""
     raw, fields, wells = tmp_path / "raw", tmp_path / "fields", tmp_path / "wells"
     _sources(raw, False, empty=True)
@@ -239,7 +241,7 @@ def test_empty_training_uses_field_only_path(tmp_path):
         common = [f"case.corpus_root={fields}", f"case.run_root={run}", "device=cpu"]
         if mode == "temporal":
             common.append(f"case.well_root={wells}")
-        train(_compose("train", [*common, *_small(), f"well={mode}"]))
+        train(_compose("train", [*common, *model_options(), f"well={mode}"]))
         checkpoint = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
         assert checkpoint["well_state"] is None
         states.append(checkpoint["field_state"])

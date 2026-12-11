@@ -68,6 +68,8 @@ def _models(case, spec, dataset, device):
         "target_order": list(dataset.output_channel_names),
     }
     field = build_field_operator(spec["arch"], dataset, **spec["mapping"]).to(device)
+    if getattr(field, "previous_state_in_primary", False):
+        identity["forcing_order"] = list(dataset.input_channel_names)
     well_cfg = spec["well"]
     mode = well_cfg["mode"]
     feedback_source = well_cfg.get("feedback", "off")
@@ -143,6 +145,8 @@ def _models(case, spec, dataset, device):
         feedback = AnalyticFeedback(
             solver, scaling, read_static, scaling_policy=scaling_policy
         )
+        if "forcing_order" in identity:
+            identity["forcing_order"].extend(CHANNELS)
         identity["bhp_feedback"] = {
             "version": 1,
             "channels": list(CHANNELS),
@@ -330,8 +334,11 @@ def _initialize_lifts(field, forcing_width, target_width):
     core = next(
         module for module in field.modules() if isinstance(module, FieldOperator)
     )
+    primary_width = forcing_width + (
+        target_width if getattr(core, "previous_state_in_primary", False) else 0
+    )
     for branch, channels in (
-        (core.branch1, forcing_width),
+        (core.branch1, primary_width),
         (getattr(core, "branch2", None), target_width),
     ):
         if branch is None:

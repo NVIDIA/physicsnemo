@@ -95,15 +95,19 @@ def test_worker_cli_metadata_is_private(tmp_path, monkeypatch, capsys):
     ]
 
 
-def test_spatial_lifts_match_serial_first_forecast():
+@pytest.mark.parametrize("packed", [False, True], ids=["two-branch", "fno3d"])
+def test_spatial_lifts_match_serial_first_forecast(packed):
     """Each model's channel widths and initial values agree with its native forward."""
     from nof.experiment import _initialize_lifts
+    from nof.forecast import predict_from_state
     from nof.models import build_field_model
 
     from .test_experiment import _small
+    from .test_fno3d import _small_fno
     from .test_prepared_field import _compose
 
-    arch = _compose("train", _small())["arch"]
+    overrides = _small_fno() if packed else _small()
+    arch = _compose("train", overrides)["arch"]
     arch["out_channels"] = 2
     arch["branch1"]["encoder"] = {"type": "conv", "lift_layers": 2}
     forcing = torch.ones(1, 3, 3, 3, 1, 5)
@@ -116,9 +120,7 @@ def test_spatial_lifts_match_serial_first_forecast():
             _initialize_lifts(model, forcing.shape[-1], state.shape[-1])
             assert all(not torch.nn.parameter.is_lazy(p) for p in model.parameters())
         with torch.no_grad():
-            predictions.append(
-                model(forcing, x_branch2=state, target_times=torch.ones(1))
-            )
+            predictions.append(predict_from_state(model, forcing, state, torch.ones(1)))
     torch.testing.assert_close(*predictions, rtol=0, atol=0)
 
 

@@ -90,9 +90,10 @@ def build_field_operator(
 ) -> nn.Module:
     """Build the configured operator using the prepared field order and shared geometry.
 
-    The primary input contains known forcing features. The second branch
-    receives state history in the manifest's target order. Dense outputs use
-    logical IJK order and fixed-map outputs use prepared active-cell order.
+    For FNO3D the primary input packs known forcing followed by previous state
+    in manifest target order. A two-branch forecast receives state history
+    on its second branch. Dense outputs use logical IJK order and fixed-map
+    outputs use prepared active-cell order.
     """
     if dataset.layout != _layout(mode):
         raise ValueError(

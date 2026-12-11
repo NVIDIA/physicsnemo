@@ -21,6 +21,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from torch import Tensor
+
 from physicsnemo.experimental.models.xdeeponet import SpatialBranch
 from physicsnemo.models.mlp import FullyConnected
 from physicsnemo.nn import Stan, get_activation
@@ -157,8 +159,94 @@ def _build_branch(
     )
 
 
+class SpatialFNO3D(FieldOperator):
+    """Forecast the next report from known forcing and the previous field values.
+
+    Input is channel-last on a 3D grid, with a single report immediately before
+    the channel axis. The last channels are the previous state in target order.
+    Fourier layers act on the three grid axes. The output retains its report
+    and field axes even for a scalar forecast.
+    """
+
+    previous_state_in_primary = True
+    consumes_previous_state = True
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        target_times: Tensor | None = None,
+        x_branch2: Tensor | None = None,
+        query_coordinates: Tensor | None = None,
+    ) -> Tensor:
+        """Evaluate one scheduled lead using the packed spatial core."""
+        if x_branch2 is not None or query_coordinates is not None:
+            raise ValueError("FNO3D takes one packed input on its spatial grid")
+        if x.ndim != 6 or x.shape[-2] != 1 or x.shape[-1] <= self.out_channels:
+            raise ValueError("FNO3D expects (B, I, J, K, 1, forcing + state) input")
+        if target_times is not None and target_times.shape not in ((1,), (1, 1)):
+            raise ValueError("FNO3D predicts one scheduled report per call")
+        return super().forward(x.squeeze(-2)).unsqueeze(-2)
+
+
+def _build_fno3d(arch: Mapping[str, Any]) -> SpatialFNO3D:
+    """Build a one-report trunkless FNO from a single Fourier branch."""
+    _check_keys(
+        arch,
+        "kind dimension width padding out_channels input_window output_window branch1 branch2 trunk decoder",
+        "arch",
+    )
+    if arch["dimension"] != 3 or type(arch["dimension"]) is not int:
+        raise ValueError("FNO3D requires three spatial dimensions")
+    if arch.get("branch2") is not None or arch.get("trunk") is not None:
+        raise ValueError("FNO3D requires a single spatial branch and no trunk")
+    for key in ("input_window", "output_window"):
+        if _positive_int(arch.get(key, 1), f"arch.{key}") != 1:
+            raise ValueError(f"FNO3D requires arch.{key}=1")
+    branch = arch["branch1"]
+    layers = branch["layers"]
+    if (
+        not layers.get("num_fourier_layers")
+        or layers.get("num_conv_layers", 0)
+        or layers.get("num_unet_layers", 0)
+    ):
+        raise ValueError("FNO3D requires a spatial branch with only Fourier layers")
+    width = _positive_int(arch.get("width", 64), "arch.width")
+    decoder = _decoder_options(arch)
+    if decoder["decoder_type"] == "temporal_projection":
+        raise ValueError("FNO3D requires a spatial decoder")
+    return SpatialFNO3D(
+        branch1=_build_branch(branch, "branch1", 3, width),
+        trunk=None,
+        dimension=3,
+        width=width,
+        out_channels=_positive_int(arch.get("out_channels", 1), "arch.out_channels"),
+        auto_pad=True,
+        padding=_padding(arch),
+        **decoder,
+    )
+
+
+def _decoder_options(arch: Mapping) -> dict:
+    decoder = arch.get("decoder", {})
+    _check_keys(decoder, "type width layers activation_fn", "decoder")
+    return {
+        "decoder_type": decoder.get("type", "mlp"),
+        "decoder_width": decoder.get("width", 128),
+        "decoder_layers": decoder.get("layers", 2),
+        "decoder_activation_fn": decoder.get("activation_fn", "relu"),
+    }
+
+
+def _padding(arch: Mapping) -> int | str:
+    padding = arch.get("padding", 8)
+    if padding != "auto":
+        _positive_int(padding, "arch.padding", minimum=0)
+    return padding
+
+
 def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
-    """Configure a spatial DeepONet or a temporal two-branch operator.
+    """Configure a spatial FNO, spatial DeepONet or temporal two-branch operator.
 
     Parameters
     ----------
@@ -173,11 +261,14 @@ def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
     FieldOperator
         An operator taking primary inputs of shape ``(B, *grid, T, C)``.
         The spatial branch uses the first primary slice. Pass the complete
-        secondary history via ``x_branch2`` and target times via
+        secondary history via ``x_branch2`` for a two-branch operator. FNO3D packs
+        previous state after forcing in the primary channels. Supply target times via
         ``target_times``. An aligned-grid trunk accepts explicit space-time
         coordinates via ``query_coordinates``. The output is
         ``(B, *grid, K, out_channels)``.
     """
+    if arch.get("kind") == "fno3d":
+        return _build_fno3d(arch)
     _check_keys(
         arch,
         "dimension width padding out_channels output_window branch1 branch2 trunk decoder",
@@ -221,11 +312,8 @@ def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
         if secondary is None
         else _build_branch(secondary, "branch2", dimension, width)
     )
-    decoder = arch.get("decoder", {})
-    _check_keys(decoder, "type width layers activation_fn", "decoder")
-    padding = arch.get("padding", 8)
-    if padding != "auto":
-        _positive_int(padding, "arch.padding", minimum=0)
+    decoder = _decoder_options(arch)
+    padding = _padding(arch)
     operator = FieldOperator
     if padding == "auto" and any(
         isinstance(branch, RecipeSpatialBranch) for branch in (primary, second)
@@ -239,10 +327,7 @@ def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
         dimension=dimension,
         width=width,
         out_channels=fields,
-        decoder_type=decoder.get("type", "mlp"),
-        decoder_width=decoder.get("width", 128),
-        decoder_layers=decoder.get("layers", 2),
-        decoder_activation_fn=decoder.get("activation_fn", "relu"),
+        **decoder,
         output_window=arch.get("output_window"),
         auto_pad=True,
         padding=padding,

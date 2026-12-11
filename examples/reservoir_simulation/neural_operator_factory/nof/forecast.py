@@ -152,6 +152,17 @@ def _physical_fields(dataset, values, fields):
     return dict(zip(fields, physical.unbind(dim=-1), strict=True))
 
 
+def predict_from_state(model, forcing, state, target_times):
+    """Forecast from known forcing and field values at the preceding report.
+
+    Inputs include the batch and singleton report axes. For FNO3D the primary
+    channels are packed on the original support before any fixed grid encoding.
+    """
+    if getattr(model, "previous_state_in_primary", False):
+        return model(torch.cat((forcing, state), dim=-1), target_times=target_times)
+    return model(forcing, x_branch2=state, target_times=target_times)
+
+
 def run_forecast_epoch(
     model: nn.Module,
     dataset: PreparedReservoirDataset,
@@ -203,7 +214,7 @@ def run_forecast_epoch(
         raise ValueError("A well loss requires an enabled well model")
     if not getattr(model, "consumes_previous_state", False):
         raise ValueError(
-            "Free-running forecasting requires a previous_state second branch"
+            "Free-running forecasting requires an operator configured to consume previous_state"
         )
     report_ids = list(dataset.timestep_ids)
     if len(report_ids) < 2:
@@ -215,7 +226,7 @@ def run_forecast_epoch(
         i for i, c in enumerate(dataset.input_channel_specs) if c.source == "time"
     ]
     if len(time_channels) != 1:
-        raise ValueError("The time trunk requires one known simulation-time feature")
+        raise ValueError("Forecasting requires one known simulation-time feature")
     clock = time_channels[0]
     keywords = [s.keyword.upper() for s in dataset.target_channel_specs]
     if field_loss_types is None:
@@ -346,10 +357,11 @@ def run_forecast_epoch(
                 forcing = inputs[..., lead - 1 : lead, :]
                 if case_feedback is not None:
                     forcing = case_feedback.augment(forcing, steps[lead - 1])
-                prediction = model(
+                prediction = predict_from_state(
+                    model,
                     forcing.unsqueeze(0),
-                    x_branch2=state.unsqueeze(0),
-                    target_times=times[lead : lead + 1],
+                    state.unsqueeze(0),
+                    times[lead : lead + 1],
                 )
                 if prediction.shape != (1, *state.shape):
                     raise ValueError(
