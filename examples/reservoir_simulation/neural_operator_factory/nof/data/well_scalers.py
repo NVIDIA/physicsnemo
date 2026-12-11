@@ -59,7 +59,7 @@ def _phases(phase_profile):
     raise ValueError(f"Unknown well phase profile: {phase_profile}")
 
 
-def _schema(phase_profile):
+def well_feature_schema(phase_profile):
     """Describe the ordered mean-feature contract accepted by the temporal head."""
     phases = _phases(phase_profile)
     gas = "gas" in phases
@@ -244,7 +244,7 @@ def build_well_features(
     returned names, feature rows and valid mask share the report's well order.
     Wells with no completions have a zero row and a false validity flag.
     """
-    schema = _schema(phase_profile)
+    schema = well_feature_schema(phase_profile)
     phase = schema["phase_schema"]
     fields = phase["completion_fields"]
     if set(completion_fields) != set(fields):
@@ -323,7 +323,7 @@ def fit_well_scalers(
     train_ids = declared["train"]
     if not train_ids:
         raise ValueError("A nonempty training split is required")
-    schema = _schema(phase_profile)
+    schema = well_feature_schema(phase_profile)
     phase = schema["phase_schema"]
     keys = phase["target_keys"]
     size = len(schema["feature_names"])

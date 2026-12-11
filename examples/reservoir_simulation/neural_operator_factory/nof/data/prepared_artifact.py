@@ -371,12 +371,15 @@ def load_prepared_manifest(path: Path) -> PreparedDatasetManifest:
 
 
 def verify_prepared_case_artifacts(
-    root: Path, manifest: PreparedDatasetManifest
+    root: Path, manifest: PreparedDatasetManifest, *, split: str | None = None
 ) -> Tuple[Path, ...]:
-    """Verify every recorded case file without interpreting adapter tensors."""
+    """Check recorded case files, optionally restricting I/O to one declared split."""
     root = Path(root).resolve()
+    selected = None if split is None else set(manifest.splits[split])
     verified = []
     for case in manifest.cases:
+        if selected is not None and case.case_id not in selected:
+            continue
         path = (root / case.artifact).resolve()
         if not path.is_relative_to(root):
             raise ValueError(

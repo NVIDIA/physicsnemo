@@ -21,7 +21,10 @@ from typing import Any
 
 from torch import nn
 
-from nof.data.prepared_artifact import load_prepared_manifest
+from nof.data.prepared_artifact import (
+    load_prepared_manifest,
+    verify_prepared_case_artifacts,
+)
 from nof.data.prepared_dataset import PreparedReservoirDataset
 from nof.geometry import build_field_map, compose_field_mapping
 from nof.models import build_field_model
@@ -38,16 +41,23 @@ def _layout(mode: str) -> str:
 
 
 def open_field_dataset(
-    root: str | Path, mode: str, *, split: str = "train"
+    root: str | Path,
+    mode: str,
+    *,
+    split: str = "train",
+    verify_split_only: bool = False,
 ) -> PreparedReservoirDataset:
     """Open one split of the same active-cell corpus as a dense grid or point rows."""
     root = Path(root)
     manifest = load_prepared_manifest(root / "manifest.json")
     layout = _layout(mode)
+    if verify_split_only:
+        verify_prepared_case_artifacts(root, manifest, split=split)
     return PreparedReservoirDataset(
         root,
         manifest,
         split=split,
+        verify_artifacts=not verify_split_only,
         layout=layout,
         logical_dense_projection=(
             manifest.representation == "points" and layout == "dense"
