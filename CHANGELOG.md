@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `index_select` and integer-tensor indexing along a `ShardTensor`'s sharded
+  dimension no longer block the host to copy the shard boundaries to the GPU.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
   `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
   `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
