@@ -116,6 +116,20 @@ def test_train_evaluate_cli(tmp_path, prepared, enabled):
     for report in (result, entry["train"], entry["validation"], metrics):
         assert report["reported_bhp_source"] == ("learned" if enabled else None)
         assert report["bhp_feedback_source"] == "off"
+    assert "well_ratios" not in entry["train"]
+    assert "well_ratios" not in entry["validation"]
+    if enabled:
+        assert set(metrics["well_ratios"]) == ({"WWCT", "WGOR"} if gas else {"WWCT"})
+        for ratio in metrics["well_ratios"].values():
+            assert ratio["eligible_count"] > 0
+            assert (
+                ratio["count"] + ratio["invalid_prediction_count"]
+                == ratio["eligible_count"]
+            )
+            if ratio["count"]:
+                assert ratio["mae"] >= 0 and ratio["rmse"] >= 0
+    else:
+        assert metrics["well_ratios"] == {}
     assert metrics["case_ids"] == ["case2"]
     assert metrics["seed_report_id"] == 0 and metrics["forecast_report_ids"] == [
         1,
