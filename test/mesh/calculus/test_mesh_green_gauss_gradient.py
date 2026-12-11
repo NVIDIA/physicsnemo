@@ -25,7 +25,7 @@ from physicsnemo.mesh.calculus._green_gauss_gradient.utils import (
     build_neighbors,
 )
 from physicsnemo.testing.pytest_plugin import requires_module
-from test.nn.functional._parity_utils import clone_case
+from test.mesh.functional._parity_utils import clone_case
 
 
 # Build a deterministic structured triangular mesh.
