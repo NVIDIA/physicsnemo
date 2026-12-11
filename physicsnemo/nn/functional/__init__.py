@@ -48,16 +48,6 @@ from .interpolation import (
 from .natten import na1d, na2d, na3d
 from .neighbors import knn, radius_search
 from .regularization_parameterization import drop_path, weight_fact
-from .rendering import (
-    isosurface_render,
-    line_integral_convolution,
-    mesh_raycast,
-    point_cloud_render,
-    scalar_field_to_rgba,
-    vector_field_to_rgba,
-    volume_render,
-    wireframe_render,
-)
 
 __all__ = [
     "irfft",
@@ -71,10 +61,7 @@ __all__ = [
     "imag",
     "interpolation",
     "knn",
-    "isosurface_render",
     "legendre_polynomials",
-    "line_integral_convolution",
-    "mesh_raycast",
     "meshless_fd_derivatives",
     "na1d",
     "na2d",
@@ -92,19 +79,14 @@ __all__ = [
     "rectilinear_grid_laplacian",
     "rfft",
     "rfft2",
-    "point_cloud_render",
-    "scalar_field_to_rgba",
     "signed_distance_field",
     "smooth_log",
     "spectral_grid_gradient",
     "spherical_basis",
     "uniform_grid_gradient",
-    "vector_field_to_rgba",
     "vector_project",
-    "volume_render",
     "view_as_complex",
     "weight_fact",
-    "wireframe_render",
 ]
 # Deprecated aliases of the mesh functionals, also resolved by __getattr__.
 __all__ += MOVED_TO_MESH[__name__]
