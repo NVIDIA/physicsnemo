@@ -15,6 +15,7 @@
 # limitations under the License.
 """Compose a field operator with the representation of a prepared reservoir."""
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,16 +29,17 @@ from nof.data.prepared_artifact import (
 from nof.data.prepared_dataset import PreparedReservoirDataset
 from nof.distributed import rank
 from nof.geometry import build_field_map, compose_field_mapping
+from nof.geometry.field_mapping import CaseHydraulicOperator
 from nof.models import build_field_model
 
 
 def _layout(mode: str) -> str:
     if mode == "dense":
         return "dense"
-    if mode in {"fixed_native", "fixed_geometric"}:
+    if mode in {"fixed_native", "fixed_geometric", "fixed_hydraulic"}:
         return "points"
     raise ValueError(
-        f"Unknown field mapping {mode!r}; use dense, fixed_native, or fixed_geometric"
+        f"Unknown field mapping {mode!r}; use dense, fixed_native, fixed_geometric, or fixed_hydraulic"
     )
 
 
@@ -68,7 +70,7 @@ def open_field_dataset(
             split=split,
             verify_hashes=not shared_verification or rank() == 0,
         )
-    return PreparedReservoirDataset(
+    dataset = PreparedReservoirDataset(
         root,
         manifest,
         split=split,
@@ -79,6 +81,11 @@ def open_field_dataset(
         ),
         active_point_view=(manifest.representation == "dense" and layout == "points"),
     )
+    if mode == "fixed_hydraulic":
+        # Check coverage separately for every opened split before taking an update.
+        for name in dataset.case_names:
+            dataset.hydraulic_key(name)
+    return dataset
 
 
 def build_field_operator(
@@ -87,6 +94,7 @@ def build_field_operator(
     *,
     mode: str,
     latent_shape: Sequence[int] | None = None,
+    transmissibility_cutoff: float = 0.0,
 ) -> nn.Module:
     """Build the configured operator using the prepared field order and shared geometry.
 
@@ -106,6 +114,21 @@ def build_field_operator(
     fields = dataset.num_output_channels
     if "out_channels" in arch and arch["out_channels"] != fields:
         raise ValueError("arch.out_channels differs from the prepared target fields")
-    mapper = build_field_map(mode, dataset.grid, latent_shape=latent_shape)
+    if (
+        type(transmissibility_cutoff) not in (int, float)
+        or not math.isfinite(transmissibility_cutoff)
+        or transmissibility_cutoff < 0
+    ):
+        raise ValueError("transmissibility_cutoff must be finite and nonnegative")
     core = build_field_model({**arch, "out_channels": fields})
+    if mode == "fixed_hydraulic":
+        return CaseHydraulicOperator(
+            core,
+            dataset.records[0].geometry_fingerprint,
+            latent_shape,
+            transmissibility_cutoff,
+        )
+    if transmissibility_cutoff != 0:
+        raise ValueError("transmissibility_cutoff applies only to fixed_hydraulic")
+    mapper = build_field_map(mode, dataset.grid, latent_shape=latent_shape)
     return compose_field_mapping(core, mapper)

@@ -63,9 +63,16 @@ def _sources(
     empty_cases=(),
     feedback_inputs=False,
     count=3,
+    transmissibility=None,
 ):
     """Emit one mixed population, one injector-only population and an empty case."""
-    write_simulation_cases(raw, gas, feedback_inputs=feedback_inputs, count=count)
+    write_simulation_cases(
+        raw,
+        gas,
+        feedback_inputs=feedback_inputs,
+        count=count,
+        transmissibility=transmissibility,
+    )
     for n in range(count):
         case = raw / f"case{n}"
         mixed = n == 1 or (n == 2 and populated_test)

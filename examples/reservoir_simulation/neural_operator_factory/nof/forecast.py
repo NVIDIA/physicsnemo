@@ -152,6 +152,12 @@ def _physical_fields(dataset, values, fields):
     return dict(zip(fields, physical.unbind(dim=-1), strict=True))
 
 
+def field_for_case(model, dataset, case_id):
+    """Resolve a case-specific transfer once, or use an already shared operator."""
+    bind = getattr(model, "for_case", None)
+    return model if bind is None else bind(dataset, case_id)
+
+
 def predict_from_state(model, forcing, state, target_times):
     """Forecast from known forcing and field values at the preceding report.
 
@@ -298,6 +304,7 @@ def run_forecast_epoch(
         for index in epoch_cases(order, rank(), size, optimizer, grad_clip_norm):
             name = dataset.case_names[index]
             local_ids.append(name)
+            case_field = field_for_case(model, dataset, name)
             inputs, targets, physical_times = dataset.load_forecast_case(index)
             inputs, targets = inputs.to(device), targets.to(device)
             if len(keywords) == 1:
@@ -358,7 +365,7 @@ def run_forecast_epoch(
                 if case_feedback is not None:
                     forcing = case_feedback.augment(forcing, steps[lead - 1])
                 prediction = predict_from_state(
-                    model,
+                    case_field,
                     forcing.unsqueeze(0),
                     state.unsqueeze(0),
                     times[lead : lead + 1],

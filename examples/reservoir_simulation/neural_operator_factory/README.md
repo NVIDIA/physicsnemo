@@ -122,6 +122,14 @@ corpus or checkpoint. If you run both phase configurations, give each its own
 Hydra also accepts case overrides, for example `'case.split_sizes=[3,1,1]'` and
 `'case.report_steps=[0,1,2,3,4,5]'` for a five-realization, six-report ensemble.
 
+For hydraulic mapping, prepare the field corpus with each realization's own
+pore volumes and connection transmissibilities. Add the same override for an
+oil/water corpus.
+
+```bash
+python preprocessing/prepare_reservoir.py representation.mapping.property_policy=per_realization
+```
+
 ### 4. Prepare well inputs
 
 Run well preparation after field preparation. It reads `case.feedback_fluid`
@@ -189,14 +197,15 @@ and prints its field order, report IDs and active prediction shape. It reads
 the number and order of output fields from the prepared manifest, so the same
 command works for either phase configuration.
 
-The [field stage](config/field.yaml) selects the mapping. Each mode can read
-the same prepared corpus.
+The [field stage](config/field.yaml) selects how fields move between active cells
+and the regular grid used by the operator.
 
 | `mapping.mode` | Input to the field model |
 | --- | --- |
 | `dense` | Full native IJK grid with active and inactive cells. |
 | `fixed_native` | Exact active-cell scatter and gather on the native IJK grid. |
 | `fixed_geometric` | Volume-weighted encoding on a regular latent grid. |
+| `fixed_hydraulic` | Conservative transfer using each realization's pore volumes and open connections. |
 
 `fixed_native` uses the native shape and preserves active values exactly in a
 round trip. `fixed_geometric` works in normalized logical IJK coordinates.
@@ -215,6 +224,20 @@ model reads the last input channel at the first active cell of the first
 realization and assumes the batch shares those times. The field-check command
 looks up the configured time channel and passes forecast times explicitly.
 Group realizations with different forecast schedules into separate batches.
+
+Use `fixed_hydraulic` on a shared logical IJK topology when realizations have
+different transmissibilities or pore volumes. Each occupied latent node has
+an active-cell anchor. The transfer weights use open connections to adjacent
+cells, including declared non-neighbor connections. A connection is open if
+its transmissibility exceeds `mapping.transmissibility_cutoff` (default
+`0.0`, in source units). A closed edge contributes no direct transfer in
+either direction. A Fourier layer can still couple the resulting grid values.
+
+Encoding and decoding preserve the pore-volume-weighted saturation total
+between active cells and supported latent nodes. Both preserve constants on
+their support and use nonnegative weights. These properties apply to the
+transfers themselves. Set `mapping.latent_shape` to change grid resolution;
+preparation and model checks report unsupported layouts or missing properties.
 
 The [Norne field architecture](config/model/xdeeponet.yaml) uses width 96,
 six Fourier layers per branch, ten modes per spatial axis, a 12-layer time
@@ -319,7 +342,7 @@ for a field-only run with one target or either joint phase configuration.
 At each report the FNO packs the known inputs, the optional producer and
 injector BHP channels, and the previous field prediction, in that order.
 The initial field report supplies the seed. With `mapping.mode=fixed_native`
-or `fixed_geometric`, the FNO encodes those channels together and decodes
+or either fixed interpolation mode, the FNO encodes those channels together and decodes
 its prediction to the original active cells before sampling well completions.
 Use `mapping.mode=dense` for a native-grid run. Evaluation restores the
 training choices from the selected checkpoint.
@@ -426,6 +449,16 @@ raise an error. Observed binding modes remain
 reserved for response scoring. General reservoir-volume control requires a
 separate conversion.
 
+To train with hydraulic mapping, use the per-realization field corpus from
+step 3 and the prepared wells from step 4. The head reads decoded fields
+at the original completion cells. Analytic feedback enters the next field
+step through the same realization's encoder.
+
+```bash
+python train.py mapping.mode=fixed_hydraulic well=temporal well.feedback=analytic case.run_root=./hydraulic_run
+python evaluate.py case.run_root=./hydraulic_run
+```
+
 ### 7. Evaluate held-out realizations
 
 ```bash
@@ -519,10 +552,22 @@ connectivity to choose a dense logical grid or a point layout. If you change
 `representation.atol` or `representation.rtol`, the manifest records both
 tolerances so the dataset reader can repeat the dense-grid check.
 
-The workflow requires shared grid support across realizations. If pore volume or
-transmissibility varies, select a training realization as the mapping reference
-using `representation.mapping.property_policy=reference_case` and
-`representation.mapping.reference_case=<case_id>`.
+All realizations must share active cells, coordinates and connection endpoints.
+For hydraulic mapping, choose `representation.mapping.property_policy=per_realization`.
+Supply unformatted, single-grid, single-porosity METRIC simulator outputs
+with pore volume and measured transmissibility for every active face.
+Non-neighbor connections require paired endpoint and transmissibility records.
+Closed connections have a measured value of zero. Identical property arrays
+share one stored artifact. Hydraulic forecasts bind their realization's properties
+before the first step. The operator builds transfer weights on demand and
+reuses them across forecast steps. A bounded cache lets realizations with
+identical properties reuse weights within a process. If you use this corpus
+with `fixed_geometric`, it uses
+the shared grid's pore-volume weights from the first training realization.
+
+For a single mapping reference, choose
+`representation.mapping.property_policy=reference_case` and
+`representation.mapping.reference_case=<training_case_id>`.
 
 The new corpus includes the following verification records.
 

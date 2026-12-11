@@ -47,8 +47,8 @@ representation:
   requested: auto
   atol: 1.0e-6
   rtol: 1.0e-6
-  # Require shared grid support. If pore volume or transmissibility varies,
-  # choose property_policy: reference_case and name the source realization.
+  # All cases share grid topology. Use per_realization for hydraulic mapping.
+  # Use reference_case only to select one training case for geometric weights.
   mapping:
     property_policy: require_shared
     reference_case: null

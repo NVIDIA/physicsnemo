@@ -31,7 +31,7 @@ import random
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Optional
@@ -50,6 +50,7 @@ from nof.data.prepared_case import (
     case_from_ecl_reader,
     load_prepared_case,
     reservoir_grid_from_ecl_reader,
+    write_hydraulic_properties,
     write_prepared_case,
 )
 from nof.data.prepared_dataset import PreparedReservoirDataset
@@ -276,18 +277,18 @@ def _mapping_policy(
         raise ValueError("representation.mapping must be a mapping")
     policy = str(mapping_cfg.get("property_policy", "require_shared")).strip().lower()
     reference_case = mapping_cfg.get("reference_case")
-    if policy == "require_shared":
+    if policy in {"require_shared", "per_realization"}:
         if reference_case is not None:
             raise ValueError(
                 "representation.mapping.reference_case must be null when "
-                "property_policy='require_shared'"
+                f"property_policy='{policy}'"
             )
         return policy, None
 
     if policy != "reference_case":
         raise ValueError(
-            "representation.mapping.property_policy must be 'require_shared' "
-            "or 'reference_case'"
+            "representation.mapping.property_policy must be 'require_shared', "
+            "'reference_case' or 'per_realization'"
         )
     if reference_case is None or not str(reference_case).strip():
         raise ValueError(
@@ -416,7 +417,10 @@ def prepare_reservoir_corpus(
         case_reports = {}
         for index, source_case in ordered:
             reader = factory(str(source_case.deck_path))
-            grid = reservoir_grid_from_ecl_reader(reader)
+            if mapping_policy == "per_realization":
+                grid = reservoir_grid_from_ecl_reader(reader, require_hydraulic=True)
+            else:
+                grid = reservoir_grid_from_ecl_reader(reader)
             decision = select_grid_representation(
                 grid, requested=requested, atol=atol, rtol=rtol
             )
@@ -471,6 +475,12 @@ def prepare_reservoir_corpus(
             records[source_case.case_id] = write_prepared_case(
                 stage, f"cases/{index:06d}.pt", prepared, mapping_grid
             )
+            if mapping_policy == "per_realization":
+                if properties != mapping_properties:
+                    write_hydraulic_properties(stage, grid, properties)
+                records[source_case.case_id] = replace(
+                    records[source_case.case_id], hydraulic_fingerprint=properties
+                )
             case_reports[source_case.case_id] = {
                 "case_id": source_case.case_id,
                 "deck": source_case.deck_path.relative_to(source_root).as_posix(),
@@ -587,11 +597,19 @@ def prepare_reservoir_corpus(
                 "runtime_adapter": True,
             },
         }
+        if mapping_policy == "per_realization":
+            report["mapping"].update(
+                unit_system="METRIC",
+                pore_volume_source="INIT:PORV",
+                transmissibility_source="INIT:TRANX/TRANY/TRANZ/TRANNNC",
+                transmissibility_transform="linear",
+            )
         _write_report(stage / "preparation_report.json", report)
 
         reloaded = load_prepared_manifest(stage / "manifest.json")
         verify_prepared_case_artifacts(stage, reloaded)
         load_normalization_artifact(stage, manifest=reloaded)
+        verified_hydraulics = set()
         for split in ("train", "val", "test"):
             # The complete staged corpus was just verified. Exercise the reader
             # for each split without hashing all trajectory files three more times.
@@ -599,6 +617,12 @@ def prepare_reservoir_corpus(
                 stage, reloaded, split=split, verify_artifacts=False
             )
             dataset[0]
+            if mapping_policy == "per_realization":
+                for case_id in dataset.case_names:
+                    key = dataset.hydraulic_key(case_id)
+                    if key not in verified_hydraulics:
+                        dataset.hydraulic_properties(case_id)
+                        verified_hydraulics.add(key)
         os.replace(stage, output_root)
         committed = True
         return PreparationResult(

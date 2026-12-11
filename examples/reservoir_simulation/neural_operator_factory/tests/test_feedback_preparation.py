@@ -139,9 +139,11 @@ def test_learned_reports_with_feedback_cli(material_corpus, tmp_path, feedback):
         )
 
 
-def _fno_well_options(fields, wells, run, mode, feedback):
+def _well_training_options(
+    fields, wells, run, mode, feedback, *, model_options=_small_fno
+):
     options = [
-        *_small_fno(),
+        *model_options(),
         "well=temporal",
         f"well.feedback={feedback}",
         "well.feedback_control_policy=declared",
@@ -157,7 +159,9 @@ def _fno_well_options(fields, wells, run, mode, feedback):
     ]
     if mode == "fixed_geometric":
         options.append("mapping.latent_shape=[3,3,3]")
-    return _compose("train", options)
+    cfg = _compose("train", options)
+    cfg["device"] = "cpu"
+    return cfg
 
 
 @pytest.mark.parametrize("feedback", ["off", "analytic"])
@@ -165,8 +169,15 @@ def _fno_well_options(fields, wells, run, mode, feedback):
 def test_fno3d_learned_wells(material_corpus, tmp_path, mode, feedback):
     """Fit and restore joint fields and learned free responses on the original cells."""
     _, fields, wells, gas = material_corpus
-    run = tmp_path / "run"
-    cfg = _fno_well_options(fields, wells, run, mode, feedback)
+    _check_learned_well_training(fields, wells, gas, tmp_path / "run", mode, feedback)
+
+
+def _check_learned_well_training(
+    fields, wells, gas, run, mode, feedback, model_options=_small_fno
+):
+    cfg = _well_training_options(
+        fields, wells, run, mode, feedback, model_options=model_options
+    )
     trained = train(cfg)
     epoch = json.loads((run / "epochs.jsonl").read_text())
     report = evaluate({"case": cfg["case"], "device": "cpu", "split": "test"})
@@ -178,7 +189,8 @@ def test_fno3d_learned_wells(material_corpus, tmp_path, mode, feedback):
     forcing = ["log_permx", "time"]
     if feedback == "analytic":
         forcing += ["WBHP_PRD", "WBHP_INJ"]
-    assert report["identity"]["forcing_order"] == forcing
+    if model_options is _small_fno:
+        assert report["identity"]["forcing_order"] == forcing
     manifest = load_prepared_manifest(fields / "manifest.json")
     for result, case_id in (
         (epoch["train"], "case1"),
@@ -211,15 +223,18 @@ def test_fno3d_learned_wells(material_corpus, tmp_path, mode, feedback):
             assert result["bhp_feedback"] is None
     assert report["wells"]["BHP"]["count"] > 0
     assert report["wells"]["WWPR"]["count"] > 0
+    return report
 
 
 def test_well_loss_reaches_spatial_fno(material_corpus, tmp_path):
     """Adding well loss changes field Fourier gradients through the decoded completion fields."""
     _, fields, wells, _ = material_corpus
-    cfg = _fno_well_options(
-        fields, wells, tmp_path / "run", "fixed_geometric", "analytic"
-    )
-    data = open_field_dataset(fields, "fixed_geometric")
+    _check_well_loss_gradients(fields, wells, tmp_path / "run", "fixed_geometric")
+
+
+def _check_well_loss_gradients(fields, wells, run, mode):
+    cfg = _well_training_options(fields, wells, run, mode, "analytic")
+    data = open_field_dataset(fields, mode)
     torch.manual_seed(cfg["training"]["seed"])
     field, head, read_case, feedback, _ = _models(cfg["case"], cfg, data, "cpu")
     # Keep parameters fixed and compare gradients on exactly the same case.
