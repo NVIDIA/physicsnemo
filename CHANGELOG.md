@@ -785,13 +785,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `weighted_multinomial` and `WeightedMultinomial` moved from
   `physicsnemo.nn.functional` to `physicsnemo.utils`. Importing them from
   `physicsnemo.nn.functional` still works but emits `LegacyFeatureWarning`.
-- Mesh functionals moved from `physicsnemo.nn.functional` to
+- Mesh and rendering functionals moved from `physicsnemo.nn.functional` to
   `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
   `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
   so that `physicsnemo.mesh` can become its own library. Their old names in
-  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
-  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
-  `physicsnemo.nn.functional.geometry.deform`, no longer import.
+  `physicsnemo.nn.functional` and its `derivatives`, `geometry`, and
+  `rendering` subpackages still work but emit `LegacyFeatureWarning`. Deeper
+  module paths, such as `physicsnemo.nn.functional.geometry.deform`, no longer
+  import.
 - Unified external aerodynamics recipe: `training.loss_type: rmse` is
   deprecated in favour of `relative_mse`, which names what it always
   computed (target-normalized relative MSE, no square root) and delegates

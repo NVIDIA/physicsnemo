@@ -17,8 +17,7 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import vector_field_to_rgba
-from physicsnemo.nn.functional.rendering import VectorFieldToRGBA
+from physicsnemo.mesh.functional import VectorFieldToRGBA, vector_field_to_rgba
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

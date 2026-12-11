@@ -61,10 +61,20 @@ _USE_INSTEAD = {
 }
 _DERIVATIVES = ("mesh_green_gauss_gradient", "mesh_lsq_gradient")
 _GEOMETRY = tuple(name for name in _USE_INSTEAD if name not in _DERIVATIVES)
+_RENDERING = (
+    "isosurface_render",
+    "line_integral_convolution",
+    "mesh_raycast",
+    "point_cloud_render",
+    "scalar_field_to_rgba",
+    "vector_field_to_rgba",
+    "volume_render",
+    "wireframe_render",
+)
 
 # Old module -> the names it exported that moved into physicsnemo.mesh.
 MOVED_TO_MESH = {
-    "physicsnemo.nn.functional": _DERIVATIVES + _GEOMETRY,
+    "physicsnemo.nn.functional": _DERIVATIVES + _GEOMETRY + _RENDERING,
     "physicsnemo.nn.functional.derivatives": _DERIVATIVES
     + ("MeshGreenGaussGradient", "MeshLSQGradient"),
     "physicsnemo.nn.functional.geometry": _GEOMETRY
@@ -85,6 +95,17 @@ MOVED_TO_MESH = {
         "SobolevDeformPoints",
         "SurfaceBendingEnergy",
         "TotalMeasureEnergy",
+    ),
+    "physicsnemo.nn.functional.rendering": _RENDERING
+    + (
+        "IsosurfaceRender",
+        "LineIntegralConvolution",
+        "MeshRaycast",
+        "PointCloudRender",
+        "ScalarFieldToRGBA",
+        "VectorFieldToRGBA",
+        "VolumeRender",
+        "WireframeRender",
     ),
 }
 

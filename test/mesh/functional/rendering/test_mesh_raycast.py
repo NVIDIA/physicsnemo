@@ -17,8 +17,7 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import mesh_raycast
-from physicsnemo.nn.functional.rendering import MeshRaycast
+from physicsnemo.mesh.functional import MeshRaycast, mesh_raycast
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

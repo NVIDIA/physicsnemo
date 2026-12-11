@@ -454,6 +454,7 @@ in order:
 
    validation
    visualization
+   rendering
 
 Citation
 --------
