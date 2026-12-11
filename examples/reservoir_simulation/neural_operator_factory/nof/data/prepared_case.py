@@ -1,0 +1,557 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Canonical active-cell case payload for generic reservoir preparation.
+
+The simulator reader stays in ``sim_utils``. This module adapts its public
+dictionary output into named tensors and provides dense and point views without
+embedding Norne dimensions, field choices, or well data in shared code.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from nof.data.prepared_artifact import (
+    PreparedCaseArtifact,
+    file_sha256,
+)
+from nof.data.reservoir_grid import (
+    ReservoirGridData,
+    reservoir_grid_from_sim_utils,
+)
+
+__all__ = [
+    "FieldChannel",
+    "PreparedReservoirCase",
+    "case_from_ecl_reader",
+    "load_prepared_case",
+    "load_reservoir_grid",
+    "reservoir_grid_from_ecl_reader",
+    "write_prepared_case",
+    "write_reservoir_grid",
+]
+
+_CASE_SCHEMA_VERSION = 1
+_GRID_SCHEMA_VERSION = 1
+_GRID_INIT_KEYS = (
+    "INTEHEAD",
+    "PORV",
+    "TRANX",
+    "TRANY",
+    "TRANZ",
+    "TRANNNC",
+)
+_GRID_EGRID_KEYS = ("COORD", "ZCORN", "FILEHEAD", "NNC1", "NNC2")
+
+
+def _atomic_torch_save(
+    path: Path, payload: Mapping[str, Any], *, overwrite: bool
+) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"Refusing to overwrite existing artifact: {path}")
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    os.close(handle)
+    try:
+        torch.save(dict(payload), temporary)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _name(value: Any, label: str) -> str:
+    result = str(value).strip()
+    if not result:
+        raise ValueError(f"{label} must be nonempty")
+    return result
+
+
+def _fingerprint(value: Any, label: str) -> str:
+    result = _name(value, label).lower()
+    if len(result) != 64 or any(
+        character not in "0123456789abcdef" for character in result
+    ):
+        raise ValueError(f"{label} must be a SHA-256 digest")
+    return result
+
+
+@dataclass(frozen=True)
+class FieldChannel:
+    """One configured channel copied from INIT, restart, or simulator time."""
+
+    name: str
+    source: str
+    keyword: Optional[str] = None
+    transform: str = "identity"
+    floor: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", _name(self.name, "channel name"))
+        source = str(self.source).strip().lower()
+        if source not in {"init", "restart", "time"}:
+            raise ValueError("channel source must be init, restart, or time")
+        object.__setattr__(self, "source", source)
+        if source == "time":
+            if self.keyword is not None:
+                raise ValueError("time channel must not declare a keyword")
+        else:
+            object.__setattr__(self, "keyword", _name(self.keyword, "keyword"))
+        transform = str(self.transform).strip().lower()
+        if transform not in {"identity", "log10"}:
+            raise ValueError("channel transform must be identity or log10")
+        object.__setattr__(self, "transform", transform)
+        if transform == "log10":
+            floor = 1e-30 if self.floor is None else float(self.floor)
+            if not np.isfinite(floor) or floor <= 0:
+                raise ValueError("log10 channel floor must be finite and positive")
+            object.__setattr__(self, "floor", floor)
+        elif self.floor is not None:
+            raise ValueError("floor is valid only for a log10 channel")
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize the channel source and the transform applied during preparation."""
+        return {
+            "name": self.name,
+            "source": self.source,
+            "keyword": self.keyword,
+            "transform": self.transform,
+            "floor": self.floor,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "FieldChannel":
+        """Rebuild and validate a channel specification from its saved fields."""
+        return cls(**dict(payload))
+
+
+def _apply_transform(values: np.ndarray, channel: FieldChannel) -> np.ndarray:
+    result = np.asarray(values, dtype=np.float32)
+    if not np.isfinite(result).all():
+        raise ValueError(f"channel {channel.name!r} contains non-finite values")
+    if channel.transform == "log10":
+        result = np.log10(np.maximum(result, channel.floor)).astype(np.float32)
+    return result
+
+
+def _active_vector(values: Any, grid: ReservoirGridData, label: str) -> np.ndarray:
+    array = np.asarray(values).reshape(-1)
+    if array.size == grid.num_active:
+        result = array
+    elif array.size == int(np.prod(grid.grid_shape)):
+        mask = grid.active_mask.permute(2, 1, 0).reshape(-1).cpu().numpy()
+        result = array[mask]
+    else:
+        raise ValueError(
+            f"{label} has {array.size} cells; expected {grid.num_active} active "
+            f"or {int(np.prod(grid.grid_shape))} full-grid values"
+        )
+    return result
+
+
+def _restart_steps(
+    raw: Mapping[Any, Any],
+    keywords: Sequence[str],
+    timestep_ids: Sequence[int],
+    *,
+    require_time: bool,
+) -> Tuple[Dict[str, Sequence[Any]], np.ndarray]:
+    """Normalize both public EclReader restart return layouts."""
+    steps = tuple(int(value) for value in timestep_ids)
+    if not steps or any(b <= a for a, b in zip(steps, steps[1:])):
+        raise ValueError("timestep_ids must be nonempty, unique, and increasing")
+
+    if all(keyword in raw for keyword in keywords):
+        series = {keyword: raw[keyword] for keyword in keywords}
+        counts = {keyword: len(series[keyword]) for keyword in keywords}
+        if len(set(counts.values())) != 1:
+            raise ValueError(f"restart keyword step counts differ: {counts}")
+        count = next(iter(counts.values()))
+        if any(step < 0 or step >= count for step in steps):
+            raise ValueError(
+                f"requested restart indices {steps} outside available 0..{count - 1}"
+            )
+        selected = {
+            keyword: [series[keyword][step] for step in steps] for keyword in keywords
+        }
+        times = raw.get("TIME")
+        if times is None or np.shape(times) != (count,):
+            if require_time:
+                raise ValueError(
+                    "restart TIME must contain one elapsed time per report"
+                )
+            times = steps
+        else:
+            times = [times[step] for step in steps]
+        return selected, _elapsed_times(times, steps)
+
+    by_step = {}
+    for key, value in raw.items():
+        try:
+            by_step[int(key)] = value
+        except (TypeError, ValueError):
+            continue
+    missing_steps = [step for step in steps if step not in by_step]
+    if missing_steps:
+        raise ValueError(f"restart output is missing timestep(s) {missing_steps}")
+    selected = {keyword: [] for keyword in keywords}
+    times = []
+    for step in steps:
+        payload = by_step[step]
+        missing = [keyword for keyword in keywords if keyword not in payload]
+        if missing:
+            raise KeyError(f"restart timestep {step} is missing keyword(s) {missing}")
+        for keyword in keywords:
+            selected[keyword].append(payload[keyword])
+        if require_time and payload.get("TIME") is None:
+            raise ValueError(f"restart timestep {step} is missing elapsed TIME")
+        times.append(payload.get("TIME", float(step)))
+    return selected, _elapsed_times(times, steps)
+
+
+def _elapsed_times(times: Sequence[Any], steps: Sequence[int]) -> np.ndarray:
+    """Validate physical time before exposing it as a model input."""
+    try:
+        values = np.asarray(times, dtype=np.float32)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("restart TIME must contain numeric elapsed times") from exc
+    if values.shape != (len(steps),) or not np.isfinite(values).all():
+        raise ValueError("restart TIME must contain one finite elapsed time per report")
+    if np.any(values[1:] <= values[:-1]):
+        raise ValueError("restart TIME must increase strictly across selected reports")
+    return values
+
+
+@dataclass(frozen=True)
+class PreparedReservoirCase:
+    """One realization in simulator active-cell order."""
+
+    case_id: str
+    inputs: Tensor
+    targets: Tensor
+    timestep_ids: Tuple[int, ...]
+    time_values: Tensor
+    input_channels: Tuple[FieldChannel, ...]
+    target_channels: Tuple[FieldChannel, ...]
+    grid_fingerprint: str
+    source_fingerprint: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "case_id", _name(self.case_id, "case_id"))
+        if self.inputs.ndim != 3 or self.targets.ndim != 3:
+            raise ValueError(
+                "case tensors must have shape (active_cells, time, channels)"
+            )
+        if self.inputs.shape[:2] != self.targets.shape[:2]:
+            raise ValueError("case input and target cell/time dimensions differ")
+        if self.inputs.shape[0] < 1 or self.inputs.shape[1] < 1:
+            raise ValueError("case tensors must contain cells and timesteps")
+        if not torch.is_floating_point(self.inputs) or not torch.is_floating_point(
+            self.targets
+        ):
+            raise TypeError("case input and target tensors must be floating point")
+        if not bool(torch.isfinite(self.inputs).all()) or not bool(
+            torch.isfinite(self.targets).all()
+        ):
+            raise ValueError("case input and target tensors must be finite")
+        input_channels = tuple(self.input_channels)
+        target_channels = tuple(self.target_channels)
+        if len(input_channels) != self.inputs.shape[-1]:
+            raise ValueError("input channel declarations do not match tensor width")
+        if len(target_channels) != self.targets.shape[-1]:
+            raise ValueError("target channel declarations do not match tensor width")
+        for channels, label in ((input_channels, "input"), (target_channels, "target")):
+            names = tuple(channel.name for channel in channels)
+            if len(set(names)) != len(names):
+                raise ValueError(f"case repeats a {label} channel name")
+        if any(channel.source != "restart" for channel in target_channels):
+            raise ValueError("target channels must come from restart fields")
+        object.__setattr__(self, "input_channels", input_channels)
+        object.__setattr__(self, "target_channels", target_channels)
+        steps = tuple(int(value) for value in self.timestep_ids)
+        if len(steps) != self.inputs.shape[1] or any(
+            b <= a for a, b in zip(steps, steps[1:])
+        ):
+            raise ValueError("timestep_ids must match the increasing tensor time axis")
+        object.__setattr__(self, "timestep_ids", steps)
+        if tuple(self.time_values.shape) != (len(steps),):
+            raise ValueError("time_values must match timestep_ids")
+        if not torch.is_floating_point(self.time_values) or not bool(
+            torch.isfinite(self.time_values).all()
+        ):
+            raise ValueError("time_values must be a finite floating tensor")
+        object.__setattr__(
+            self,
+            "grid_fingerprint",
+            _fingerprint(self.grid_fingerprint, "grid_fingerprint"),
+        )
+        if self.source_fingerprint is not None:
+            object.__setattr__(
+                self,
+                "source_fingerprint",
+                _fingerprint(self.source_fingerprint, "source_fingerprint"),
+            )
+        if len(steps) > 1 and bool(
+            (self.time_values[1:] <= self.time_values[:-1]).any()
+        ):
+            raise ValueError("time_values must be strictly increasing")
+
+
+def case_from_ecl_reader(
+    reader: Any,
+    grid: ReservoirGridData,
+    *,
+    case_id: str,
+    timestep_ids: Sequence[int],
+    input_channels: Sequence[FieldChannel],
+    target_channels: Sequence[FieldChannel],
+    source_fingerprint: Optional[str] = None,
+) -> PreparedReservoirCase:
+    """Read configured fields through an existing ``sim_utils.EclReader``."""
+    inputs = tuple(input_channels)
+    targets = tuple(target_channels)
+    if not inputs or not targets:
+        raise ValueError("case preparation requires input and target channels")
+    if any(channel.source != "restart" for channel in targets):
+        raise ValueError("target channels must come from restart fields")
+
+    init_keywords = tuple(
+        dict.fromkeys(channel.keyword for channel in inputs if channel.source == "init")
+    )
+    restart_keywords = tuple(
+        dict.fromkeys(
+            channel.keyword
+            for channel in inputs + targets
+            if channel.source == "restart"
+        )
+    )
+    init_data = reader.read_init(list(init_keywords)) if init_keywords else {}
+    missing_init = [keyword for keyword in init_keywords if keyword not in init_data]
+    if missing_init:
+        raise KeyError(f"INIT output is missing keyword(s) {missing_init}")
+    require_time = any(channel.source == "time" for channel in inputs)
+    requested_keys = list(restart_keywords)
+    if require_time:
+        from sim_utils import EclReader
+
+        # Numbered ECLIPSE restart files carry the report date in INTEHEAD.
+        # Other reader adapters can return elapsed TIME directly.
+        if isinstance(reader, EclReader) and "INTEHEAD" not in requested_keys:
+            requested_keys.append("INTEHEAD")
+    raw_restart = reader.read_restart(requested_keys)
+    restart, time_values = _restart_steps(
+        raw_restart, restart_keywords, timestep_ids, require_time=require_time
+    )
+
+    def materialize(channel: FieldChannel) -> np.ndarray:
+        if channel.source == "init":
+            vector = _active_vector(init_data[channel.keyword], grid, channel.keyword)
+            values = np.broadcast_to(
+                vector[:, None], (grid.num_active, len(timestep_ids))
+            )
+        elif channel.source == "time":
+            values = np.broadcast_to(
+                time_values[None, :], (grid.num_active, len(timestep_ids))
+            )
+        else:
+            columns = [
+                _active_vector(value, grid, f"{channel.keyword} restart")
+                for value in restart[channel.keyword]
+            ]
+            values = np.stack(columns, axis=1)
+        return _apply_transform(values, channel)
+
+    input_tensor = torch.from_numpy(
+        np.stack([materialize(channel) for channel in inputs], axis=-1).copy()
+    )
+    target_tensor = torch.from_numpy(
+        np.stack([materialize(channel) for channel in targets], axis=-1).copy()
+    )
+    return PreparedReservoirCase(
+        case_id=case_id,
+        inputs=input_tensor,
+        targets=target_tensor,
+        timestep_ids=tuple(timestep_ids),
+        time_values=torch.as_tensor(time_values, dtype=torch.float32),
+        input_channels=inputs,
+        target_channels=targets,
+        grid_fingerprint=grid.fingerprint,
+        source_fingerprint=source_fingerprint,
+    )
+
+
+def reservoir_grid_from_ecl_reader(
+    reader: Any,
+    *,
+    coordinate_units: Tuple[str, str, str] = (
+        "simulator_length_unit",
+        "simulator_length_unit",
+        "simulator_length_unit",
+    ),
+    source_fingerprint: Optional[str] = None,
+) -> ReservoirGridData:
+    """Build the canonical grid by composing existing EclReader and Grid APIs."""
+    from sim_utils import Grid
+
+    init_data = reader.read_init(list(_GRID_INIT_KEYS))
+    egrid_data = reader.read_egrid(list(_GRID_EGRID_KEYS))
+    required_init = ("INTEHEAD", "PORV")
+    required_egrid = ("COORD", "ZCORN", "FILEHEAD")
+    missing = [
+        f"INIT:{key}"
+        for key in required_init
+        if key not in init_data or np.asarray(init_data[key]).size == 0
+    ] + [
+        f"EGRID:{key}"
+        for key in required_egrid
+        if key not in egrid_data or np.asarray(egrid_data[key]).size == 0
+    ]
+    if missing:
+        raise ValueError(f"simulator grid output is missing required data: {missing}")
+    for key in _GRID_INIT_KEYS:
+        init_data.setdefault(key, np.array([]))
+    for key in _GRID_EGRID_KEYS:
+        egrid_data.setdefault(key, np.array([]))
+    return reservoir_grid_from_sim_utils(
+        Grid(init_data, egrid_data),
+        coordinate_units=coordinate_units,
+        source_fingerprint=source_fingerprint,
+    )
+
+
+def write_reservoir_grid(
+    path: Path, grid: ReservoirGridData, *, overwrite: bool = False
+) -> None:
+    """Persist the validated grid using a weights-only-loadable tensor mapping."""
+    payload = {
+        "schema_version": _GRID_SCHEMA_VERSION,
+        "grid_shape": grid.grid_shape,
+        "active_mask": grid.active_mask.cpu(),
+        "logical_indices": grid.logical_indices.cpu(),
+        "cell_centers": grid.cell_centers.cpu(),
+        "cell_measure": grid.cell_measure.cpu(),
+        "edges": None if grid.edges is None else grid.edges.cpu(),
+        "edge_weights": None if grid.edge_weights is None else grid.edge_weights.cpu(),
+        "cell_measure_semantics": grid.cell_measure_semantics,
+        "connectivity_semantics": grid.connectivity_semantics,
+        "edge_weight_semantics": grid.edge_weight_semantics,
+        "has_non_neighbor_connections": grid.has_non_neighbor_connections,
+        "coordinate_units": grid.coordinate_units,
+        "source": grid.source,
+        "source_fingerprint": grid.source_fingerprint,
+        "grid_fingerprint": grid.fingerprint,
+    }
+    _atomic_torch_save(Path(path), payload, overwrite=overwrite)
+
+
+def load_reservoir_grid(
+    path: Path, *, expected_fingerprint: Optional[str] = None
+) -> ReservoirGridData:
+    """Load a persisted grid and verify its semantic fingerprint."""
+    payload = torch.load(Path(path), map_location="cpu", weights_only=True)
+    if payload.pop("schema_version", None) != _GRID_SCHEMA_VERSION:
+        raise ValueError("unsupported prepared grid schema")
+    recorded = payload.pop("grid_fingerprint", None)
+    grid = ReservoirGridData(**payload)
+    if recorded != grid.fingerprint:
+        raise ValueError("prepared grid fingerprint does not match its content")
+    if expected_fingerprint is not None and grid.fingerprint != expected_fingerprint:
+        raise ValueError("prepared grid does not match the requested geometry")
+    return grid
+
+
+def write_prepared_case(
+    root: Path,
+    relative_path: str,
+    case: PreparedReservoirCase,
+    grid: ReservoirGridData,
+    *,
+    overwrite: bool = False,
+) -> PreparedCaseArtifact:
+    """Write one case and its deduplicated semantic grid artifact."""
+    if case.grid_fingerprint != grid.fingerprint:
+        raise ValueError("case and grid fingerprints differ")
+    if case.source_fingerprint is None:
+        raise ValueError("prepared case writing requires a source_fingerprint")
+    root = Path(root)
+    grid_path = root / "geometry" / f"{grid.fingerprint}.pt"
+    if grid_path.exists():
+        load_reservoir_grid(grid_path, expected_fingerprint=grid.fingerprint)
+    else:
+        write_reservoir_grid(grid_path, grid)
+    case_path = root / relative_path
+    try:
+        portable = case_path.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise ValueError(
+            "prepared case path must remain inside its artifact root"
+        ) from exc
+    payload = {
+        "schema_version": _CASE_SCHEMA_VERSION,
+        "case_id": case.case_id,
+        "inputs": case.inputs.cpu(),
+        "targets": case.targets.cpu(),
+        "timestep_ids": case.timestep_ids,
+        "time_values": case.time_values.cpu(),
+        "input_channels": [channel.to_dict() for channel in case.input_channels],
+        "target_channels": [channel.to_dict() for channel in case.target_channels],
+        "grid_fingerprint": case.grid_fingerprint,
+        "source_fingerprint": case.source_fingerprint,
+    }
+    _atomic_torch_save(case_path, payload, overwrite=overwrite)
+    return PreparedCaseArtifact(
+        case_id=case.case_id,
+        artifact=portable.as_posix(),
+        artifact_sha256=file_sha256(case_path),
+        geometry_fingerprint=grid.fingerprint,
+        source_fingerprint=case.source_fingerprint,
+    )
+
+
+def load_prepared_case(
+    path: Path, *, record: Optional[PreparedCaseArtifact] = None
+) -> PreparedReservoirCase:
+    """Load one case, validating its manifest identity when supplied."""
+    path = Path(path)
+    if record is not None and file_sha256(path) != record.artifact_sha256:
+        raise ValueError(f"prepared case {record.case_id} byte digest does not match")
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if payload.pop("schema_version", None) != _CASE_SCHEMA_VERSION:
+        raise ValueError("unsupported prepared case schema")
+    payload["input_channels"] = tuple(
+        FieldChannel.from_dict(value) for value in payload["input_channels"]
+    )
+    payload["target_channels"] = tuple(
+        FieldChannel.from_dict(value) for value in payload["target_channels"]
+    )
+    result = PreparedReservoirCase(**payload)
+    if record is not None and (
+        result.case_id != record.case_id
+        or result.grid_fingerprint != record.geometry_fingerprint
+        or result.source_fingerprint != record.source_fingerprint
+    ):
+        raise ValueError(f"prepared case {record.case_id} identity does not match")
+    return result
