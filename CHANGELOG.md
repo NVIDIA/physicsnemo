@@ -262,6 +262,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- The DoMINO cache scripts (`cache_data.py` and `validate_cache.py`) and the
+  DoMINO NIM fine-tuning `train.py` run again with the current datapipe, and
+  the DoMINO `train.py` trains on cached data with `conf/cached.yaml`.
 
 ### Security
 

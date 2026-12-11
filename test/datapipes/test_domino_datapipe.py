@@ -23,6 +23,7 @@ from typing import List, Literal, Optional, Sequence
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from physicsnemo.core.version_check import check_version_spec
 from physicsnemo.datapipes.cae.cae_dataset import CAEDataset
@@ -30,7 +31,9 @@ from physicsnemo.datapipes.cae.domino_datapipe import (
     CachedDoMINODataset,
     DoMINODataConfig,
     DoMINODataPipe,
+    create_domino_dataset,
 )
+from physicsnemo.models.domino.utils import normalize, standardize
 from physicsnemo.testing.pytest_plugin import requires_module
 
 if not check_version_spec("zarr", hard_fail=False):
@@ -886,6 +889,254 @@ def test_cached_domino_dataset(zarr_dataset, tmp_path, pytestconfig):
     assert sample["volume_mesh_centers"].shape[0] <= 1234
     assert sample["surface_mesh_centers"].shape[0] <= 567
     assert sample["geometry_coordinates"].shape[0] <= 890
+
+
+def _stub_cpu_nvtx(monkeypatch):
+    """Stub NVTX range markers on CPU-only PyTorch builds."""
+    if torch.version.cuda is None:
+        monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda *args: None)
+        monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+
+
+def _cached_factory_config(
+    input_dir,
+    model_type="combined",
+    normalization="min_max_scaling",
+    gpu_preprocessing=False,
+    gpu_output=False,
+):
+    return OmegaConf.create(
+        {
+            "data_processor": {"use_cache": True},
+            "data": {
+                "input_dir": str(input_dir),
+                "input_dir_val": str(input_dir),
+                "gpu_preprocessing": gpu_preprocessing,
+                "gpu_output": gpu_output,
+            },
+            "model": {
+                "model_type": model_type,
+                "normalization": normalization,
+                "volume_points_sample": 3,
+                "surface_points_sample": 3,
+                "geom_points_sample": 3,
+                "surface_sampling_algorithm": "random",
+            },
+            "train": {"dataloader": {"preload_depth": 1, "pin_memory": False}},
+            "val": {"dataloader": {"preload_depth": 1, "pin_memory": False}},
+        }
+    )
+
+
+def test_standalone_cached_dataset_keeps_unbatched_output(tmp_path, monkeypatch):
+    """Existing standalone callers retain their unbatched cached sample shape."""
+    _stub_cpu_nvtx(monkeypatch)
+    np.save(tmp_path / "legacy.npy", {"geometry_coordinates": np.ones((4, 3))})
+    assert CachedDoMINODataset(tmp_path)[0]["geometry_coordinates"].shape == (4, 3)
+
+
+@pytest.mark.parametrize("neighbor_format", ["expanded", "legacy"])
+def test_cached_dataset_neighbors(tmp_path, monkeypatch, neighbor_format):
+    """Both expanded neighbor tensors and legacy neighbor_indices resample correctly."""
+    _stub_cpu_nvtx(monkeypatch)
+    centers = np.arange(18, dtype=np.float32).reshape(6, 3)
+    normals = centers + 1
+    areas = np.ones(6, dtype=np.float32)
+    sample_data = {
+        "surface_mesh_centers": centers,
+        "surface_normals": normals,
+        "surface_areas": areas,
+        "surface_fields": centers[:, :2],
+    }
+    if neighbor_format == "expanded":
+        indices = np.tile(np.array([0, 1]), (6, 1))
+        sample_data["surface_mesh_neighbors"] = centers[indices]
+        sample_data["surface_neighbors_normals"] = normals[indices]
+        sample_data["surface_neighbors_areas"] = areas[indices]
+    else:
+        sample_data["neighbor_indices"] = np.tile(np.array([0, 1]), (6, 1))
+    np.save(tmp_path / "sample.npy", sample_data)
+
+    sample = CachedDoMINODataset(tmp_path, sampling=True, surface_points_sample=3)[0]
+    assert sample["surface_mesh_neighbors"].shape == (3, 2, 3)
+    assert sample["surface_neighbors_normals"].shape == (3, 2, 3)
+    assert sample["surface_neighbors_areas"].shape == (3, 2)
+    assert torch.equal(
+        sample["surface_mesh_neighbors"],
+        torch.from_numpy(np.tile(centers[:2], (3, 1, 1))),
+    )
+    assert "neighbor_indices" not in sample
+
+
+@pytest.mark.parametrize("normalization", ["min_max_scaling", "mean_std_scaling"])
+@pytest.mark.parametrize("model_type", ["volume", "surface", "combined"])
+def test_cached_factory_interface_and_unscaling(
+    tmp_path, monkeypatch, model_type, normalization
+):
+    """create_domino_dataset(use_cache=True) provides batching, device transfer, set_indices, and unscaling."""
+    _stub_cpu_nvtx(monkeypatch)
+    vol = np.arange(20, dtype=np.float32).reshape(4, 5) / 10
+    surf = np.arange(16, dtype=np.float32).reshape(4, 4) / 10
+    centers = np.arange(12, dtype=np.float32).reshape(4, 3)
+    normals = np.ones((4, 3), dtype=np.float32)
+    areas = np.ones(4, dtype=np.float32)
+    neighbor_idx = np.tile(np.array([0, 1]), (4, 1))
+    if normalization == "min_max_scaling":
+        vol_factors = torch.from_numpy(np.stack([vol.max(axis=0), vol.min(axis=0)]))
+        surf_factors = torch.from_numpy(np.stack([surf.max(axis=0), surf.min(axis=0)]))
+        scaled_vol = normalize(
+            torch.from_numpy(vol), vol_factors[0], vol_factors[1]
+        ).numpy()
+        scaled_surf = normalize(
+            torch.from_numpy(surf), surf_factors[0], surf_factors[1]
+        ).numpy()
+    else:
+        vol_factors = torch.from_numpy(
+            np.stack([vol.mean(axis=0), vol.std(axis=0) + 1e-6])
+        )
+        surf_factors = torch.from_numpy(
+            np.stack([surf.mean(axis=0), surf.std(axis=0) + 1e-6])
+        )
+        scaled_vol = standardize(
+            torch.from_numpy(vol), vol_factors[0], vol_factors[1]
+        ).numpy()
+        scaled_surf = standardize(
+            torch.from_numpy(surf), surf_factors[0], surf_factors[1]
+        ).numpy()
+
+    cached_sample = {"geometry_coordinates": centers}
+    if model_type in ["volume", "combined"]:
+        cached_sample["volume_mesh_centers"] = centers
+        cached_sample["volume_fields"] = scaled_vol
+    if model_type in ["surface", "combined"]:
+        cached_sample["surface_mesh_centers"] = centers
+        cached_sample["surface_normals"] = normals
+        cached_sample["surface_areas"] = areas
+        cached_sample["surface_fields"] = scaled_surf
+        cached_sample["surface_mesh_neighbors"] = centers[neighbor_idx]
+        cached_sample["surface_neighbors_normals"] = normals[neighbor_idx]
+        cached_sample["surface_neighbors_areas"] = areas[neighbor_idx]
+    np.save(tmp_path / "cached_0.npy", cached_sample)
+
+    cfg = _cached_factory_config(
+        tmp_path, model_type=model_type, normalization=normalization
+    )
+    dataset = create_domino_dataset(
+        cfg,
+        phase="train",
+        keys_to_read=[],
+        keys_to_read_if_available={},
+        vol_factors=vol_factors if model_type in ["volume", "combined"] else None,
+        surf_factors=surf_factors if model_type in ["surface", "combined"] else None,
+    )
+    sample = dataset[0]
+    assert sample["geometry_coordinates"].shape == (1, 3, 3)
+    assert all(isinstance(v, torch.Tensor) for v in sample.values())
+    assert all(v.device == torch.device("cpu") for v in sample.values())
+
+    dataset.dataset.set_indices([])
+    assert list(dataset) == []
+    assert len(dataset) == 1
+    dataset.dataset.set_indices([0])
+    assert len(list(dataset)) == 1
+
+    unscaled_vol, unscaled_surf = dataset.unscale_model_outputs(
+        sample.get("volume_fields"), sample.get("surface_fields")
+    )
+    if model_type in ["volume", "combined"]:
+        assert sample["volume_fields"].shape == (1, 3, 5)
+        assert torch.all(unscaled_vol >= vol.min() - 1e-5)
+        assert torch.all(unscaled_vol <= vol.max() + 1e-5)
+    if model_type in ["surface", "combined"]:
+        assert sample["surface_fields"].shape == (1, 3, 4)
+        assert torch.all(unscaled_surf >= surf.min() - 1e-5)
+        assert torch.all(unscaled_surf <= surf.max() + 1e-5)
+
+
+def test_cached_factory_stable_sorted_order(tmp_path, monkeypatch):
+    """CachedDoMINODataset always sorts filenames so every rank sees identical ordering."""
+    _stub_cpu_nvtx(monkeypatch)
+    for filename, value in [("b.npy", 2.0), ("a.npy", 1.0)]:
+        np.save(
+            tmp_path / filename,
+            {"volume_fields": np.full((4, 5), value, dtype=np.float32)},
+        )
+    cfg = _cached_factory_config(tmp_path, model_type="volume")
+    kwargs = dict(
+        phase="train",
+        keys_to_read=[],
+        keys_to_read_if_available={},
+        vol_factors=None,
+        surf_factors=None,
+        sampling=False,
+    )
+    np.random.seed(0)
+    rank_zero = create_domino_dataset(cfg, **kwargs)
+    np.random.seed(1)
+    rank_one = create_domino_dataset(cfg, **kwargs)
+    assert rank_zero.dataset.filenames == ["a.npy", "b.npy"]
+    assert rank_one.dataset.filenames == ["a.npy", "b.npy"]
+    assert torch.equal(rank_zero[0]["volume_fields"], rank_one[0]["volume_fields"])
+    rank_zero.dataset.set_indices([0])
+    rank_one.dataset.set_indices([1])
+    assert not torch.equal(
+        next(iter(rank_zero))["volume_fields"], next(iter(rank_one))["volume_fields"]
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA output requires a GPU")
+def test_cached_factory_cuda_output(tmp_path):
+    """CPU-generated caches transfer and unscale on CUDA when gpu_output=True."""
+    vol = np.arange(20, dtype=np.float32).reshape(4, 5) / 10
+    surf = np.arange(16, dtype=np.float32).reshape(4, 4) / 10
+    centers = np.arange(12, dtype=np.float32).reshape(4, 3)
+    normals = np.ones((4, 3), dtype=np.float32)
+    areas = np.ones(4, dtype=np.float32)
+    neighbor_idx = np.tile(np.array([0, 1]), (4, 1))
+    vol_factors_cpu = torch.from_numpy(np.stack([vol.max(axis=0), vol.min(axis=0)]))
+    surf_factors_cpu = torch.from_numpy(np.stack([surf.max(axis=0), surf.min(axis=0)]))
+    np.save(
+        tmp_path / "cached_0.npy",
+        {
+            "geometry_coordinates": centers,
+            "volume_mesh_centers": centers,
+            "volume_fields": normalize(
+                torch.from_numpy(vol), vol_factors_cpu[0], vol_factors_cpu[1]
+            ).numpy(),
+            "surface_mesh_centers": centers,
+            "surface_normals": normals,
+            "surface_areas": areas,
+            "surface_fields": normalize(
+                torch.from_numpy(surf), surf_factors_cpu[0], surf_factors_cpu[1]
+            ).numpy(),
+            "surface_mesh_neighbors": centers[neighbor_idx],
+            "surface_neighbors_normals": normals[neighbor_idx],
+            "surface_neighbors_areas": areas[neighbor_idx],
+        },
+    )
+    vol_factors = vol_factors_cpu.to("cuda")
+    surf_factors = surf_factors_cpu.to("cuda")
+    cfg = _cached_factory_config(
+        tmp_path,
+        model_type="combined",
+        gpu_preprocessing=False,
+        gpu_output=True,
+    )
+    dataset = create_domino_dataset(
+        cfg,
+        phase="train",
+        keys_to_read=[],
+        keys_to_read_if_available={},
+        vol_factors=vol_factors,
+        surf_factors=surf_factors,
+    )
+    sample = dataset[0]
+    assert all(value.device.type == "cuda" for value in sample.values())
+    volume, surface = dataset.unscale_model_outputs(
+        sample["volume_fields"], sample["surface_fields"]
+    )
+    assert volume.device.type == surface.device.type == "cuda"
+    assert torch.isfinite(volume).all() and torch.isfinite(surface).all()
 
 
 # Configuration validation tests
