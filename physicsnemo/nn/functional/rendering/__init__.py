@@ -14,33 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .isosurface_render import IsosurfaceRender, isosurface_render
-from .line_integral_convolution import (
-    LineIntegralConvolution,
-    line_integral_convolution,
-)
-from .mesh_raycast import MeshRaycast, mesh_raycast
-from .point_cloud_render import PointCloudRender, point_cloud_render
-from .scalar_field_to_rgba import ScalarFieldToRGBA, scalar_field_to_rgba
-from .vector_field_to_rgba import VectorFieldToRGBA, vector_field_to_rgba
-from .volume_render import VolumeRender, volume_render
-from .wireframe_render import WireframeRender, wireframe_render
+from .._moved_to_mesh import MOVED_TO_MESH, moved_to_mesh
 
-__all__ = [
-    "IsosurfaceRender",
-    "LineIntegralConvolution",
-    "MeshRaycast",
-    "PointCloudRender",
-    "ScalarFieldToRGBA",
-    "VectorFieldToRGBA",
-    "VolumeRender",
-    "WireframeRender",
-    "isosurface_render",
-    "line_integral_convolution",
-    "mesh_raycast",
-    "point_cloud_render",
-    "scalar_field_to_rgba",
-    "vector_field_to_rgba",
-    "volume_render",
-    "wireframe_render",
-]
+# Deprecated aliases of the rendering functionals, resolved by __getattr__.
+__all__ = list(MOVED_TO_MESH[__name__])
+
+
+def __getattr__(name):
+    # Lazy legacy re-exports of the rendering functionals moved to physicsnemo.mesh.
+    return moved_to_mesh(__name__, name)
