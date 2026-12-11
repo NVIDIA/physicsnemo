@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 
 import torch
@@ -158,14 +158,23 @@ def field_for_case(model, dataset, case_id):
     return model if bind is None else bind(dataset, case_id)
 
 
-def predict_from_state(model, forcing, state, target_times):
-    """Forecast from known forcing and field values at the preceding report.
+def predict_from_state(model, forcing, state, target_times, *, history=None):
+    """Forecast one lead using known forcing and the preceding field state.
 
-    Inputs include the batch and singleton report axes. For FNO3D the primary
-    channels are packed on the original support before any fixed grid encoding.
+    A space-time FNO keeps a bounded history for this realization. At startup
+    the first available report fills the missing slots. Pack the channels on
+    their original cells before applying any fixed grid mapping.
     """
     if getattr(model, "previous_state_in_primary", False):
-        return model(torch.cat((forcing, state), dim=-1), target_times=target_times)
+        packed = torch.cat((forcing, state), dim=-1)
+        if history is None:
+            history = deque(maxlen=getattr(model, "input_window", 1))
+        if history.maxlen > 1:
+            if not history:
+                history.extend([packed] * (history.maxlen - 1))
+            history.append(packed)
+            packed = torch.cat(tuple(history), dim=-2)
+        return model(packed, target_times=target_times)
     return model(forcing, x_branch2=state, target_times=target_times)
 
 
@@ -312,6 +321,7 @@ def run_forecast_epoch(
             local_ids.append(name)
             case_data = dataset.for_case(name) if variable else dataset
             case_field = field_for_case(model, case_data, name)
+            field_history = deque(maxlen=getattr(case_field, "input_window", 1))
             mask = case_data.get_static_mask() if variable else shared_mask
             if variable and mask is not None:
                 mask = mask.to(device)
@@ -383,6 +393,7 @@ def run_forecast_epoch(
                     forcing.unsqueeze(0),
                     state.unsqueeze(0),
                     times[lead : lead + 1],
+                    history=field_history,
                 )
                 if prediction.shape != (1, *state.shape):
                     raise ValueError(

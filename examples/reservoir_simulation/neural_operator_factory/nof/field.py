@@ -93,14 +93,15 @@ def build_field_operator(
     dataset: PreparedReservoirDataset,
     *,
     mode: str,
+    feedback_channels: int = 0,
     latent_shape: Sequence[int] | None = None,
     transmissibility_cutoff: float = 0.0,
     logical_shape: Sequence[int] | None = None,
 ) -> nn.Module:
     """Build the field operator with the prepared field order and geometry policy.
 
-    For FNO3D the primary input packs known forcing followed by previous state
-    in manifest target order. A two-branch forecast receives state history
+    A spatial or space-time FNO packs known forcing, any feedback channels,
+    and previous state in manifest target order at each input report. A two-branch forecast receives state history
     on its second branch. Dense outputs use logical IJK order and fixed-map
     outputs use prepared active-cell order.
     """
@@ -112,6 +113,8 @@ def build_field_operator(
         raise ValueError(
             "arch.dimension must match the spatial rank of the prepared grid"
         )
+    if type(feedback_channels) is not int or feedback_channels < 0:
+        raise ValueError("feedback_channels must be a nonnegative integer")
     fields = dataset.num_output_channels
     if "out_channels" in arch and arch["out_channels"] != fields:
         raise ValueError("arch.out_channels differs from the prepared target fields")
@@ -130,7 +133,10 @@ def build_field_operator(
         )
     if mode == "dense" and latent_shape is not None:
         raise ValueError("dense input uses its native grid shape")
-    core = build_field_model({**arch, "out_channels": fields})
+    core = build_field_model(
+        {**arch, "out_channels": fields},
+        in_channels=dataset.num_channels + feedback_channels + fields,
+    )
     if mode == "fixed_hydraulic" or variable:
         if variable and logical_shape is None:
             logical_shape = dataset.training_grid_shape
