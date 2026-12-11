@@ -31,7 +31,7 @@ from physicsnemo.mesh.functional import (
 )
 from physicsnemo.mesh.transformations.deform._kernels import deform as deform_module
 from physicsnemo.testing.pytest_plugin import requires_module
-from test.nn.functional._parity_utils import clone_case
+from test.mesh.functional._parity_utils import clone_case
 
 
 def _single_handle_fraction(q: torch.Tensor) -> torch.Tensor:

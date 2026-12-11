@@ -30,7 +30,7 @@ from physicsnemo.mesh.functional import (
 )
 from physicsnemo.mesh.transformations.deform._kernels import ffd as ffd_module
 from physicsnemo.testing.pytest_plugin import requires_module
-from test.nn.functional._parity_utils import clone_case
+from test.mesh.functional._parity_utils import clone_case
 
 _INTERPOLATING_BASES = ("linear", "cubic_hermite", "quintic_hermite")
 _BASES = ("bernstein", "bspline", *_INTERPOLATING_BASES)
