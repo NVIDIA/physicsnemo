@@ -24,7 +24,7 @@ from physicsnemo.mesh.calculus._green_gauss_gradient import (
 from physicsnemo.mesh.calculus._green_gauss_gradient.utils import (
     build_neighbors,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 from test.nn.functional._parity_utils import clone_case
 
 

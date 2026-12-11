@@ -13,6 +13,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.15"
 
 license = "Apache-2.0"
+license-files = ["LICENSE.txt", "THIRD_PARTY_NOTICES.md"]
 
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -32,6 +33,7 @@ dependencies = [
     "urllib3>=2.8.0",
     "GitPython>=3.1.62",
     "s3fs>=2026.9.0",
+    "obstore>=0.6.0",
     "packaging>=26.0",
     "timm>=1.0.30",
     "einops>=0.8.2",
@@ -223,6 +225,7 @@ packages = ["physicsnemo"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "/conftest.py",
     "/.github",
     "/docs",
     "/examples",
@@ -251,6 +254,7 @@ dev = [
     "pytest-testmon>=2.2.0",
     "ipykernel>=7.4.0",
     "import-linter>=2.15",
+    "nvidia-physicsnemo-testing[ci] @ git+https://github.com/NVIDIA/physicsnemo-testing@v0.1.0",
 ]
 
 #####################################################################
@@ -379,6 +383,10 @@ sym = [
 # isort (`I`), and performance 'PERF' rules.
 lint.select = ["E", "F", "S", "I", "PERF"]
 lint.fixable = ["I"]
+# physicsnemo.testing lives outside physicsnemo/ (see conftest.py); keep it first-party.
+lint.isort.known-first-party = ["physicsnemo"]
+# Tests import sibling conftest.py files; the root conftest.py must not make them first-party.
+lint.isort.known-third-party = ["conftest"]
 
 # Never enforce `E501` (line length violations),
 # and `S311` (random number generators)
@@ -443,6 +451,9 @@ FNO = "physicsnemo.models.fno:FNO"
 
 # GeoTransolver
 GeoTransolver = "physicsnemo.models.geotransolver:GeoTransolver"
+
+# GLOBE
+GLOBE = "physicsnemo.models.globe:GLOBE"
 
 # GraphCast
 GraphCastNet = "physicsnemo.models.graphcast:GraphCastNet"

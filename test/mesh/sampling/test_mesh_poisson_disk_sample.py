@@ -18,11 +18,11 @@ import numpy as np
 import pytest
 import torch
 
-from physicsnemo.mesh.sampling._poisson_disk import (
+from physicsnemo.mesh.functional import (
     MeshPoissonDiskSample,
     mesh_poisson_disk_sample,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 
 # Build a deterministic watertight mesh for sampling tests.

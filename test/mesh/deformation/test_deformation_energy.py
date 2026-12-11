@@ -45,7 +45,7 @@ from physicsnemo.mesh.deformation._kernels import energy as energy_module
 from physicsnemo.mesh.transformations.deform._kernels import (
     radial_basis_function_deform_points,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 LOCAL_ENERGY_FUNCTIONS = (
     simplex_strain_energy,

@@ -52,12 +52,13 @@ Caveats:
   numbers logged during training.  Physical, actionable quantities come
   from the re-dimensionalized fields written to disk and the integrated
   force / moment coefficients (CD/CL/...), not from the metric tables.
-- ``CenterMesh``'s per-sample translation offset is not stored, so the
-  written geometry is physical-*scale* (when ``rescale_geometry=true``)
-  but remains centered at the origin.  Field values are unaffected.
+- ``rescale_geometry=true`` restores physical scale and position: it
+  multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
+  center stored in ``global_data.center``. A dataset that does not store
+  the center stays centered at the origin.  Field values are unaffected.
 - Inference runs at whatever ``sampling_resolution`` allows (default:
   effectively the full mesh).  Very large volume meshes may need a
-  smaller cap to fit in memory.  Chunked / windowed inference is
+  smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
   deliberately out of scope for this recipe -- use ``physicsnemo-cfd``
   for that.
 - Under ``torchrun`` each rank runs its own sampler shard, writes that
@@ -75,22 +76,36 @@ Caveats:
   trained.
 """
 
+import math
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import hydra
 import torch
-from datasets import build_dataloaders, find_normalizer, load_dataset_config
+from datasets import (
+    apply_model_config,
+    build_dataloaders,
+    find_normalizer,
+    load_dataset_config,
+)
 from forces import ForceAccumulator, ForceContext
+from forward_kwargs import walk_path
 from metrics import MetricCalculator, resolve_metrics
 from nondim import NonDimensionalizeByMetadata, NondimFieldType, freestream_scales
 from omegaconf import DictConfig, OmegaConf
-from output_normalize import IOType, normalize_output_to_tensordict, require_output_type
+from output_normalize import (
+    IOType,
+    normalize_output_to_tensordict,
+    require_output_type,
+    resolve_output_layout,
+)
 from tabulate import tabulate
 from tensordict import TensorDict
 from utils import (
     FieldType,
+    by_source_fields,
     get_autocast_context,
     make_jsonl_logger,
     recursive_to_device,
@@ -98,9 +113,11 @@ from utils import (
 )
 
 from physicsnemo import datapipes  # noqa: F401 - registers ${dp:...} resolver
+from physicsnemo.datapipes import DataLoader
 from physicsnemo.datapipes.keys import as_nested_key, with_leaf_name
 from physicsnemo.distributed import DistributedManager, fused_all_reduce
 from physicsnemo.mesh import DomainMesh
+from physicsnemo.optim import ExponentialMovingAverage
 from physicsnemo.utils import load_checkpoint
 from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
 
@@ -122,6 +139,28 @@ def resolve_checkpoint_path(cfg: DictConfig) -> str:
     if explicit:
         return str(explicit)
     return os.path.join(str(cfg.checkpoint_dir), str(cfg.run_id), "checkpoints")
+
+
+def load_weights(
+    model: torch.nn.Module,
+    ckpt_path: str,
+    ema_decay: float | None,
+    device: torch.device | str,
+    *,
+    ema_relative_std: float | None = None,
+) -> int:
+    """``load_checkpoint`` into ``model``, and return the loaded epoch.
+
+    With ``ema_decay`` or ``ema_relative_std`` set, as in training, the
+    checkpoint's EMA of the weights is loaded too and copied into the model,
+    which then holds the averages.
+    """
+    if ema_decay is None and ema_relative_std is None:
+        return load_checkpoint(path=ckpt_path, models=model, device=device)
+    ema = ExponentialMovingAverage(model, ema_decay, relative_std=ema_relative_std)
+    epoch = load_checkpoint(path=ckpt_path, models=[model, ema], device=device)
+    ema.copy_to()
+    return epoch
 
 
 ### ---------------------------------------------------------------------------
@@ -181,6 +220,7 @@ def redimensionalize(
     nondim: NonDimensionalizeByMetadata | None,
     field_types: dict[str, NondimFieldType],
     global_data: TensorDict,
+    target_sources: dict[str, str] | None = None,
 ) -> TensorDict:
     """Invert the pipeline's field conditioning back to physical units.
 
@@ -191,22 +231,26 @@ def redimensionalize(
     using freestream scales read from the sample's ``global_data``). Each
     stage is skipped when the corresponding transform was absent from the
     dataset, so a fully un-conditioned dataset returns ``td`` unchanged.
+    *target_sources* keys each target by its source field (:func:`utils.by_source_fields`).
     """
-    out = td.float()
-    if normalizer is not None:
-        out = normalizer.inverse_td(out)
-    if nondim is not None and field_types:
-        q_inf, p_inf, U_inf_mag, rho_inf, T_inf = freestream_scales(global_data)
-        out = nondim.inverse_td(
-            out,
-            field_types,
-            q_inf,
-            p_inf,
-            U_inf_mag,
-            rho_inf=rho_inf,
-            T_inf=T_inf,
-        )
-    return out
+
+    def invert(out: TensorDict) -> TensorDict:
+        if normalizer is not None:
+            out = normalizer.inverse_td(out)
+        if nondim is not None and field_types:
+            q_inf, p_inf, U_inf_mag, rho_inf, T_inf = freestream_scales(global_data)
+            out = nondim.inverse_td(
+                out,
+                field_types,
+                q_inf,
+                p_inf,
+                U_inf_mag,
+                rho_inf=rho_inf,
+                T_inf=T_inf,
+            )
+        return out
+
+    return by_source_fields(td.float(), target_sources, invert)
 
 
 def _norm_stats_match(a: dict[str, dict], b: dict[str, dict]) -> bool:
@@ -222,8 +266,8 @@ def _norm_stats_match(a: dict[str, dict], b: dict[str, dict]) -> bool:
         if sa["type"] != sb["type"]:
             return False
         for stat in ("mean", "std"):
-            va = torch.as_tensor(sa[stat], dtype=torch.float32)
-            vb = torch.as_tensor(sb[stat], dtype=torch.float32)
+            va = torch.as_tensor(sa[stat], dtype=torch.float32, device="cpu")
+            vb = torch.as_tensor(sb[stat], dtype=torch.float32, device="cpu")
             if va.shape != vb.shape or not torch.allclose(va, vb):
                 return False
     return True
@@ -275,6 +319,7 @@ def attach_and_save(
     out_path: Path,
     *,
     rescale_geometry: bool,
+    target_sources: dict[str, str] | None = None,
 ) -> None:
     """Attach physical predictions/targets to the DomainMesh and save it.
 
@@ -286,14 +331,41 @@ def attach_and_save(
     can still be integrated in physical coordinates. The result is saved with
     :meth:`DomainMesh.save` as a native ``.pdmsh`` tree.
 
-    When *rescale_geometry* is set and ``L_ref`` is available, every mesh
-    in the domain is scaled by ``L_ref`` to recover physical-scale
-    coordinates. ``Mesh.scale`` leaves ordinary ``point_data`` untouched;
-    effective measures scale with their represented dimension.
+    When *rescale_geometry* is set, every mesh in the domain is first
+    scaled by ``L_ref`` when available and then translated by the
+    physical-coordinate center in ``global_data.center`` when available.
+    This inverts the dataset pipelines' center-then-scale order:
+    ``x* = (x - center) / L_ref``. Geometry transforms leave
+    ordinary ``point_data`` untouched; effective measures follow the geometry.
+
+    With *target_sources*, each target's ``pred_`` / ``true_`` fields go onto
+    its source mesh instead, in place of the source field.
     """
-    if rescale_geometry and "L_ref" in domain.global_data:
-        L_ref = domain.global_data["L_ref"]
-        domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+    if rescale_geometry:
+        if "L_ref" in domain.global_data:
+            L_ref = domain.global_data["L_ref"]
+            domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+        if "center" in domain.global_data:
+            domain = domain.translate(domain.global_data["center"])
+
+    if target_sources is not None:
+        ### Clone only the data containers; points / topology are not modified.
+        domain = domain.apply_to_meshes(
+            lambda m: m.with_data(
+                point_data=m.point_data.clone(), cell_data=m.cell_data.clone()
+            )
+        )
+        for name, path in target_sources.items():
+            mesh_path, leaf = path.split(".point_data.", 1)
+            data = walk_path(domain, mesh_path).point_data
+            key, source_key = as_nested_key(name), as_nested_key(leaf)
+            if source_key in data:
+                del data[source_key]
+            data[with_leaf_name(source_key, lambda n: f"pred_{n}")] = pred_phys[key]
+            data[with_leaf_name(source_key, lambda n: f"true_{n}")] = true_phys[key]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        domain.to("cpu").save(str(out_path))
+        return
 
     interior = domain.interior
     ### Drop training-space targets (replaced by physical true_<name>);
@@ -330,33 +402,64 @@ def attach_and_save(
 
 
 def _allreduce_sums(
-    totals: dict[str, float], count: int, device: torch.device | str
-) -> tuple[dict[str, float], int]:
-    """All-reduce a ``{key: running_sum}`` dict and the sample count.
+    totals: dict[str, float], counts: tuple[int, ...], device: torch.device | str
+) -> tuple[dict[str, float], tuple[int, ...]]:
+    """All-reduce a ``{key: running_sum}`` dict and integer counts.
 
     Sums the per-key running sums across ranks via
     :func:`physicsnemo.distributed.fused_all_reduce` (a detached no-op when not
-    distributed). The integer sample count is reduced in its own ``int64``
-    collective so it stays exact for any magnitude -- no ``int -> float -> int``
-    round-trip. Returns the reduced sums and global count for the caller to
-    divide; ``train._reduce_and_average`` is the analogous reducer that returns
-    means directly.
+    distributed). The integer counts are reduced together in their own ``int64``
+    collective, skipped when there are none, so they stay exact for any
+    magnitude -- no ``int -> float -> int`` round-trip. Returns the reduced sums
+    and global counts for the caller to divide; ``train._reduce_and_average`` is
+    the analogous reducer that returns means directly.
     """
     reduced_sums = fused_all_reduce(
         {key: torch.tensor(value) for key, value in totals.items()}, device=device
     )
-    reduced_count = fused_all_reduce(
-        torch.tensor(count, dtype=torch.int64), device=device
-    )
+    reduced_counts = ()
+    if counts:
+        reduced = fused_all_reduce(
+            torch.tensor(counts, dtype=torch.int64), device=device
+        )
+        reduced_counts = tuple(reduced.tolist())
     return (
         {key: tensor.item() for key, tensor in reduced_sums.items()},
-        int(reduced_count.item()),
+        reduced_counts,
     )
 
 
 ### ---------------------------------------------------------------------------
 ### Driver
 ### ---------------------------------------------------------------------------
+
+
+def _inference_cases(
+    val_loader: DataLoader,
+) -> Iterator[tuple[int, Any, tuple[DomainMesh, dict[str, Any]]]]:
+    """Yield ``(idx, batch, (domain, metadata))`` for each index of the sampler.
+
+    A batch-size-1 :class:`DataLoader` over ``val_loader``'s dataset reads
+    the next cases while the caller predicts the current one, with the
+    loader's prefetch (and its CUDA streams when ``val_loader`` uses them).
+    Its collate returns the recipe's collated ``batch`` together with the
+    uncollated case, whose ``DomainMesh`` the forces and the written
+    predictions need. No seed is passed, so the dataset keeps the generators
+    ``val_loader`` gave it and the cases equal plain ``dataset[idx]`` reads.
+    """
+    indices = list(val_loader.sampler)
+    ### Reuse the loader's own collate (same input_type / forward_kwargs /
+    ### targets contract) so inference can never drift from training/validation.
+    loader = DataLoader(
+        val_loader.dataset,
+        sampler=indices,
+        collate_fn=lambda samples: (val_loader.collate_fn(samples), samples[0]),
+        prefetch_factor=val_loader.prefetch_factor,
+        num_streams=val_loader.num_streams,
+        use_streams=val_loader.use_streams,
+    )
+    for idx, (batch, case) in zip(indices, loader):
+        yield idx, batch, case
 
 
 @hydra.main(version_base=None, config_path="../conf", config_name="infer")
@@ -444,7 +547,13 @@ def main(cfg: DictConfig) -> None:
     num_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model: {model.__class__.__name__} ({num_params:,} params)")
 
-    loaded_epoch = load_checkpoint(path=ckpt_path, models=model, device=device)
+    ### A run trained with `training.ema_decay` or `training.ema_relative_std`
+    ### is scored on the EMA of its weights with the same key set here.
+    ema_decay = cfg.training.get("ema_decay", None)
+    ema_relative_std = cfg.training.get("ema_relative_std", None)
+    loaded_epoch = load_weights(
+        model, ckpt_path, ema_decay, device, ema_relative_std=ema_relative_std
+    )
     ### The trainer always saves with epoch >= 1, so 0 here means nothing
     ### was restored (`load_checkpoint` only logs in that case) -- e.g.
     ### `checkpoint_path` pointing at the run directory instead of its
@@ -469,7 +578,7 @@ def main(cfg: DictConfig) -> None:
     ### training-space metrics, and the inverses consistent with training.
     norm_stats_path = Path(ckpt_path) / "norm_stats.pt"
     if normalizer is not None and norm_stats_path.exists():
-        saved_stats = torch.load(norm_stats_path, weights_only=True)
+        saved_stats = torch.load(norm_stats_path, map_location="cpu", weights_only=True)
         if not _norm_stats_match(normalizer.stats, saved_stats):
             logger.warning(
                 f"Dataset-YAML normalization stats differ from the "
@@ -488,22 +597,17 @@ def main(cfg: DictConfig) -> None:
         model = torch.compile(model)
     model.eval()
 
-    # -- Collate ----------------------------------------------------------------
-    ### Reuse the loader's own collate (same input_type / forward_kwargs /
-    ### targets contract) so inference can never drift from training/validation.
-    ### The DomainMesh is kept by indexing the dataset per sample below (which
-    ### yields the source ``(DomainMesh, metadata)`` pair), not by the collate;
-    ### we run this collate on the 1-element list to get the batched
-    ### forward kwargs.
-    collate_fn = val_loader.collate_fn
-
     # -- Re-dimensionalization setup --------------------------------------------
     ### `field_types` is computed unconditionally because the force
     ### integration needs it to identify Cp / Cf even when written fields
     ### stay in training space; `active_*` gate the physical conversion.
     redimensionalize_on = bool(cfg.get("redimensionalize", True))
     recipe_root = Path(__file__).resolve().parent.parent
-    ds_yaml = load_dataset_config(recipe_root / "datasets" / f"{cfg.dataset}.yaml")
+    ### As the model reads it, with the transforms its config appends.
+    ds_yaml = apply_model_config(
+        load_dataset_config(recipe_root / "datasets" / f"{cfg.dataset}.yaml"), cfg
+    )
+    target_sources = dataset_info["target_sources"]
     field_types = build_redim_field_types(ds_yaml)
     nondim_helper = (
         NonDimensionalizeByMetadata(fields=field_types) if field_types else None
@@ -518,12 +622,21 @@ def main(cfg: DictConfig) -> None:
 
     # -- Force / moment coefficient setup (surface cases) -----------------------
     force_cfg = OmegaConf.select(cfg, "force_coefficients", default=None)
-    force_ctx = ForceContext.from_config(force_cfg, field_types, device)
+    ### The dataset YAML declares the conventions of its stored surface.
+    force_ctx = ForceContext.from_config(
+        force_cfg,
+        field_types,
+        device,
+        dataset_cfg=ds_yaml,
+        target_sources=target_sources,
+    )
     if force_ctx is not None:
         logger.info(
             f"Force coefficients: integrating Cp='{force_ctx.pressure_field}', "
             f"Cf='{force_ctx.shear_field}' "
-            f"(reference_area={force_ctx.reference_area}, reference_length="
+            f"(surface normals point {force_ctx.surface_normals_point}, "
+            f"wall shear acts on the {force_ctx.wall_shear_acts_on}, "
+            f"reference_area={force_ctx.reference_area}, reference_length="
             f"{force_ctx.reference_length if force_ctx.reference_length is not None else 'L_ref'})"
         )
     elif force_cfg is not None and force_cfg.get("enabled", False):
@@ -534,8 +647,14 @@ def main(cfg: DictConfig) -> None:
 
     # -- Metrics ----------------------------------------------------------------
     metric_calculator = MetricCalculator(
-        target_config=target_config, metrics=resolve_metrics(cfg)
+        target_config=target_config,
+        metrics=resolve_metrics(cfg),
+        measure_weighted=bool(cfg.get("measure_weighted", True)),
+        mask_nonfinite_targets=bool(
+            OmegaConf.select(cfg, "training.mask_nonfinite_targets", default=False)
+        ),
     )
+    output_layout = resolve_output_layout(cfg)
 
     if is_rank0:
         log_jsonl(
@@ -551,13 +670,10 @@ def main(cfg: DictConfig) -> None:
             }
         )
 
-    dataset: Any = val_loader.dataset
-    sampler: Any = val_loader.sampler
-
     force_acc = ForceAccumulator()
 
     # -- Inference loop ---------------------------------------------------------
-    n_samples = len(sampler)
+    n_samples = len(val_loader.sampler)
     log_every = max(1, int(cfg.get("logging", {}).get("log_every_n_steps", 10)))
     logger.info(f"Running inference over {n_samples} sample(s) -> {pred_dir}")
 
@@ -567,24 +683,37 @@ def main(cfg: DictConfig) -> None:
     ### when world_size exceeds the split size). ForceAccumulator does the
     ### same for the force sums.
     totals: dict[str, float] = {k: 0.0 for k in metric_calculator.expected_keys()}
+    valid = dict.fromkeys(totals, 0.0)
     count = 0
     sampling_cap = cfg.get("sampling_resolution", None)
     subsampling_warned = False
-    for i, idx in enumerate(sampler):
-        sample = dataset[idx]
-        domain, metadata = sample
-        batch = recursive_to_device(collate_fn([sample]), device)
+    for i, (idx, batch, (domain, metadata)) in enumerate(_inference_cases(val_loader)):
+        batch = recursive_to_device(batch, device)
 
         with torch.no_grad(), get_autocast_context(cfg.precision):
             output = model(**batch["forward_kwargs"])
-        pred_td = normalize_output_to_tensordict(output, target_config, output_type)
+        pred_td = normalize_output_to_tensordict(
+            output,
+            target_config,
+            output_type,
+            targets=batch["targets"],
+            **output_layout,
+        )
 
         ### Metrics in training space (matches the validation numbers); pull the
         ### whole TensorDict host-side once so each .item() is a free CPU index.
-        metric_td = metric_calculator(pred_td.float(), batch["targets"].float())
+        target_measure = batch.get("target_measure")
+        metric_td = metric_calculator(
+            pred_td.float(),
+            batch["targets"].float(),
+            None if target_measure is None else target_measure.float(),
+        )
         sample_metrics = {key: value.item() for key, value in metric_td.cpu().items()}
+        ### Masked targets: skip a field's NaN metrics (no finite target).
         for k, v in sample_metrics.items():
-            totals[k] += v
+            if not (metric_calculator.mask_nonfinite_targets and math.isnan(v)):
+                totals[k] += v
+                valid[k] += 1
         count += 1
 
         pred_pts = _to_pointwise(pred_td, output_type)
@@ -596,7 +725,7 @@ def main(cfg: DictConfig) -> None:
         sample_forces = None
         if force_ctx is not None:
             sample_forces = force_ctx.coefficients(
-                domain, pred_pts, true_pts, normalizer
+                domain, pred_pts, true_pts, normalizer, target_sources
             )
             if sample_forces is not None:
                 force_acc.update(*sample_forces)
@@ -628,6 +757,7 @@ def main(cfg: DictConfig) -> None:
             nondim=active_nondim,
             field_types=field_types,
             global_data=domain.global_data,
+            target_sources=target_sources,
         )
         true_phys = redimensionalize(
             true_pts,
@@ -635,6 +765,7 @@ def main(cfg: DictConfig) -> None:
             nondim=active_nondim,
             field_types=field_types,
             global_data=domain.global_data,
+            target_sources=target_sources,
         )
 
         ### Every rank writes its own shard. Sample ids embed the dataset
@@ -651,6 +782,7 @@ def main(cfg: DictConfig) -> None:
             target_config,
             pred_dir / f"{sample_id}.pdmsh",
             rescale_geometry=bool(cfg.get("rescale_geometry", False)),
+            target_sources=target_sources,
         )
 
         ### One JSONL row per sample -- the documented metrics.jsonl
@@ -676,12 +808,16 @@ def main(cfg: DictConfig) -> None:
             logger.info(f"  [{i + 1}/{n_samples}] {sample_id}  {metrics_str}")
 
     # -- Aggregate (all-reduce when distributed) --------------------------------
-    totals, count = _allreduce_sums(totals, count, device)
-    force_acc.totals, force_acc.count = _allreduce_sums(
-        force_acc.totals, force_acc.count, device
+    totals, (count,) = _allreduce_sums(totals, (count,), device)
+    valid, _ = _allreduce_sums(valid, (), device)
+    force_acc.totals, (force_acc.count, force_acc.skipped) = _allreduce_sums(
+        force_acc.totals, (force_acc.count, force_acc.skipped), device
     )
 
-    averages = {k: totals[k] / max(count, 1) for k in sorted(totals)}
+    averages = {
+        k: math.nan if count and not valid[k] else totals[k] / max(valid[k], 1)
+        for k in sorted(totals)
+    }
     if is_rank0:
         table = tabulate(
             [[k, f"{v:.6f}"] for k, v in averages.items()],
@@ -710,15 +846,22 @@ def main(cfg: DictConfig) -> None:
                 tablefmt="pretty",
             )
             logger.info(
-                f"\nForce / moment coefficients over {force_acc.count} samples:\n"
+                f"\nForce / moment coefficients over {force_acc.count} samples, "
+                f"skipping {force_acc.skipped} with non-finite coefficients:\n"
                 f"{ftable}\n"
             )
             log_jsonl(
                 {
                     "phase": "infer_forces_summary",
                     "num_samples": force_acc.count,
+                    "num_skipped": force_acc.skipped,
                     "coefficients": coeff_summary,
                 }
+            )
+        elif force_acc.skipped:
+            logger.warning(
+                f"All {force_acc.skipped} surface samples have non-finite force "
+                "coefficients, so they have no force summary."
             )
 
     logger.info(f"Inference complete! Predictions written to {pred_dir}")

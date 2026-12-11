@@ -27,7 +27,8 @@ from typing import Callable, Sequence, cast
 
 import torch
 import torch.distributed as dist
-from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.distributed.device_mesh import DeviceMesh, _mesh_resources
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._dtensor_spec import (
@@ -330,8 +331,9 @@ def _promote_plain_handler_args(
     ``_convert_args_to_dtensor``, and with the same rules: promotion honors
     the promotion mode (no-op when ``DISABLED``), requires a reference mesh
     from an accompanying ShardTensor, exempts grad-free scalar tensors (which
-    distributed ops handle natively), and promotes only exact
-    ``torch.Tensor`` / ``nn.Parameter`` instances. Reuses
+    distributed ops handle natively), and promotes only plain tensors: exact
+    ``torch.Tensor`` / ``nn.Parameter`` instances, or their ``FakeTensor`` /
+    ``FunctionalTensor`` stand-ins under ``torch.compile`` tracing. Reuses
     :func:`_promote_plain_tensor_to_dtensor`, including its differentiable
     ``from_local`` bridge back to the plain tensor (e.g. a DDP-replicated
     parameter like FLARE's ``q_global``). Walks only the top level of
@@ -345,11 +347,15 @@ def _promote_plain_handler_args(
         return args, kwargs
 
     def promote(obj: object) -> object:
-        # Exact types only: a tensor subclass with its own dispatch behavior
-        # (AsyncCollectiveTensor, functional-tensor wrappers, ...) wrapped in
-        # a DTensor nests distributed wrappers, and view ops on the nested
-        # tensor re-enter this dispatch without terminating.
-        if type(obj) in (torch.Tensor, torch.nn.Parameter) and _needs_promotion(obj):
+        # Exact plain types only: a tensor subclass with its own dispatch
+        # behavior (AsyncCollectiveTensor, ...) wrapped in a DTensor nests
+        # distributed wrappers, and view ops on the nested tensor re-enter
+        # this dispatch without terminating. Under torch.compile a plain
+        # tensor reaches the handler as a FakeTensor (FunctionalTensor in
+        # AOT's trace); it must be promoted as in eager, or the handler meets
+        # an operand without a ``_spec`` (e.g. FLARE's replicated global
+        # queries in SDPA against sharded keys/values).
+        if type(obj) in _PLAIN_TRACED_TYPES and _needs_promotion(obj):
             return _promote_plain_tensor_to_dtensor(obj, mesh)
         return obj
 
@@ -793,6 +799,38 @@ def _is_tracing(args: object, kwargs: object = None) -> bool:
     instead (correctly ``False`` on the real-tensor eager path)."""
     for leaf in torch.utils._pytree.tree_leaves((args, kwargs)):
         if isinstance(leaf, torch.Tensor) and is_fake(leaf):
+            return True
+    return False
+
+
+# Plain tensors as they appear inside a traced ``__torch_function__``: a plain
+# tensor or parameter is a FakeTensor (FunctionalTensor during AOT's trace).
+# Exact types only: other subclasses (torchao, AsyncCollectiveTensor, ...) keep
+# their own type under tracing and must not be wrapped in a DTensor.
+_PLAIN_TRACED_TYPES = (
+    torch.Tensor,
+    torch.nn.Parameter,
+    FakeTensor,
+    FunctionalTensor,
+)
+
+
+def _needs_fallback_under_tracing(args: object, kwargs: object = None) -> bool:
+    r"""Whether a traced op must take the DTensor fallback instead of dispatch.
+
+    True for a plain ``DTensor`` operand (dispatch would reject the
+    ShardTensor) or a grad-requiring plain tensor to promote: the fallback's
+    differentiable promotion reduces its ``Partial`` gradient to a plain one,
+    as in eager; promotion at dispatch level records no backward.
+    """
+    promote = (
+        ShardTensor._promotion_mode is not TensorPromotionMode.DISABLED
+        and torch.is_grad_enabled()
+    )
+    for leaf in torch.utils._pytree.tree_leaves((args, kwargs)):
+        if isinstance(leaf, DTensor) and not isinstance(leaf, ShardTensor):
+            return True
+        if promote and type(leaf) in _PLAIN_TRACED_TYPES and leaf.requires_grad:
             return True
     return False
 
@@ -1629,10 +1667,14 @@ class ShardTensor(torch.Tensor):
         elif str(func) in cls._named_function_registry and cls._enable_shard_patches:
             args, kwargs = _promote_plain_handler_args(args, kwargs)
             res = cls._named_function_registry[str(func)](func, types, args, kwargs)
-        elif _is_tracing(args, kwargs):
+        elif _is_tracing(args, kwargs) and not _needs_fallback_under_tracing(
+            args, kwargs
+        ):
             # Under torch.compile tracing, route unpatched ops straight to
             # ``__torch_dispatch__`` (like DTensor) so the aten-level path -- which AOT
             # handles correctly -- owns the op and keeps the graph differentiable.
+            # Plain DTensor operands and grad-requiring plain tensors use the
+            # fallback instead (see ``_needs_fallback_under_tracing``).
             with torch._C.DisableTorchFunctionSubclass():
                 return func(*args, **kwargs)
         else:

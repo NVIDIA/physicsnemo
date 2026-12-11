@@ -17,11 +17,11 @@
 import pytest
 import torch
 
-from physicsnemo.mesh.spatial._voxel_fraction import (
+from physicsnemo.mesh.functional import (
     MeshToVoxelFraction,
     mesh_to_voxel_fraction,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 
 # Build a deterministic watertight mesh and voxel-grid setup for tests.

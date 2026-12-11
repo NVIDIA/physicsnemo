@@ -29,10 +29,12 @@ Point quadrature also records its represented dimension in ``global_data``:
 zero for counting, one for length, two for area, etc. This describes the measure,
 not the topology of the point cloud. It suffices for uniform scaling; arbitrary
 changes of point positions require support geometry or an explicit decision to
-preserve the measure. Cell measures follow the ratio of new to old geometric
-measure when geometry changes, preserving their represented/geometric ratio.
+preserve the measure. When geometry changes, cell measures follow the ratio of
+new to old geometric measure, preserving their represented/geometric ratio.
+Zero-area cells have no ratio; a similarity scales them by ``length_scale**k``.
 """
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -201,21 +203,112 @@ def lumped_point_measures(mesh: "Mesh") -> torch.Tensor:
 
 
 def _transfer_cell_measures(
-    source: "Mesh", result: "Mesh", parents: torch.Tensor | None = None
+    source: "Mesh",
+    result: "Mesh",
+    parents: torch.Tensor | None = None,
+    unchanged: torch.Tensor | None = None,
+    zero_area_factor: torch.Tensor | None = None,
 ) -> None:
-    """Transfer explicit cell measures through geometric changes/subdivision."""
+    """Transfer explicit cell measures through geometric changes/subdivision.
+
+    Result row ``i`` comes from source row ``parents[i]``, or from row ``i``
+    without ``parents``. ``unchanged`` is a boolean mask over result rows: a
+    marked row only reorders its source row's vertices, so it keeps that row's
+    measure bitwise and, outside tracing and autograd, its cached area.
+    Zero-area cells have no area ratio: they raise, or with
+    ``zero_area_factor`` (a scalar) are scaled by it.
+    """
     if EFFECTIVE_MEASURE_KEY not in source.cell_data:
         return
     measures = cell_measures(source)
     old_areas = source.cell_areas
     if parents is not None:
         measures, old_areas = measures[parents], old_areas[parents]
-    if not is_tracing() and bool(((old_areas == 0) & (measures != 0)).any()):
+    new_areas = result.cell_areas
+    degenerate = (old_areas == 0) & (measures != 0)
+    if unchanged is not None:
+        new_areas = torch.where(unchanged, old_areas, new_areas)
+        degenerate = degenerate & ~unchanged
+        # Later transfers divide by the cached area, so cache the bits paired
+        # with the measure rather than a recompute in the new vertex order.
+        if not (is_tracing() or result.points.requires_grad):
+            result._cache["cell", "areas"] = new_areas
+    if zero_area_factor is None and not is_tracing() and bool(degenerate.any()):
         raise ValueError(
             "Cannot transform nonzero effective measure on a zero-measure cell; supply replacement measures"
         )
     denominator = torch.where(old_areas != 0, old_areas, torch.ones_like(old_areas))
-    set_cell_measures(result, measures * (result.cell_areas / denominator))
+    # The measures follow the widest dtype involved; the area ratio can overflow
+    # float16, so compute in at least float32.
+    out_dtype = torch.promote_types(
+        torch.promote_types(measures.dtype, new_areas.dtype), old_areas.dtype
+    )
+    dtype = torch.promote_types(out_dtype, torch.float32)
+    ratio = new_areas.to(dtype) / denominator.to(dtype)
+    if zero_area_factor is not None:
+        ratio = torch.where(degenerate, zero_area_factor.to(dtype), ratio)
+    transferred = (measures.to(dtype) * ratio).to(out_dtype)
+    if unchanged is not None:
+        transferred = torch.where(unchanged, measures.to(out_dtype), transferred)
+    set_cell_measures(result, transferred)
+
+
+def _similarity_measure_factor(
+    matrix: torch.Tensor, dimension: int | torch.Tensor
+) -> torch.Tensor:
+    """The factor ``c ** (dimension / 2)`` by which a similarity
+    ``M.T @ M == c * I`` scales ``dimension``-dimensional measures.
+
+    It is computed in at least float32, in which it cannot overflow float16.
+    ``M`` is divided by its largest entry before it is squared, so a finite
+    factor is computed without overflow, and ``c`` is the mean squared column
+    norm, with no matrix product to run in TF32. The zero map has the factor 0
+    (1 for ``dimension`` 0) and a finite gradient; a map of zero spatial
+    dimensions has the factor 1.
+    """
+    promoted = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
+    if promoted.numel() == 0:
+        return promoted.new_ones(())
+    largest = promoted.abs().amax().clamp_min(torch.finfo(promoted.dtype).tiny)
+    unit = promoted / largest
+    c = unit.square().sum() / unit.shape[-1]
+    nonzero = c > 0
+    safe = torch.where(nonzero, c, torch.ones_like(c))
+    return torch.where(
+        nonzero,
+        largest**dimension * safe ** (dimension / 2),
+        torch.zeros_like(c) + (dimension == 0),
+    )
+
+
+def _transform_cell_measures(
+    source: "Mesh",
+    result: "Mesh",
+    matrix: torch.Tensor,
+    assume_similarity: bool | None,
+    is_similarity: Callable[[], bool],
+) -> None:
+    """Transform explicit cell measures through the linear map ``matrix``.
+
+    Cells follow the area ratio of :func:`_transfer_cell_measures`, which has
+    the geometric derivative. Zero-area cells have no ratio. A similarity
+    scales every k-dimensional measure by ``length_scale**k``, so they take
+    that factor. ``assume_similarity=None`` calls ``is_similarity`` in eager
+    code, where a zero-area cell of another map raises. Traced code tests on
+    the device instead, and such a cell's measure becomes NaN.
+    """
+    if EFFECTIVE_MEASURE_KEY not in source.cell_data:
+        return
+    if assume_similarity is None and not is_tracing():
+        assume_similarity = is_similarity()
+    if assume_similarity is False:
+        return _transfer_cell_measures(source, result)
+    factor = _similarity_measure_factor(matrix, source.n_manifold_dims)
+    if assume_similarity is None:
+        from physicsnemo.mesh.transformations.geometric import _similarity_test
+
+        factor = torch.where(_similarity_test(matrix), factor, torch.nan)
+    _transfer_cell_measures(source, result, zero_area_factor=factor)
 
 
 def _require_preserved_point_measures(mesh: "Mesh") -> None:
@@ -232,29 +325,34 @@ def _transform_point_measures(
     source: "Mesh",
     result: "Mesh",
     matrix: torch.Tensor,
-    assume_similarity: bool | None = None,
+    assume_similarity: bool | None,
+    is_similarity: Callable[[], bool],
 ) -> None:
     """Transform counting, full-dimensional, or similarity-mapped point measures.
 
     ``assume_similarity`` follows :func:`~physicsnemo.mesh.transformations.geometric.transform`;
-    ``None`` tests ``matrix`` when the answer is needed.
+    ``None`` calls ``is_similarity`` when the answer is needed.
     """
     if EFFECTIVE_MEASURE_KEY not in source.point_data:
         return
     dimension = point_measure_dimension(source)
     if bool(dimension == 0):
         return
+    # LU has no float16/bfloat16 kernels, and the factor can overflow float16:
+    # compute it in at least float32.
+    promoted = matrix.to(torch.promote_types(matrix.dtype, torch.float32))
     if matrix.shape[0] == matrix.shape[1] and bool(dimension == source.n_spatial_dims):
-        factor = matrix.det().abs()
+        factor = promoted.det().abs()
     else:
-        from physicsnemo.mesh.transformations.geometric import _is_similarity_transform
-
         if assume_similarity is None:
-            assume_similarity = _is_similarity_transform(matrix)
+            assume_similarity = is_similarity()
         if not assume_similarity:
             raise ValueError(
                 "Anisotropic transformation of point measures requires support geometry; transform the source cells before constructing quadrature, or explicitly preserve reference measures"
             )
-        length_scale = (matrix.T @ matrix).diagonal().mean().clamp_min(0).sqrt()
-        factor = length_scale**dimension
-    result.point_data[EFFECTIVE_MEASURE_KEY] = point_measures(source) * factor
+        factor = _similarity_measure_factor(promoted, dimension)
+    measures = point_measures(source)
+    dtype = torch.promote_types(measures.dtype, factor.dtype)
+    result.point_data[EFFECTIVE_MEASURE_KEY] = (
+        measures.to(dtype) * factor.to(dtype)
+    ).to(measures.dtype)

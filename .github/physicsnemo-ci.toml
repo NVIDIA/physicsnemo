@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Settings for the shared PhysicsNeMo CI (NVIDIA/physicsnemo-testing). Keys,
+# defaults and the values derived from them (cache keys, pytest arguments) are
+# in physicsnemo_ci/ci_config.py. Triggers and cron schedules stay in the
+# workflow files.
+
+[environment]
+python = "3.12"
+uv = "0.13.5"
+container = "nvidia/cuda:13.3.1-devel-ubuntu24.04"
+# DALI's worker pool exhausts docker's 64 MiB /dev/shm default.
+shm-size = "2g"
+# Every feature extra, so @requires_module and importorskip tests run.
+extras = [
+  "cu13",
+  "natten-cu13",
+  "utils-extras",
+  "mesh-extras",
+  "nn-extras",
+  "model-extras",
+  "datapipes-extras",
+  "uq-extras",
+  "gnns",
+  "sym",
+  "transformer-engine-cu13",
+]
+# The locked PyTorch minor: uv caches source-built PyG wheels by sdist alone,
+# so a torch bump must start the uv cache from empty.
+cache-version = "torch2.13"
+
+[runners]
+build = "linux-amd64-cpu8"
+gpu = "linux-amd64-gpu-h100-latest-1"
+multigpu = "linux-amd64-gpu-h100-latest-2"
+
+[tests]
+ignore = ["*docs*", "*examples*"]
+doctest-paths = ["physicsnemo/"]
+doctest-ignore = ["*internal*", "*experimental*"]
+ci-data = true
+
+[coverage]
+omit = ["*test*", "*internal*", "*experimental*"]
+fail-under = 70
+
+[multigpu]
+enabled = true
+label = "ci:multi-gpu"
+nproc = 2
+
+# Minutes. Job timeouts stop a hung run; `test` is the per-test limit.
+[timeouts]
+build = 60
+testmon = 300     # full suite 1.8-3.3 h
+coverage = 360    # full suite under coverage 2.4-4.4 h
+reports = 15
+multigpu-dynamic = 90    # a cold uv cache adds ~40 min of source builds
+multigpu-static = 90
+test = 15

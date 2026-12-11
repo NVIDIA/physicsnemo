@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# AirfRANS volume dataset (DomainMesh), as tools/convert_airfrans.py writes it.
+# Two-dimensional incompressible RANS around NACA airfoils, in the plane z = 0.
+# Interior: the solution points as a point cloud with velocity, pressure
+# (kinematic), nut, sdf and sdf_normals.
+# Boundaries: `airfoil` and `freestream` (the far field), as line cells.
+# global_data: U_inf, U_inf_dir, U_inf_mag, rho_inf = 1, p_inf = 0, nu, L_ref
+# and Re.
+# Splits come from the AirfRANS manifest.json: select them with
+# train_split=full_train val_split=full_test (or scarce_train, reynolds_*,
+# aoa_*).
+
+train_datadir: ${dataset_paths.airfrans}
+
+pipeline:
+  reader:
+    _target_: ${dp:DomainMeshReader}
+    path: ${train_datadir}
+    pattern: "airFoil2D_SST_*/*.pdmsh"
+    # No reader cap: the points are stored in solver order, so a capped read
+    # (a contiguous block) would keep one spatial window of each case. The case
+    # is read whole and SubsampleMesh draws a uniform random subset instead.
+    drop_in_file_boundaries: false
+  transforms:
+    - _target_: ${dp:SubsampleMesh}
+      n_points: ${sampling_resolution}  # any curve a model keeps is smaller, so stays whole
+    - _target_: ${dp:NonDimensionalizeByMetadata}
+      fields:
+        velocity: velocity  # U / |U_inf|
+        pressure: pressure  # p / (0.5 |U_inf|^2), as rho_inf = 1 and p_inf = 0
+        nut: identity
+      association: point_data
+    - _target_: ${dp:NormalizeMeshFields}
+      association: point_data
+      fields:
+        # Mean and population std of nut [m^2/s] over every full_train point.
+        nut: {type: scalar, mean: 8.0e-4, std: 2.9e-3}
+    # The freestream speed spans 31 to 94 m/s, so it is standardized in place
+    # by its mean and population std over the full_train cases [m/s]. The
+    # freestream scales above and in inference come from U_inf, not U_inf_mag.
+    - _target_: ${dp:NormalizeMeshFields}
+      association: global_data
+      fields:
+        U_inf_mag: {type: scalar, mean: 62.116, std: 17.914}
+
+targets:
+  velocity: vector
+  pressure: scalar
+  nut: scalar

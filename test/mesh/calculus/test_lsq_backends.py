@@ -32,7 +32,7 @@ from physicsnemo.mesh.neighbors import Adjacency
 from physicsnemo.mesh.primitives.planar import unit_square
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from physicsnemo.mesh.primitives.volumes import cube_volume
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 pytestmark = requires_module("warp")
 

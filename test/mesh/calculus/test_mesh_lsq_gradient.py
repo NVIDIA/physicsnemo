@@ -17,8 +17,8 @@
 import pytest
 import torch
 
-from physicsnemo.mesh.calculus._lsq_gradient import MeshLSQGradient, mesh_lsq_gradient
-from test.conftest import requires_module
+from physicsnemo.mesh.functional import MeshLSQGradient, mesh_lsq_gradient
+from physicsnemo.testing.pytest_plugin import requires_module
 from test.nn.functional._parity_utils import clone_case
 
 

@@ -23,14 +23,14 @@ import pytest
 import torch
 
 from physicsnemo.core.function_spec import FunctionSpec
-from physicsnemo.mesh.transformations.deform._kernels import (
+from physicsnemo.mesh.functional import (
     DisplacePoints,
     MorphPoints,
     displace_points,
     morph_points,
 )
 from physicsnemo.mesh.transformations.deform._kernels import deform as deform_module
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 from test.nn.functional._parity_utils import clone_case
 
 
