@@ -207,8 +207,8 @@ python check_field_model.py
 
 This field-only check builds a fresh operator, runs the first training realization
 and prints its field order, report IDs and active prediction shape. It reads
-the number and order of output fields from the prepared manifest, so the same
-command works for either phase configuration.
+the output order from `case.target_fields` or, by default, from the prepared
+manifest. The same command works for either phase configuration.
 
 The [field stage](config/field.yaml) selects how fields move between active cells
 and the regular grid used by the operator.
@@ -330,6 +330,30 @@ known at the forecast origin. If simulator decisions change completions in
 response to future conditions, replaying those changes measures performance
 conditional on that geometry. Realized controls and observed responses are
 used to score eligible predictions.
+
+#### Select fields from a prepared corpus
+
+The case profile's `targets` list defines what preparation stores. Leave
+`case.target_fields` at its default (`null`) to train on all of them, or set
+it to an ordered list of prepared channel **names** for a particular run.
+For example, use the same prepared corpus to train SWAT alone and then to
+train all its fields jointly. Give each run its own directory.
+
+```bash
+python train.py well=off 'case.target_fields=[swat]' case.run_root=./swat_run
+python evaluate.py case.run_root=./swat_run
+python train.py case.run_root=./joint_run
+```
+
+All selections reuse the original split and train-only statistics for the
+chosen channels. Only the initial selected state seeds the rollout. Each
+next step consumes the model's own selected predictions. For branch inputs
+that name a previous state explicitly, choose a field in the selection.
+
+A populated learned well head needs predicted pressure and water saturation
+for oil/water, plus gas saturation for oil/water/gas, with either BHP feedback
+setting. Use `well=off` for a partial state. Evaluation restores the saved
+field order automatically. For training resume, use the original selection.
 
 For a field-only run, select `well=off` and give that run its own directory.
 The field corpus still includes any schedule-derived channels declared in

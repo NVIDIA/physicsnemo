@@ -47,10 +47,12 @@ def main(cfg: DictConfig) -> None:
             "This prepared-data check uses shared report times; pass explicit "
             "query_coordinates directly to the field operator"
         )
-    dataset = open_field_dataset(cfg.case.corpus_root, cfg.mapping.mode)
     arch = OmegaConf.to_container(cfg.arch, resolve=True)
     mapping = OmegaConf.to_container(cfg.mapping, resolve=True)
     case = OmegaConf.to_container(cfg.case, resolve=True)
+    dataset = open_field_dataset(
+        case["corpus_root"], mapping["mode"], target_fields=case.get("target_fields")
+    )
     locations = forecast_query_locations(
         case.get("query_locations"), arch, dataset, mapping
     )
@@ -69,7 +71,10 @@ def main(cfg: DictConfig) -> None:
         raise ValueError(
             "The report sequence requires one prepared simulation-time feature"
         )
-    inputs, targets = dataset[0]
+    if model.consumes_previous_state:
+        inputs, targets, _ = dataset.load_forecast_case(0)
+    else:
+        inputs, targets = dataset[0]
     # Read the query from an active cell. IJK (0,0,0) may be inactive.
     times = inputs[..., 1 : horizon + 1, time_channels[0]]
     times = dataset.project_to_active_cells(times, batched=False)[0]

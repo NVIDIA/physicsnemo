@@ -49,11 +49,13 @@ def open_field_dataset(
     mode: str,
     *,
     split: str = "train",
+    target_fields: Sequence[str] | None = None,
     verify_split_only: bool = False,
     shared_verification: bool = False,
 ) -> PreparedReservoirDataset:
     """Open one split as a dense grid or point rows.
 
+    A target selection uses the same prepared cases and their training statistics.
     In a coordinated single-node stage, shared verification checks trajectory
     hashes on rank zero. Callers must collectively admit the manifest identity,
     shared root, and startup outcome before forecasting. All processes still
@@ -75,6 +77,7 @@ def open_field_dataset(
         root,
         manifest,
         split=split,
+        target_fields=target_fields,
         verify_artifacts=not verify_split_only,
         layout=layout,
         logical_dense_projection=(

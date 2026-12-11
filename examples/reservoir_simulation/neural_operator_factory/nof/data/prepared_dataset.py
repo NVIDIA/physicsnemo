@@ -19,8 +19,9 @@
 from __future__ import annotations
 
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -44,6 +45,27 @@ from nof.data.reservoir_grid import select_grid_representation
 __all__ = ["PreparedReservoirDataset"]
 
 
+def _target_names(requested, available: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve the ordered forecast targets against the complete stored schema."""
+    if requested is None:
+        return available
+    if isinstance(requested, (str, bytes)) or not isinstance(requested, Sequence):
+        raise ValueError(
+            "target_fields must be an ordered list of prepared field names"
+        )
+    names = tuple(requested)
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("target_fields must contain at least one nonempty field name")
+    if len(set(names)) != len(names):
+        raise ValueError("target_fields must contain distinct field names")
+    unknown = [name for name in names if name not in available]
+    if unknown:
+        raise ValueError(
+            f"Unknown target_fields {unknown}; prepared fields are {available}"
+        )
+    return names
+
+
 class PreparedReservoirDataset(Dataset):
     """Lazy dense or point view of canonical active-cell case tensors."""
 
@@ -59,6 +81,7 @@ class PreparedReservoirDataset(Dataset):
         normalize: bool = True,
         mask_enabled: bool = True,
         verify_artifacts: bool = True,
+        target_fields: Optional[Sequence[str]] = None,
     ) -> None:
         self.root = Path(root)
         self.manifest = manifest
@@ -126,7 +149,13 @@ class PreparedReservoirDataset(Dataset):
         self.timestep_ids = manifest.timestep_ids
         self.time_steps = len(self.timestep_ids)
         self.channel_names = self.input_channel_names = manifest.input_channel_names
-        self.output_channel_names = manifest.target_channel_names
+        available = manifest.target_channel_names
+        self.output_channel_names = _target_names(target_fields, available)
+        self._target_columns = (
+            None
+            if self.output_channel_names == available
+            else tuple(available.index(name) for name in self.output_channel_names)
+        )
         self.variables = self.output_channel_names
         self.num_channels = len(self.channel_names)
         self.num_output_channels = len(self.output_channel_names)
@@ -136,19 +165,22 @@ class PreparedReservoirDataset(Dataset):
             self.root / self.records[0].artifact, record=self.records[0]
         )
         self.input_channel_specs = prototype.input_channels
-        self.target_channel_specs = prototype.target_channels
+        self._stored_target_specs = prototype.target_channels
         if tuple(channel.name for channel in self.input_channel_specs) != (
             self.channel_names
         ):
             raise ValueError(
                 "prepared manifest input channels differ from case payload"
             )
-        if tuple(channel.name for channel in self.target_channel_specs) != (
-            self.output_channel_names
-        ):
+        if tuple(channel.name for channel in self._stored_target_specs) != available:
             raise ValueError(
                 "prepared manifest target channels differ from case payload"
             )
+        self.target_channel_specs = (
+            self._stored_target_specs
+            if self._target_columns is None
+            else tuple(self._stored_target_specs[i] for i in self._target_columns)
+        )
         self.normalize = bool(normalize)
         self.normalize_target = bool(normalize)
         self._normalizer = None
@@ -173,6 +205,12 @@ class PreparedReservoirDataset(Dataset):
                     fill[self._completion_features] = 0
                     self._dense_input_fill = fill
             self._stats = artifact.stats
+            if self._target_columns is not None:
+                self._stats = replace(
+                    self._stats,
+                    output_mean=self._stats.output_mean[..., self._target_columns],
+                    output_std=self._stats.output_std[..., self._target_columns],
+                )
             self._normalizer = build_normalize_transform(self._stats)
             self.normalization_population_status = "declared_train_split"
             self.normalization_source_case_names = artifact.source_case_ids
@@ -413,7 +451,7 @@ class PreparedReservoirDataset(Dataset):
             raise ValueError(
                 f"prepared case {case.case_id} input channel specifications differ"
             )
-        if case.target_channels != self.target_channel_specs:
+        if case.target_channels != self._stored_target_specs:
             raise ValueError(
                 f"prepared case {case.case_id} target channel specifications differ"
             )
@@ -430,6 +468,8 @@ class PreparedReservoirDataset(Dataset):
             raise ValueError(
                 "Sparse normalization requires declared completion support"
             )
+        if self._target_columns is not None:
+            targets = targets[..., self._target_columns]
         if self._normalizer is not None:
             from tensordict import TensorDict
 

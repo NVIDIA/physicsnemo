@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reservoir training can select individual or joint field targets from one
+  prepared corpus and reuse their train-only normalization statistics.
 - Vector-input reservoir operators can report field forecasts at named logical IJK
   locations and score them where simulator observations exist.
 - Vector-input DeepONet and MIONet reservoir forecasts can sample ordered native
