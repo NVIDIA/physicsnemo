@@ -23,8 +23,8 @@ order of floating-point rounding, whose sign rounding decides; points just off i
 differ from each other by tiny distances. These tests measure what the model
 ingests (the query tokens' feature vector and their direction, read by forward
 hooks) for on-surface and near-surface points, across the boundary, under random
-rigid motions and under uniform scalings, all in float32 as the recipe runs the
-geometry, and bound the change.
+rigid motions and under uniform scalings, all in float32 (the precision of a
+training run), and bound the change.
 """
 
 import pytest
@@ -175,24 +175,13 @@ def feature_jumps(dim: int, n_motions: int = 4, subdivisions: int = 3):
     return out
 
 
-#: Bounds on the measured changes. The current encoding (asinh(s / 1e-6), sign(d) u)
-#: gives at most about 0.45 for the on-surface and 1e-6 L points under a motion or a
-#: scaling (rounding of d, times the slope 1 / 1e-6) and 1.5 across the surface at
-#: +-1e-6 L (2 s / 1e-6); the signed logarithm sign(s) log(|s| + 1e-12) it replaced
-#: gave 37-46 and 28.5, and the direction from the surface flipped (change 2).
+#: Bounds on the measured changes. The encoding (asinh(s / 1e-6), sign(d) u) gives at
+#: most about 0.45 for the on-surface and 1e-6 L points under a motion or a scaling
+#: (rounding of d, times the slope 1 / 1e-6) and 1.5 across the surface at +-1e-6 L
+#: (2 s / 1e-6).
 FEATURE_JUMP_ON = 1.0
 FEATURE_JUMP_ACROSS = 2.0
 DIRECTION_JUMP = 1e-4
-
-
-def _report(dim, out):
-    print(f"\n[dim={dim}] feature / direction jump (max abs)")
-    for kind in ("pose", "scale"):
-        for n, (a, b) in out[kind].items():
-            print(f"  {kind:5s} {n:9s} feature {a:10.4g}  direction {b:8.4g}")
-    for delta, (a, b) in out["across"].items():
-        print(f"  across +-{delta:7s} feature {a:10.4g}  direction {b:8.4g}")
-    print(f"  on-surface feature range {out['on_surface_feature_range']}")
 
 
 @pytest.mark.parametrize(
@@ -201,7 +190,7 @@ def _report(dim, out):
         pytest.param(2, 3, id="2"),
         ### an icosphere of 80 cells: the three-dimensional case in the fast tier
         pytest.param(3, 1, id="3-small"),
-        ### 3-8 s on CPU (an icosphere of 1280 cells under motions and scalings)
+        ### an icosphere of 1280 cells under motions and scalings
         pytest.param(3, 3, id="3", marks=pytest.mark.slow),
     ],
 )
@@ -210,9 +199,8 @@ def test_query_encoding_is_continuous_at_the_surface(dim, subdivisions):
     error of either sign) and points 1e-6 L off the surface keep their features and
     their direction under rigid motions (proper and improper) and uniform scalings;
     across the surface the features change by at most their slope times the step
-    and the direction not at all. The measured numbers print with ``pytest -s``."""
+    and the direction not at all."""
     out = feature_jumps(dim, subdivisions=subdivisions)
-    _report(dim, out)
     for kind in ("pose", "scale"):
         for n in ("vertex", "centroid", "+1e-06", "-1e-06"):
             feature, direction = out[kind][n]

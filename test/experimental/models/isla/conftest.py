@@ -18,11 +18,16 @@
 
 The tests marked ``slow`` are skipped unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the
 run selects them with ``-m slow``. They are every test that compiles with Inductor
-(``torch.compile`` of the model, its blocks or its draw, on CPU or CUDA) and the
-longest checks, tens of seconds each. Elsewhere in the repository a ``slow`` test runs
-unless it is deselected; here it is the other way round, because the repository's CI
-runs every test it collects and these take longer than the rest of the directory
-together.
+(``torch.compile`` of the model, its blocks or its draw, on CPU or CUDA), the full
+gradchecks, the longest checks, and the cases of a sweep past one cheap case per code
+path (each code path keeps a test that runs by default). The exceptions, whose
+properties are checked in the slow tier alone: the facet direction's continuity, tilt
+and smoothness checks, its surface sweeps past one surface each, the two checks that
+import the model in a fresh process, and the sweeps over the kernels' fallbacks
+(``test_isla_fallback.py``). Elsewhere in the repository a
+``slow`` test runs unless it is deselected; here it is the other way round, because
+the repository's CI runs every test it collects and these take longer than the rest
+of the directory together.
 Run every ISLA test with::
 
     ISLA_RUN_SLOW_TESTS=1 pytest test/experimental/models/isla
@@ -57,6 +62,16 @@ def no_tf32_matmul():
     torch.set_float32_matmul_precision(previous)
 
 
+@pytest.fixture
+def tf32_matmul():
+    """Run the test with TF32 float32 matmuls allowed, then restore the setting (as
+    :func:`no_tf32_matmul`)."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high")
+    yield
+    torch.set_float32_matmul_precision(previous)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "slow: mark test as slow-running (for optional exclusion)"
@@ -66,9 +81,27 @@ def pytest_configure(config):
     )
 
 
+@pytest.fixture(autouse=True)
+def accelerated_paths(monkeypatch):
+    """Every test starts with each of ISLA's accelerated paths on (none fallen back,
+    ``_fallback.py``)."""
+    from physicsnemo.experimental.models.isla import _fallback
+
+    monkeypatch.setattr(_fallback, "_DISABLED", {})
+
+
 def pytest_collection_modifyitems(config, items):
-    """Skip this directory's ``slow`` tests unless ``ISLA_RUN_SLOW_TESTS=1`` is set or
-    the run's ``-m`` expression selects ``slow``."""
+    """Make an ISLAFallbackWarning an error in this directory's tests (a kernel that
+    cannot be built would otherwise fall back, and a test of it would compare the
+    reference with itself; a test that expects one catches it), and skip the ``slow``
+    tests unless ``ISLA_RUN_SLOW_TESTS=1`` is set or the run's ``-m`` expression selects
+    ``slow``."""
+    fallback = pytest.mark.filterwarnings(
+        "error::physicsnemo.experimental.models.isla._fallback.ISLAFallbackWarning"
+    )
+    for item in items:
+        if _HERE in Path(item.fspath).parents:
+            item.add_marker(fallback)
     if os.environ.get("ISLA_RUN_SLOW_TESTS") == "1" or "slow" in (
         config.getoption("-m") or ""
     ).replace("not slow", ""):
