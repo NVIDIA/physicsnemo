@@ -70,11 +70,12 @@ class MIONetInputs:
         return select_branch(first), select_branch(second)
 
 
-def resolve_mionet_inputs(
+def resolve_branch_channels(
     arch: Mapping,
+    branches: Sequence[str],
     forcing_names: Sequence[str],
     target_names: Sequence[str],
-) -> MIONetInputs:
+) -> tuple[tuple[tuple[str, ...], tuple[int, ...]], ...]:
     """Expand each selector in place using manifest order and qualify its input source.
 
     A ``forcing:`` name identifies a prepared input or enabled feedback raster.
@@ -87,7 +88,7 @@ def resolve_mionet_inputs(
             not isinstance(name, str) or not name or name == "*" for name in names
         ) or len(set(names)) != len(names):
             raise ValueError(
-                f"MIONet {source} channel names must be distinct, nonempty and cannot be '*'"
+                f"Prepared {source} channel names must be distinct, nonempty and cannot be '*'"
             )
     index = {
         name: i
@@ -105,7 +106,7 @@ def resolve_mionet_inputs(
             or not selectors
         ):
             raise ValueError(
-                f"{branch}.inputs must be a nonempty ordered list of MIONet selectors"
+                f"{branch}.inputs must be a nonempty ordered list of channel selectors"
             )
         result = []
         for selector in selectors:
@@ -137,14 +138,26 @@ def resolve_mionet_inputs(
             raise ValueError(f"{branch}.inputs selected no channels")
         return tuple(result)
 
-    first, second = resolve("branch1"), resolve("branch2")
-    if not any(ch.startswith("state:") for ch in (*first, *second)):
+    channels = [resolve(branch) for branch in branches]
+    if not any(ch.startswith("state:") for names in channels for ch in names):
         raise ValueError(
-            "Free-running MIONet requires a previous state channel in at least one branch"
+            "Free-running forecasting requires a previous state channel in at least one branch"
         )
+    return tuple((names, tuple(index[ch] for ch in names)) for names in channels)
+
+
+def resolve_mionet_inputs(
+    arch: Mapping,
+    forcing_names: Sequence[str],
+    target_names: Sequence[str],
+) -> MIONetInputs:
+    """Bind the two spatial branches to ordered causal input channels."""
+    first, second = resolve_branch_channels(
+        arch, ("branch1", "branch2"), forcing_names, target_names
+    )
     return MIONetInputs(
-        (first, second),
-        (tuple(index[ch] for ch in first), tuple(index[ch] for ch in second)),
+        (first[0], second[0]),
+        (first[1], second[1]),
         len(forcing_names),
         len(target_names),
     )

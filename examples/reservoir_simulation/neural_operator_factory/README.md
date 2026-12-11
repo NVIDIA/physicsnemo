@@ -399,6 +399,41 @@ both. Fixed mapping encodes the selected channels on each realization's grid.
 Checkpoints record the resolved channel names and their order for evaluation
 and resume.
 
+#### Use ordered sensors with a vector-input operator
+
+Choose [DeepONet](config/model/deeponet_sensors.yaml) for one sensor vector or
+[MIONet](config/model/mionet_sensors.yaml) for two independently configured
+vectors. For each branch, set `sensors.locations` to an ordered list of
+zero-based IJK triplets and `inputs` to the forcing and prior-state channels
+it should read. Set `arch.input_window` to the number of reports in each
+sensor's history. A branch with three sensors, two reports and four channels
+receives 24 values, ordered by sensor, oldest to newest report, then channel.
+
+Use `sensors.domain=active_cells` with `mapping.mode=dense` or
+`mapping.mode=direct_points`. The latter reads the active point rows by IJK
+and queries only active cells. With `fixed_native`, `fixed_geometric` or
+`fixed_hydraulic`, set each branch's domain to `latent_grid` and choose
+locations on the encoded grid. Each location must have support in every
+realization. The sensor list limits the branch inputs; the forecast is still
+scored over all active cells.
+
+For example, for a prepared case where cells `[0,0,0]` and `[1,0,0]` are
+active in every realization:
+
+```bash
+python train.py model=deeponet_sensors mapping.mode=direct_points \
+  'arch.branch1.sensors.locations=[[0,0,0],[1,0,0]]' arch.input_window=2 \
+  case.run_root=./sensor_run
+python evaluate.py case.run_root=./sensor_run
+```
+
+With `model=mionet_sensors`, also supply `arch.branch2.sensors.locations`.
+The defaults send forcing to branch one and the previous prediction to branch
+two. Each call forecasts one scheduled report. The initial observation fills
+the history at startup; later reports use the model's own predictions and any
+enabled BHP feedback. Resume and evaluation check the ordered locations,
+channel order and prepared geometry against the checkpoint.
+
 Each completed epoch writes training and validation metrics to `epochs.jsonl`.
 The lowest validation field loss selects `best.pt` for evaluation. Training also
 saves `latest.pt` with the field and well weights, optimizer, scheduler, and

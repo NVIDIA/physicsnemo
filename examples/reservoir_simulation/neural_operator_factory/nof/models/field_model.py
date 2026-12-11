@@ -400,6 +400,11 @@ def build_field_model(
         coordinates via ``query_coordinates``. The output is
         ``(B, *grid, K, out_channels)``.
     """
+    if arch.get("kind") in {"deeponet_sensors", "mionet_sensors"}:
+        raise ValueError(
+            "Use build_field_operator to bind ordered sensors to a prepared grid "
+            "before constructing vector branches"
+        )
     mionet = arch.get("kind") == "mionet"
     if mionet:
         # Field preparation resolves the channel selectors against its manifest.

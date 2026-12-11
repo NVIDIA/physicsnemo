@@ -161,7 +161,7 @@ def field_for_case(model, dataset, case_id):
 def predict_from_state(model, forcing, state, target_times, *, history=None):
     """Forecast one lead using known forcing and the preceding field state.
 
-    A space-time FNO keeps a bounded history for this realization. At startup
+    Space-time FNOs and ordered sensors retain history per realization. At startup
     the first available report fills the missing slots. Pack the channels on
     their original cells before applying any fixed grid mapping.
     """

@@ -98,6 +98,8 @@ def _models(case, spec, dataset, device):
         identity["hydraulic_mapping"] = field.hydraulic_contract
     if dataset.manifest.geometry_policy == "per_realization":
         identity["case_geometry"] = field.geometry_contract
+    if (sensor_contract := getattr(field, "sensor_contract", None)) is not None:
+        identity["ordered_sensors"] = sensor_contract
     if (binding := getattr(field, "mionet_inputs", None)) is not None:
         identity["mionet_inputs"] = {
             "branch1": list(binding.channels[0]),
@@ -309,6 +311,10 @@ def _train(cfg, device):
         field, head, read_case, feedback, identity = _models(
             case, spec, train_data, device
         )
+        if getattr(field, "sensor_contract", None) is not None and hasattr(
+            field, "verify_sensor_support"
+        ):
+            field.verify_sensor_support(val_data)
         if world_size() > 1:
             feedback_width = len(identity.get("bhp_feedback", {}).get("channels", ()))
             _initialize_lifts(
@@ -358,7 +364,7 @@ def _initialize_lifts(field, forcing_width, target_width):
         (module for module in field.modules() if isinstance(module, FieldOperator)),
         None,
     )
-    if core is None:  # The native four-dimensional FNO has an eager input lift.
+    if core is None:  # FNO4D and global MLP branches already have eager input layers.
         return
     primary_width = forcing_width + (
         target_width if getattr(core, "previous_state_in_primary", False) else 0
