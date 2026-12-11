@@ -147,9 +147,9 @@ class DeepONet(Module):
         the xFNO operator shape and is the recommended entry point for
         Fourier-only operators that don't need coordinate queries.
     branch2 : torch.nn.Module, optional
-        Secondary branch for trunked MIONet / TNO variants. A spatial primary branch
-        accepts a matching grid or a global vector per batch member. A global
-        primary branch requires a global secondary branch.
+        Secondary branch for MIONet / TNO variants.  Must produce the same
+        output rank as ``branch1`` (both spatial or both flat); the
+        constructor rejects mixed configurations up front.
     dimension : Literal[2, 3], optional
         Spatial dimensionality of the inputs.  Must be ``2`` (default) or
         ``3``.
@@ -165,9 +165,9 @@ class DeepONet(Module):
     decoder_type : Literal["mlp", "conv", "temporal_projection"], optional
         Decoder choice: ``"mlp"`` queries the trunk at each target
         timestep and applies an MLP decoder; ``"conv"`` uses a
-        convolutional decoder; ``"temporal_projection"`` evaluates the
-        trunk at each reference location and projects the combined latent to K
-        timesteps via a learned linear head for fast autoregressive bundling.
+        convolutional decoder; ``"temporal_projection"`` queries the
+        trunk once and projects the combined latent to K timesteps via a
+        learned linear head for fast autoregressive bundling.
         ``"temporal_projection"`` requires a trunk.
         Mixed-case strings are accepted at runtime and lowercased.
     decoder_width : int, optional
@@ -205,56 +205,70 @@ class DeepONet(Module):
     time_modes : int, optional
         Enables xFNO-style time-axis autoregressive bundling.  Only
         meaningful in **trunkless packed-input mode** (``trunk=None``
-        and ``auto_pad=True``).  When set and ``target_times`` of length
-        :math:`K` is supplied at forward time, the last spatial axis is
-        treated as the time axis and replicate-padded to
+        and ``auto_pad=True``). When ``target_times`` has length
+        :math:`K \ne T_{in}`, the last spatial axis is treated as the time
+        axis and replicate-padded to
         :math:`\max(T_{in} + K, 2 \cdot \texttt{time\_modes})` before the
         branch runs, then cropped to the K future steps.  Must equal
         the Fourier-modes count along the time axis of the branch.
-    query_layout : Literal["aligned_grid", "independent"], optional, default=None
-        Use explicit space-time coordinates with a grid-input trunk. A spatial
-        branch uses ``"aligned_grid"`` with coordinates shaped
-        :math:`(B, S_1, \ldots, S_d, T, d+1)`. A vector branch uses
-        ``"independent"`` with coordinates shaped :math:`(B, Q, d+1)`.
-        Pass them as ``model(x, query_coordinates=coords, x_branch2=...)``.
-        Coordinates are ordered by spatial axes, then time, in caller-defined
-        units. Supply finite coordinates on the branch input's device and with
-        its floating-point dtype. Each trunk row describes one query in one
-        batch member.
 
-        With an MLP or convolutional decoder the output retains the query
-        axes and appends ``out_channels``. Temporal projection takes one
-        reference time per cell or independent point and returns
-        :math:`(B, S_1, \ldots, S_d, K, C_{out})` or :math:`(B, Q, K, C_{out})`.
-        The convolutional decoder requires a spatial branch.
+    query_layout : Literal["aligned_grid", "independent"], optional, default=None
+        Select batch-specific space-time queries for a grid-input trunk.
+        Use ``"aligned_grid"`` with a spatial branch or ``"independent"``
+        with an MLP branch. The default uses shared queries.
 
     Forward
     -------
-    The default ``query_layout=None`` supports six call conventions depending on
-    :attr:`auto_pad` and whether :attr:`trunk` is ``None``. The shapes below show
-    the default channel-last layout. With ``squeeze_unit_channel=True`` and one
-    output channel, omit the final ``oc`` axis.
+    *args : torch.Tensor
+        With shared queries and a trunk, call ``model(x_branch1, x_time)`` for
+        separate inputs. With an explicit layout, call
+        ``model(x, query_coordinates=coords)`` with one primary branch input.
+        In packed mode (``auto_pad=True``), call ``model(x)`` with shape
+        :math:`(B, S_1, \ldots, S_d, T, C)` with a trunk or
+        :math:`(B, S_1, \ldots, S_d, C)` without one. In trunkless core
+        mode (``auto_pad=False``), ``model(x)`` accepts a spatial field or a
+        feature vector of shape :math:`(B, D)`.
+    x_branch2 : torch.Tensor, optional
+        Required when a second branch is configured. Pass it by keyword with
+        an explicit layout. For shared queries with a trunk, it may also be
+        the final positional argument.
+    target_times : torch.Tensor, optional
+        Available only in packed mode with ``query_layout=None``. With a trunk,
+        supplies shared query times.
+        Without a trunk, requires ``time_modes``. Only its length :math:`K`
+        is used. When :math:`K = T_{in}`, the output covers the original time
+        axis. Otherwise it covers the next :math:`K` steps.
 
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``auto_pad``| ``trunk``      | branch | call style               | output shape                    |
-    +============+=================+========+==========================+=================================+
-    | ``False``  | module          | spatial| ``model(x_b, x_t)``      | ``(B, *spatial, T, oc)``        |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``False``  | module          | mlp    | ``model(x_b, x_t)``      | ``(B, T, oc)``                  |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | module          | spatial| ``model(x)`` packed      | ``(B, *spatial, T, oc)``        |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | module + ``output_window=K``  | ``model(x)``  | ``(B, *spatial, K, oc)`` (temporal_projection) |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``False``  | ``None``        | spatial| ``model(x)``             | ``(B, *spatial, oc)``           |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | ``None``        | spatial| ``model(x)`` (+ optional ``target_times`` w/ time_modes set) | ``(B, *spatial', oc)`` |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
+    query_coordinates : torch.Tensor, optional
+        Required for an explicit layout. Supply finite coordinates on the
+        primary input's device and with its floating-point dtype, in caller-defined
+        units with the spatial axes first and time last. For ``"aligned_grid"``,
+        use :math:`(B, S_1, \ldots, S_d, Q, d+1)` on the original unpadded
+        grid. Each cell uses its own branch features. In packed mode its
+        first input time slice supplies those features. For ``"independent"``,
+        use :math:`(B, Q, d+1)`. Both layouts require :math:`Q > 0`.
 
-    In trunkless packed mode with ``time_modes`` set and ``target_times``
-    of length K, the last spatial axis is sliced to the K future steps
-    (:math:`[T_{in} : T_{in}+K]`); otherwise the spatial axes are
-    cropped back to the original input shape.
+    Outputs
+    -------
+    torch.Tensor
+        For shared queries with a trunk, a spatial branch returns a tensor of shape
+        :math:`(B, S_1, \ldots, S_d, T, C_{out})` and a vector branch returns
+        :math:`(B, T, C_{out})`. For spatial temporal projection, :math:`T` is
+        the configured output window. Without a trunk, a spatial branch returns
+        :math:`(B, S_1, \ldots, S_d, C_{out})` and a core MLP branch returns
+        :math:`(B, C_{out})`. In packed time-extension mode the last spatial
+        axis holds the requested steps.
+
+        With explicit queries, the MLP decoder retains the query axes and
+        appends :math:`C_{out}`. The spatial convolutional decoder does the
+        same for an aligned grid. For temporal projection on an aligned grid,
+        supply one reference query per cell (:math:`Q=1`) to get shape
+        :math:`(B, S_1, \ldots, S_d, K, C_{out})`. Independent temporal
+        projection returns :math:`(B, Q, K, C_{out})`. In both cases,
+        :math:`K` is the output window.
+
+        With ``squeeze_unit_channel=True`` and :math:`C_{out}=1`, every layout
+        omits only the final channel axis.
 
     Notes
     -----
@@ -547,11 +561,17 @@ class DeepONet(Module):
         return self._temporal_projection
 
     def set_output_window(self, K: int):
-        """Create the temporal-projection head for K output timesteps.
+        r"""Create the temporal-projection head for the forecast window.
 
-        The head projects to ``K * out_channels`` before applying the
-        requested output layout. Only effective
-        when ``decoder_type="temporal_projection"``.
+        Parameters
+        ----------
+        K : int
+            Number of forecast steps produced by a temporal projection.
+
+        Returns
+        -------
+        None
+            For a temporal-projection decoder, sets the output head in place.
         """
         if self._temporal_projection:
             device = next(self.parameters()).device
@@ -600,37 +620,7 @@ class DeepONet(Module):
         target_times: Float[Tensor, "..."] | None = None,
         query_coordinates: Float[Tensor, "batch *spatial queries coordinates"] | None = None,
     ) -> Float[Tensor, "..."]:
-        r"""Evaluate the operator at shared or batch-specific coordinates.
-
-        With an explicit :attr:`query_layout`, call ``model(x, query_coordinates=coords)``.
-        Supply a configured second branch via ``x_branch2=...``.
-        Each sample supplies its own queries, optionally on a spatial grid.
-        With ``auto_pad=True`` the coordinates refer to the original, unpadded grid.
-
-        For shared queries (the default), :attr:`auto_pad` selects the call convention:
-
-        - **Packed mode** (``auto_pad=True``): ``model(x)`` (or
-          ``model(x, x_branch2)`` for MIONet-style dual-branch variants).
-          ``x`` has shape :math:`(B, *spatial, T, C)` with the time axis
-          and trunk / grid coordinates encoded in the channel dimension.
-          The model extracts the spatial branch input and trunk
-          coordinates itself (using :attr:`trunk_input`), right-pads the
-          spatial dims when :attr:`padding` is positive, runs the core
-          operator, and crops the output back to the original spatial
-          extent.  ``target_times`` (keyword) selects an explicit set of
-          trunk query coordinates.
-
-        - **Core mode** (``auto_pad=False``, the default):
-          ``model(x_branch1, x_time)`` (or
-          ``model(x_branch1, x_time, x_branch2)``).  Required for the
-          MLP-branch code path (where there is no spatial axis to
-          extract from) and for power users who assemble the trunk
-          coordinates themselves.  ``target_times`` must be ``None``
-          in this mode.
-
-        In the shared-query conventions, ``x_branch2`` may be passed
-        positionally (second arg in packed mode, third in core mode) or by keyword.
-        """
+        r"""Evaluate the operator using the layouts documented on :class:`DeepONet`."""
         output = self._dispatch_forward(
             *args,
             x_branch2=x_branch2,
@@ -648,7 +638,27 @@ class DeepONet(Module):
         target_times: Float[Tensor, "..."] | None,
         query_coordinates: Float[Tensor, "..."] | None,
     ) -> Float[Tensor, "..."]:
-        r"""Evaluate the selected input convention with an explicit channel axis."""
+        r"""Evaluate one input convention before applying the output layout.
+
+        Parameters
+        ----------
+        *args : torch.Tensor
+            Positional tensors for the packed or separate inputs described
+            in the class's Forward section.
+        x_branch2 : torch.Tensor or None
+            Secondary branch input when supplied by keyword.
+        target_times : torch.Tensor or None
+            Shared query times for a packed input with a trunk. In packed trunkless
+            mode, the length selects the number of steps when ``time_modes`` is set.
+        query_coordinates : torch.Tensor or None
+            Batch-specific space-time coordinates for an explicit layout.
+
+        Returns
+        -------
+        torch.Tensor
+            Prediction in the applicable shape from the class's Outputs
+            section, including the final :math:`C_{out}` axis.
+        """
         if self.query_layout is not None:
             if len(args) != 1 or query_coordinates is None or target_times is not None:
                 raise ValueError(
