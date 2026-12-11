@@ -72,6 +72,10 @@ SPATIAL_CONFIGS = [
     ("3d", (BATCH, 2, 4, 4, 4), Conv3dX0Predictor, {"channels": 2}),
 ]
 
+# Dynamo tracing dominates the runtime of this file and the solvers are
+# shape-agnostic, so the compile tests run on a single spatial config.
+COMPILE_SPATIAL_CONFIGS = [c for c in SPATIAL_CONFIGS if c[0] == "2d"]
+
 SCHEDULER_CONFIGS = [
     (EDMNoiseScheduler, {}, "edm"),
     (VENoiseScheduler, {}, "ve"),
@@ -736,6 +740,14 @@ class TestSampleValidation:
 # =============================================================================
 
 
+class _SingleDevice:
+    """Run on one device only: the nop-backend trace is the same on CPU and GPU."""
+
+    @pytest.fixture
+    def device(self):
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
 @pytest.mark.usefixtures("nop_compile")
 @pytest.mark.parametrize(
     "sched_cls,sched_kwargs,sched_name",
@@ -744,10 +756,10 @@ class TestSampleValidation:
 )
 @pytest.mark.parametrize(
     "spatial_name,shape,predictor_cls,predictor_kwargs",
-    SPATIAL_CONFIGS,
-    ids=[c[0] for c in SPATIAL_CONFIGS],
+    COMPILE_SPATIAL_CONFIGS,
+    ids=[c[0] for c in COMPILE_SPATIAL_CONFIGS],
 )
-class TestSampleCompile:
+class TestSampleCompile(_SingleDevice):
     """torch.compile tests: compiled denoiser passed to sample() (plain and guided)."""
 
     @pytest.mark.parametrize("predictor_type", PREDICTOR_TYPES, ids=PREDICTOR_TYPES)
@@ -902,10 +914,10 @@ class TestSampleCompile:
 )
 @pytest.mark.parametrize(
     "spatial_name,shape,predictor_cls,predictor_kwargs",
-    SPATIAL_CONFIGS,
-    ids=[c[0] for c in SPATIAL_CONFIGS],
+    COMPILE_SPATIAL_CONFIGS,
+    ids=[c[0] for c in COMPILE_SPATIAL_CONFIGS],
 )
-class TestFullSamplerCompile:
+class TestFullSamplerCompile(_SingleDevice):
     """Compile the entire sample() call (plain and guided)."""
 
     @pytest.mark.parametrize("predictor_type", PREDICTOR_TYPES, ids=PREDICTOR_TYPES)

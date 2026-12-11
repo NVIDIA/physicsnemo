@@ -114,7 +114,8 @@ metrics: [l2]
 # (infer.py warns when it detects this). The traction is -Cp*n + Cf for
 # outward normals and a wall shear stress on the body; the dataset YAML's
 # `surface_normals_point` and `wall_shear_acts_on` declare other conventions.
-# See src/forces.py for the assumptions, the math, and these conventions.
+# See src/forces.py for the assumptions and these conventions, and
+# physicsnemo.metrics.cae.surface_forces for the math.
 force_coefficients:
   enabled: true
   # A_ref in physical units. CD/CL/CM magnitudes are only physically

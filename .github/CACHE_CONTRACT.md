@@ -16,10 +16,10 @@ them without updating this document.
 | Property | Value |
 | --- | --- |
 | Key | `<UV_CACHE_KEY_PREFIX>-latest` |
-| Prefix encodes | container image + Python version + uv version + locked PyTorch minor version |
+| Prefix encodes | container image + Python version + uv version + `cache-version` (the locked PyTorch minor) + hash of the extras |
 | Suffix | literal `latest` (mutable slot, refreshed via delete-before-save) |
 | Contents | every wheel uv has ever downloaded for this baseline, plus the PyG extensions built from source against the locked PyTorch; additive across lockfile changes |
-| Invalidates when | container image, CUDA version, Python version, uv version, or PyTorch minor version changes (prefix change → new slot) |
+| Invalidates when | container image, CUDA version, Python version, uv version, `cache-version` or extras change (prefix change → new slot) |
 | Does **not** invalidate on | `uv.lock` or `pyproject.toml` changes |
 | Restore semantics | **fail-open**; missing cache only costs download time, never correctness |
 | Save semantics | nightly only, on cold-cache runs: delete the existing entry first, then save, then verify with `gh cache list` |
@@ -72,10 +72,10 @@ set the backend's cache-path env var in the test step, done.
 | Property | Value |
 | --- | --- |
 | Key | `<TESTMON_CACHE_KEY_PREFIX>-latest` |
-| Prefix encodes | nightly identity + CUDA stack (`testmon-nightly-cu13`); the CUDA tag keeps cu12/cu13 nightlies from clobbering each other's slot via delete-before-save |
+| Prefix encodes | container image + Python version + hash of the extras; the extras hash keeps cu12/cu13 nightlies from clobbering each other's slot via delete-before-save |
 | Suffix | literal `latest` (mutable slot, refreshed via delete-before-save) |
 | Contents | `.testmondata`, `.testmondata-shm`, `.testmondata-wal` -- testmon's per-test dependency graph and last-run signatures |
-| Invalidates when | prefix is bumped (essentially never, by design) |
+| Invalidates when | container image, Python version or extras change |
 | Does **not** invalidate on | `uv.lock` or `pyproject.toml` changes -- testmon detects changed dependency hashes itself and re-runs only the affected tests |
 | Restore semantics | **fail-open**; a miss only costs full-suite runtime, never correctness, and testmon handles stale DBs gracefully |
 | Save semantics | nightly `testmon` job only, via the `replace-cache` action with `if: always()` so partial DBs from flaky runs still publish |
@@ -151,7 +151,7 @@ Two ways to run the regen:
 | Property | Value |
 | --- | --- |
 | Key | `<COVERAGE_CACHE_KEY_PREFIX>-latest` |
-| Prefix encodes | nightly identity + CUDA stack (`coverage-nightly-cu13`) |
+| Prefix encodes | container image + Python version + hash of the extras |
 | Suffix | literal `latest` (mutable slot, refreshed via delete-before-save) |
 | Contents | parallel-mode coverage shards (`.coverage.*`) produced by the nightly's full-suite pytest run, before `coverage combine` |
 | Invalidates when | prefix is bumped |
@@ -319,24 +319,19 @@ publisher jobs can replace the two coverage shard slots.
 
 ## Bumping any of the baseline values
 
-If you change the container image, CUDA version, Python version, uv
-version, locked PyTorch minor version, or extras tag, you must update all
-three workflows. PyTorch belongs in this list because uv caches the
-source-built `torch_scatter`, `torch_sparse`, and `torch_cluster` wheels
-by their sdists alone; the key does not include the PyTorch that compiled
-them. Without a new prefix, CI would reuse wheels built for the old
-PyTorch ABI.
+The container image, Python and uv versions, extras and `cache-version`
+live in [.github/physicsnemo-ci.toml](physicsnemo-ci.toml). Every workflow
+reads them through the `read-ci-config` action from
+`NVIDIA/physicsnemo-testing`, which also derives the cache-key prefixes
+(`physicsnemo_ci/ci_config.py`), so a change there reaches the nightly, PR and
+multi-GPU workflows together.
 
-1. The matching `env:` value at the top of
-   [.github/workflows/github-nightly-uv.yml](workflows/github-nightly-uv.yml)
-   [.github/workflows/github-pr.yml](workflows/github-pr.yml), and
-   [.github/workflows/github-multigpu.yml](workflows/github-multigpu.yml).
-2. The corresponding literals embedded in `UV_CACHE_KEY_PREFIX` and
-   `JIT_CACHE_KEY_PREFIX` (GitHub Actions does not support env-to-env
-   references within the same `env:` block, so these are kept in
-   lockstep manually).
+Set `cache-version` to the new PyTorch minor when the lockfile moves to
+one. uv caches the source-built `torch_scatter`, `torch_sparse`, and
+`torch_cluster` wheels by their sdists alone; the key does not include the
+PyTorch that compiled them. Without a new prefix, CI would reuse wheels
+built for the old PyTorch ABI.
 
-The first nightly run after a baseline bump will miss all caches, do a
-full download/compilation, and republish under the new prefix.  Existing
-PR workflows that pin to the old prefix will silently fall back to
-cold-cache (slow but correct) until they are updated.
+The first nightly run after a baseline change will miss all caches, do a
+full download/compilation, and republish under the new prefix. PR runs
+before that nightly fall back to cold caches (slow but correct).

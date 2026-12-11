@@ -145,6 +145,20 @@ def refine(mesh: Mesh) -> Mesh:
     )
 
 
+def split_cells(mesh: Mesh) -> Mesh:
+    """Every cell as two coincident half-measure copies carrying its fields: the
+    same discrete boundary measure and the same data, re-represented."""
+    data = mesh.cell_data.apply(
+        lambda t: t.repeat_interleave(2, 0), batch_size=[2 * mesh.n_cells]
+    )
+    data[EFFECTIVE_MEASURE_KEY] = (
+        mesh.cell_data[EFFECTIVE_MEASURE_KEY].repeat_interleave(2) / 2
+    )
+    return Mesh(
+        points=mesh.points, cells=mesh.cells.repeat_interleave(2, 0), cell_data=data
+    )
+
+
 def points_mesh(points, point_data=None) -> Mesh:
     """A point-cloud Mesh of prediction points with optional per-point fields."""
     return Mesh(points=points, point_data={} if point_data is None else point_data)
@@ -203,3 +217,36 @@ def live(model, seed: int = 0):
             w = read.out.weight
             w.copy_(torch.randn(w.shape, generator=gen, dtype=w.dtype) * 0.1)
     return model
+
+
+def wake_gain_and_carried(model, seed: int = 0):
+    """``model`` with the output gain's and the carried vectors' matrices
+    (``head_log_gain``, ``head_read_carried``), zero at construction, given seeded
+    random values (``randn * 0.1``, as :func:`live` does for the boundary read), so
+    that a contract test exercises them; returns the model."""
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if n.startswith(("head_log_gain.", "head_read_carried.")):
+                p.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.1)
+    return model
+
+
+def step_grads(m, mesh, drv, q, autocast=False):
+    """One training step's outputs (a model of the one condition ``wall`` and the
+    global ``g``) and every parameter's gradient, in float64."""
+    m.zero_grad()
+    dev = q.device.type
+    with torch.autocast(dev, dtype=torch.bfloat16, enabled=autocast):
+        out = outputs(
+            m(
+                boundary_meshes={"wall": mesh},
+                prediction_points=points_mesh(q),
+                global_data={"g": drv},
+            )
+        )
+    sum(o.double().square().mean() for o in out.values()).backward()
+    grads = {
+        n: p.grad.double().cpu() for n, p in m.named_parameters() if p.grad is not None
+    }
+    return {k: v.detach().double().cpu() for k, v in out.items()}, grads
