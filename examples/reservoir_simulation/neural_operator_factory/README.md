@@ -5,7 +5,9 @@
 The Norne example prepares an ensemble of OPM/ECLIPSE simulations for field
 forecasting. It preserves the identity of each active cell across report steps
 and keeps entire realizations together when splitting the ensemble. The same
-reader supports oil/water and oil/water/gas forecasts.
+reader supports oil/water and oil/water/gas forecasts. The field model uses a
+temporal neural operator with separate branches for known inputs and previous
+reservoir states.
 
 ## Quick start
 
@@ -64,23 +66,68 @@ python preprocessing/prepare_reservoir.py \
   'case.report_steps=[0,1,2,3,4,5]' 'case.split_sizes=[3,1,1]'
 ```
 
-## Working with active-cell fields
+### 4. Check the field model
 
-From this example directory, use the fixed mapping with a prepared reservoir
-geometry and a floating-point tensor in active-cell order. The tensor axes are
-batch, active cell, report time and channel.
+Point `case.corpus_root` in the shared case profile at the prepared corpus,
+then run the following command from this example directory.
 
-```python
-from nof.geometry import build_field_map
-
-mapping = build_field_map("fixed_native", geometry)
-grid = mapping.encode(active_values)
-active_again = mapping.decode(grid)
+```bash
+python check_field_model.py
 ```
 
-The native mapping preserves each active value in a round trip. For fixed
-trilinear interpolation, select `fixed_geometric` and provide a regular
-`latent_shape`. This mapping uses logical IJK positions and cell measure.
+The check builds a fresh field model, runs the first training realization
+and prints its field order, report IDs and active prediction shape. It reads
+the number and order of output fields from the prepared manifest, so the same
+command works for either phase configuration.
+
+The [field stage](config/field.yaml) selects the mapping. Each mode can read
+the same prepared corpus.
+
+| `mapping.mode` | Input to the field model |
+| --- | --- |
+| `dense` | Dense native IJK grid, with inactive input cells filled with zero. |
+| `fixed_native` | Exact active-cell scatter and gather on the native IJK grid. |
+| `fixed_geometric` | Volume-weighted encoding on a regular latent grid. |
+
+`fixed_native` uses the native shape and preserves active values exactly in a
+round trip. `fixed_geometric` works in normalized logical IJK coordinates.
+It uses trilinear interpolation in both directions, computes the weights once
+and reuses them for known inputs,
+previous states, and predicted fields. You can set `mapping.latent_shape` for
+this mode. An active extent that is constant along an axis uses one latent
+node along that axis. Interpolation can change field values in a round trip.
+These geometric maps use cell positions and pore volumes. They work with
+unreported transmissibility and preserve any recorded zero weights in the
+prepared data.
+
+When calling a point-mapped model directly, pass the batch's shared forecast
+times as a one-dimensional `target_times` tensor. If you omit the query, the
+model reads the last input channel at the first active cell of the first
+realization and assumes the batch shares those times. The field-check command
+looks up the configured time channel and passes forecast times explicitly.
+Group realizations with different forecast schedules into separate batches.
+
+The [Norne field architecture](config/model/xdeeponet.yaml) uses width 96,
+six Fourier layers per branch, ten modes per spatial axis, a 12-layer time
+trunk and a temporal projection decoder. The Norne preset uses a numeric
+padding of eight. On xDeepONet versions with automatic padding, use
+`arch.padding=auto` to derive the minimum for the selected Fourier modes and
+U-Net branches.
+
+The default has zero U-Net layers.
+To try U-Nets, select the [custom preset](config/model/custom_unet.yaml).
+For example, this uses the recipe U-Net for the known inputs in branch 1
+and the PhysicsNeMo U-Net for the previous state in branch 2.
+
+```bash
+python check_field_model.py model=custom_unet \
+  arch.branch2.layers.unet_type=physicsnemo mapping.mode=fixed_native
+```
+
+To reverse the assignments, override `arch.branch1.layers.unet_type=physicsnemo`
+instead. Both branches default to `custom_unet` in this preset. When editing
+the Fourier preset directly, also set `num_unet_layers` above zero on each
+branch where you want a U-Net. The two selectors are independent.
 
 ## Geometry and verification
 
@@ -106,5 +153,7 @@ The new corpus includes the following verification records.
 To run the tests, first install the development dependencies from the
 PhysicsNeMo repository root with `python -m pip install --group dev`
 (pip 25.1 or newer). In the same environment, run `python -m pytest tests`
-from this example directory. The tests exercise the reader, corner geometry
-and both preparation presets with generated simulator outputs.
+from this example directory. The tests generate simulator outputs for both
+phase configurations, check corner geometry and U-Net branch selection,
+train one field-model step, restore its weights and forecast active-cell
+fields for a held-out realization with dense and fixed mappings.

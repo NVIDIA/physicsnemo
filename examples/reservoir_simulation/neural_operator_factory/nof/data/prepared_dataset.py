@@ -48,6 +48,7 @@ class PreparedReservoirDataset(Dataset):
         split: str,
         layout: Optional[str] = None,
         logical_dense_projection: bool = False,
+        active_point_view: bool = False,
         normalize: bool = True,
         mask_enabled: bool = True,
         verify_artifacts: bool = True,
@@ -79,13 +80,24 @@ class PreparedReservoirDataset(Dataset):
         projects_points_to_dense = (
             self.source_layout == "points" and self.layout == "dense"
         )
+        # Both views read the same stored active rows. Require an explicit
+        # conversion so that a mismatched stage config still fails early.
+        projects_dense_to_points = (
+            self.source_layout == "dense" and self.layout == "points"
+        )
+        if active_point_view and not projects_dense_to_points:
+            raise ValueError(
+                "active_point_view requires a dense manifest and a points layout"
+            )
         if self.layout != self.source_layout and not (
-            projects_points_to_dense and self.logical_dense_projection
+            (projects_points_to_dense and self.logical_dense_projection)
+            or (projects_dense_to_points and active_point_view)
         ):
             raise ValueError(
                 f"configured layout {self.layout!r} differs from prepared manifest "
                 f"representation {self.source_layout!r}; point-to-dense conversion "
-                "requires logical_dense_projection=true"
+                "requires logical_dense_projection=true and dense-to-points conversion "
+                "requires active_point_view=true"
             )
         if self.logical_dense_projection and not projects_points_to_dense:
             raise ValueError(
