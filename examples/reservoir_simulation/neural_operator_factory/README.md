@@ -353,6 +353,22 @@ without feeding pressure back. In both settings the head reports BHP and free
 rates from predicted fields at active completions. Use `model=fno3d well=off`
 for a field-only run with one target or either joint phase configuration.
 
+Select `model=fno4d` to use the space-time Fourier neural operator from xDeepONet.
+Each Fourier layer acts on the three spatial axes (I, J, K) and one time axis
+containing the last `arch.input_window` reports (default 2). Set the operator
+depth with `arch.branch1.layers.num_fourier_layers` (default 4). Each call
+predicts one scheduled report. At startup the initial report fills the
+history. Each new forecast then enters the history with the forcing and
+optional analytic BHP available at that report. Only the initial field comes
+from observations. The Fourier time axis follows report order. The model also
+receives the known next report time on the same scale as its input clock, so
+it can distinguish different reporting intervals for the same field history.
+
+```bash
+python train.py model=fno4d case.run_root=./space_time_run
+python evaluate.py case.run_root=./space_time_run
+```
+
 At each report the FNO packs the known inputs, the optional producer and
 injector BHP channels, and the previous field prediction, in that order.
 The initial field report supplies the seed. With `mapping.mode=fixed_native`

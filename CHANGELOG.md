@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The reservoir recipe can use a space-time FNO over a rolling report history
+  for free-running field and well forecasts.
 - The reservoir recipe supports different static grids across realizations
   and joins learned well responses and BHP feedback to each case's completion cells.
 - Adds conservative hydraulic point-cloud mapping to the reservoir recipe.

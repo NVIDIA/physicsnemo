@@ -67,13 +67,6 @@ def _models(case, spec, dataset, device):
         "normalization_sha256": file_sha256(field_root / "normalization.json"),
         "target_order": list(dataset.output_channel_names),
     }
-    field = build_field_operator(spec["arch"], dataset, **spec["mapping"]).to(device)
-    if spec["mapping"]["mode"] == "fixed_hydraulic":
-        identity["hydraulic_mapping"] = field.hydraulic_contract
-    if dataset.manifest.geometry_policy == "per_realization":
-        identity["case_geometry"] = field.geometry_contract
-    if getattr(field, "previous_state_in_primary", False):
-        identity["forcing_order"] = list(dataset.input_channel_names)
     well_cfg = spec["well"]
     mode = well_cfg["mode"]
     feedback_source = well_cfg.get("feedback", "off")
@@ -83,14 +76,32 @@ def _models(case, spec, dataset, device):
         raise ValueError(
             "Analytic BHP feedback requires the active temporal well model"
         )
+    if mode not in {"off", "temporal"}:
+        raise ValueError(f"Unknown well mode {mode!r}")
+    feedback_channels = ()
+    if mode == "temporal":
+        from nof.data.prepare_wells import load_well_case, load_well_scalers
+
+        well_root = _path(case, "well_root")
+        bundle = load_well_scalers(well_root, field_root / "manifest.json")
+        if bundle is not None and feedback_source == "analytic":
+            from wells.pressure_feedback import CHANNELS
+
+            feedback_channels = CHANNELS
+    field = build_field_operator(
+        spec["arch"],
+        dataset,
+        feedback_channels=len(feedback_channels),
+        **spec["mapping"],
+    ).to(device)
+    if spec["mapping"]["mode"] == "fixed_hydraulic":
+        identity["hydraulic_mapping"] = field.hydraulic_contract
+    if dataset.manifest.geometry_policy == "per_realization":
+        identity["case_geometry"] = field.geometry_contract
+    if getattr(field, "previous_state_in_primary", False):
+        identity["forcing_order"] = [*dataset.input_channel_names, *feedback_channels]
     if mode == "off":
         return field, None, None, None, identity
-    if mode != "temporal":
-        raise ValueError(f"Unknown well mode {mode!r}")
-    from nof.data.prepare_wells import load_well_case, load_well_scalers
-
-    well_root = _path(case, "well_root")
-    bundle = load_well_scalers(well_root, field_root / "manifest.json")
     index_path = well_root / "manifest.json"
     identity["well_manifest_sha256"] = file_sha256(index_path)
     read_case = partial(load_well_case, well_root, dataset.manifest)
@@ -119,7 +130,7 @@ def _models(case, spec, dataset, device):
     feedback = None
     if feedback_source == "analytic":
         from wells.analytic import AnalyticBHP
-        from wells.pressure_feedback import CHANNELS, AnalyticFeedback
+        from wells.pressure_feedback import AnalyticFeedback
 
         from nof.data.analytic_inputs import load_feedback_inputs
         from nof.data.well_schedule import ANALYTIC_CONNECTION_POLICY
@@ -131,7 +142,7 @@ def _models(case, spec, dataset, device):
         existing.update(
             v.keyword.upper() for v in dataset.input_channel_specs if v.keyword
         )
-        if existing.intersection(CHANNELS):
+        if existing.intersection(feedback_channels):
             raise ValueError(
                 "Analytic feedback creates its own BHP planes; remove stored BHP inputs"
             )
@@ -149,11 +160,9 @@ def _models(case, spec, dataset, device):
         feedback = AnalyticFeedback(
             solver, scaling, read_static, scaling_policy=scaling_policy
         )
-        if "forcing_order" in identity:
-            identity["forcing_order"].extend(CHANNELS)
         identity["bhp_feedback"] = {
             "version": 1,
-            "channels": list(CHANNELS),
+            "channels": list(feedback_channels),
             "control_policy": control_policy,
             "numerical_policy": "stable_v1",
             "connection_policy": ANALYTIC_CONNECTION_POLICY,
@@ -341,8 +350,11 @@ def _initialize_lifts(field, forcing_width, target_width):
     from nof.models.unet_operator import FieldOperator
 
     core = next(
-        module for module in field.modules() if isinstance(module, FieldOperator)
+        (module for module in field.modules() if isinstance(module, FieldOperator)),
+        None,
     )
+    if core is None:  # The native four-dimensional FNO has an eager input lift.
+        return
     primary_width = forcing_width + (
         target_width if getattr(core, "previous_state_in_primary", False) else 0
     )

@@ -364,6 +364,7 @@ class FixedPointCloudOperator(nn.Module):
         super().__init__()
         self.model = core
         self.mapping = mapping
+        self.input_window = getattr(core, "input_window", 1)
         self.branch2_source = getattr(core, "branch2_source", None)
         self.has_branch2 = getattr(core, "has_branch2", False)
         self.consumes_previous_state = getattr(core, "consumes_previous_state", False)

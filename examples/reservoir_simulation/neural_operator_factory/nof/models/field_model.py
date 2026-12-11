@@ -18,12 +18,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+import torch
+import torch.nn.functional as F
 from torch import Tensor
 
-from physicsnemo.experimental.models.xdeeponet import SpatialBranch
+from physicsnemo.experimental.models.xdeeponet import FNO4DWrapper, SpatialBranch
 from physicsnemo.models.mlp import FullyConnected
 from physicsnemo.nn import Stan, get_activation
 
@@ -227,6 +229,128 @@ def _build_fno3d(arch: Mapping[str, Any]) -> SpatialFNO3D:
     )
 
 
+class SpaceTimeFNO4D(FNO4DWrapper):
+    """Forecast one report with Fourier layers on I, J, K and causal report history."""
+
+    previous_state_in_primary = True
+    consumes_previous_state = True
+
+    def __init__(
+        self,
+        *,
+        input_window: int,
+        spatial_padding: int | str,
+        num_fno_modes: list[int],
+        out_channels: int,
+        **kwargs,
+    ):
+        super().__init__(
+            num_fno_modes=num_fno_modes,
+            out_channels=out_channels,
+            padding=0 if spatial_padding == "auto" else spatial_padding,
+            **kwargs,
+        )
+        self.input_window = input_window
+        self.out_channels = out_channels
+        self.spatial_modes = tuple(num_fno_modes[:3])
+        self.spatial_padding = spatial_padding
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        target_times: Tensor | None = None,
+        x_branch2: Tensor | None = None,
+        query_coordinates: Tensor | None = None,
+    ) -> Tensor:
+        """Extend the history by one lead and retain the report and field axes."""
+        if x_branch2 is not None or query_coordinates is not None:
+            raise ValueError("FNO4D takes one packed input on its spatial grid")
+        if x.ndim != 6 or x.shape[-2] != self.input_window:
+            raise ValueError(
+                "FNO4D expects (B, I, J, K, input_window, forcing + state) input"
+            )
+        if target_times is None or target_times.shape not in ((1,), (1, 1)):
+            raise ValueError(
+                "FNO4D requires one explicit scheduled target time per call"
+            )
+        # Condition on the next report in the same clock units as the history.
+        # The clock is constant on the unpadded grid. FFT padding appends zeros.
+        clock = target_times.to(x).reshape(()).expand_as(x[..., :1])
+        x = torch.cat((x, clock), dim=-1)
+        ni, nj, nk = x.shape[1:4]
+        if self.spatial_padding == "auto":
+            # The three full FFT axes each have positive and negative mode blocks.
+            # The native wrapper extends the fourth (real FFT) axis itself.
+            di, dj, dk = (
+                max(0, 2 * mode - size)
+                for mode, size in zip(self.spatial_modes, (ni, nj, nk), strict=True)
+            )
+            if di or dj or dk:
+                x = F.pad(x, (0, 0, 0, 0, 0, dk, 0, dj, 0, di))
+        elif any(
+            size + self.spatial_padding < 2 * mode
+            for size, mode in zip((ni, nj, nk), self.spatial_modes, strict=True)
+        ):
+            raise ValueError(
+                "FNO4D needs at least twice the spatial mode count per padded axis"
+            )
+        prediction = super().forward(x, target_times)[:, :ni, :nj, :nk]
+        return prediction.unsqueeze(-1) if self.out_channels == 1 else prediction
+
+
+def _build_fno4d(arch: Mapping, in_channels: int | None) -> SpaceTimeFNO4D:
+    """Translate the recipe's architecture settings into native FNO4D options."""
+    _check_keys(
+        arch,
+        "kind dimension width padding out_channels input_window output_window branch1 decoder",
+        "FNO4D arch",
+    )
+    if _positive_int(arch["dimension"], "arch.dimension") != 3:
+        raise ValueError("FNO4D requires three spatial dimensions and a report axis")
+    if _positive_int(arch.get("output_window", 1), "arch.output_window") != 1:
+        raise ValueError("FNO4D requires arch.output_window=1")
+    out_channels = _positive_int(arch.get("out_channels", 1), "arch.out_channels")
+    in_channels = _positive_int(
+        in_channels, "FNO4D packed input channel count", out_channels + 1
+    )
+    branch = arch["branch1"]
+    _check_keys(branch, "layers", "FNO4D branch1")
+    layers = branch["layers"]
+    _check_keys(
+        layers, "num_fourier_layers modes activation_fn", "FNO4D branch1.layers"
+    )
+    modes = layers["modes"]
+    if (
+        not isinstance(modes, Sequence)
+        or len(modes) != 4
+        or any(type(m) is not int or m < 1 for m in modes)
+    ):
+        raise ValueError(
+            "FNO4D branch1.layers.modes requires positive I, J, K and time modes"
+        )
+    decoder = _decoder_options(arch)
+    if decoder["decoder_type"] != "mlp":
+        raise ValueError("FNO4D requires an MLP decoder")
+    return SpaceTimeFNO4D(
+        in_channels=in_channels + 1,
+        out_channels=out_channels,
+        input_window=_positive_int(arch.get("input_window", 2), "arch.input_window", 2),
+        spatial_padding=_padding(arch),
+        latent_channels=_positive_int(arch.get("width", 16), "arch.width", 2),
+        num_fno_layers=_positive_int(
+            layers["num_fourier_layers"], "arch.branch1.layers.num_fourier_layers"
+        ),
+        num_fno_modes=list(modes),
+        activation_fn=layers.get("activation_fn", "gelu"),
+        decoder_layers=_positive_int(decoder["decoder_layers"], "arch.decoder.layers"),
+        decoder_layer_size=_positive_int(
+            decoder["decoder_width"], "arch.decoder.width"
+        ),
+        decoder_activation_fn=decoder["decoder_activation_fn"],
+    )
+
+
 def _decoder_options(arch: Mapping) -> dict:
     decoder = arch.get("decoder", {})
     _check_keys(decoder, "type width layers activation_fn", "decoder")
@@ -245,8 +369,10 @@ def _padding(arch: Mapping) -> int | str:
     return padding
 
 
-def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
-    """Configure a spatial FNO, spatial DeepONet or temporal two-branch operator.
+def build_field_model(
+    arch: Mapping[str, Any], *, in_channels: int | None = None
+) -> FieldOperator | SpaceTimeFNO4D:
+    """Configure an FNO, spatial DeepONet or temporal two-branch operator.
 
     Parameters
     ----------
@@ -256,17 +382,24 @@ def build_field_model(arch: Mapping[str, Any]) -> FieldOperator:
         secondary branch gives a single-branch operator. A secondary branch
         uses either previous state or a separate user-supplied field.
 
+    in_channels : int, optional
+        FNO4D input width, including known forcing and prior field channels.
+
     Returns
     -------
-    FieldOperator
+    FieldOperator or SpaceTimeFNO4D
         An operator taking primary inputs of shape ``(B, *grid, T, C)``.
         The spatial branch uses the first primary slice. Pass the complete
-        secondary history via ``x_branch2`` for a two-branch operator. FNO3D packs
-        previous state after forcing in the primary channels. Supply target times via
+        secondary history via ``x_branch2`` for a two-branch operator. FNO3D and
+        FNO4D pack previous state after forcing in the primary channels. FNO4D
+        consumes ``input_window`` causal slices along the time axis and returns
+        one scheduled report conditioned on its known target time. Supply target times via
         ``target_times``. An aligned-grid trunk accepts explicit space-time
         coordinates via ``query_coordinates``. The output is
         ``(B, *grid, K, out_channels)``.
     """
+    if arch.get("kind") == "fno4d":
+        return _build_fno4d(arch, in_channels)
     if arch.get("kind") == "fno3d":
         return _build_fno3d(arch)
     _check_keys(
