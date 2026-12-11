@@ -40,6 +40,7 @@ both spatial dimensionalities.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -198,6 +199,122 @@ class _UNet3DFromUNet3D(nn.Module):
 # defined; keeps the lookup table self-contained for callers below.
 _DIM_LAYERS[2]["UNetAdapter"] = _UNet2DFromUNet3D
 _DIM_LAYERS[3]["UNetAdapter"] = _UNet3DFromUNet3D
+
+
+def _pool_axes(value: int | tuple[int, ...]) -> tuple[int, ...]:
+    r"""Expand a 3D pooling parameter to one value per axis.
+
+    Parameters
+    ----------
+    value : int or tuple of int
+        Shared pooling parameter or one value per axis.
+
+    Returns
+    -------
+    tuple of int
+        Pooling parameters in spatial axis order.
+    """
+    return (value,) * 3 if isinstance(value, int) else tuple(value)
+
+
+def _require_same_convolution(conv: nn.Conv2d | nn.Conv3d) -> None:
+    r"""Check that a convolution preserves the extent of every axis.
+
+    Parameters
+    ----------
+    conv : torch.nn.Conv2d or torch.nn.Conv3d
+        Spatial convolution in a packed grid branch.
+
+    Raises
+    ------
+    ValueError
+        If the configuration does not preserve the extent on all axes.
+    """
+    if any(k % 2 == 0 for k in conv.kernel_size) or any(
+        stride != 1 or 2 * pad != dilation * (kernel - 1)
+        for stride, pad, dilation, kernel in zip(
+            conv.stride, conv.padding, conv.dilation, conv.kernel_size
+        )
+    ):
+        raise ValueError(
+            "automatic padding requires odd-kernel shape-preserving convolutions"
+        )
+
+
+def _unet_padding_requirements(
+    adapter: nn.Module, dimension: int
+) -> tuple[tuple[int, ...], list[list[int]]]:
+    r"""Find the alignment that makes each decoder skip connection fit.
+
+    Parameters
+    ----------
+    adapter : nn.Module
+        A built-in spatial branch U-Net adapter.
+    dimension : int
+        Spatial dimension of the input grid.
+
+    Returns
+    -------
+    tuple[tuple[int, ...], list[list[int]]]
+        Alignment of the input axes and the strides of the underlying 3D pools.
+    """
+    if type(adapter) is not _DIM_LAYERS[dimension]["UNetAdapter"]:
+        raise ValueError("automatic padding does not support this U-Net adapter")
+    strides = []
+    for layer in adapter.unet.encoder.layers:
+        pool = getattr(layer, "pooling", None)
+        if pool is None:
+            continue
+        if type(pool) not in (nn.MaxPool3d, nn.AvgPool3d):
+            raise ValueError("automatic padding requires a supported pooling layer")
+        kernel = _pool_axes(pool.kernel_size)
+        stride = _pool_axes(pool.stride or pool.kernel_size)
+        if (
+            kernel != stride
+            or any(s < 1 for s in stride)
+            or any(_pool_axes(pool.padding))
+            or pool.ceil_mode
+            or any(d != 1 for d in _pool_axes(getattr(pool, "dilation", 1)))
+        ):
+            raise ValueError("automatic padding requires non-overlapping floor pooling")
+        strides.append(stride)
+    upsampling = [
+        layer.conv3d_transpose
+        for layer in adapter.unet.decoder.layers
+        if hasattr(layer, "conv3d_transpose")
+    ]
+    if len(upsampling) != len(strides):
+        raise ValueError("automatic padding requires matched pooling/upsampling stages")
+    for conv, stride in zip(upsampling, reversed(strides)):
+        # A transposed convolution must map n pooled cells back to n * stride.
+        if (
+            not isinstance(conv, nn.ConvTranspose3d)
+            or conv.stride != stride
+            or any(
+                dilation * (kernel - 1) + out_pad + 1 != step + 2 * pad
+                for step, pad, dilation, kernel, out_pad in zip(
+                    stride,
+                    conv.padding,
+                    conv.dilation,
+                    conv.kernel_size,
+                    conv.output_padding,
+                )
+            )
+        ):
+            raise ValueError(
+                "automatic padding requires exact inverse-size transpose upsampling"
+            )
+    for conv in adapter.unet.modules():
+        if isinstance(conv, nn.Conv3d):
+            _require_same_convolution(conv)
+    alignment = tuple(math.prod(s[axis] for s in strides) for axis in range(3))
+    if dimension == 2 and (
+        adapter._t_tile < alignment[2] or adapter._t_tile % alignment[2]
+    ):
+        raise ValueError(
+            "automatic padding cannot align the U-Net adapter's tiled axis"
+        )
+    return alignment[:dimension], [list(s) for s in strides]
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +547,77 @@ class SpatialBranch(Module):
         self._channel_first_permute = _channel_first_permute(dimension)
         self._channel_last_permute = _channel_last_permute(dimension)
         self._interp_mode = layers["interp_mode"]
+
+    def automatic_padding_requirements(self) -> dict:
+        r"""Derive the structural requirements for this branch's grid.
+
+        Each U-Net restores its input shape, so the common alignment is the
+        least common multiple of its per-axis pooling factors across modules.
+        A fixed internal resolution must itself satisfy the layer constraints.
+        In that case the input grid may have any positive spatial dimensions.
+
+        Returns
+        -------
+        dict
+            JSON-serializable input-grid and internal-layer constraints,
+            including the Fourier modes, pooling strides and convolution kernels.
+        """
+        dim = self.dimension
+        alignment = [1] * dim
+        unet_strides = []
+        for adapter in self.unet_modules:
+            required, strides = _unet_padding_requirements(adapter, dim)
+            alignment = [math.lcm(a, b) for a, b in zip(alignment, required)]
+            unet_strides.append(strides)
+        kernels = []
+        for block in self.conv_modules:
+            if (
+                not isinstance(block, nn.Sequential)
+                or not block
+                or not isinstance(block[0], _DIM_LAYERS[dim]["Conv"])
+            ):
+                raise ValueError(
+                    "automatic padding requires the known convolution stack"
+                )
+            _require_same_convolution(block[0])
+            kernels.append(list(block[0].kernel_size))
+        minimum = list(alignment)
+        spectral_modes = []
+        for spectral in self.spectral_convs:
+            if type(spectral) is not _DIM_LAYERS[dim]["SpectralConv"]:
+                raise ValueError(
+                    "automatic padding requires a supported spectral layer"
+                )
+            modes = [getattr(spectral, f"modes{axis + 1}") for axis in range(dim)]
+            if any(not isinstance(m, int) or m < 1 for m in modes):
+                raise ValueError(
+                    "automatic padding requires positive integer Fourier modes"
+                )
+            # Full FFT axes retain disjoint +/- bands. The final rFFT axis
+            # retains only nonnegative bins and needs floor(N/2)+1 >= modes.
+            needed = [2 * m for m in modes[:-1]] + [max(1, 2 * (modes[-1] - 1))]
+            minimum = [max(a, b) for a, b in zip(minimum, needed)]
+            spectral_modes.append(modes)
+        internal = self.internal_resolution
+        if internal is not None and (
+            len(internal) != dim
+            or any(not isinstance(n, int) or n < 1 for n in internal)
+            or any(n < m or n % a for n, m, a in zip(internal, minimum, alignment))
+        ):
+            raise ValueError(
+                "internal_resolution does not satisfy automatic padding's pooling/Fourier requirements"
+            )
+        return {
+            "dimension": dim,
+            "alignment": [1] * dim if internal is not None else alignment,
+            "minimum_shape": [1] * dim if internal is not None else minimum,
+            "layer_alignment": alignment,
+            "layer_minimum_shape": minimum,
+            "internal_resolution": list(internal) if internal is not None else None,
+            "spectral_modes": spectral_modes,
+            "unet_pooling_strides": unet_strides,
+            "conv_kernels": kernels,
+        }
 
     def _build_coord_features(self, x: Tensor) -> Tensor:
         """Build a channels-last coordinate-feature tensor matching ``x``.
