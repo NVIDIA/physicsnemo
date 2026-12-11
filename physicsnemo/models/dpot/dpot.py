@@ -386,7 +386,7 @@ class TimeAggregator(nn.Module):
             gamma = torch.linspace(-10, 10, embed_dim)
             self.gamma = nn.Parameter(2 ** gamma.unsqueeze(0))  # (1, C)
         elif mode != "mlp":
-            raise ValueError("Unsupported TimeAggregator mode: {mode}")
+            raise ValueError(f"Unsupported TimeAggregator mode: {mode}")
 
     def forward(self, x: Tensor) -> Tensor:  # noqa: D401
         if not torch.compiler.is_compiling():
