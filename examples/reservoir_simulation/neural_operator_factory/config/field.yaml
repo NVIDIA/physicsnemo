@@ -19,8 +19,9 @@ defaults:
   - _self_
 
 mapping:
-  mode: fixed_native  # dense, fixed_native, or fixed_geometric
+  mode: fixed_native  # dense, fixed_native, fixed_geometric, or fixed_hydraulic
   latent_shape: null  # Defaults to the prepared grid dimensions.
+  transmissibility_cutoff: 0.0  # Hydraulic mapping uses connections above this value in raw METRIC units.
 
 device: cpu
 hydra:

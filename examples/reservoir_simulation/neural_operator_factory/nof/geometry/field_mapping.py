@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import OrderedDict
 from collections.abc import Sequence
 from operator import index
 
@@ -333,7 +334,7 @@ def build_field_map(
 class FixedPointCloudOperator(nn.Module):
     """Apply a dense field operator to fixed-map active-cell inputs and history."""
 
-    def __init__(self, core: nn.Module, mapping: NativeGridMap | FixedGridMap):
+    def __init__(self, core: nn.Module, mapping: nn.Module):
         super().__init__()
         self.model = core
         self.mapping = mapping
@@ -394,6 +395,85 @@ class FixedPointCloudOperator(nn.Module):
                 target_times = x[0, 0, :, -1]
             prediction = self.model(grid, target_times=target_times, x_branch2=second)
         return self.mapping.decode(prediction)
+
+
+class CaseHydraulicOperator(nn.Module):
+    """Share field weights and resolve each realization's fixed transfer at rollout start.
+
+    A bound view owns its map for the entire forecast. The parent stores only
+    learned weights in its state dict. Rebuildable map buffers are bounded in
+    memory and shared by realizations with identical verified properties.
+    """
+
+    _cache_limit = 128 * 1024**2
+
+    def __init__(self, core, geometry_fingerprint, latent_shape, cutoff):
+        super().__init__()
+        self.model = core
+        self.consumes_previous_state = getattr(core, "consumes_previous_state", False)
+        self.previous_state_in_primary = getattr(
+            core, "previous_state_in_primary", False
+        )
+        self._geometry_fingerprint = geometry_fingerprint
+        self._latent_shape = None if latent_shape is None else _shape(latent_shape, 1)
+        self._cutoff = cutoff
+        self._maps = OrderedDict()
+        self._resident_bytes = 0
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    @property
+    def hydraulic_contract(self):
+        """Describe the transfer policy alongside the prepared manifest identity."""
+        from .hydraulic import HydraulicGridMap
+
+        return {
+            "algorithm": HydraulicGridMap.algorithm,
+            "latent_shape": list(self._latent_shape)
+            if self._latent_shape is not None
+            else None,
+            "transmissibility_cutoff": self._cutoff,
+        }
+
+    def _apply(self, fn, recurse=True):
+        self._maps.clear()
+        self._resident_bytes = 0
+        return super()._apply(fn, recurse)
+
+    def for_case(self, dataset, case_id):
+        """Return a view with a fixed map for this case on the current device."""
+        from .hydraulic import HydraulicGridMap
+
+        if dataset.records[0].geometry_fingerprint != self._geometry_fingerprint:
+            raise ValueError("Hydraulic field operators require shared grid topology")
+        key = dataset.hydraulic_key(case_id)
+        if key in self._maps:
+            self._maps.move_to_end(key)
+            mapping, _ = self._maps[key]
+        else:
+            pore_volume, transmissibility = dataset.hydraulic_properties(case_id)
+            mapping = HydraulicGridMap(
+                dataset.grid,
+                pore_volume,
+                transmissibility,
+                latent_shape=self._latent_shape,
+                transmissibility_cutoff=self._cutoff,
+            ).to(self._device_anchor.device)
+            size = sum(buffer.nbytes for buffer in mapping.buffers())
+            if size <= self._cache_limit:
+                while self._resident_bytes + size > self._cache_limit:
+                    _, (_, evicted) = self._maps.popitem(last=False)
+                    self._resident_bytes -= evicted
+                self._maps[key] = (mapping, size)
+                self._resident_bytes += size
+        view = FixedPointCloudOperator(self.model, mapping)
+        view.training = self.training
+        return view
+
+    def forward(self, *args, **kwargs):
+        """Require an explicit case so a previous realization's weights cannot leak."""
+        raise ValueError(
+            "Bind fixed_hydraulic with for_case(dataset, case_id) before forecasting"
+        )
 
 
 def compose_field_mapping(

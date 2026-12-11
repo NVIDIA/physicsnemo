@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Adds conservative hydraulic point-cloud mapping to the reservoir recipe.
+  Realizations can share a grid and use their own connection transmissibilities
+  and pore volumes for field forecasts and well responses.
 - The reservoir recipe can train a four-layer spatial FNO on single or joint
   field targets using dense or fixed point-cloud mapping.
 - The spatial FNO supports the learned reservoir well head with optional analytic

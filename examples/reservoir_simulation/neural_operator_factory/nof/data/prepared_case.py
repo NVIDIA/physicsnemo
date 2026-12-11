@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -611,12 +611,18 @@ def reservoir_grid_from_ecl_reader(
         "simulator_length_unit",
     ),
     source_fingerprint: Optional[str] = None,
+    require_hydraulic: bool = False,
 ) -> ReservoirGridData:
     """Build the canonical grid by composing existing EclReader and Grid APIs."""
     from sim_utils import Grid
 
-    init_data = reader.read_init(list(_GRID_INIT_KEYS))
-    egrid_data = reader.read_egrid(list(_GRID_EGRID_KEYS))
+    if require_hydraulic:
+        from nof.data.hydraulic_source import read_hydraulic_grid_inputs
+
+        init_data, egrid_data = read_hydraulic_grid_inputs(reader)
+    else:
+        init_data = reader.read_init(list(_GRID_INIT_KEYS))
+        egrid_data = reader.read_egrid(list(_GRID_EGRID_KEYS))
     required_init = ("INTEHEAD", "PORV")
     required_egrid = ("COORD", "ZCORN", "FILEHEAD")
     missing = [
@@ -637,6 +643,45 @@ def reservoir_grid_from_ecl_reader(
         Grid(grid_init, egrid_data),
         coordinate_units=coordinate_units,
         source_fingerprint=source_fingerprint,
+    )
+
+
+def write_hydraulic_properties(root: Path, grid: ReservoirGridData, key: str) -> None:
+    """Store one distinct realization's PV and linear T without duplicating its topology."""
+    path = root / "hydraulics" / f"{key}.pt"
+    if not path.exists():
+        _atomic_torch_save(
+            path,
+            {"pore_volume": grid.cell_measure, "transmissibility": grid.edge_weights},
+            overwrite=False,
+        )
+
+
+def load_hydraulic_properties(
+    root: Path,
+    grid: ReservoirGridData,
+    key: str,
+    shared_key: str,
+) -> tuple[Tensor, Tensor]:
+    """Verify the requested realization's properties on the already loaded support."""
+    if key != shared_key:
+        path = root / "hydraulics" / f"{key}.pt"
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        grid = replace(
+            grid,
+            cell_measure=payload["pore_volume"],
+            edge_weights=payload["transmissibility"],
+        )
+        if grid.fingerprint != key:
+            raise ValueError(
+                "Hydraulic property fingerprint differs from prepared content"
+            )
+    if grid.cell_measure is None or (
+        grid.edges is not None and grid.edge_weights is None
+    ):
+        raise ValueError("Prepared hydraulic properties are incomplete")
+    return grid.cell_measure, (
+        grid.edge_weights if grid.edges is not None else grid.cell_measure.new_empty(0)
     )
 
 

@@ -34,6 +34,7 @@ from nof.data.prepared_artifact import (
 )
 from nof.data.prepared_case import (
     PreparedReservoirCase,
+    load_hydraulic_properties,
     load_prepared_case,
     load_reservoir_grid,
 )
@@ -126,6 +127,7 @@ class PreparedReservoirDataset(Dataset):
         by_id = {record.case_id: record for record in manifest.cases}
         self.records = tuple(by_id[case_id] for case_id in manifest.splits[self.mode])
         self.case_names = tuple(record.case_id for record in self.records)
+        self._case_records = {record.case_id: record for record in self.records}
         self.timestep_ids = manifest.timestep_ids
         self.time_steps = len(self.timestep_ids)
         self.channel_names = self.input_channel_names = manifest.input_channel_names
@@ -185,6 +187,29 @@ class PreparedReservoirDataset(Dataset):
             self.normalization_population_status = "not_applied"
             self.normalization_source_case_names = None
             self.normalization_source_timestep_ids = None
+
+    def hydraulic_key(self, case_id: str) -> str:
+        """Return this split's verified preparation identity for shared support, PV and T."""
+        if case_id not in self._case_records:
+            raise ValueError(
+                f"Hydraulic case {case_id!r} is outside the {self.mode} split"
+            )
+        key = self._case_records[case_id].hydraulic_fingerprint
+        if key is None:
+            raise ValueError(
+                "Hydraulic sources were not verified. Prepare this corpus with "
+                "representation.mapping.property_policy=per_realization"
+            )
+        return key
+
+    def hydraulic_properties(self, case_id: str) -> tuple[Tensor, Tensor]:
+        """Load linear METRIC pore volume and transmissibility in active-cell and edge order."""
+        return load_hydraulic_properties(
+            self.root,
+            self.grid,
+            self.hydraulic_key(case_id),
+            self.records[0].geometry_fingerprint,
+        )
 
     def __len__(self) -> int:
         return len(self.records)

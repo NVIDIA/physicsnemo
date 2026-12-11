@@ -57,8 +57,9 @@ def write_simulation_cases(
     if active_mask is None:
         active_mask = [1] * (nx * ny * nz - 1) + [0]
     active = sum(active_mask)
+    default_faces = {key: np.ones(active) for key in ("TRANX", "TRANY", "TRANZ")}
     if transmissibility is None:
-        transmissibility = {key: np.ones(active) for key in ("TRANX", "TRANY", "TRANZ")}
+        transmissibility = default_faces
     pillars = [
         (i + j * shear, j, 0, i + j * shear, j, nz)
         for j in range(ny + 1)
@@ -74,10 +75,15 @@ def write_simulation_cases(
         case.with_suffix(".DATA").write_text("-- manufactured binary output fixture\n")
         case.with_suffix(".EGRID").write_bytes(grid)
         head = np.zeros(100, dtype=np.int32)
-        head[8:11] = shape
+        head[2] = 1  # METRIC simulator output.
+        head[8:12] = (*shape, active)
         init = _record("INTEHEAD", head, ">i4") + _record("PORV", active_mask, ">f4")
         init += _record("PERMX", np.arange(1, active + 1), ">f4")
-        for key, values in transmissibility.items():
+        conductance = transmissibility
+        if isinstance(conductance, (list, tuple)):
+            # Per-realization overrides keep unspecified directions open.
+            conductance = {**default_faces, **conductance[realization]}
+        for key, values in conductance.items():
             init += _record(key, values, ">f4")
         if feedback_inputs:
             init += _record("PVTNUM", np.ones(active), ">i4")

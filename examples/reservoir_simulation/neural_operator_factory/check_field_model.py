@@ -20,7 +20,7 @@ import json
 import hydra
 import torch
 from nof.field import build_field_operator, open_field_dataset
-from nof.forecast import predict_from_state
+from nof.forecast import field_for_case, predict_from_state
 from omegaconf import DictConfig, OmegaConf
 
 
@@ -45,12 +45,12 @@ def main(cfg: DictConfig) -> None:
         build_field_operator(
             OmegaConf.to_container(cfg.arch, resolve=True),
             dataset,
-            mode=cfg.mapping.mode,
-            latent_shape=cfg.mapping.latent_shape,
+            **OmegaConf.to_container(cfg.mapping, resolve=True),
         )
         .to(cfg.device)
         .eval()
     )
+    model = field_for_case(model, dataset, dataset.case_names[0])
     horizon = int(cfg.arch.output_window)
     if dataset.time_steps <= horizon:
         raise ValueError(

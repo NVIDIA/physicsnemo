@@ -28,8 +28,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numpy as np
 import logging
+
+import numpy as np
 
 NUM_MAX_DIMENS = 3
 
@@ -63,7 +64,8 @@ class Grid:
         self._compute_connections()
         self._compute_total_tran(init_data)
 
-    def ijk_from_I_J_K(self, I: int, J: int, K: int) -> int:
+    def ijk_from_I_J_K(self, I: int, J: int, K: int) -> int:  # noqa: E741 - public IJK keywords
+        """Return the one-based global cell number for one-based IJK indices."""
         return I + (J - 1) * self.nx + (K - 1) * self.nx * self.ny
 
     def get_conx_tran(self) -> tuple:
@@ -258,7 +260,7 @@ class Grid:
             conx.append(np.column_stack((idx1.ravel(order="F"), idx2.ravel(order="F"))))
 
         # Stack all connections into a single array
-        conx = np.vstack(conx)
+        conx = np.vstack(conx) if conx else np.empty((0, 2), dtype=int)
 
         # Non-neighboring connections (NNC)
         # NNC1/NNC2 are 1-based ECLIPSE global cell indices

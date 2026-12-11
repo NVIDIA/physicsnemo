@@ -68,6 +68,8 @@ def _models(case, spec, dataset, device):
         "target_order": list(dataset.output_channel_names),
     }
     field = build_field_operator(spec["arch"], dataset, **spec["mapping"]).to(device)
+    if spec["mapping"]["mode"] == "fixed_hydraulic":
+        identity["hydraulic_mapping"] = field.hydraulic_contract
     if getattr(field, "previous_state_in_primary", False):
         identity["forcing_order"] = list(dataset.input_channel_names)
     well_cfg = spec["well"]
@@ -298,6 +300,9 @@ def _train(cfg, device):
                 len(train_data.input_channel_names) + feedback_width,
                 train_data.num_output_channels,
             )
+        if spec["mapping"]["mode"] != "fixed_hydraulic":
+            spec["mapping"] = dict(spec["mapping"])
+            spec["mapping"].pop("transmissibility_cutoff", None)
         contract = {
             "spec": spec,
             "identity": identity,

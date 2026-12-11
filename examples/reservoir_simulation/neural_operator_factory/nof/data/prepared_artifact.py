@@ -140,6 +140,7 @@ class PreparedCaseArtifact:
     artifact_sha256: str
     geometry_fingerprint: str
     source_fingerprint: Optional[str] = None
+    hydraulic_fingerprint: Optional[str] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "case_id", _identity(self.case_id, "case_id"))
@@ -159,6 +160,13 @@ class PreparedCaseArtifact:
                 _digest(self.source_fingerprint, "source_fingerprint"),
             )
 
+        if self.hydraulic_fingerprint is not None:
+            object.__setattr__(
+                self,
+                "hydraulic_fingerprint",
+                _digest(self.hydraulic_fingerprint, "hydraulic_fingerprint"),
+            )
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize a realization's artifact path, checksums and geometry identity."""
         payload = {
@@ -169,6 +177,8 @@ class PreparedCaseArtifact:
         }
         if self.source_fingerprint is not None:
             payload["source_fingerprint"] = self.source_fingerprint
+        if self.hydraulic_fingerprint is not None:
+            payload["hydraulic_fingerprint"] = self.hydraulic_fingerprint
         return payload
 
     @classmethod
