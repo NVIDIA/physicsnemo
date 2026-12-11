@@ -302,6 +302,28 @@ your case profile.
 python train.py well=off case.run_root=./field_only_run
 ```
 
+To train the [four-layer spatial FNO](config/model/fno3d.yaml) with learned
+well responses, prepare the field and well corpora for either joint phase
+configuration. Choose how well pressure enters the next forecast at training.
+
+```bash
+python train.py model=fno3d well=temporal well.feedback=analytic case.run_root=./fno_analytic
+python evaluate.py case.run_root=./fno_analytic
+```
+
+Use `well.feedback=off` in a new run directory to train the same learned head
+without feeding pressure back. In both settings the head reports BHP and free
+rates from predicted fields at active completions. Use `model=fno3d well=off`
+for a field-only run with one target or either joint phase configuration.
+
+At each report the FNO packs the known inputs, the optional producer and
+injector BHP channels, and the previous field prediction, in that order.
+The initial field report supplies the seed. With `mapping.mode=fixed_native`
+or `fixed_geometric`, the FNO encodes those channels together and decodes
+its prediction to the original active cells before sampling well completions.
+Use `mapping.mode=dense` for a native-grid run. Evaluation restores the
+training choices from the selected checkpoint.
+
 Each completed epoch writes training and validation metrics to `epochs.jsonl`.
 The lowest validation field loss selects `best.pt` for evaluation. Training also
 saves `latest.pt` with the field and well weights, optimizer, scheduler, and

@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The reservoir recipe can train a four-layer spatial FNO on single or joint
+  field targets using dense or fixed point-cloud mapping.
+- The spatial FNO supports the learned reservoir well head with optional analytic
+  bottom-hole pressure feedback for oil/water and oil/water/gas forecasts.
 - The reservoir Neural Operator Factory example prepares active-cell field
   datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
 - Reads case-local well restart and summary records for reservoir simulations.

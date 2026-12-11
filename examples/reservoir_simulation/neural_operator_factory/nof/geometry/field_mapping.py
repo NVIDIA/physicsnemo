@@ -340,6 +340,9 @@ class FixedPointCloudOperator(nn.Module):
         self.branch2_source = getattr(core, "branch2_source", None)
         self.has_branch2 = getattr(core, "has_branch2", False)
         self.consumes_previous_state = getattr(core, "consumes_previous_state", False)
+        self.previous_state_in_primary = getattr(
+            core, "previous_state_in_primary", False
+        )
         self.has_temporal_projection = getattr(core, "has_temporal_projection", False)
 
     @property
@@ -385,7 +388,7 @@ class FixedPointCloudOperator(nn.Module):
                 grid, query_coordinates=query_coordinates, x_branch2=second
             )
         else:
-            if target_times is None:
+            if target_times is None and not self.previous_state_in_primary:
                 # The shared-time convention puts time in the final input
                 # channel. The first dense corner can be an inactive zero.
                 target_times = x[0, 0, :, -1]
