@@ -127,13 +127,13 @@ def _models(case, spec, dataset, device):
     from wells.forecast import TemporalWellModel
 
     head = TemporalWellModel(bundle, **well_cfg["head"]).to(device)
-    fields = {ch.keyword.upper() for ch in dataset.target_channel_specs}
-    phases = {
-        "oil_water_v1": {"PRESSURE", "SWAT"},
-        "three_phase_v1": {"PRESSURE", "SWAT", "SGAS"},
-    }
-    if fields != phases[head.phase_profile]:
-        raise ValueError("Well scaler phases differ from the prepared field targets")
+    fields = [ch.keyword.lower() for ch in dataset.target_channel_specs]
+    required = bundle["schema"]["phase_schema"]["completion_fields"]
+    if sorted(fields) != sorted(required):
+        raise ValueError(
+            f"Active wells require predicted {', '.join(required)} for {head.phase_profile}; "
+            f"selected {', '.join(fields)}. Use well=off for a partial field state."
+        )
     feedback = None
     if feedback_source == "analytic":
         from wells.analytic import AnalyticBHP
@@ -300,11 +300,14 @@ def _train(cfg, device):
                 root,
                 spec["mapping"]["mode"],
                 split=split,
+                target_fields=case.get("target_fields"),
                 verify_split_only=True,
                 shared_verification=True,
             )
             for split in ("train", "val")
         ]
+        if train_data.output_channel_names != train_data.manifest.target_channel_names:
+            spec["target_fields"] = list(train_data.output_channel_names)
         _configure_field_loss(options, train_data, resume)
         locations = forecast_query_locations(
             case.get("query_locations"), spec["arch"], train_data, spec["mapping"]
@@ -567,13 +570,24 @@ def _evaluate(cfg, device):
         if checkpoint.get("schema_version") not in (1, 2) or "kind" in checkpoint:
             raise ValueError("Unsupported forecast checkpoint version")
         spec = checkpoint["spec"]
+        requested_targets = case.get("target_fields")
+        if requested_targets is None:
+            requested_targets = spec.get("target_fields")
         dataset = open_field_dataset(
             _path(case, "corpus_root"),
             spec["mapping"]["mode"],
             split=split,
+            target_fields=requested_targets,
             verify_split_only=True,
             shared_verification=True,
         )
+        saved_targets = spec.get(
+            "target_fields", list(dataset.manifest.target_channel_names)
+        )
+        if list(dataset.output_channel_names) != saved_targets:
+            raise ValueError(
+                f"Requested target order differs from the checkpoint: expected {saved_targets}"
+            )
         keywords = _field_keywords(dataset)
         loss_types, norm_floor = checkpoint_field_losses(
             checkpoint["training"],

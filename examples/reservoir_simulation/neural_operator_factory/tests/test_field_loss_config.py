@@ -22,14 +22,24 @@ from nof.experiment import evaluate, train
 from nof.field import open_field_dataset
 
 from .distributed_fixture import prepare_training
+from .test_fno3d import _config, _prepare
 
 
 @pytest.mark.parametrize("gas,mode", [(False, "dense"), (True, "fixed_geometric")])
-def test_configured_field_objective(tmp_path, gas, mode):
+@pytest.mark.parametrize("selected_fno", [False, True], ids=["norne", "selected-fno"])
+def test_configured_field_objective(tmp_path, gas, mode, selected_fno):
     """Recover a weighted active-cell objective independently from physical errors."""
     names = ("pressure", "swat", "sgas") if gas else ("pressure", "swat")
-    cfg = prepare_training(tmp_path, gas, mapping=mode)
     run = tmp_path / "run"
+    if selected_fno:
+        root = _prepare(tmp_path, names)
+        cfg = _config(root, run, mode)
+        selected = list(reversed(names))
+        cfg["case"]["target_fields"] = selected
+    else:
+        cfg = prepare_training(tmp_path, gas, mapping=mode)
+        root = cfg["case"]["corpus_root"]
+        selected = list(names)
     options = cfg["training"]
     options["field_losses"] = {"PRESSURE": "mse", "SWAT": "l1", "SGAS": "mse"}
     options["field_weights"] = {"PRESSURE": 0.75, "SWAT": 2.0, "SGAS": 0.5}
@@ -37,13 +47,13 @@ def test_configured_field_objective(tmp_path, gas, mode):
     policy = torch.load(run / "best.pt", weights_only=True)["training"]
     assert policy["relative_l2_min_norm"] == 1e-3
     assert policy["field_losses"] == {
-        s.upper(): options["field_losses"][s.upper()] for s in names
+        s.upper(): options["field_losses"][s.upper()] for s in selected
     }
     report = evaluate({"case": cfg["case"], "split": "val", "device": "cpu"})
-    data = open_field_dataset(cfg["case"]["corpus_root"], mode, split="val")
+    data = open_field_dataset(root, mode, split="val", target_fields=selected)
     assert len(data) == 1
     expected = 0.0
-    for name, std in zip(names, data.output_std.flatten().tolist(), strict=True):
+    for name, std in zip(selected, data.output_std.flatten().tolist(), strict=True):
         metrics = report["field"][name]
         normalized = (
             metrics["mae"] / std if name == "swat" else (metrics["rmse"] / std) ** 2
