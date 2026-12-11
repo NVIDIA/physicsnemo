@@ -1,0 +1,542 @@
+# Neural Operator Factory for reservoir simulation
+
+## Overview
+
+The Norne example prepares an ensemble of OPM/ECLIPSE simulations for field
+forecasting. It preserves the identity of each active cell across report steps
+and keeps entire realizations together when splitting the ensemble. The same
+reader supports oil/water and oil/water/gas forecasts. The field model uses a
+temporal neural operator with separate branches for known inputs and previous
+reservoir states. A learned well head uses predicted fields at the completions
+to forecast bottomhole pressure (BHP) and phase rates. Analytically computed
+BHP feeds the next field prediction. The default Norne case uses the input layout,
+architecture and well coupling evaluated in the [61-step Norne forecast](#norne-test-results).
+
+## Quick start
+
+### 1. Supply simulator outputs
+
+From the PhysicsNeMo repository root, install the package and enter the example
+directory. Run the remaining commands from there.
+
+```bash
+python -m pip install -e .
+cd examples/reservoir_simulation/neural_operator_factory
+python -m pip install -r requirements.txt
+```
+
+You supply the simulator outputs and train the model you will evaluate. For
+each realization, place its deck and matching binary outputs in the same
+directory. A case named `case01` needs the following files.
+
+- `case01.DATA` or `case01.AFI`, plus `case01.INIT` and `case01.EGRID`.
+- `case01.UNRST` or numbered restart files such as `case01.X0001`, including
+  field states, report times and well/completion records.
+- The schedule and its include files, with known well controls and completion
+  locations. The defaults use METRIC units.
+- `case01.SMSPEC` and `case01.UNSMRY` (or numbered `.S####` files) for well
+  responses. For restart-based well responses, see [step 4](#4-prepare-well-inputs).
+
+Use INIT files containing `PERMX`, `PERMZ`, `PORO`, `PORV` and `NTG`.
+Supply matching METRIC fluid and rock tables for the analytic well calculation.
+The [feedback inputs](#analytic-bhp-feedback) list the required region and fluid properties
+for each phase configuration. Pressure is in bar and saturations are fractions.
+
+### 2. Configure the case
+
+All stages select [`case=norne`](config/case/norne.yaml) by default. Set these
+paths once in that file before running the commands below.
+
+| Case setting | What to supply |
+| --- | --- |
+| `simulation_root` | Directory containing your simulations. |
+| `corpus_root` | New field-corpus directory outside the simulator directory. |
+| `well_root` | New well-corpus directory outside the simulator and field directories. |
+| `feedback_fluid` | Your METRIC fluid and rock tables in JSON format. |
+| `run_root` | New training output directory, reused for evaluation. |
+
+For another reservoir, copy the Norne case YAML to `config/case/my_reservoir.yaml`,
+edit its dataset ID, paths, report IDs, split sizes and available input channels,
+and pass `case=my_reservoir` to each command. Review the [well-control policy](#analytic-bhp-feedback)
+and the time-channel divisor for your simulations. The [preparation config](config/prepare.yaml)
+controls file discovery, geometry selection and normalization.
+
+Norne uses report 2 as the initial state and forecasts reports 3–63. Report
+IDs are zero-based positions in a unified restart and numeric suffixes in a
+numbered restart series. For example, `case01.X0007` is step 7. Select
+reports with strictly increasing elapsed simulator times. The default split is
+400/50/50. For your ensemble, supply three positive realization counts in
+train, validation and test order that sum to the number of selected cases.
+
+| Phase configuration | Preparation preset | Ordered targets |
+| --- | --- | --- |
+| Oil/water/gas | `prepare` (default) | Pressure, SWAT, SGAS |
+| Oil/water | [`prepare_oil_water`](config/prepare_oil_water.yaml) | Pressure, SWAT |
+
+#### Field and well inputs
+
+| Field branch 1 | Channels in stored order |
+| --- | --- |
+| Rock and active mask | `PERMX_log10, PERMZ_log10, PORO, PORV_norm, NTG, ACTNUM` |
+| Well indicator and grid | `WCID, grid_x, grid_y, grid_z, grid_t` |
+| Planned well controls | `ORAT, WWIR, WGIR, WELL_OPEN, IS_PRODUCER, IS_INJECTOR` |
+| BHP appended during rollout | `WBHP_PRD, WBHP_INJ` |
+
+The field preparer derives the mask from grid support, divides pore volume
+by the maximum over active cells and scales each physical cell-centre
+coordinate to the range [0, 1] on those cells. The geometry mapping uses
+logical IJK. The time feature uses elapsed simulator days from DOUBHEAD
+divided by 3,260. Set the time
+divisor to a duration appropriate to your own case. The well head uses physical
+elapsed days for its intervals.
+
+Supply the known operating schedule and explicit COMPDAT locations, including
+the deck's referenced schedule files. The rate channels contain declared
+targets. The signed well indicator uses scheduled-open producer (−1) and
+injector (+1) cells. The rate and role planes use each well's declared completion
+cells. The separate open flag carries well-level status. Each active completion
+cell must belong to a single well in the declared schedule.
+
+Normalization uses training realizations only. Rock, well indicator and
+coordinate inputs use the logical-grid population, with zero fill on inactive
+cells. Time covers the entire grid. Control and feedback scalers include
+physical zeros on completion support. Outside that support the standardized
+well-control planes stay zero. The reported BHP and rates come from the learned
+head. Observed BHP seeds the initial planes. The analytic solver supplies
+feedback on subsequent steps.
+
+### 3. Prepare the corpus
+
+From the example directory, run field preparation using the shared paths.
+
+```bash
+python preprocessing/prepare_reservoir.py
+```
+
+For oil/water data, run `python preprocessing/prepare_reservoir.py --config-name prepare_oil_water`
+instead. This is the only stage that needs a different phase preset. Well
+preparation, training and evaluation read the field order from the prepared
+corpus or checkpoint. If you run both phase configurations, give each its own
+`corpus_root`, `well_root` and `run_root`.
+
+Hydra also accepts case overrides, for example `'case.split_sizes=[3,1,1]'` and
+`'case.report_steps=[0,1,2,3,4,5]'` for a five-realization, six-report ensemble.
+
+### 4. Prepare well inputs
+
+Run well preparation after field preparation. It reads `case.feedback_fluid`
+and builds the analytic feedback inputs and training scalers. Field-only
+forecasts can proceed directly to step 5.
+
+```bash
+python preprocessing/prepare_wells.py
+```
+
+The [well stage](config/prepare_wells.yaml) uses the field manifest's phase
+configuration, realizations, split and report IDs. Supply METRIC OPM/ECLIPSE
+decks with uppercase, column-one schedule keywords and binary restart well
+tables. Supply the schedule used for that simulation, including its original
+`START` date for calendar events. Nested schedule include paths resolve from
+the main deck directory. Use matching oil/water or oil/water/gas simulator
+outputs and consistent elapsed report times for fields, well records and
+summaries. A realization may contain no wells.
+
+By default well rates and BHP come from the case's `.SMSPEC` and `.UNSMRY`
+(or numbered `.S####`) summary outputs. The stage matches each well by name
+and its report time within 0.001 day. If only restart responses are available,
+set `response_source=restart` for the whole corpus. The manifest records the
+chosen source. Rates and BHP from the two sources can differ.
+
+The case files join completions to active field rows by logical IJK and keep
+well identity local to each realization and report. This supports producers,
+injectors, changing locations, and opening or shutting wells. Declared controls
+come from `WCONPROD`, `WCONINJE`, `WCONHIST` and whole-well `WELOPEN`.
+At a `DATES` or `TSTEP` edge the reported flow belongs to the interval ending
+there. History RESV retains its declared phase rates. Each case also records
+dated schedule context, including group injection constraints, completion
+declarations and well tests. These events support provenance. The feature
+builder consumes individual well controls, and a realized group-controlled
+report is excluded from response scoring. An unsupported individual control
+(such as GRUP or THP) or unrecognized schedule keyword raises an error.
+
+`manifest.json` indexes the case files and binds them to the field manifest.
+Each completion contains physical **reference** fields for fitting the well
+input scalers. During forecasting, supply predicted fields at those locations.
+Observed responses and realized controls are label and scoring data. The
+eligibility mask excludes prescribed or missing responses. The well stage
+fits `temporal_scaling.pt` from training realizations only. Its absence is
+explicit in the manifest when training contains no usable well inputs.
+
+Use `load_well_case` and `load_well_scalers` from `nof.data.prepare_wells` to
+verify the artifacts against the field manifest. To construct the learned
+head's inputs at forecast time, call `nof.data.well_scalers.build_well_features`
+with the report, phase profile, elapsed interval, and **predicted** active-cell
+pressure and saturation tensors in physical units. For a future forecast,
+supply the wells and completion locations known at that lead, including any
+planned workovers. The function returns well names, the feature matrix and a
+validity mask for wells with completions.
+
+### 5. Check the field model
+
+Check the field operator against the prepared field corpus.
+
+```bash
+python check_field_model.py
+```
+
+This field-only check builds a fresh operator, runs the first training realization
+and prints its field order, report IDs and active prediction shape. It reads
+the number and order of output fields from the prepared manifest, so the same
+command works for either phase configuration.
+
+The [field stage](config/field.yaml) selects the mapping. Each mode can read
+the same prepared corpus.
+
+| `mapping.mode` | Input to the field model |
+| --- | --- |
+| `dense` | Full native IJK grid with active and inactive cells. |
+| `fixed_native` | Exact active-cell scatter and gather on the native IJK grid. |
+| `fixed_geometric` | Volume-weighted encoding on a regular latent grid. |
+
+`fixed_native` uses the native shape and preserves active values exactly in a
+round trip. `fixed_geometric` works in normalized logical IJK coordinates.
+It uses trilinear interpolation in both directions, computes the weights once
+and reuses them for known inputs,
+previous states, and predicted fields. You can set `mapping.latent_shape` for
+this mode. An active extent that is constant along an axis uses one latent
+node along that axis. Interpolation can change field values in a round trip.
+These geometric maps use cell positions and pore volumes. They work with
+unreported transmissibility and preserve any recorded zero weights in the
+prepared data.
+
+When calling a point-mapped model directly, pass the batch's shared forecast
+times as a one-dimensional `target_times` tensor. If you omit the query, the
+model reads the last input channel at the first active cell of the first
+realization and assumes the batch shares those times. The field-check command
+looks up the configured time channel and passes forecast times explicitly.
+Group realizations with different forecast schedules into separate batches.
+
+The [Norne field architecture](config/model/xdeeponet.yaml) uses width 96,
+six Fourier layers per branch, ten modes per spatial axis, a 12-layer time
+trunk and a temporal projection decoder. The Norne preset uses a numeric
+padding of eight. On xDeepONet versions with automatic padding, use
+`arch.padding=auto` to derive the minimum for the selected Fourier modes and
+U-Net branches.
+
+The default has zero U-Net layers.
+To try U-Nets, select the [custom preset](config/model/custom_unet.yaml).
+For example, this uses the recipe U-Net for the known inputs in branch 1
+and the PhysicsNeMo U-Net for the previous state in branch 2.
+
+```bash
+python check_field_model.py model=custom_unet \
+  arch.branch2.layers.unet_type=physicsnemo mapping.mode=fixed_native
+```
+
+To reverse the assignments, override `arch.branch1.layers.unet_type=physicsnemo`
+instead. Both branches default to `custom_unet` in this preset. When editing
+the Fourier preset directly, also set `num_unet_layers` above zero on each
+branch where you want a U-Net. The two selectors are independent.
+
+### 6. Train a forecast model
+
+Both phase configurations use the learned temporal well head and analytic BHP
+feedback by default. Train from the prepared field and well corpora.
+
+```bash
+python train.py
+```
+
+The [training settings](config/train.yaml) control the random seed, epoch
+budget, field loss weights and optimizer. Training uses one realization per
+update on a single device. The initial report seeds the field state. Each later
+step uses the previous prediction and the known forcing.
+
+Choose a loss for each simulator keyword in `training.field_losses`. Norne uses
+relative L2 for pressure and water saturation, and mean absolute error (`l1`)
+for gas saturation. To use mean squared error for water saturation, run
+`python train.py training.field_losses.SWAT=mse`. List the fields you predict.
+For oil/water, the recipe uses the pressure and water saturation entries in the
+prepared output order. At each forecast lead it computes each loss over the
+normalized original active cells and applies its `training.field_weights`
+entry. A missing weight defaults to 1. Evaluation reports MAE and RMSE in
+physical units.
+
+Relative L2 divides the error norm by the larger of the reference norm and
+`training.relative_l2_min_norm`. With the supplied loss map and the default
+`null`, fresh training uses a norm floor of `1e-3` (a squared-norm floor of
+`1e-6`). On resume, `null` inherits the saved floor. An exact match has zero
+loss and zero gradient. Checkpoints created before per-field loss configuration
+retain their original per-keyword losses and `1e-8` norm floor.
+For an older custom case, `training.field_losses=null`
+restores the original keyword rule (L1 for SGAS and relative L2 otherwise).
+Changing a selected loss, weight or floor requires a fresh training run.
+
+Adam applies coupled L2 decay (`training.field_weight_decay`) to trainable
+field parameters outside the named `branch1` and `branch2` modules. Both
+branches are exempt, including their biases. Trunk and decoder biases receive
+the same decay as their weights. The well head uses `training.well_weight_decay`.
+The scheduler advances once per completed training epoch from
+`training.learning_rate` to `training.min_learning_rate` over the full
+`training.epochs` budget. A shorter invocation keeps that schedule.
+To resume a checkpoint created before these settings were available, set
+both weight decays and the minimum learning rate to zero.
+
+The [well head](config/well/temporal.yaml)
+samples predicted fields at current active completions, uses the declared
+controls, and applies three Fourier layers along each well's report history.
+Well loss propagates into the field operator through these completion values.
+The learned head supplies the reported BHP with either feedback setting.
+
+Use this forecast when the future well schedule and completion geometry are
+known at the forecast origin. If simulator decisions change completions in
+response to future conditions, replaying those changes measures performance
+conditional on that geometry. Realized controls and observed responses are
+used to score eligible predictions.
+
+For a field-only run, select `well=off` and give that run its own directory.
+The field corpus still includes any schedule-derived channels declared in
+your case profile.
+
+```bash
+python train.py well=off case.run_root=./field_only_run
+```
+
+To train the [four-layer spatial FNO](config/model/fno3d.yaml) with learned
+well responses, prepare the field and well corpora for either joint phase
+configuration. Choose how well pressure enters the next forecast at training.
+
+```bash
+python train.py model=fno3d well=temporal well.feedback=analytic case.run_root=./fno_analytic
+python evaluate.py case.run_root=./fno_analytic
+```
+
+Use `well.feedback=off` in a new run directory to train the same learned head
+without feeding pressure back. In both settings the head reports BHP and free
+rates from predicted fields at active completions. Use `model=fno3d well=off`
+for a field-only run with one target or either joint phase configuration.
+
+At each report the FNO packs the known inputs, the optional producer and
+injector BHP channels, and the previous field prediction, in that order.
+The initial field report supplies the seed. With `mapping.mode=fixed_native`
+or `fixed_geometric`, the FNO encodes those channels together and decodes
+its prediction to the original active cells before sampling well completions.
+Use `mapping.mode=dense` for a native-grid run. Evaluation restores the
+training choices from the selected checkpoint.
+
+Each completed epoch writes training and validation metrics to `epochs.jsonl`.
+The lowest validation field loss selects `best.pt` for evaluation. Training also
+saves `latest.pt` with the field and well weights, optimizer, scheduler, and
+random state needed to continue from that epoch.
+
+#### Train and resume on one machine
+
+The usual `python train.py` and `python evaluate.py` commands use one device.
+The default `device=auto` uses CUDA when available and otherwise uses CPU.
+To use two local workers, launch the same entry points with `torchrun`. It
+starts both processes and connects them on the same machine. The paths in
+your case profile must be accessible to both workers.
+If an offline container cannot resolve its own hostname, add
+`--local-addr=127.0.0.1` before the script name to use the loopback address.
+
+```bash
+torchrun --standalone --nproc-per-node=2 train.py case.run_root=./parallel_run \
+  training.epochs=300 training.stop_after_epoch=20
+torchrun --standalone --nproc-per-node=2 train.py case.run_root=./parallel_run \
+  training.epochs=300 training.resume=true
+torchrun --standalone --nproc-per-node=2 evaluate.py case.run_root=./parallel_run
+```
+
+With two workers, automatic selection uses GPUs when NCCL and two visible GPUs
+are available. Otherwise both workers use CPU. Set `device=cpu` to explicitly
+use CPU, or `device=cuda` to require one GPU per worker.
+
+The example stops after epoch 20 and resumes at epoch 21. Choose a fresh run
+directory on the first launch. On restart use the same directory, prepared
+inputs, training configuration, total epoch budget, device type and worker
+count. The same overrides work with the single-process commands. After an
+interruption, `training.resume=true` restores the last completed epoch and
+reconciles its selected weights and metric log. Each worker resumes its own
+random state. A run that has only `best.pt` can still be evaluated.
+
+Each optimizer step averages gradients over the participating realizations,
+one per worker, then clips the gradient and updates the weights. A final
+partial batch counts each remaining realization once. BatchNorm uses local
+batch statistics during training and the primary worker's running statistics
+during evaluation. Held-out MAE and RMSE pool physical error sums and counts
+across workers, including for uneven splits. The primary worker writes the
+checkpoints and reports. You can evaluate its selected checkpoint on one
+device or with multiple workers.
+
+#### Analytic BHP feedback
+
+With the default `well.feedback=analytic`, producer and injector BHP supply
+two additional field inputs. The learned head supplies the reported well
+responses. Evaluation restores the training setting from the checkpoint.
+To train the learned head without returning BHP to the field model, select
+`well.feedback=off` at training. You can reuse the prepared well corpus.
+To prepare wells without material tables, set `feedback_fluid: null` and
+`feedback_scaling: observed_role` in your case YAML and train with feedback off.
+
+The fluid file has `schema_version: 1`, `unit_system: METRIC`, a
+`phase_profile`, and `pvt_regions` and `scal_regions` keyed by positive
+region IDs as strings. Each region uses the simulator's METRIC table columns.
+The [manufactured fluid tables](tests/analytic_fixture.py) show the JSON
+structure for both phase profiles.
+
+| Phase profile | Fluid tables per PVT region | Rock tables per saturation region |
+| --- | --- | --- |
+| `oil_water_v1` | DENSITY (oil, water), PVTW, PVDO | SWOF |
+| `three_phase_v1` | DENSITY (oil, water, gas), PVTW, PVTO, PVTG | SWOF, SGOF |
+
+Preparation reads PVTNUM and SATNUM from each INIT file. For a known
+uniform region omitted from INIT, explicitly supply its ID in the fluid
+file, for example `"uniform_regions": {"PVTNUM": 1, "SATNUM": 1}`. The
+three-phase calculation also reads dissolved gas RS at the forecast seed.
+The supplied-state approximation uses that initial composition as its
+undersaturated reference. The gas calculation uses the saturated PVTG curve.
+These assumptions should match the intended reservoir model.
+
+The seed report supplies observed BHP for connected wells. When the preceding
+restart report is available, its elapsed time sets the first interval for the
+temporal head. Without that report the interval defaults to zero. On later reports,
+the solver uses predicted completion fields, connection factors, depth and
+declared controls. A solved BHP enters the next forecast at its well's active
+cells. A failed solve reuses the most recent available pressure for that
+present well. Missing pressures occupy zero in normalized input space.
+For a rate-controlled well, the solver checks the unconstrained pressure before
+applying the scheduled BHP limit. Very small mobility or an unconstrained
+pressure magnitude of 10,000 bar or more can therefore trigger a held gauge.
+The two role-specific scalers use training cases only. The evaluation report
+records accepted, held and unavailable pressures alongside learned well errors.
+`reported_bhp_source` identifies the learned head when it is active.
+`bhp_feedback_source` identifies the pressure input used for the next field step.
+
+The Norne feedback policy, `legacy_orat`, uses the declared oil rate for
+producer history controls and a 600 bar injector cap. If your reservoir uses
+declared producer surface-rate targets, injector surface rates or prescribed
+BHP, review those assumptions and select `case.feedback_control_policy=declared`
+when appropriate. Supply the completion topology known at the forecast origin.
+The analytic solve honors explicit `COMPDAT` I/J/K ranges and
+connection-selective `WELOPEN` I/J/K declarations, using the same report-edge
+convention as the well controls. For changes to connection
+status, use explicit well names and grid cells. Automatic connection states
+and connection-number selectors require additional simulator semantics and
+raise an error. Observed binding modes remain
+reserved for response scoring. General reservoir-volume control requires a
+separate conversion.
+
+### 7. Evaluate held-out realizations
+
+```bash
+python evaluate.py
+```
+
+Evaluation restores the mapping, phase order and well configuration from
+`best.pt`. Supply the prepared inputs used for training. A model trained with `well=off`
+requires only the field corpus. If `well=temporal` fell back to field-only
+training because every training and validation completion set was empty,
+supply the well corpus at evaluation. The evaluator checks the requested
+split and reports an error if it contains completions without fitted scalers.
+
+The evaluator writes `test_metrics.json` in your `case.run_root`, next to
+the selected `best.pt`. It reports MAE, RMSE and scored counts in physical
+units on the test split. Field scores exclude the seed report and inactive
+cells. Well BHP is in bar and production rates are
+in surface m³/day. Oil/water runs score BHP, oil and water rates. Oil/water/gas
+runs also score gas rate. Missing, shut-in and prescribed responses are
+excluded from the corresponding metrics. A count of zero gives a null
+error. Use `split=val` to score validation instead.
+
+The `well_ratios` section reports producer water cut (WWCT) as the fraction
+of liquid production that is water, `WWPR / (WOPR + WWPR)`. Three-phase runs
+also report the surface gas–oil volume ratio (WGOR), `WGPR / WOPR`. Both
+constituent rates must be observed and at least one must be free. Rates must
+be finite and nonnegative. The denominator must exceed 0.001 sm³/day for
+both the observation and the forecast.
+
+Each ratio reports the eligible observation count, the scored count, and how
+many eligible observations had an invalid prediction. MAE and RMSE use the
+scored observations. Compare models on the same well reports when coverage
+differs. With wells off, `well_ratios` is empty.
+
+## Norne test results
+
+This three-phase forecast used 400 training, 50 validation and 50 held-out test
+realizations. Field validation loss selected the model at epoch 215. Report 2
+supplied the initial state. The model then forecast reports 3–63 in sequence,
+feeding its own predictions into the next step. Each forecast step was scored
+on 44,431 active cells per realization.
+
+The field model used `mapping.mode=fixed_native` on the 46 × 112 × 22 logical
+IJK grid. Its first branch received 17 rock, grid, time and well-schedule
+channels plus producer and injector BHP feedback. Its second branch received
+the previous pressure, water saturation and gas saturation. The
+[temporal well head](config/well/temporal.yaml) predicted BHP and phase rates.
+Analytic BHP supplied feedback for the next field step
+(`well.feedback=analytic`, `well.feedback_control_policy=legacy_orat`).
+The [default Norne profile](config/case/norne.yaml) configures this input
+layout, fixed mapping and well coupling for user-supplied simulations.
+Fresh training fits scalers to your training split. The benchmark trained on
+eight devices. The Norne training defaults match its Adam settings, with
+`1e-4` field weight decay outside the two branches, zero well-head decay,
+and a 300-epoch cosine schedule from `1e-3` to `1e-6`. Validation field loss
+selects the epoch for each new run.
+
+| Field | Unit | Scored values | MAE | RMSE |
+| --- | --- | ---: | ---: | ---: |
+| Pressure | bar | 135,514,550 | 0.466297 | 0.822295 |
+| Water saturation (SWAT) | fraction | 135,514,550 | 0.00308346 | 0.00922263 |
+| Gas saturation (SGAS) | fraction | 135,514,550 | 0.00257881 | 0.01171422 |
+
+Mean absolute error (MAE) and root mean squared error (RMSE) are pooled over
+the scored values. For wells, each response has its own eligibility mask.
+This benchmark used declared controls to exclude prescribed responses. The
+BHP row includes producing and injecting wells with observed BHP strictly
+above 1 bar. The production-rate rows cover producers. For newly prepared
+simulations, eligibility uses both declared and realized controls and accepts
+positive observed BHP. These rules can give different scored counts.
+
+| Well response | Unit | Scored values | MAE | RMSE |
+| --- | --- | ---: | ---: | ---: |
+| Bottomhole pressure (BHP) | bar | 52,300 | 1.60422 | 2.44172 |
+| Oil production rate (WOPR) | sm³/day | 25,800 | 46.9390 | 88.4775 |
+| Water production rate (WWPR) | sm³/day | 34,700 | 21.7174 | 89.8957 |
+| Gas production rate (WGPR) | sm³/day | 34,700 | 6,608.31 | 16,572.38 |
+| Water cut (WWCT) | fraction | 25,800 | 0.0138929 | 0.0509855 |
+| Gas–oil ratio (WGOR) | sm³/sm³ | 25,799 | 53.4853 | 475.0830 |
+
+Water cut and gas–oil ratio are supplemental measures derived from the
+predicted phase rates. Water cut divides water rate by total liquid rate.
+Gas–oil ratio divides gas rate by oil rate. The scored counts reflect the
+usable observations for each ratio. In the table, sm³ denotes a standard cubic metre.
+
+## Geometry and verification
+
+Target rows follow active-cell order. The reader interpolates each corner along
+its pillar at the recorded depth. The preparation step uses cell centers and
+connectivity to choose a dense logical grid or a point layout. If you change
+`representation.atol` or `representation.rtol`, the manifest records both
+tolerances so the dataset reader can repeat the dense-grid check.
+
+The workflow requires shared grid support across realizations. If pore volume or
+transmissibility varies, select a training realization as the mapping reference
+using `representation.mapping.property_policy=reference_case` and
+`representation.mapping.reference_case=<case_id>`.
+
+The new corpus includes the following verification records.
+
+- `manifest.json` records field order, report IDs, geometry and split membership.
+- `normalization.json` identifies the training cases used to fit the statistics.
+- `preparation_report.json` records source fingerprints, geometry decisions and
+  verification results. The output directory appears after the stored cases and
+  split readers pass verification.
+
+To run the tests, first install the development dependencies from the
+PhysicsNeMo repository root with `python -m pip install --group dev`
+(pip 25.1 or newer). In the same environment, run `python -m pytest tests`
+from this example directory. The tests generate simulator outputs for both
+phase configurations, check corner geometry and U-Net branch selection,
+and run the public training and evaluation commands with wells enabled and
+disabled. Held-out checks cover active-cell field errors, free well responses,
+scored counts and checkpoint restoration.

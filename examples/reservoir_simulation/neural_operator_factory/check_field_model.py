@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Check the configured field model on a training realization."""
+
+import json
+
+import hydra
+import torch
+from nof.field import build_field_operator, open_field_dataset
+from nof.forecast import predict_from_state
+from omegaconf import DictConfig, OmegaConf
+
+
+@hydra.main(version_base="1.3", config_path="config", config_name="field")
+def main(cfg: DictConfig) -> None:
+    """Run a field-model forward pass and report the active prediction dimensions."""
+    if not cfg.case.corpus_root:
+        raise ValueError("Set case.corpus_root to a prepared reservoir corpus")
+    secondary = cfg.arch.get("branch2")
+    if secondary is not None and secondary.source != "previous_state":
+        raise ValueError(
+            "This prepared-data check accepts previous_state or no second branch; "
+            "pass independent second inputs directly to the field operator"
+        )
+    if (cfg.arch.get("trunk") or {}).get("query_layout") is not None:
+        raise ValueError(
+            "This prepared-data check uses shared report times; pass explicit "
+            "query_coordinates directly to the field operator"
+        )
+    dataset = open_field_dataset(cfg.case.corpus_root, cfg.mapping.mode)
+    model = (
+        build_field_operator(
+            OmegaConf.to_container(cfg.arch, resolve=True),
+            dataset,
+            mode=cfg.mapping.mode,
+            latent_shape=cfg.mapping.latent_shape,
+        )
+        .to(cfg.device)
+        .eval()
+    )
+    horizon = int(cfg.arch.output_window)
+    if dataset.time_steps <= horizon:
+        raise ValueError(
+            "Supply an initial state and at least output_window later reports"
+        )
+    time_channels = [
+        i for i, c in enumerate(dataset.input_channel_specs) if c.source == "time"
+    ]
+    if len(time_channels) != 1:
+        raise ValueError(
+            "The report sequence requires one prepared simulation-time feature"
+        )
+    inputs, targets = dataset[0]
+    # Read the query from an active cell. IJK (0,0,0) may be inactive.
+    times = inputs[..., 1 : horizon + 1, time_channels[0]]
+    times = dataset.project_to_active_cells(times, batched=False)[0]
+    if dataset.num_output_channels == 1:
+        targets = targets.unsqueeze(-1)
+    with torch.inference_mode():
+        forcing = inputs[None, ..., :1, :].to(cfg.device)
+        times = times.to(cfg.device)
+        if model.consumes_previous_state:
+            seed = targets[None, ..., :1, :].to(cfg.device)
+            prediction = predict_from_state(model, forcing, seed, times)
+        else:
+            prediction = model(forcing, target_times=times)
+        active = dataset.project_to_active_cells(prediction)
+    shape = (1, dataset.grid.num_active, horizon, dataset.num_output_channels)
+    if tuple(active.shape) != shape or not torch.isfinite(active).all():
+        raise ValueError(f"Expected finite active-cell predictions with shape {shape}")
+    print(
+        json.dumps(
+            {
+                "case": dataset.case_names[0],
+                "mapping": cfg.mapping.mode,
+                "fields": list(dataset.output_channel_names),
+                "forecast_steps": list(dataset.timestep_ids[1 : horizon + 1]),
+                "active_output_shape": list(active.shape),
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
