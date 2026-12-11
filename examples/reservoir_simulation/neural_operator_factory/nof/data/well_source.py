@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from nof.data.ecl_records import read_ecl_records
+from nof.data.ecl_records import read_restart_reports
 
 # ECLIPSE restart VectorItems slots, in on-disk units.
 _ARRAYS = {
@@ -52,35 +52,6 @@ _CONTROL = {
     7: "BHP",
     9: "CRAT",
 }
-
-
-def _reports(path, split_id, read_responses=True):
-    """Yield each report exactly once with its simulator sequence number."""
-    records = None
-    seqnum = split_id
-    wanted = (
-        _ARRAYS if read_responses else {k: v for k, v in _ARRAYS.items() if k != "XWEL"}
-    )
-    for key, array in read_ecl_records(path, wanted, reject={"LGR", "LGRHEADI"}):
-        if key == "SEQNUM":
-            if array.size != 1 or (split_id is not None and array[0] != split_id):
-                raise ValueError(f"{path.name}: inconsistent SEQNUM")
-            if records is not None:
-                if split_id is not None:
-                    raise ValueError(f"{path.name}: multiple reports in split restart")
-                yield seqnum, records
-            seqnum, records = int(array[0]), {}
-        else:
-            if records is None:
-                if split_id is None:
-                    raise ValueError(f"{path.name}: missing unified restart SEQNUM")
-                records = {}
-            if key in records:
-                raise ValueError(f"{path.name}: duplicate {key} in one report")
-            records[key] = array
-    if records is None:
-        raise ValueError(f"{path.name}: no restart reports")
-    yield seqnum, records
 
 
 def _value(value):
@@ -281,7 +252,12 @@ def read_well_steps(
         raise ValueError("duplicate active-cell IJK coordinates")
     selected = {}
     wanted = set(ids)
+    keywords = (
+        _ARRAYS if read_responses else {k: v for k, v in _ARRAYS.items() if k != "XWEL"}
+    )
     previous = -1
+    before_seed = ids[0] - 1
+    previous_day = None
     for path in sorted(paths):
         split_id = None
         if not unified:
@@ -289,15 +265,24 @@ def read_well_steps(
             if not suffix:
                 raise ValueError("expected one UNRST or a sequence of X#### files")
             split_id = int(suffix[1])
-            if split_id not in wanted:
+            if split_id not in wanted and split_id != before_seed:
                 continue
+        read_keys = (
+            {"SEQNUM": "INTE", "DOUBHEAD": "DOUB"}
+            if split_id == before_seed
+            else keywords
+        )
         for position, (report, records) in enumerate(
-            _reports(path, split_id, read_responses)
+            read_restart_reports(path, split_id, read_keys)
         ):
             if report <= previous:
                 raise ValueError("simulator report numbers must strictly increase")
             previous = report
             timestep = position if unified else split_id
+            if timestep == before_seed and len(records.get("DOUBHEAD", ())):
+                previous_day = _required(
+                    records["DOUBHEAD"][0], "preceding report time"
+                )
             if timestep in wanted:
                 selected[timestep] = _decode(
                     records, timestep, report, active_rows, gas, read_responses
@@ -305,6 +290,11 @@ def read_well_steps(
     if missing := wanted - selected.keys():
         raise ValueError(f"well source missing prepared timesteps {sorted(missing)}")
     output = [selected[i] for i in ids]
+    if previous_day is not None:
+        delta = output[0]["time_days"] - previous_day
+        if delta <= 0:
+            raise ValueError("Well forecast origin must follow its preceding report")
+        output[0]["delta_time_days"] = delta
     if any(b["time_days"] <= a["time_days"] for a, b in zip(output, output[1:])):
         raise ValueError("simulator well report times must strictly increase")
     return output

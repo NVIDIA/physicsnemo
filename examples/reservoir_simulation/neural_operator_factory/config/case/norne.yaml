@@ -17,6 +17,7 @@
 dataset_id: norne
 simulation_root: null  # Directory containing your simulation outputs.
 corpus_root: null  # New output directory outside simulation_root.
+feedback_fluid: null  # METRIC fluid and rock tables for optional analytic BHP feedback.
 well_root: null  # New well output directory outside the source and field corpus.
 run_root: null  # New training directory, reused by evaluation.
 report_steps: null  # Increasing report IDs present in every selected realization.

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from simulator outputs and fits well scalers on training realizations.
 - The reservoir recipe trains free-running field and temporal well forecasts and
   evaluates held-out active cells and free well responses for either phase setup.
+- Reservoir forecasts can feed analytically solved producer and injector pressures
+  into the next field step while reporting learned well responses.
 - `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
   trailing output channel removed while preserving batch, spatial, and query axes.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in

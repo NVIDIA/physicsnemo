@@ -25,6 +25,8 @@ from pathlib import Path
 
 from nof.data.deck_records import _is_keyword_line, _strip_line_comment, parse_records
 
+ANALYTIC_CONNECTION_POLICY = "declared_ijk_v1"
+
 # These sections describe output requests or quantities recovered from restart.
 _PASSIVE = {
     "RPTRST",
@@ -261,3 +263,78 @@ def controls_for_report(days, states, time_days):
     if edge and time_days - days[edge - 1] <= 8 * math.ulp(time_days):
         edge -= 1
     return states[max(0, edge - 1)]
+
+
+def apply_completion_schedule(steps, context):
+    """Bind explicit connection states to structural IJK cells for analytic feedback.
+
+    Deck coordinates are one-based. The same interval rule as well controls
+    keeps changes on a report edge out of the interval that just ended.
+    """
+    events = [e for e in context if e["keyword"] in {"WELSPECS", "COMPDAT", "WELOPEN"}]
+    if not events or not steps:
+        return
+    days = sorted({0.0, *(e["time_days"] for e in events)})
+    rules = {}
+    heads = {}
+    cursor = 0
+    for step in steps:
+        edge = controls_for_report(days, days, step["time_days"])
+        while cursor < len(events) and events[cursor]["time_days"] <= edge:
+            event = events[cursor]
+            for row in event["records"]:
+                if event["keyword"] == "WELSPECS":
+                    heads[_item(row, 0)] = (_item(row, 2), _item(row, 3))
+                else:
+                    _connection_rule(rules, event["keyword"], row, heads)
+            cursor += 1
+        for well in step["wells"]:
+            changes = rules.get(well["name"], ())
+            if not changes:
+                continue
+            for conn in well["completions"]:
+                i, j, k = (v + 1 for v in conn["ijk"])
+                for x, y, lo, hi, opened in reversed(changes):
+                    if (
+                        (not x or i == x)
+                        and (not y or j == y)
+                        and (not lo or lo <= k <= hi)
+                    ):
+                        conn["declared_open"] = opened
+                        break
+
+
+def _connection_rule(rules, keyword, row, heads):
+    """Record an explicit COMPDAT interval or selective WELOPEN grid selector."""
+    name = _item(row, 0)
+    compdat = keyword == "COMPDAT"
+    status = (_item(row, 5 if compdat else 1) or "OPEN").upper()
+    # A connection is structurally open until an applicable declaration changes
+    # it. Open-only decks need neither selectors nor extra per-report storage.
+    wildcard = not name or "*" in name or "?" in name
+    if status == "OPEN" and (not rules if wildcard else name not in rules):
+        return
+    if wildcard or status not in {"OPEN", "SHUT", "STOP"}:
+        raise ValueError(
+            f"Unsupported analytic {keyword} completion name or status: {row}"
+        )
+    selected = tuple(
+        int(_item(row, n) or 0) for n in (range(1, 5) if compdat else range(2, 7))
+    )
+    if compdat:
+        x, y, lo, hi = selected
+        head_i, head_j = heads.get(name, (None, None))
+        x = x or int(head_i or 0)
+        y = y or int(head_j or 0)
+        if min(x, y, lo) <= 0 or hi < lo:
+            raise ValueError(
+                f"Specify explicit analytic COMPDAT completion I/J/K range: {row}"
+            )
+    else:
+        x, y, lo, first, last = selected
+        hi = lo
+        if min(selected) < 0 or first or last:
+            raise ValueError(
+                f"Use IJK for analytic WELOPEN completion selectors: {row}"
+            )
+    rules.setdefault(name, []).append((x, y, lo, hi, status == "OPEN"))

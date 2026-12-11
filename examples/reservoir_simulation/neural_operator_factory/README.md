@@ -205,8 +205,7 @@ The [well head](config/well/temporal.yaml)
 samples predicted fields at current active completions, uses the declared
 controls, and applies three Fourier layers along each well's report history.
 Well loss propagates into the field operator through these completion values.
-Field feedback uses the previous predicted field state. Well BHP is a
-reported output.
+The learned head supplies the reported BHP with either feedback setting.
 
 Use this forecast when the future well schedule and completion geometry are
 known at the forecast origin. If simulator decisions change completions in
@@ -225,6 +224,70 @@ Each epoch writes training and
 validation metrics to `epochs.jsonl`. The lowest normalized validation field
 loss selects `best.pt`, which stores the selected architecture and weights.
 Choose a new run directory for each experiment.
+
+#### Optional analytic BHP feedback
+
+Set `case.feedback_fluid` in the shared case profile before preparing the
+well corpus. Supply your reservoir's METRIC material tables in a JSON file.
+During training select `well.feedback=analytic`. The two additional field
+inputs carry producer and injector pressure. Train the field model with the
+same setting that you intend to use at inference. Evaluation reads the choice
+from the checkpoint. The default `well.feedback=off` uses the ordinary field
+inputs and requires no material tables.
+
+```bash
+python preprocessing/prepare_wells.py case.simulation_root="$SIM_OUTPUT" \
+  case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
+  case.feedback_fluid="$FLUID_JSON"
+python train.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
+  case.run_root="$RUN" well.feedback=analytic
+```
+
+The fluid file has `schema_version: 1`, `unit_system: METRIC`, a
+`phase_profile`, and `pvt_regions` and `scal_regions` keyed by positive
+region IDs as strings. Each region uses the simulator's METRIC table columns.
+The [manufactured fluid tables](tests/analytic_fixture.py) show the JSON
+structure for both phase profiles.
+
+| Phase profile | Fluid tables per PVT region | Rock tables per saturation region |
+| --- | --- | --- |
+| `oil_water_v1` | DENSITY (oil, water), PVTW, PVDO | SWOF |
+| `three_phase_v1` | DENSITY (oil, water, gas), PVTW, PVTO, PVTG | SWOF, SGOF |
+
+Preparation reads PVTNUM and SATNUM from each INIT file. For a known
+uniform region omitted from INIT, explicitly supply its ID in the fluid
+file, for example `"uniform_regions": {"PVTNUM": 1, "SATNUM": 1}`. The
+three-phase calculation also reads dissolved gas RS at the forecast seed.
+The supplied-state approximation uses that initial composition as its
+undersaturated reference. The gas calculation uses the saturated PVTG curve.
+These assumptions should match the intended reservoir model.
+
+The seed report supplies observed BHP for connected wells. When the preceding
+restart report is available, its elapsed time sets the first interval for the
+temporal head. Without that report the interval defaults to zero. On later reports,
+the solver uses predicted completion fields, connection factors, depth and
+declared controls. A solved BHP enters the next forecast at its well's active
+cells. A failed solve reuses the most recent available pressure for that
+present well. Missing pressures occupy zero in normalized input space.
+For a rate-controlled well, the solver checks the unconstrained pressure before
+applying the scheduled BHP limit. Very small mobility or an unconstrained
+pressure magnitude of 10,000 bar or more can therefore trigger a held gauge.
+The two role-specific scalers use training cases only. The evaluation report
+records accepted, held and unavailable pressures alongside learned well errors.
+`reported_bhp_source` identifies the learned head when it is active.
+`bhp_feedback_source` identifies the pressure input used for the next field step.
+
+The default control policy handles declared producer surface-rate targets,
+injector surface rates and prescribed BHP. Supply the completion topology
+known at the forecast origin. The analytic solve honors explicit `COMPDAT`
+I/J/K ranges and connection-selective `WELOPEN` I/J/K declarations, using the
+same report-edge convention as the well controls. For changes to connection
+status, use explicit well names and grid cells. Automatic connection states
+and connection-number selectors require additional simulator semantics and
+raise an error. Observed binding modes remain
+reserved for response scoring. General reservoir-volume control requires a
+separate conversion. The optional `legacy_orat` policy uses the declared
+oil rate for producer history controls and a 600 bar injector cap.
 
 ### 7. Evaluate held-out realizations
 

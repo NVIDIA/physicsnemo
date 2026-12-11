@@ -53,8 +53,15 @@ def _models(case, spec, dataset, device):
     field = build_field_operator(spec["arch"], dataset, **spec["mapping"]).to(device)
     well_cfg = spec["well"]
     mode = well_cfg["mode"]
+    feedback_source = well_cfg.get("feedback", "off")
+    if feedback_source not in {"off", "analytic"}:
+        raise ValueError("well.feedback must be off or analytic")
+    if mode == "off" and feedback_source != "off":
+        raise ValueError(
+            "Analytic BHP feedback requires the active temporal well model"
+        )
     if mode == "off":
-        return field, None, None, identity
+        return field, None, None, None, identity
     if mode != "temporal":
         raise ValueError(f"Unknown well mode {mode!r}")
     from nof.data.prepare_wells import load_well_case, load_well_scalers
@@ -75,7 +82,7 @@ def _models(case, spec, dataset, device):
                     raise ValueError(
                         f"{split} case {case_id} has completions but no fitted training well scalers"
                     )
-        return field, None, None, identity
+        return field, None, None, None, identity
     from wells.forecast import TemporalWellModel
 
     head = TemporalWellModel(bundle, **well_cfg["head"]).to(device)
@@ -86,7 +93,51 @@ def _models(case, spec, dataset, device):
     }
     if fields != phases[head.phase_profile]:
         raise ValueError("Well scaler phases differ from the prepared field targets")
-    return field, head, read_case, identity
+    feedback = None
+    if feedback_source == "analytic":
+        from wells.analytic import AnalyticBHP
+        from wells.pressure_feedback import CHANNELS, AnalyticFeedback
+
+        from nof.data.analytic_inputs import load_feedback_inputs
+        from nof.data.well_schedule import ANALYTIC_CONNECTION_POLICY
+
+        read_case = partial(
+            load_well_case, well_root, dataset.manifest, analytic_completions=True
+        )
+        existing = {v.name.upper() for v in dataset.input_channel_specs}
+        existing.update(
+            v.keyword.upper() for v in dataset.input_channel_specs if v.keyword
+        )
+        if existing.intersection(CHANNELS):
+            raise ValueError(
+                "Analytic feedback creates its own BHP planes; remove stored BHP inputs"
+            )
+        control_policy = well_cfg.get("feedback_control_policy", "declared")
+        fluid, scaling, read_static = load_feedback_inputs(well_root, dataset.manifest)
+        solver = AnalyticBHP(
+            fluid,
+            phase_profile=head.phase_profile,
+            control_policy=control_policy,
+            numerical_policy="stable_v1",
+        ).to(device)
+        feedback = AnalyticFeedback(solver, scaling, read_static)
+        identity["bhp_feedback"] = {
+            "version": 1,
+            "channels": list(CHANNELS),
+            "control_policy": control_policy,
+            "numerical_policy": "stable_v1",
+            "connection_policy": ANALYTIC_CONNECTION_POLICY,
+            "role_scaling": scaling,
+        }
+    return field, head, read_case, feedback, identity
+
+
+def _bhp_sources(head, feedback):
+    """Identify the configured reporting head and the field's pressure input."""
+    return {
+        "reported_bhp_source": "learned" if head is not None else None,
+        "bhp_feedback_source": "analytic" if feedback is not None else "off",
+    }
 
 
 def _field_weights(options, dataset):
@@ -132,7 +183,7 @@ def train(cfg):
     device = _device(cfg["device"])
     seed = options["seed"]
     torch.manual_seed(seed)
-    field, head, read_case, identity = _models(case, spec, train_data, device)
+    field, head, read_case, feedback, identity = _models(case, spec, train_data, device)
     parameters = list(field.parameters())
     if head is not None:
         parameters.extend(head.parameters())
@@ -147,8 +198,10 @@ def train(cfg):
         device=device,
         well_model=head,
         well_cases=read_case,
+        feedback=feedback,
         well_loss_weight=weight if head is not None else 0.0,
     )
+    sources = _bhp_sources(head, feedback)
     with (run / "epochs.jsonl").open("x", encoding="utf-8") as log:
         for epoch in range(1, epochs + 1):
             order = torch.randperm(len(train_data), generator=order_generator).tolist()
@@ -161,6 +214,8 @@ def train(cfg):
                 **arguments,
             )
             validation = run_forecast_epoch(field, val_data, **arguments)
+            training.update(sources)
+            validation.update(sources)
             entry = {"epoch": epoch, "train": training, "validation": validation}
             record = json.dumps(entry, allow_nan=False)
             loss = validation["field_loss"]
@@ -189,6 +244,8 @@ def train(cfg):
         "best_epoch": best_epoch,
         "validation_field_loss": best,
         "epochs": epochs,
+        "requested_bhp_feedback": spec["well"].get("feedback", "off"),
+        **sources,
         "requested_well_mode": spec["well"]["mode"],
         "well_mode": "temporal" if head is not None else "off",
     }
@@ -212,7 +269,7 @@ def evaluate(cfg):
         split=split,
         verify_split_only=True,
     )
-    field, head, read_case, identity = _models(case, spec, dataset, device)
+    field, head, read_case, feedback, identity = _models(case, spec, dataset, device)
     if identity != checkpoint["identity"] or (head is None) != (
         checkpoint["well_state"] is None
     ):
@@ -240,15 +297,18 @@ def evaluate(cfg):
         device=device,
         well_model=head,
         well_cases=read_case,
+        feedback=feedback,
         well_loss_weight=spec["well"].get("loss_weight", 0.0)
         if head is not None
         else 0.0,
     )
     report.update(
         epoch=checkpoint["epoch"],
+        requested_bhp_feedback=spec["well"].get("feedback", "off"),
         requested_well_mode=spec["well"]["mode"],
         well_mode="temporal" if head is not None else "off",
         identity=identity,
+        **_bhp_sources(head, feedback),
     )
     data = json.dumps(report, indent=2, allow_nan=False)
     with tempfile.NamedTemporaryFile(
