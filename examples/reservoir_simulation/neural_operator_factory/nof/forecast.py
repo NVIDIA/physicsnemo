@@ -33,6 +33,10 @@ from nof.distributed_epoch import (
 )
 from physicsnemo.distributed import fused_all_reduce
 
+_FIELD_LOSS_TYPES = ("relative_l2", "l1", "mse")
+LEGACY_MIN_REFERENCE_NORM = 1e-8
+NORNE_MIN_REFERENCE_NORM = 1e-3
+
 
 def _report_metrics(names, sums):
     """Report population errors in simulator units, retaining empty populations."""
@@ -48,16 +52,70 @@ def _report_metrics(names, sums):
     return result
 
 
-def _field_loss(predicted, reference, keywords, weights):
-    """Combine active-cell relative L2 and the sparse gas saturation's L1 loss."""
+def resolve_field_loss_types(keywords, configured):
+    """Select the data-fitting loss for each simulator keyword in prediction order."""
+    if configured is None:
+        return ["l1" if key.upper() == "SGAS" else "relative_l2" for key in keywords]
+    if not isinstance(configured, Mapping):
+        raise ValueError("field_losses must map simulator keywords to loss types")
+    named = {}
+    for key, kind in configured.items():
+        if not isinstance(key, str) or not key.strip() or key != key.strip():
+            raise ValueError("field_losses requires a nonempty simulator keyword")
+        if key.upper() in named:
+            raise ValueError(f"Duplicate field_losses keyword {key!r}")
+        if kind not in _FIELD_LOSS_TYPES:
+            raise ValueError(
+                f"Unknown field loss {kind!r} for {key}. Expected one of {_FIELD_LOSS_TYPES}"
+            )
+        named[key.upper()] = kind
+    try:
+        return [named[key.upper()] for key in keywords]
+    except KeyError as exc:
+        raise ValueError(f"Missing field_losses entry for {exc.args[0]}") from exc
+
+
+def validate_min_reference_norm(value):
+    """Require a positive normal float32 floor for the prepared field tensors."""
+    bounds = torch.finfo(torch.float32)
+    if type(value) not in (float, int) or not bounds.tiny <= value <= bounds.max:
+        raise ValueError(
+            "relative_l2_min_norm must be positive, finite and normal in float32"
+        )
+    return float(value)
+
+
+def valid_field_weight(value):
+    """Check that the configured weight stays positive and finite on prepared fields."""
+    if (
+        type(value) not in (int, float)
+        or not 0 < value <= torch.finfo(torch.float32).max
+    ):
+        return False
+    return torch.tensor(float(value), dtype=torch.float32, device="cpu").item() > 0
+
+
+def _field_loss(predicted, reference, loss_types, weights, min_reference_norm):
+    """Reduce normalized fields over the original active cells at one forecast lead."""
     errors = predicted - reference
-    relative = torch.linalg.vector_norm(errors, dim=0) / torch.linalg.vector_norm(
-        reference, dim=0
-    ).clamp_min(1e-8)
-    terms = [
-        errors[:, i].abs().mean() if key == "SGAS" else relative[i]
-        for i, key in enumerate(keywords)
-    ]
+    if "relative_l2" in loss_types:
+        # Keep the columnwise reduction also used by pre-policy checkpoints.
+        # vector_norm gives a finite zero subgradient at an exact match.
+        error_norm = torch.linalg.vector_norm(errors, dim=0)
+        reference_norm = torch.linalg.vector_norm(reference, dim=0).clamp_min(
+            min_reference_norm
+        )
+        # At zero error, avoid an overflowing weight / floor in the backward pass.
+        denominator = torch.where(error_norm == 0, 1.0, reference_norm)
+        relative = error_norm / denominator
+    terms = []
+    for i, kind in enumerate(loss_types):
+        if kind == "relative_l2":
+            terms.append(relative[i])
+        elif kind == "l1":
+            terms.append(errors[:, i].abs().mean())
+        else:  # mse, validated before iterating the realization split.
+            terms.append(errors[:, i].square().mean())
     return weights.dot(torch.stack(terms))
 
 
@@ -106,6 +164,8 @@ def run_forecast_epoch(
     well_loss_weight: float = 0.0,
     case_order: Sequence[int] | None = None,
     field_weights: Sequence[float] | None = None,
+    field_loss_types: Sequence[str] | None = None,
+    min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
 ) -> dict:
     """Train or score one split using only its initial field and known forcing.
@@ -115,6 +175,8 @@ def run_forecast_epoch(
     seed the next report. The current report's well loss can differentiate through
     its predicted completion fields. Each nonempty response channel is weighted
     equally after averaging over its eligible observations within the realization.
+    Field loss types follow the selected targets in order and act on normalized
+    active-cell values. The relative-L2 denominator floors the reference L2 norm.
     Metrics pool physical errors across all cases, active cells and forecast leads.
     """
     training = optimizer is not None
@@ -151,10 +213,20 @@ def run_forecast_epoch(
         raise ValueError("The time trunk requires one known simulation-time feature")
     clock = time_channels[0]
     keywords = [s.keyword.upper() for s in dataset.target_channel_specs]
+    if field_loss_types is None:
+        field_loss_types = resolve_field_loss_types(keywords, None)
+    if (
+        isinstance(field_loss_types, str)
+        or not isinstance(field_loss_types, Sequence)
+        or len(field_loss_types) != len(keywords)
+        or any(kind not in _FIELD_LOSS_TYPES for kind in field_loss_types)
+    ):
+        raise ValueError(f"Supply one of {_FIELD_LOSS_TYPES} for each selected target")
+    min_reference_norm = validate_min_reference_norm(min_reference_norm)
     if field_weights is None:
         field_weights = [1.25 if key == "PRESSURE" else 1.0 for key in keywords]
     if len(field_weights) != len(keywords) or any(
-        not math.isfinite(w) or w <= 0 for w in field_weights
+        not valid_field_weight(w) for w in field_weights
     ):
         raise ValueError(
             "Supply a finite positive field weight for each target channel"
@@ -283,9 +355,9 @@ def run_forecast_epoch(
                 truth = dataset.project_to_active_cells(
                     targets[..., lead, :], batched=False
                 )
-                field_term = _field_loss(active, truth, keywords, weights) / (
-                    len(report_ids) - 1
-                )
+                field_term = _field_loss(
+                    active, truth, field_loss_types, weights, min_reference_norm
+                ) / (len(report_ids) - 1)
                 objective = field_term
                 field_objective += field_term.detach()
                 physical = dataset.restore_target_units(active)

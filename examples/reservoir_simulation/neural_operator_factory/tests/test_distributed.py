@@ -109,7 +109,29 @@ def _reference(cfg):
         cfg["case"], spec, data, torch.device("cpu")
     )
     parameters = [*field.parameters(), *head.parameters()]
-    adam = torch.optim.Adam(parameters, lr=opts["learning_rate"])
+    # Identify protected branches by module ownership, independently of the trainer.
+    protected = {
+        p
+        for name, module in field.named_modules()
+        if name.split(".")[-1] in {"branch1", "branch2"}
+        for p in module.parameters()
+    }
+    groups = [
+        {
+            "params": [
+                p for p in field.parameters() if p.requires_grad and p not in protected
+            ],
+            "weight_decay": opts["field_weight_decay"],
+        },
+        {
+            "params": [
+                p for p in field.parameters() if p.requires_grad and p in protected
+            ],
+            "weight_decay": 0.0,
+        },
+        {"params": list(head.parameters()), "weight_decay": opts["well_weight_decay"]},
+    ]
+    adam = torch.optim.Adam(groups, lr=opts["learning_rate"])
     # With no learning rate or momentum, SGD exposes a case's gradient without
     # changing either the input weights of the next case or any Adam state.
     probe = torch.optim.SGD(parameters, lr=0.0)
@@ -136,6 +158,11 @@ def _reference(cfg):
                 feedback=feedback,
                 well_loss_weight=cfg["well"]["loss_weight"],
                 field_weights=experiment._field_weights(opts, data),
+                field_loss_types=[
+                    opts["field_losses"][s.keyword.upper()]
+                    for s in data.target_channel_specs
+                ],
+                min_reference_norm=1e-3,
             )
             for i, parameter in enumerate(parameters):
                 if parameter.grad is not None:

@@ -27,6 +27,7 @@ from pathlib import Path
 import torch
 
 from nof.checkpoint import (
+    checkpoint_field_losses,
     restore_epoch,
     restore_weights,
     save_epoch,
@@ -42,7 +43,14 @@ from nof.distributed import (
     world_size,
 )
 from nof.field import build_field_operator, open_field_dataset
-from nof.forecast import run_forecast_epoch
+from nof.forecast import (
+    LEGACY_MIN_REFERENCE_NORM,
+    NORNE_MIN_REFERENCE_NORM,
+    resolve_field_loss_types,
+    run_forecast_epoch,
+    valid_field_weight,
+    validate_min_reference_norm,
+)
 
 
 def _path(case, key):
@@ -159,10 +167,55 @@ def _bhp_sources(head, feedback):
     }
 
 
+def _field_keywords(dataset):
+    """Return simulator keywords in the model's output order."""
+    return [ch.keyword.upper() for ch in dataset.target_channel_specs]
+
+
 def _field_weights(options, dataset):
     """Select loss weights in the prepared keyword order for the active phases."""
     weights = options["field_weights"]
-    return [weights.get(ch.keyword.upper(), 1.0) for ch in dataset.target_channel_specs]
+    return [weights.get(key, 1.0) for key in _field_keywords(dataset)]
+
+
+def _configure_field_loss(options, dataset, resume):
+    """Resolve the requested objectives and weights on the selected simulator fields."""
+    keywords = _field_keywords(dataset)
+    configured = options.get("field_losses")
+    kinds = resolve_field_loss_types(keywords, configured)
+    weights = options["field_weights"]
+    if not isinstance(weights, dict):
+        raise ValueError("field_weights must map simulator keywords to weights")
+    if configured is not None:
+        canonical = {}
+        for name, value in weights.items():
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError("field_weights requires nonempty simulator keywords")
+            if name.upper() in canonical:
+                raise ValueError(f"Duplicate field_weights keyword {name!r}")
+            canonical[name.upper()] = value
+        weights = canonical
+    selected_weights = {key: weights.get(key, 1.0) for key in keywords}
+    if any(
+        not valid_field_weight(w)
+        for w in (selected_weights if configured is None else weights).values()
+    ):
+        raise ValueError("Field weights must be finite positive float32 values")
+    floor = options.get("relative_l2_min_norm")
+    if floor is not None:
+        floor = validate_min_reference_norm(floor)
+    elif not resume:
+        floor = (
+            LEGACY_MIN_REFERENCE_NORM
+            if configured is None
+            else NORNE_MIN_REFERENCE_NORM
+        )
+    # A null floor on resume is resolved from the admitted checkpoint.
+    options.update(
+        field_losses=dict(zip(keywords, kinds, strict=True)),
+        field_weights=selected_weights,
+        relative_l2_min_norm=floor,
+    )
 
 
 def train(cfg):
@@ -190,8 +243,16 @@ def _train(cfg, device):
         resume = options.pop("resume", False)
         stop = options.pop("stop_after_epoch", None)
         epochs, lr = options["epochs"], options["learning_rate"]
-        if type(epochs) is not int or epochs < 1 or not math.isfinite(lr) or lr <= 0:
-            raise ValueError("Training requires positive epochs and learning_rate")
+        if type(epochs) is not int or epochs < 1:
+            raise ValueError("Training requires positive epochs")
+        if type(lr) not in (int, float) or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("Training requires a finite positive learning_rate")
+        for key in ("field_weight_decay", "well_weight_decay", "min_learning_rate"):
+            value = options.setdefault(key, 0.0)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be finite and nonnegative")
+        if options["min_learning_rate"] > lr:
+            raise ValueError("min_learning_rate cannot exceed learning_rate")
         if type(resume) is not bool:
             raise ValueError("training.resume must be true or false")
         if stop is None:
@@ -220,6 +281,7 @@ def _train(cfg, device):
             )
             for split in ("train", "val")
         ]
+        _configure_field_loss(options, train_data, resume)
         seed = options["seed"]
         torch.manual_seed(seed)
         field, head, read_case, feedback, identity = _models(
@@ -286,6 +348,55 @@ def _initialize_lifts(field, forcing_width, target_width):
                 layer.initialize_parameters(sample)
 
 
+def _optimizer_and_scheduler(field, head, options):
+    """Build coupled Adam groups and the epoch-based cosine schedule."""
+    field_decay, well_decay = (
+        options["field_weight_decay"],
+        options["well_weight_decay"],
+    )
+    if field_decay == 0 and well_decay == 0:
+        # Preserve parameter order and single-group layout for existing checkpoints.
+        parameters = list(field.parameters())
+        if head is not None:
+            parameters.extend(head.parameters())
+        optimizer = torch.optim.Adam(parameters, lr=options["learning_rate"])
+    else:
+        decayed, branches, wells = [], [], []
+        for name, parameter in field.named_parameters():
+            if parameter.requires_grad:
+                exempt = field_decay > 0 and not {"branch1", "branch2"}.isdisjoint(
+                    name.split(".")[:-1]
+                )
+                group = branches if exempt else decayed
+                group.append((f"field.{name}", parameter))
+        if head is not None:
+            wells = [
+                (f"well.{name}", p)
+                for name, p in head.named_parameters()
+                if p.requires_grad
+            ]
+        groups = []
+        for named, decay in (
+            (decayed, field_decay),
+            (branches, 0.0),
+            (wells, well_decay),
+        ):
+            if named:
+                names, parameters = zip(*named)
+                groups.append(
+                    dict(
+                        params=list(parameters),
+                        param_names=list(names),
+                        weight_decay=decay,
+                    )
+                )
+        optimizer = torch.optim.Adam(groups, lr=options["learning_rate"])
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=options["epochs"], eta_min=options["min_learning_rate"]
+    )
+    return optimizer, scheduler
+
+
 def _fit(models, contract, device, run, resume, stop, train_data, val_data):
     """Fit verified replicas and publish each epoch from the primary rank."""
     field, head, read_case, feedback = models
@@ -293,13 +404,7 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
     seed = options["seed"]
     if not resume:
         initialize_replicas(field, head, seed)
-    parameters = list(field.parameters())
-    if head is not None:
-        parameters.extend(head.parameters())
-    optimizer = torch.optim.Adam(parameters, lr=options["learning_rate"])
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=options["epochs"]
-    )
+    optimizer, scheduler = _optimizer_and_scheduler(field, head, options)
     order_generator = torch.Generator().manual_seed(seed)
     with ExitStack() as stack:
         with primary_io() as primary:
@@ -320,6 +425,10 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
             )
         arguments = dict(
             field_weights=_field_weights(options, train_data),
+            field_loss_types=[
+                options["field_losses"][key] for key in _field_keywords(train_data)
+            ],
+            min_reference_norm=options["relative_l2_min_norm"],
             device=device,
             well_model=head,
             well_cases=read_case,
@@ -339,6 +448,7 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
                 grad_clip_norm=options["grad_clip_norm"],
                 **arguments,
             )
+            scheduler.step()
             validation = run_forecast_epoch(field, val_data, **arguments)
             training.update(sources)
             validation.update(sources)
@@ -349,7 +459,6 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
             improved = loss < best
             if improved:
                 best, best_epoch = loss, epoch
-            scheduler.step()
             rng = checkpoint_rng(order_generator, device)
             with primary_io() as primary:
                 if not primary:
@@ -358,7 +467,7 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
                 record = (json.dumps(entry, allow_nan=False) + "\n").encode()
                 checkpoint = {
                     **contract,
-                    "schema_version": 1 if world_size() == 1 else 2,
+                    "schema_version": 3,
                     "kind": "single_device_training"
                     if world_size() == 1
                     else "distributed_training",
@@ -403,7 +512,7 @@ def _evaluate(cfg, device):
             raise ValueError("Select val or test for held-out evaluation")
         run = _path(case, "run_root")
         checkpoint = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
-        if checkpoint.get("schema_version") != 1:
+        if checkpoint.get("schema_version") not in (1, 2) or "kind" in checkpoint:
             raise ValueError("Unsupported forecast checkpoint version")
         spec = checkpoint["spec"]
         dataset = open_field_dataset(
@@ -412,6 +521,12 @@ def _evaluate(cfg, device):
             split=split,
             verify_split_only=True,
             shared_verification=True,
+        )
+        keywords = _field_keywords(dataset)
+        loss_types, norm_floor = checkpoint_field_losses(
+            checkpoint["training"],
+            keywords,
+            legacy=checkpoint["schema_version"] == 1,
         )
         field, head, read_case, feedback, identity = _models(
             case, spec, dataset, device
@@ -441,6 +556,8 @@ def _evaluate(cfg, device):
         field,
         dataset,
         field_weights=_field_weights(checkpoint["training"], dataset),
+        field_loss_types=[loss_types[key] for key in keywords],
+        min_reference_norm=norm_floor,
         device=device,
         well_model=head,
         well_cases=read_case,
