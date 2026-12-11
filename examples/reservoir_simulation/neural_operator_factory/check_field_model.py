@@ -50,6 +50,7 @@ def main(cfg: DictConfig) -> None:
         .to(cfg.device)
         .eval()
     )
+    dataset = dataset.for_case(dataset.case_names[0])
     model = field_for_case(model, dataset, dataset.case_names[0])
     horizon = int(cfg.arch.output_window)
     if dataset.time_steps <= horizon:

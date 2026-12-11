@@ -64,16 +64,19 @@ def _sources(
     feedback_inputs=False,
     count=3,
     transmissibility=None,
+    case_grids=None,
+    completion_ijk=None,
 ):
     """Emit one mixed population, one injector-only population and an empty case."""
     write_simulation_cases(
         raw,
         gas,
         feedback_inputs=feedback_inputs,
-        count=count,
         transmissibility=transmissibility,
+        case_grids=case_grids,
+        count=count,
     )
-    for n in range(count):
+    for n in range(count if case_grids is None else len(case_grids)):
         case = raw / f"case{n}"
         mixed = n == 1 or (n == 2 and populated_test)
         no_wells = empty or n in empty_cases or (n == 2 and not populated_test)
@@ -122,6 +125,9 @@ def _sources(
                     rows.append(production)
                 if t % 2:
                     rows.reverse()
+            if completion_ijk is not None:
+                for well in rows:
+                    well["ijk"] = [completion_ijk(n, t, well["name"])]
             steps.append(rows)
         write_well_restart(case, steps, gas=gas)
         if n == 0 and not no_wells:

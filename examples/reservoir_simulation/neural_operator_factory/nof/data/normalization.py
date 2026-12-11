@@ -21,6 +21,7 @@ can verify that every rank uses the same normalization statistics.
 """
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Iterable, Tuple
 
@@ -251,7 +252,9 @@ def sparse_input_indices(channels):
     ]
 
 
-def compute_spatial_norm_stats(cases, *, num_grid_cells: int, refuse_std_floor=False):
+def compute_spatial_norm_stats(
+    cases, *, num_grid_cells: int | Mapping[str, int], refuse_std_floor=False
+):
     """Fit grid inputs, sparse controls and active-cell targets in their own populations.
 
     Inactive native grid rows contribute zero to field features other than the
@@ -280,7 +283,12 @@ def compute_spatial_norm_stats(cases, *, num_grid_cells: int, refuse_std_floor=F
             raise ValueError(
                 "Spatial normalization requires identical field channel specifications"
             )
-        inactive = num_grid_cells - case.inputs.shape[0]
+        grid_cells = (
+            num_grid_cells[case.case_id]
+            if isinstance(num_grid_cells, Mapping)
+            else num_grid_cells
+        )
+        inactive = grid_cells - case.inputs.shape[0]
         if inactive < 0:
             raise ValueError("Native grid is smaller than the active-cell population")
         if sparse and case.schedule_support is None:

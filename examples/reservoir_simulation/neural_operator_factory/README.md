@@ -130,6 +130,19 @@ oil/water corpus.
 python preprocessing/prepare_reservoir.py representation.mapping.property_policy=per_realization
 ```
 
+If active cells, cell coordinates or connection endpoints differ between
+realizations, add `representation.geometry_policy=per_realization` when
+preparing the corpus. Hydraulic mapping on different grids uses both options.
+
+```bash
+python preprocessing/prepare_reservoir.py \
+  representation.geometry_policy=per_realization \
+  representation.mapping.property_policy=per_realization
+```
+
+For native or geometric mapping on different grids, only the geometry override
+is needed. The well preparation command is the same for both geometry policies.
+
 ### 4. Prepare well inputs
 
 Run well preparation after field preparation. It reads `case.feedback_fluid`
@@ -212,8 +225,9 @@ round trip. `fixed_geometric` works in normalized logical IJK coordinates.
 It uses trilinear interpolation in both directions, computes the weights once
 and reuses them for known inputs,
 previous states, and predicted fields. You can set `mapping.latent_shape` for
-this mode. An active extent that is constant along an axis uses one latent
-node along that axis. Interpolation can change field values in a round trip.
+this mode. With shared geometry, an active extent that is constant along
+an axis uses one latent node along that axis. Interpolation can change field
+values in a round trip.
 These geometric maps use cell positions and pore volumes. They work with
 unreported transmissibility and preserve any recorded zero weights in the
 prepared data.
@@ -225,8 +239,8 @@ realization and assumes the batch shares those times. The field-check command
 looks up the configured time channel and passes forecast times explicitly.
 Group realizations with different forecast schedules into separate batches.
 
-Use `fixed_hydraulic` on a shared logical IJK topology when realizations have
-different transmissibilities or pore volumes. Each occupied latent node has
+Use `fixed_hydraulic` to include each realization's transmissibilities and pore
+volumes. Each occupied latent node has
 an active-cell anchor. The transfer weights use open connections to adjacent
 cells, including declared non-neighbor connections. A connection is open if
 its transmissibility exceeds `mapping.transmissibility_cutoff` (default
@@ -552,7 +566,24 @@ connectivity to choose a dense logical grid or a point layout. If you change
 `representation.atol` or `representation.rtol`, the manifest records both
 tolerances so the dataset reader can repeat the dense-grid check.
 
-All realizations must share active cells, coordinates and connection endpoints.
+By default, preparation verifies that all realizations share the same active
+cells, coordinates and connection endpoints. With
+`representation.geometry_policy=per_realization`, each case carries its own
+static grid. Its active set and connections can differ from those of another
+case. The well pipeline joins each completion's simulator IJK to that
+realization's active-cell row at each report. A restart completion on an
+inactive cell is an input error. A case with no wells still contributes its
+active cells to the field metrics.
+
+The fixed mappings use a common logical IJK frame so removing boundary cells
+does not move the other cells on the operator grid. Its default extents are
+the per-axis maxima of native dimensions in the training split. If you know
+a larger logical domain is required, set `mapping.logical_shape=[nx,ny,nz]`
+when training. `mapping.latent_shape` selects interpolation resolution for
+the geometric and hydraulic modes. Dense mapping supports different active masks
+on grids with identical native dimensions. Each grid stays fixed during its
+forecast. Use a consistent IJK convention across simulations. Evaluation checks
+that each case belongs to the prepared corpus recorded in the checkpoint.
 For hydraulic mapping, choose `representation.mapping.property_policy=per_realization`.
 Supply unformatted, single-grid, single-porosity METRIC simulator outputs
 with pore volume and measured transmissibility for every active face.
@@ -561,11 +592,11 @@ Closed connections have a measured value of zero. Identical property arrays
 share one stored artifact. Hydraulic forecasts bind their realization's properties
 before the first step. The operator builds transfer weights on demand and
 reuses them across forecast steps. A bounded cache lets realizations with
-identical properties reuse weights within a process. If you use this corpus
-with `fixed_geometric`, it uses
-the shared grid's pore-volume weights from the first training realization.
+identical geometry and properties reuse weights within a process. With
+`fixed_geometric`, per-realization geometry uses each case's own pore
+volumes. Shared geometry uses the training reference's pore volumes.
 
-For a single mapping reference, choose
+To name a particular training reference for shared geometry, choose
 `representation.mapping.property_policy=reference_case` and
 `representation.mapping.reference_case=<training_case_id>`.
 

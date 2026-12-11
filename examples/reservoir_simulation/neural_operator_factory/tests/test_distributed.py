@@ -19,7 +19,6 @@
 
 import json
 import os
-from copy import copy
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -144,13 +143,9 @@ def _reference(cfg):
         group = cases[start : start + 2]
         sums = [None] * len(parameters)
         for case in group:
-            case_view = copy(data)
-            case_view.records = (data.records[data.case_names.index(case)],)
-            case_view.case_names = (case,)
-            case_view.num_samples = 1
             run_forecast_epoch(
                 field,
-                case_view,
+                data.for_case(case),
                 device="cpu",
                 optimizer=probe,
                 well_model=head,
@@ -200,9 +195,10 @@ def _compare(actual, expected):
     not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo"
 )
 @pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
-def test_two_rank_field_and_well_forecasts(tmp_path, gas):
+@pytest.mark.parametrize("mapping", ["fixed_native", "fixed_hydraulic"])
+def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping):
     """Match field/head updates and score exactly the eligible observations on uneven shards."""
-    cfg = prepare_training(tmp_path, gas)
+    cfg = prepare_training(tmp_path, gas, mapping=mapping)
     torch.multiprocessing.spawn(_worker, (cfg, tmp_path), nprocs=2)
     workers = [
         torch.load(tmp_path / f"rank-{r}.pt", weights_only=True) for r in range(2)
@@ -246,7 +242,11 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas):
         test["reported_bhp_source"] == "learned"
         and test["bhp_feedback"]["accepted"] > 0
     )
-    for split, report, count in (("val", epoch["validation"], 28), ("test", test, 84)):
+    test_count = 80 if mapping == "fixed_hydraulic" else 84
+    for split, report, count in (
+        ("val", epoch["validation"], 28),
+        ("test", test, test_count),
+    ):
         serial = experiment.evaluate(
             {"case": cfg["case"], "split": split, "device": "cpu"}
         )

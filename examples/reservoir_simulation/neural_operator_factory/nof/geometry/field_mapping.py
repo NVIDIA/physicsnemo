@@ -298,8 +298,40 @@ class NativeGridMap(_FieldMap):
         return torch.ones(self.indices.numel(), device=self.indices.device)
 
 
+def logical_frame(indices, native_shape, latent_shape, logical_shape=None):
+    """Return normalized IJK points, bounds and latent dimensions for a fixed map.
+
+    Variable geometries use one logical envelope, even where a realization
+    occupies only part of an axis. Older shared maps use their active extent.
+    """
+    domain = native_shape if logical_shape is None else _shape(logical_shape, 1)
+    extent = indices.new_tensor(domain)
+    if (indices >= extent).any():
+        raise ValueError(
+            "Active IJK outside mapping.logical_shape; declare a larger common envelope"
+        )
+    points = indices.float() / (extent - 1).clamp_min(1)
+    if logical_shape is None:
+        bounds = list(zip(points.amin(0).tolist(), points.amax(0).tolist()))
+    else:
+        bounds = [(0.0, float(size > 1)) for size in domain]
+    shape = (
+        tuple(
+            1 if lo == hi else size
+            for size, (lo, hi) in zip(domain, bounds, strict=True)
+        )
+        if latent_shape is None
+        else _shape(latent_shape, 1)
+    )
+    return points, bounds, shape
+
+
 def build_field_map(
-    mode: str, geometry: ReservoirGridData, *, latent_shape: Sequence[int] | None = None
+    mode: str,
+    geometry: ReservoirGridData,
+    *,
+    latent_shape: Sequence[int] | None = None,
+    logical_shape: Sequence[int] | None = None,
 ) -> NativeGridMap | FixedGridMap | None:
     """Prepare a fixed map from a case grid or use the existing dense layout."""
     if mode == "dense":
@@ -307,25 +339,19 @@ def build_field_map(
             raise ValueError("dense input uses its native grid shape")
         return None
     if mode == "fixed_native":
-        if latent_shape is not None and _shape(latent_shape, 1) != geometry.grid_shape:
+        shape = (
+            geometry.grid_shape if logical_shape is None else _shape(logical_shape, 1)
+        )
+        if latent_shape is not None and _shape(latent_shape, 1) != shape:
             raise ValueError("fixed_native requires the native grid shape")
-        return NativeGridMap(geometry.logical_indices, geometry.grid_shape)
+        return NativeGridMap(geometry.logical_indices, shape)
     if mode != "fixed_geometric":
         raise ValueError(f"unsupported field mapping: {mode!r}")
-    geometry_data = geometry.point_cloud_geometry(
-        coordinate_frame="normalized_logical_index"
+    points, bounds, shape = logical_frame(
+        geometry.logical_indices, geometry.grid_shape, latent_shape, logical_shape
     )
-    points = geometry_data.points
-    bounds = list(zip(points.amin(dim=0).tolist(), points.amax(dim=0).tolist()))
-    shape = (
-        tuple(
-            1 if lo == hi else size
-            for size, (lo, hi) in zip(geometry.grid_shape, bounds)
-        )
-        if latent_shape is None
-        else latent_shape
-    )
-    mapping = FixedGridMap(points, geometry_data.weights, shape, bounds)
+    measures = (geometry.cell_measure / geometry.cell_measure.max()).float()
+    mapping = FixedGridMap(points, measures, shape, bounds)
     if bool((mapping.point_support_fraction() <= 0).any()):
         raise ValueError("one or more active points have no supported latent node")
     return mapping
@@ -397,7 +423,7 @@ class FixedPointCloudOperator(nn.Module):
         return self.mapping.decode(prediction)
 
 
-class CaseHydraulicOperator(nn.Module):
+class CaseFieldOperator(nn.Module):
     """Share field weights and resolve each realization's fixed transfer at rollout start.
 
     A bound view owns its map for the entire forecast. The parent stores only
@@ -407,14 +433,20 @@ class CaseHydraulicOperator(nn.Module):
 
     _cache_limit = 128 * 1024**2
 
-    def __init__(self, core, geometry_fingerprint, latent_shape, cutoff):
+    def __init__(
+        self, core, mode, geometry_fingerprint, logical_shape, latent_shape, cutoff
+    ):
         super().__init__()
         self.model = core
         self.consumes_previous_state = getattr(core, "consumes_previous_state", False)
         self.previous_state_in_primary = getattr(
             core, "previous_state_in_primary", False
         )
+        self._mode = mode
         self._geometry_fingerprint = geometry_fingerprint
+        self._logical_shape = (
+            None if logical_shape is None else _shape(logical_shape, 1)
+        )
         self._latent_shape = None if latent_shape is None else _shape(latent_shape, 1)
         self._cutoff = cutoff
         self._maps = OrderedDict()
@@ -434,6 +466,16 @@ class CaseHydraulicOperator(nn.Module):
             "transmissibility_cutoff": self._cutoff,
         }
 
+    @property
+    def geometry_contract(self):
+        """Identify the common undistorted logical frame and the core's spatial shape."""
+        return {
+            "frame": "logical_ijk_envelope_v1",
+            "mode": self._mode,
+            "logical_shape": list(self._logical_shape),
+            "latent_shape": list(self._latent_shape or self._logical_shape),
+        }
+
     def _apply(self, fn, recurse=True):
         self._maps.clear()
         self._resident_bytes = 0
@@ -443,21 +485,46 @@ class CaseHydraulicOperator(nn.Module):
         """Return a view with a fixed map for this case on the current device."""
         from .hydraulic import HydraulicGridMap
 
-        if dataset.records[0].geometry_fingerprint != self._geometry_fingerprint:
+        case = dataset.for_case(case_id)
+        fingerprint = case.records[0].geometry_fingerprint
+        if (
+            self._geometry_fingerprint is not None
+            and fingerprint != self._geometry_fingerprint
+        ):
             raise ValueError("Hydraulic field operators require shared grid topology")
-        key = dataset.hydraulic_key(case_id)
+        if self._mode == "dense":
+            if case.grid.grid_shape != self._logical_shape:
+                raise ValueError(
+                    "Dense mapping needs identical native dimensions; use a fixed mapping for different grid shapes"
+                )
+            return self.model
+        key = (
+            case.hydraulic_key(case_id)
+            if self._mode == "fixed_hydraulic"
+            else fingerprint
+        )
         if key in self._maps:
             self._maps.move_to_end(key)
             mapping, _ = self._maps[key]
         else:
-            pore_volume, transmissibility = dataset.hydraulic_properties(case_id)
-            mapping = HydraulicGridMap(
-                dataset.grid,
-                pore_volume,
-                transmissibility,
-                latent_shape=self._latent_shape,
-                transmissibility_cutoff=self._cutoff,
-            ).to(self._device_anchor.device)
+            if self._mode == "fixed_hydraulic":
+                pore_volume, transmissibility = case.hydraulic_properties(case_id)
+                mapping = HydraulicGridMap(
+                    case.grid,
+                    pore_volume,
+                    transmissibility,
+                    latent_shape=self._latent_shape,
+                    logical_shape=self._logical_shape,
+                    transmissibility_cutoff=self._cutoff,
+                )
+            else:
+                mapping = build_field_map(
+                    self._mode,
+                    case.grid,
+                    latent_shape=self._latent_shape,
+                    logical_shape=self._logical_shape,
+                )
+            mapping = mapping.to(self._device_anchor.device)
             size = sum(buffer.nbytes for buffer in mapping.buffers())
             if size <= self._cache_limit:
                 while self._resident_bytes + size > self._cache_limit:
@@ -472,7 +539,7 @@ class CaseHydraulicOperator(nn.Module):
     def forward(self, *args, **kwargs):
         """Require an explicit case so a previous realization's weights cannot leak."""
         raise ValueError(
-            "Bind fixed_hydraulic with for_case(dataset, case_id) before forecasting"
+            f"Bind {self._mode} with for_case(dataset, case_id) before forecasting"
         )
 
 

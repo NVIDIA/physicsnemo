@@ -202,6 +202,8 @@ class PreparedDatasetManifest:
     schema_version: int = _SCHEMA_VERSION
     geometry_atol: float = DEFAULT_GEOMETRY_TOLERANCE
     geometry_rtol: float = DEFAULT_GEOMETRY_TOLERANCE
+    geometry_policy: str = "shared"
+    training_grid_shape: Optional[Tuple[int, int, int]] = None
 
     def __post_init__(self) -> None:
         if self.schema_version != _SCHEMA_VERSION:
@@ -221,6 +223,23 @@ class PreparedDatasetManifest:
             "simulator_format",
             _identity(self.simulator_format, "simulator_format"),
         )
+        if self.geometry_policy not in {"shared", "per_realization"}:
+            raise ValueError("geometry_policy must be shared or per_realization")
+        if self.geometry_policy == "per_realization":
+            shape = self.training_grid_shape
+            if (
+                shape is None
+                or len(shape) != 3
+                or any(type(n) is not int or n < 1 for n in shape)
+            ):
+                raise ValueError(
+                    "per_realization geometry requires a positive three-axis training_grid_shape"
+                )
+            object.__setattr__(self, "training_grid_shape", tuple(shape))
+        elif self.training_grid_shape is not None:
+            raise ValueError(
+                "training_grid_shape is derived from the grid for shared geometry"
+            )
         cases = tuple(self.cases)
         if not cases:
             raise ValueError("prepared manifest requires at least one case")
@@ -269,7 +288,7 @@ class PreparedDatasetManifest:
         return tuple(sorted({case.geometry_fingerprint for case in self.cases}))
 
     def require_shared_geometry(self) -> str:
-        """Return the shared geometry identity required by today's model runtime."""
+        """Return a single geometry identity for consumers that require shared geometry."""
         values = self.geometry_fingerprints
         if len(values) != 1:
             raise ValueError(
@@ -290,6 +309,9 @@ class PreparedDatasetManifest:
             "input_channel_names": list(self.input_channel_names),
             "target_channel_names": list(self.target_channel_names),
         }
+        if self.geometry_policy == "per_realization":
+            payload["geometry_policy"] = self.geometry_policy
+            payload["training_grid_shape"] = list(self.training_grid_shape)
         # Default corpora retain their original serialized payload and fingerprint.
         if (self.geometry_atol, self.geometry_rtol) != (
             DEFAULT_GEOMETRY_TOLERANCE,
@@ -344,6 +366,8 @@ def build_prepared_manifest(
     simulator_format: str = "OPM/ECLIPSE",
     geometry_atol: float = DEFAULT_GEOMETRY_TOLERANCE,
     geometry_rtol: float = DEFAULT_GEOMETRY_TOLERANCE,
+    geometry_policy: str = "shared",
+    training_grid_shape: Optional[Tuple[int, int, int]] = None,
 ) -> PreparedDatasetManifest:
     """Build a manifest using the existing backend-neutral split policy."""
     records = tuple(cases)
@@ -358,6 +382,8 @@ def build_prepared_manifest(
         representation=representation,
         geometry_atol=geometry_atol,
         geometry_rtol=geometry_rtol,
+        geometry_policy=geometry_policy,
+        training_grid_shape=training_grid_shape,
         simulator_format=simulator_format,
         cases=records,
         splits={name: tuple(splits[name]) for name in SPLIT_NAMES},
