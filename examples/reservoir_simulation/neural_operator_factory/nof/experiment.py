@@ -20,12 +20,27 @@ import json
 import math
 import os
 import tempfile
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
 import torch
 
+from nof.checkpoint import (
+    restore_epoch,
+    restore_weights,
+    save_epoch,
+    training_directory,
+)
 from nof.data.prepared_artifact import file_sha256
+from nof.distributed import (
+    checkpoint_rng,
+    forecast_device,
+    initialize_replicas,
+    matching_workers,
+    primary_io,
+    world_size,
+)
 from nof.field import build_field_operator, open_field_dataset
 from nof.forecast import run_forecast_epoch
 
@@ -35,12 +50,6 @@ def _path(case, key):
     if not value:
         raise ValueError(f"Set case.{key} for this stage")
     return Path(value).expanduser().resolve()
-
-
-def _device(value):
-    return torch.device(
-        ("cuda" if torch.cuda.is_available() else "cpu") if value == "auto" else value
-    )
 
 
 def _models(case, spec, dataset, device):
@@ -156,69 +165,171 @@ def _field_weights(options, dataset):
     return [weights.get(ch.keyword.upper(), 1.0) for ch in dataset.target_channel_specs]
 
 
-def _save_best(checkpoint, path):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-    try:
-        torch.save(checkpoint, temporary)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def train(cfg):
     """Fit on training cases and save the epoch with lowest validation field loss."""
-    case = cfg["case"]
-    root = _path(case, "corpus_root")
-    run = _path(case, "run_root")
-    spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
-    if (
-        case.get("feedback_scaling", "observed_role") != "observed_role"
-        and spec["well"].get("feedback") == "analytic"
-    ):
-        spec["well"] = {**spec["well"], "feedback_scaling": case["feedback_scaling"]}
-    options = cfg["training"]
-    epochs, lr = options["epochs"], options["learning_rate"]
-    if type(epochs) is not int or epochs < 1 or not math.isfinite(lr) or lr <= 0:
-        raise ValueError("Training requires positive epochs and learning_rate")
-    weight = spec["well"].get("loss_weight", 0.0)
-    if not math.isfinite(weight) or weight < 0:
-        raise ValueError("well.loss_weight must be finite and nonnegative")
-    inputs = [root]
-    if spec["well"]["mode"] != "off":
-        inputs.append(_path(case, "well_root"))
-    if any(run.is_relative_to(path) or path.is_relative_to(run) for path in inputs):
-        raise ValueError("Use a new run directory separate from the prepared inputs")
-    train_data, val_data = [
-        open_field_dataset(
-            root, spec["mapping"]["mode"], split=split, verify_split_only=True
+    with forecast_device(cfg["device"]) as device:
+        return _train(cfg, device)
+
+
+def _train(cfg, device):
+    """Validate the shared training contract before building the replicas."""
+    with matching_workers("training configuration and prepared data") as receipt:
+        case = cfg["case"]
+        root = _path(case, "corpus_root")
+        run = _path(case, "run_root")
+        spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
+        if (
+            case.get("feedback_scaling", "observed_role") != "observed_role"
+            and spec["well"].get("feedback") == "analytic"
+        ):
+            spec["well"] = {
+                **spec["well"],
+                "feedback_scaling": case["feedback_scaling"],
+            }
+        options = dict(cfg["training"])
+        resume = options.pop("resume", False)
+        stop = options.pop("stop_after_epoch", None)
+        epochs, lr = options["epochs"], options["learning_rate"]
+        if type(epochs) is not int or epochs < 1 or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("Training requires positive epochs and learning_rate")
+        if type(resume) is not bool:
+            raise ValueError("training.resume must be true or false")
+        if stop is None:
+            stop = epochs
+        if type(stop) is not int or not 1 <= stop <= epochs:
+            raise ValueError(
+                "training.stop_after_epoch must be within the total epoch budget"
+            )
+        weight = spec["well"].get("loss_weight", 0.0)
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("well.loss_weight must be finite and nonnegative")
+        inputs = [root]
+        if spec["well"]["mode"] != "off":
+            inputs.append(_path(case, "well_root"))
+        if any(run.is_relative_to(path) or path.is_relative_to(run) for path in inputs):
+            raise ValueError(
+                "Use a new run directory separate from the prepared inputs"
+            )
+        train_data, val_data = [
+            open_field_dataset(
+                root,
+                spec["mapping"]["mode"],
+                split=split,
+                verify_split_only=True,
+                shared_verification=True,
+            )
+            for split in ("train", "val")
+        ]
+        seed = options["seed"]
+        torch.manual_seed(seed)
+        field, head, read_case, feedback, identity = _models(
+            case, spec, train_data, device
         )
-        for split in ("train", "val")
-    ]
-    device = _device(cfg["device"])
+        if world_size() > 1:
+            feedback_width = len(identity.get("bhp_feedback", {}).get("channels", ()))
+            _initialize_lifts(
+                field,
+                len(train_data.input_channel_names) + feedback_width,
+                train_data.num_output_channels,
+            )
+        contract = {
+            "spec": spec,
+            "identity": identity,
+            "training": options,
+            "device_type": device.type,
+        }
+        receipt.update(
+            contract,
+            prepared_manifests=[
+                train_data.manifest.fingerprint,
+                val_data.manifest.fingerprint,
+            ],
+            input_roots=[str(path) for path in inputs],
+            run_root=str(run),
+            resume=resume,
+            stop_after_epoch=stop,
+        )
+    return _fit(
+        (field, head, read_case, feedback),
+        contract,
+        device,
+        run,
+        resume,
+        stop,
+        train_data,
+        val_data,
+    )
+
+
+def _initialize_lifts(field, forcing_width, target_width):
+    """Materialize spatial lifts in forward order without reading an extra case."""
+    from nof.models.unet_operator import FieldOperator
+
+    core = next(
+        module for module in field.modules() if isinstance(module, FieldOperator)
+    )
+    for branch, channels in (
+        (core.branch1, forcing_width),
+        (getattr(core, "branch2", None), target_width),
+    ):
+        if branch is None:
+            continue
+        width = channels + (branch.dimension if branch.coord_features else 0)
+        for layer in branch.lift.modules():
+            if (
+                isinstance(layer, torch.nn.LazyLinear)
+                and layer.has_uninitialized_params()
+            ):
+                sample = torch.empty(
+                    (1, width), device=layer.weight.device, dtype=layer.weight.dtype
+                )
+                layer.initialize_parameters(sample)
+
+
+def _fit(models, contract, device, run, resume, stop, train_data, val_data):
+    """Fit verified replicas and publish each epoch from the primary rank."""
+    field, head, read_case, feedback = models
+    spec, options = contract["spec"], contract["training"]
     seed = options["seed"]
-    torch.manual_seed(seed)
-    field, head, read_case, feedback, identity = _models(case, spec, train_data, device)
+    if not resume:
+        initialize_replicas(field, head, seed)
     parameters = list(field.parameters())
     if head is not None:
         parameters.extend(head.parameters())
-    optimizer = torch.optim.Adam(parameters, lr=lr)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    order_generator = torch.Generator().manual_seed(seed)
-    run.mkdir(parents=True, exist_ok=False)
-    best = math.inf
-    best_epoch = None
-    arguments = dict(
-        field_weights=_field_weights(options, train_data),
-        device=device,
-        well_model=head,
-        well_cases=read_case,
-        feedback=feedback,
-        well_loss_weight=weight if head is not None else 0.0,
+    optimizer = torch.optim.Adam(parameters, lr=options["learning_rate"])
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=options["epochs"]
     )
-    sources = _bhp_sources(head, feedback)
-    with (run / "epochs.jsonl").open("x", encoding="utf-8") as log:
-        for epoch in range(1, epochs + 1):
+    order_generator = torch.Generator().manual_seed(seed)
+    with ExitStack() as stack:
+        with primary_io() as primary:
+            if primary:
+                stack.enter_context(training_directory(run, resume))
+        completed, history, best_epoch, best, best_digest = 0, [], None, math.inf, None
+        if resume:
+            completed, history, best_epoch, best, best_digest = restore_epoch(
+                run,
+                contract,
+                field,
+                head,
+                optimizer,
+                scheduler,
+                order_generator,
+                device,
+                stop,
+            )
+        arguments = dict(
+            field_weights=_field_weights(options, train_data),
+            device=device,
+            well_model=head,
+            well_cases=read_case,
+            feedback=feedback,
+            well_loss_weight=spec["well"].get("loss_weight", 0.0)
+            if head is not None
+            else 0.0,
+        )
+        sources = _bhp_sources(head, feedback)
+        for epoch in range(completed + 1, stop + 1):
             order = torch.randperm(len(train_data), generator=order_generator).tolist()
             training = run_forecast_epoch(
                 field,
@@ -232,33 +343,44 @@ def train(cfg):
             training.update(sources)
             validation.update(sources)
             entry = {"epoch": epoch, "train": training, "validation": validation}
-            record = json.dumps(entry, allow_nan=False)
             loss = validation["field_loss"]
             if not math.isfinite(loss):
                 raise ValueError("Validation field loss must be finite")
-            if loss < best:
-                best = loss
-                best_epoch = epoch
-                _save_best(
-                    {
-                        "schema_version": 1,
-                        "epoch": epoch,
-                        "validation_field_loss": loss,
-                        "spec": spec,
-                        "identity": identity,
-                        "training": options,
-                        "field_state": field.state_dict(),
-                        "well_state": head.state_dict() if head is not None else None,
-                    },
-                    run / "best.pt",
-                )
-            log.write(record + "\n")
-            log.flush()
+            improved = loss < best
+            if improved:
+                best, best_epoch = loss, epoch
             scheduler.step()
+            rng = checkpoint_rng(order_generator, device)
+            with primary_io() as primary:
+                if not primary:
+                    continue
+                history.append(entry)
+                record = (json.dumps(entry, allow_nan=False) + "\n").encode()
+                checkpoint = {
+                    **contract,
+                    "schema_version": 1 if world_size() == 1 else 2,
+                    "kind": "single_device_training"
+                    if world_size() == 1
+                    else "distributed_training",
+                    "epoch": epoch,
+                    "history": history,
+                    "field_state": field.state_dict(),
+                    "well_state": head.state_dict() if head is not None else None,
+                    "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
+                    "rng_state": rng,
+                    "best_epoch": best_epoch,
+                    "best_loss": best,
+                    "best_sha256": best_digest,
+                }
+                if world_size() > 1:
+                    checkpoint["world_size"] = world_size()
+                best_digest = save_epoch(run, checkpoint, improved, record)
     return {
         "best_epoch": best_epoch,
         "validation_field_loss": best,
-        "epochs": epochs,
+        "epochs": stop,
+        "total_epochs": options["epochs"],
         "requested_bhp_feedback": spec["well"].get("feedback", "off"),
         **sources,
         "requested_well_mode": spec["well"]["mode"],
@@ -268,43 +390,53 @@ def train(cfg):
 
 def evaluate(cfg):
     """Restore the selected field and well weights and score the declared split."""
-    case = cfg["case"]
-    split = cfg["split"]
-    if split not in {"val", "test"}:
-        raise ValueError("Select val or test for held-out evaluation")
-    run = _path(case, "run_root")
-    checkpoint = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
-    if checkpoint.get("schema_version") != 1:
-        raise ValueError("Unsupported forecast checkpoint version")
-    spec = checkpoint["spec"]
-    device = _device(cfg["device"])
-    dataset = open_field_dataset(
-        _path(case, "corpus_root"),
-        spec["mapping"]["mode"],
-        split=split,
-        verify_split_only=True,
-    )
-    field, head, read_case, feedback, identity = _models(case, spec, dataset, device)
-    if identity != checkpoint["identity"] or (head is None) != (
-        checkpoint["well_state"] is None
-    ):
-        raise ValueError(
-            "Prepared field or well artifacts differ from the selected checkpoint"
+    with forecast_device(cfg["device"]) as device:
+        return _evaluate(cfg, device)
+
+
+def _evaluate(cfg, device):
+    """Evaluate the selected checkpoint with the current process group."""
+    with matching_workers("evaluation configuration and prepared data") as receipt:
+        case = cfg["case"]
+        split = cfg["split"]
+        if split not in {"val", "test"}:
+            raise ValueError("Select val or test for held-out evaluation")
+        run = _path(case, "run_root")
+        checkpoint = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
+        if checkpoint.get("schema_version") != 1:
+            raise ValueError("Unsupported forecast checkpoint version")
+        spec = checkpoint["spec"]
+        dataset = open_field_dataset(
+            _path(case, "corpus_root"),
+            spec["mapping"]["mode"],
+            split=split,
+            verify_split_only=True,
+            shared_verification=True,
         )
-    field.load_state_dict(checkpoint["field_state"], strict=True)
-    if head is not None:
-        saved = checkpoint["well_state"]
-        for name in ("center", "scale", "response_scale"):
-            fitted = getattr(head, name).detach().cpu()
-            if (
-                name not in saved
-                or saved[name].dtype != fitted.dtype
-                or not torch.equal(saved[name], fitted)
-            ):
-                raise ValueError(
-                    f"Checkpoint scaler {name} differs from the prepared training scaler"
-                )
-        head.load_state_dict(saved, strict=True)
+        field, head, read_case, feedback, identity = _models(
+            case, spec, dataset, device
+        )
+        if identity != checkpoint["identity"] or (head is None) != (
+            checkpoint["well_state"] is None
+        ):
+            raise ValueError(
+                "Prepared field or well artifacts differ from the selected checkpoint"
+            )
+        restore_weights(checkpoint, field, head)
+        receipt.update(
+            run_root=str(run),
+            corpus_root=str(_path(case, "corpus_root")),
+            well_root=str(_path(case, "well_root"))
+            if spec["well"]["mode"] != "off"
+            else None,
+            split=split,
+            prepared_manifest=dataset.manifest.fingerprint,
+            identity=identity,
+            spec=spec,
+            epoch=checkpoint["epoch"],
+            training=checkpoint["training"],
+            device_type=device.type,
+        )
     report = run_forecast_epoch(
         field,
         dataset,
@@ -325,14 +457,21 @@ def evaluate(cfg):
         identity=identity,
         **_bhp_sources(head, feedback),
     )
+    with primary_io() as primary:
+        if primary:
+            _write_report(run / f"{split}_metrics.json", report)
+    return report
+
+
+def _write_report(path, report):
+    """Publish the JSON report as one same-directory replacement."""
     data = json.dumps(report, indent=2, allow_nan=False)
     with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=run, delete=False
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as stream:
         stream.write(data + "\n")
         temporary = Path(stream.name)
     try:
-        os.replace(temporary, run / f"{split}_metrics.json")
+        os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return report

@@ -45,6 +45,7 @@ def write_simulation_cases(
     *,
     shear=0.0,
     feedback_inputs=False,
+    count=3,
     shape=(2, 2, 2),
     active_mask=None,
     transmissibility=None,
@@ -68,7 +69,7 @@ def write_simulation_cases(
     grid += _record("ZCORN", np.repeat(depths, 4 * nx * ny), ">f4")
     if nnc is not None:
         grid += _record("NNC1", [nnc[0]], ">i4") + _record("NNC2", [nnc[1]], ">i4")
-    for realization in range(3):
+    for realization in range(count):
         case = root / f"case{realization}"
         case.with_suffix(".DATA").write_text("-- manufactured binary output fixture\n")
         case.with_suffix(".EGRID").write_bytes(grid)

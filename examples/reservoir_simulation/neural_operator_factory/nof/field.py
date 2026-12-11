@@ -26,6 +26,7 @@ from nof.data.prepared_artifact import (
     verify_prepared_case_artifacts,
 )
 from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.distributed import rank
 from nof.geometry import build_field_map, compose_field_mapping
 from nof.models import build_field_model
 
@@ -46,13 +47,27 @@ def open_field_dataset(
     *,
     split: str = "train",
     verify_split_only: bool = False,
+    shared_verification: bool = False,
 ) -> PreparedReservoirDataset:
-    """Open one split of the same active-cell corpus as a dense grid or point rows."""
+    """Open one split as a dense grid or point rows.
+
+    In a coordinated single-node stage, shared verification checks trajectory
+    hashes on rank zero. Callers must collectively admit the manifest identity,
+    shared root, and startup outcome before forecasting. All processes still
+    validate their local metadata, normalization, and grid.
+    """
     root = Path(root)
     manifest = load_prepared_manifest(root / "manifest.json")
     layout = _layout(mode)
+    if shared_verification and not verify_split_only:
+        raise ValueError("Shared verification requires an explicit split check")
     if verify_split_only:
-        verify_prepared_case_artifacts(root, manifest, split=split)
+        verify_prepared_case_artifacts(
+            root,
+            manifest,
+            split=split,
+            verify_hashes=not shared_verification or rank() == 0,
+        )
     return PreparedReservoirDataset(
         root,
         manifest,
