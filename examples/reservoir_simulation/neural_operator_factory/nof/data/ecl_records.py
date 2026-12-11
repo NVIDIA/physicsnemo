@@ -57,7 +57,9 @@ def read_ecl_records(path, wanted, *, reject=()):
             remaining = count * width
             keep = key in wanted
             if keep and not (
-                kind == wanted[key] or (wanted[key] == "text" and dtype.kind == "S")
+                kind == wanted[key]
+                or (wanted[key] == "text" and dtype.kind == "S")
+                or (wanted[key] == "float" and dtype.kind == "f")
             ):
                 raise ValueError(f"{key}: expected {wanted[key]}, got {kind}")
             data = bytearray() if keep else None
@@ -77,3 +79,29 @@ def read_ecl_records(path, wanted, *, reject=()):
                 remaining -= size
             if data is not None:
                 yield key, np.frombuffer(data, dtype=dtype)
+
+
+def read_restart_reports(path, split_id, wanted):
+    """Yield each report exactly once with its simulator sequence number."""
+    records = None
+    seqnum = split_id
+    for key, array in read_ecl_records(path, wanted, reject={"LGR", "LGRHEADI"}):
+        if key == "SEQNUM":
+            if array.size != 1 or (split_id is not None and array[0] != split_id):
+                raise ValueError(f"{path.name}: inconsistent SEQNUM")
+            if records is not None:
+                if split_id is not None:
+                    raise ValueError(f"{path.name}: multiple reports in split restart")
+                yield seqnum, records
+            seqnum, records = int(array[0]), {}
+        else:
+            if records is None:
+                if split_id is None:
+                    raise ValueError(f"{path.name}: missing unified restart SEQNUM")
+                records = {}
+            if key in records:
+                raise ValueError(f"{path.name}: duplicate {key} in one report")
+            records[key] = array
+    if records is None:
+        raise ValueError(f"{path.name}: no restart reports")
+    yield seqnum, records

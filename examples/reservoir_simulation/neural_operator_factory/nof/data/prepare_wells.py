@@ -30,7 +30,12 @@ from nof.data.prepare import discover_simulator_cases, fingerprint_source_files
 from nof.data.prepared_artifact import file_sha256, load_prepared_manifest
 from nof.data.prepared_case import load_prepared_case, load_reservoir_grid
 from nof.data.well_scalers import fit_well_scalers, well_response_eligibility
-from nof.data.well_schedule import controls_for_report, read_well_schedule
+from nof.data.well_schedule import (
+    ANALYTIC_CONNECTION_POLICY,
+    apply_completion_schedule,
+    controls_for_report,
+    read_well_schedule,
+)
 from nof.data.well_source import read_well_steps
 from nof.data.well_summary import apply_summary_responses
 
@@ -86,7 +91,7 @@ def load_well_scalers(well_root, field_manifest_path):
     return bundle
 
 
-def load_well_case(well_root, field_manifest, case_id):
+def load_well_case(well_root, field_manifest, case_id, *, analytic_completions=False):
     """Load one verified case using the identity of the prepared field manifest."""
     root = Path(well_root).resolve()
     index = _verified_index(root, field_manifest)
@@ -95,6 +100,15 @@ def load_well_case(well_root, field_manifest, case_id):
         field_manifest.timestep_ids
     ):
         raise ValueError("Well and field report identities differ")
+    if analytic_completions and "analytic_connection_policy" not in case:
+        # Earlier corpora retained the source declarations but did not bind
+        # their open/shut status to the per-report connection rows.
+        apply_completion_schedule(case["steps"], case["schedule_context"])
+    elif (
+        analytic_completions
+        and case["analytic_connection_policy"] != ANALYTIC_CONNECTION_POLICY
+    ):
+        raise ValueError("Unrecognized analytic connection status policy")
     return case
 
 
@@ -179,7 +193,12 @@ def _build_steps(source, field, grid, source_root, response_source):
 
 
 def prepare_well_corpus(
-    source_root, field_root, well_root, *, response_source="summary"
+    source_root,
+    field_root,
+    well_root,
+    *,
+    response_source="summary",
+    feedback_fluid=None,
 ):
     """Build an immutable, case-local well corpus using the field split and reports."""
     if response_source not in {"summary", "restart"}:
@@ -210,6 +229,11 @@ def prepare_well_corpus(
     ) as temp:
         stage = Path(temp) / "corpus"
         (stage / "cases").mkdir(parents=True)
+        feedback = None
+        if feedback_fluid is not None:
+            from nof.data.analytic_inputs import FeedbackPreparation
+
+            feedback = FeedbackPreparation(feedback_fluid, stage, manifest)
         records = {}
         profiles = set()
         for index, record in enumerate(manifest.cases):
@@ -237,6 +261,8 @@ def prepare_well_corpus(
             steps, phase, context, response_info, schedule_hash = _build_steps(
                 src, field, grid, source_root, response_source
             )
+            if feedback is not None:
+                apply_completion_schedule(steps, context)
             profiles.add(phase)
             rel = f"cases/{index:06d}.json"
             _write(
@@ -245,6 +271,11 @@ def prepare_well_corpus(
                     "case_id": record.case_id,
                     "steps": steps,
                     "schedule_context": context,
+                    **(
+                        {"analytic_connection_policy": ANALYTIC_CONNECTION_POLICY}
+                        if feedback
+                        else {}
+                    ),
                 },
             )
             records[record.case_id] = {
@@ -255,6 +286,10 @@ def prepare_well_corpus(
                 "geometry_fingerprint": record.geometry_fingerprint,
                 "well_count": len({w["name"] for s in steps for w in s["wells"]}),
             }
+            if feedback is not None:
+                records[record.case_id]["analytic_static"] = feedback.add_case(
+                    src, grid, steps, phase, index, record.geometry_fingerprint
+                )
         if len(profiles) != 1:
             raise ValueError("Well phase profiles differ across the corpus")
         phase = profiles.pop()
@@ -284,6 +319,11 @@ def prepare_well_corpus(
                 "timestep_ids": list(manifest.timestep_ids),
                 "cases": records,
                 "temporal_scaling": scaler_info,
+                **(
+                    {"analytic_feedback": feedback.manifest_record()}
+                    if feedback is not None
+                    else {}
+                ),
                 "response_mask": "declared_and_realized_free_responses_v1",
             },
         )

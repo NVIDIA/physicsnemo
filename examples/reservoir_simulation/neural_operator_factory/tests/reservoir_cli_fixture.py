@@ -37,6 +37,7 @@ def write_simulation_cases(
     gas,
     *,
     shear=0.0,
+    feedback_inputs=False,
     shape=(2, 2, 2),
     active_mask=None,
     transmissibility=None,
@@ -70,6 +71,9 @@ def write_simulation_cases(
         init += _record("PERMX", np.arange(1, active + 1), ">f4")
         for key, values in transmissibility.items():
             init += _record(key, values, ">f4")
+        if feedback_inputs:
+            init += _record("PVTNUM", np.ones(active), ">i4")
+            init += _record("SATNUM", active_mask, ">i4")
         case.with_suffix(".INIT").write_bytes(init)
         with case.with_suffix(".UNRST").open("wb") as stream:
             for step in range(6):
@@ -81,6 +85,8 @@ def write_simulation_cases(
                     _record("PRESSURE", 220 + space + step + realization, ">f4")
                 )
                 stream.write(_record("SWAT", 0.2 + 0.01 * step + 0.001 * space, ">f4"))
+                if gas and feedback_inputs:
+                    stream.write(_record("RS", 20 + space + step, ">f4"))
                 if gas:
                     stream.write(
                         _record("SGAS", 0.05 + 0.005 * step + 0.001 * space, ">f4")

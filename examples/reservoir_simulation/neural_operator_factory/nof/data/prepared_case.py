@@ -151,7 +151,8 @@ def _apply_transform(values: np.ndarray, channel: FieldChannel) -> np.ndarray:
     return result
 
 
-def _active_vector(values: Any, grid: ReservoirGridData, label: str) -> np.ndarray:
+def active_cell_vector(values: Any, grid: ReservoirGridData, label: str) -> np.ndarray:
+    """Return simulator values in prepared active-cell order."""
     array = np.asarray(values).reshape(-1)
     if array.size == grid.num_active:
         result = array
@@ -362,7 +363,9 @@ def case_from_ecl_reader(
 
     def materialize(channel: FieldChannel) -> np.ndarray:
         if channel.source == "init":
-            vector = _active_vector(init_data[channel.keyword], grid, channel.keyword)
+            vector = active_cell_vector(
+                init_data[channel.keyword], grid, channel.keyword
+            )
             values = np.broadcast_to(
                 vector[:, None], (grid.num_active, len(timestep_ids))
             )
@@ -372,7 +375,7 @@ def case_from_ecl_reader(
             )
         else:
             columns = [
-                _active_vector(value, grid, f"{channel.keyword} restart")
+                active_cell_vector(value, grid, f"{channel.keyword} restart")
                 for value in restart[channel.keyword]
             ]
             values = np.stack(columns, axis=1)

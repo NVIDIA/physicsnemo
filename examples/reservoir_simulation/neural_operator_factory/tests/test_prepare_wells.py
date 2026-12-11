@@ -53,9 +53,18 @@ def _run(script, args, work):
     assert result.returncode == 0, result.stderr
 
 
-def _sources(raw, gas, extreme=0, empty=False, *, populated_test=False, empty_cases=()):
+def _sources(
+    raw,
+    gas,
+    extreme=0,
+    empty=False,
+    *,
+    populated_test=False,
+    empty_cases=(),
+    feedback_inputs=False,
+):
     """Emit one mixed population, one injector-only population and an empty case."""
-    write_simulation_cases(raw, gas)
+    write_simulation_cases(raw, gas, feedback_inputs=feedback_inputs)
     for n in range(3):
         case = raw / f"case{n}"
         mixed = n == 1 or (n == 2 and populated_test)

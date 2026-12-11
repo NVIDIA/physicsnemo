@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 
 import torch
@@ -93,6 +94,7 @@ def run_forecast_epoch(
     device: torch.device | str,
     optimizer: torch.optim.Optimizer | None = None,
     well_model: nn.Module | None = None,
+    feedback=None,
     well_cases: Callable[[str], Mapping] | None = None,
     well_loss_weight: float = 0.0,
     case_order: Sequence[int] | None = None,
@@ -114,6 +116,10 @@ def run_forecast_epoch(
         raise ValueError("grad_clip_norm must be positive and finite")
     if training and dataset.mode != "train":
         raise ValueError("An optimizer may only be used on the training split")
+    if feedback is not None and well_model is None:
+        raise ValueError(
+            "Analytic feedback requires prepared well data and a temporal response model"
+        )
     if (well_model is None) != (well_cases is None):
         raise ValueError("Supply the well model and prepared well cases together")
     if well_loss_weight < 0 or not math.isfinite(well_loss_weight):
@@ -163,6 +169,7 @@ def run_forecast_epoch(
         "eligible_responses": 0,
     }
     per_case_wells = {}
+    feedback_counts = Counter()
     well_cases_scored = 0
     model.train(training)
     if well_model is not None:
@@ -191,8 +198,13 @@ def run_forecast_epoch(
                 state = state.masked_fill(~mask[..., None, None], 0)
             weights = inputs.new_tensor(field_weights)
             steps = None
+            case_feedback = None
             if well_model is not None:
                 steps = _well_steps(well_cases, name, report_ids, physical_times)
+                if feedback is not None:
+                    case_feedback = feedback.bind(
+                        dataset, name, steps[0], inputs.device
+                    )
                 if not training:
                     well_index = {
                         w: i
@@ -208,6 +220,11 @@ def run_forecast_epoch(
                 observed = expected > 0
                 has_observations = bool(observed.any())
                 well_cases_scored += int(has_observations)
+                seed_days = float(steps[0].get("delta_time_days", 0.0))
+                if not math.isfinite(seed_days) or seed_days < 0:
+                    raise ValueError(
+                        "The initial well reporting interval must be finite and nonnegative"
+                    )
                 history = {}
                 if steps[0]["wells"]:
                     initial = dataset.project_to_active_cells(
@@ -217,14 +234,17 @@ def run_forecast_epoch(
                         well_model(
                             steps[0],
                             _physical_fields(dataset, initial, physical_keys),
-                            delta_time_days=0.0,
+                            delta_time_days=seed_days,
                             history=history,
                         )
             if training:
                 optimizer.zero_grad(set_to_none=True)
             for lead in range(1, len(report_ids)):
+                forcing = inputs[..., lead - 1 : lead, :]
+                if case_feedback is not None:
+                    forcing = case_feedback.augment(forcing, steps[lead - 1])
                 prediction = model(
-                    inputs[None, ..., lead - 1 : lead, :],
+                    forcing.unsqueeze(0),
                     x_branch2=state.unsqueeze(0),
                     target_times=times[lead : lead + 1],
                 )
@@ -254,6 +274,11 @@ def run_forecast_epoch(
                     field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
                     field_leads[lead - 1, 1] += delta.square().sum(dim=0)
                     field_leads[lead - 1, 2] += delta.shape[0]
+                if case_feedback is not None:
+                    predicted_fields = dict(
+                        zip(physical_keys, physical.unbind(-1), strict=True)
+                    )
+                    case_feedback.advance(steps[lead], predicted_fields)
                 if steps is not None:
                     coverage["forecast_reports"] += 1
                     if not steps[lead]["wells"]:
@@ -297,6 +322,8 @@ def run_forecast_epoch(
                     )
                 if training:
                     objective.backward()
+            if case_feedback is not None:
+                feedback_counts.update(case_feedback.counts)
             if steps is not None and not torch.equal(seen, expected):
                 raise ValueError(
                     f"Well scoring coverage differs from prepared eligibility for {name}"
@@ -340,5 +367,6 @@ def run_forecast_epoch(
         if well_cases_scored
         else None,
         "well_coverage": coverage,
+        "bhp_feedback": dict(feedback_counts) if feedback is not None else None,
         "optimizer_updates": len(order) if training else 0,
     }

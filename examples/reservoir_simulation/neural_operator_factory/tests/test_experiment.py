@@ -112,6 +112,9 @@ def test_train_evaluate_cli(tmp_path, prepared, enabled):
     assert entry["validation"]["optimizer_updates"] == 0
     metrics = _cli("evaluate", [*common, *prepare_well], tmp_path / "evaluate-log")
     assert metrics == json.loads((run / "test_metrics.json").read_text())
+    for report in (result, entry["train"], entry["validation"], metrics):
+        assert report["reported_bhp_source"] == ("learned" if enabled else None)
+        assert report["bhp_feedback_source"] == "off"
     assert metrics["case_ids"] == ["case2"]
     assert metrics["seed_report_id"] == 0 and metrics["forecast_report_ids"] == [
         1,
@@ -143,6 +146,14 @@ def test_train_evaluate_cli(tmp_path, prepared, enabled):
         assert entry["validation"]["wells"]["BHP"]["count"] > 0
         assert checkpoint["well_state"]
         if not gas:
+            # Checkpoints from before optional pressure feedback use the off path.
+            checkpoint["spec"]["well"].pop("feedback")
+            checkpoint["spec"]["well"].pop("feedback_control_policy")
+            torch.save(checkpoint, run / "best.pt")
+            previous = _cli("evaluate", [*common, *prepare_well], tmp_path / "old-log")
+            assert previous["field"] == metrics["field"]
+            assert previous["wells"] == metrics["wells"]
+            assert previous["bhp_feedback_source"] == "off"
             other_wells = tmp_path / "other-wells"
             shutil.copytree(wells, other_wells)
             index_path = other_wells / "manifest.json"

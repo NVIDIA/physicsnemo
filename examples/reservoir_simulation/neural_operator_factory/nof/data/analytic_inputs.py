@@ -1,0 +1,258 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Prepare causal material properties and pressure-channel statistics for well feedback."""
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from nof.data.ecl_records import read_ecl_records, read_restart_reports
+from nof.data.prepared_artifact import file_sha256
+from nof.data.prepared_case import active_cell_vector
+
+
+def read_fluid_input(path):
+    """Read shared METRIC table definitions plus optional explicit region assignments."""
+    from wells.analytic import load_fluid_spec
+
+    spec = load_fluid_spec(path)
+    uniform = spec.pop("uniform_regions", {})
+    if not isinstance(uniform, dict) or set(uniform) - {"PVTNUM", "SATNUM"}:
+        raise ValueError("uniform_regions accepts PVTNUM and SATNUM")
+    if any(type(region) is not int or region < 1 for region in uniform.values()):
+        raise ValueError("Uniform region IDs must be positive integers")
+    return spec, uniform
+
+
+def _seed_rs(paths, seed_id):
+    """Read dissolved gas from the initial forecast report in either restart layout."""
+    for path in paths:
+        unified = path.suffix.upper() == ".UNRST"
+        split_id = None if unified else int(path.suffix[2:])
+        if not unified and split_id != seed_id:
+            continue
+        reports = read_restart_reports(
+            path, split_id, {"SEQNUM": "INTE", "RS": "float"}
+        )
+        for position, (_, arrays) in enumerate(reports):
+            if (position if unified else split_id) == seed_id:
+                if "RS" not in arrays:
+                    raise ValueError(
+                        f"{path.name}: missing dissolved gas RS at the forecast seed"
+                    )
+                return arrays["RS"]
+    raise ValueError(f"Missing forecast seed report {seed_id}")
+
+
+def prepare_case_static(source, grid, seed_id, fluid, uniform):
+    """Join simulator region arrays and initial composition to canonical active cells."""
+    init = source.source_files[1]
+    result = {}
+    groups = {"PVTNUM": "pvt_regions", "SATNUM": "scal_regions"}
+    for key, array in read_ecl_records(
+        init, dict.fromkeys(groups, "INTE"), reject={"LGR", "LGRHEADI"}
+    ):
+        if key in result:
+            raise ValueError(f"{init.name}: duplicate {key}")
+        values = active_cell_vector(array, grid, key).astype(np.int64)
+        if key in uniform and (values != uniform[key]).any():
+            raise ValueError(f"{key} differs from its declared uniform value")
+        result[key] = torch.from_numpy(values)
+    for key, group in groups.items():
+        if key not in result:
+            if key not in uniform:
+                raise ValueError(
+                    f"Missing {key} in INIT. Supply the actual uniform region explicitly when applicable."
+                )
+            result[key] = torch.full((grid.num_active,), uniform[key], dtype=torch.long)
+        if any(str(i) not in fluid[group] for i in torch.unique(result[key]).tolist()):
+            raise ValueError(f"{key} refers to an undefined material region")
+    if fluid["phase_profile"] == "three_phase_v1":
+        data = _seed_rs(source.source_files[3:], seed_id)
+        rs = active_cell_vector(data, grid, "RS").astype(np.float64)
+        if not np.isfinite(rs).all() or (rs < 0).any() or (rs >= 1e19).any():
+            raise ValueError("Invalid dissolved gas RS at the forecast origin")
+        result["RS_INIT"] = torch.from_numpy(rs)
+    return result
+
+
+class GaugeStatistics:
+    """Fit the two sparse pressure planes from completed cells in training cases."""
+
+    def __init__(self):
+        self.moments = {name: (0, 0.0, 0.0) for name in ("WBHP_PRD", "WBHP_INJ")}
+
+    def update(self, steps):
+        """Accumulate each positive gauge once per distinct cell of that well and report."""
+        for step in steps:
+            for well in step["wells"]:
+                value = well["responses"].get("wbhp")
+                weight = len({c["cell"] for c in well["completions"]})
+                if (
+                    not weight
+                    or value is None
+                    or value <= 0
+                    or not math.isfinite(value)
+                ):
+                    continue
+                key = {"producer": "WBHP_PRD", "injector": "WBHP_INJ"}[well["role"]]
+                n, mean, m2 = self.moments[key]
+                total = n + weight
+                delta = value - mean
+                self.moments[key] = (
+                    total,
+                    mean + delta * weight / total,
+                    m2 + delta * delta * n * weight / total,
+                )
+
+    def finish(self):
+        """Return population statistics with unit scaling for constant or empty channels."""
+        result = {}
+        for key, (count, mean, m2) in self.moments.items():
+            std = math.sqrt(m2 / count) if count else 0.0
+            result[key] = {
+                "count": count,
+                "mean": mean,
+                "std": std if std >= 1e-8 else 1.0,
+            }
+        return result
+
+
+class FeedbackPreparation:
+    """Bind the shared fluid tables and each realization's static data during preparation."""
+
+    def __init__(self, path, stage, manifest):
+        from wells.analytic import AnalyticBHP
+
+        self.fluid, self.uniform = read_fluid_input(path)
+        # Validate all declared regions before publishing the corpus.
+        AnalyticBHP(self.fluid, phase_profile=self.fluid["phase_profile"])
+        self.stage = stage
+        self.seed = manifest.timestep_ids[0]
+        self.train_cases = tuple(manifest.splits["train"])
+        self.stats = GaugeStatistics()
+        self.path = stage / "analytic_fluid.json"
+        self.path.write_text(json.dumps(self.fluid, allow_nan=False), encoding="utf-8")
+
+    def add_case(self, source, grid, steps, phase, index, geometry):
+        """Persist the causal properties and update pressure statistics on training cases."""
+        if self.fluid["phase_profile"] != phase:
+            raise ValueError("Supplied fluid phases differ from the prepared case")
+        static = prepare_case_static(source, grid, self.seed, self.fluid, self.uniform)
+        if source.case_id in self.train_cases:
+            self.stats.update(steps)
+        rel = f"cases/{index:06d}_feedback.pt"
+        torch.save(
+            {
+                "case_id": source.case_id,
+                "geometry": geometry,
+                "seed_id": self.seed,
+                "static": static,
+            },
+            self.stage / rel,
+        )
+        return {
+            "path": rel,
+            "sha256": file_sha256(self.stage / rel),
+            "active_cells": grid.num_active,
+        }
+
+    def manifest_record(self):
+        """Describe the exact fluid inputs and pressure statistics used by the rollout."""
+        return {
+            "schema_version": 1,
+            "seed_id": self.seed,
+            "fit_case_ids": list(self.train_cases),
+            "channel_stats": self.stats.finish(),
+            "fluid": {"path": self.path.name, "sha256": file_sha256(self.path)},
+        }
+
+
+def _checked_path(root, record):
+    path = (root / record["path"]).resolve()
+    if not path.is_relative_to(root) or file_sha256(path) != record["sha256"]:
+        raise ValueError(
+            "Prepared analytic feedback artifact differs from its manifest"
+        )
+    return path
+
+
+def load_feedback_inputs(well_root, field_manifest):
+    """Verify fluid, train-only scalers and the case-local material assignments."""
+    from nof.data.prepare_wells import _verified_index
+
+    root = Path(well_root).resolve()
+    index = _verified_index(root, field_manifest)
+    data = index.get("analytic_feedback")
+    if not data:
+        raise ValueError(
+            "Prepare the well corpus with case.feedback_fluid to enable analytic feedback"
+        )
+    if (
+        data["schema_version"] != 1
+        or data["fit_case_ids"] != list(field_manifest.splits["train"])
+        or data["seed_id"] != field_manifest.timestep_ids[0]
+    ):
+        raise ValueError("Analytic feedback scaling population or seed differs")
+    fluid = json.loads(_checked_path(root, data["fluid"]).read_text(encoding="utf-8"))
+    if fluid["phase_profile"] != index["phase_profile"]:
+        raise ValueError("Analytic fluid phases differ from the well corpus")
+    stats = data["channel_stats"]
+    if set(stats) != {"WBHP_PRD", "WBHP_INJ"} or any(
+        type(row["count"]) is not int
+        or row["count"] < 0
+        or not math.isfinite(row["mean"])
+        or not math.isfinite(row["std"])
+        or row["std"] <= 0
+        for row in stats.values()
+    ):
+        raise ValueError("Invalid analytic pressure-channel statistics")
+
+    geometries = {
+        case.case_id: case.geometry_fingerprint for case in field_manifest.cases
+    }
+
+    def read_case(case_id):
+        """Return verified per-active-cell properties for one realization."""
+        record = index["cases"][case_id]
+        receipt = record["analytic_static"]
+        payload = torch.load(
+            _checked_path(root, receipt), weights_only=True, map_location="cpu"
+        )
+        if (
+            payload["case_id"] != case_id
+            or payload["geometry"] != record["geometry_fingerprint"]
+            or payload["geometry"] != geometries[case_id]
+            or payload["seed_id"] != data["seed_id"]
+        ):
+            raise ValueError("Analytic feedback case, geometry or seed differs")
+        values = payload["static"]
+        keys = {"PVTNUM", "SATNUM"}
+        if fluid["phase_profile"] == "three_phase_v1":
+            keys.add("RS_INIT")
+        if set(values) != keys or any(
+            value.shape != (receipt["active_cells"],) for value in values.values()
+        ):
+            raise ValueError(
+                "Analytic feedback static rows differ from prepared geometry"
+            )
+        return values
+
+    return fluid, stats, read_case

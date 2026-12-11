@@ -36,6 +36,7 @@ def main(cfg: DictConfig) -> None:
         cfg.field_root,
         cfg.output_root,
         response_source=cfg.response_source,
+        feedback_fluid=cfg.case.feedback_fluid,
     )
     print(f"Prepared wells at {output}")
 
