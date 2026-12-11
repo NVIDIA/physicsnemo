@@ -19,7 +19,8 @@ import json
 
 import hydra
 import torch
-from nof.field import build_field_operator, open_field_dataset
+from nof.data.query_locations import bind_query_locations
+from nof.field import build_field_operator, forecast_query_locations, open_field_dataset
 from nof.forecast import field_for_case, predict_from_state
 from omegaconf import DictConfig, OmegaConf
 
@@ -47,15 +48,13 @@ def main(cfg: DictConfig) -> None:
             "query_coordinates directly to the field operator"
         )
     dataset = open_field_dataset(cfg.case.corpus_root, cfg.mapping.mode)
-    model = (
-        build_field_operator(
-            OmegaConf.to_container(cfg.arch, resolve=True),
-            dataset,
-            **OmegaConf.to_container(cfg.mapping, resolve=True),
-        )
-        .to(cfg.device)
-        .eval()
+    arch = OmegaConf.to_container(cfg.arch, resolve=True)
+    mapping = OmegaConf.to_container(cfg.mapping, resolve=True)
+    case = OmegaConf.to_container(cfg.case, resolve=True)
+    locations = forecast_query_locations(
+        case.get("query_locations"), arch, dataset, mapping
     )
+    model = build_field_operator(arch, dataset, **mapping).to(cfg.device).eval()
     dataset = dataset.for_case(dataset.case_names[0])
     model = field_for_case(model, dataset, dataset.case_names[0])
     horizon = int(cfg.arch.output_window)
@@ -76,12 +75,34 @@ def main(cfg: DictConfig) -> None:
     times = dataset.project_to_active_cells(times, batched=False)[0]
     if dataset.num_output_channels == 1:
         targets = targets.unsqueeze(-1)
+    query_report = {}
     with torch.inference_mode():
         forcing = inputs[None, ..., :1, :].to(cfg.device)
         times = times.to(cfg.device)
         if model.consumes_previous_state:
             seed = targets[None, ..., :1, :].to(cfg.device)
-            prediction = predict_from_state(model, forcing, seed, times)
+            if locations is None:
+                prediction = predict_from_state(model, forcing, seed, times)
+            else:
+                points, rows = bind_query_locations(
+                    locations, dataset.grid, model.query_logical_shape
+                )
+                prediction, sampled = predict_from_state(
+                    model, forcing, seed, times, query_points=points
+                )
+                if (
+                    tuple(sampled.shape)
+                    != (1, len(locations), 1, dataset.num_output_channels)
+                    or not torch.isfinite(sampled).all()
+                ):
+                    raise ValueError(
+                        "Expected one finite query prediction per location and field"
+                    )
+                query_report["queries"] = {
+                    "locations": locations,
+                    "reference_rows": list(rows),
+                    "shape": list(sampled.shape),
+                }
         else:
             prediction = model(forcing, target_times=times)
         active = dataset.project_to_active_cells(prediction)
@@ -96,6 +117,7 @@ def main(cfg: DictConfig) -> None:
                 "fields": list(dataset.output_channel_names),
                 "forecast_steps": list(dataset.timestep_ids[1 : horizon + 1]),
                 "active_output_shape": list(active.shape),
+                **query_report,
             }
         )
     )

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Vector-input reservoir operators can report field forecasts at named logical IJK
+  locations and score them where simulator observations exist.
 - Vector-input DeepONet and MIONet reservoir forecasts can sample ordered native
   or fixed-grid locations with independent forcing and state histories per branch.
 - The reservoir recipe can route named forcing and prior field channels to each

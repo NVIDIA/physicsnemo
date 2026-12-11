@@ -42,7 +42,7 @@ from nof.distributed import (
     primary_io,
     world_size,
 )
-from nof.field import build_field_operator, open_field_dataset
+from nof.field import build_field_operator, forecast_query_locations, open_field_dataset
 from nof.forecast import (
     LEGACY_MIN_REFERENCE_NORM,
     NORNE_MIN_REFERENCE_NORM,
@@ -306,6 +306,11 @@ def _train(cfg, device):
             for split in ("train", "val")
         ]
         _configure_field_loss(options, train_data, resume)
+        locations = forecast_query_locations(
+            case.get("query_locations"), spec["arch"], train_data, spec["mapping"]
+        )
+        if locations is not None:
+            spec["query_locations"] = locations
         seed = options["seed"]
         torch.manual_seed(seed)
         field, head, read_case, feedback, identity = _models(
@@ -491,7 +496,12 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
                 **arguments,
             )
             scheduler.step()
-            validation = run_forecast_epoch(field, val_data, **arguments)
+            validation = run_forecast_epoch(
+                field,
+                val_data,
+                query_locations=spec.get("query_locations"),
+                **arguments,
+            )
             training.update(sources)
             validation.update(sources)
             entry = {"epoch": epoch, "train": training, "validation": validation}
@@ -579,6 +589,12 @@ def _evaluate(cfg, device):
             raise ValueError(
                 "Prepared field or well artifacts differ from the selected checkpoint"
             )
+        requested = case.get("query_locations")
+        if requested is None:
+            requested = spec.get("query_locations")
+        locations = forecast_query_locations(
+            requested, spec["arch"], dataset, spec["mapping"]
+        )
         restore_weights(checkpoint, field, head)
         receipt.update(
             run_root=str(run),
@@ -588,6 +604,7 @@ def _evaluate(cfg, device):
             else None,
             split=split,
             prepared_manifest=dataset.manifest.fingerprint,
+            query_locations=locations,
             identity=identity,
             spec=spec,
             epoch=checkpoint["epoch"],
@@ -601,6 +618,8 @@ def _evaluate(cfg, device):
         field_loss_types=[loss_types[key] for key in keywords],
         min_reference_norm=norm_floor,
         score_well_ratios=True,
+        query_locations=locations,
+        export_queries=locations is not None,
         device=device,
         well_model=head,
         well_cases=read_case,

@@ -20,6 +20,7 @@ corpus_root: null  # New output directory outside simulation_root.
 feedback_fluid: null  # METRIC fluid and rock tables required by the default analytic BHP feedback.
 well_root: null  # New well output directory outside the source and field corpus.
 run_root: null  # New training directory, reused by evaluation.
+query_locations: null  # Optional named logical IJK readouts for vector DeepONet or MIONet.
 
 # Report 2 seeds the forecast. Reports 3 through 63 are predicted in sequence.
 report_steps: [
