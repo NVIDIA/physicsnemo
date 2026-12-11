@@ -242,6 +242,84 @@ def compute_norm_stats_streaming(
     return NormStats(input_mean, input_std, output_mean, output_std)
 
 
+def sparse_input_indices(channels):
+    """Select well-control features scaled only on scheduled completion cells."""
+    return [
+        i
+        for i, channel in enumerate(channels)
+        if channel.source == "schedule" and channel.keyword != "WCID"
+    ]
+
+
+def compute_spatial_norm_stats(cases, *, num_grid_cells: int, refuse_std_floor=False):
+    """Fit grid inputs, sparse controls and active-cell targets in their own populations.
+
+    Inactive native grid rows contribute zero to field features other than the
+    clock, which is present on the entire grid. Each declared completion cell
+    contributes its control value, including physical zero. Accumulate one
+    report at a time without allocating the dense grid.
+    """
+    moments = {}
+    schema = None
+
+    def update(key, rows, repeats=1):
+        if rows.numel() == 0 or repeats == 0:
+            return
+        initial = torch.zeros(rows.shape[-1], dtype=torch.float64)
+        previous = moments.get(key, (initial, initial, 0))
+        moments[key] = _merge_shifted_moments(*previous, rows.double(), repeats=repeats)
+
+    for case in cases:
+        if schema is None:
+            schema = case.input_channels
+            sparse = sparse_input_indices(schema)
+            regular = [i for i in range(len(schema)) if i not in sparse]
+            clocks = [j for j, i in enumerate(regular) if schema[i].source == "time"]
+            input_dtype, target_dtype = case.inputs.dtype, case.targets.dtype
+        elif case.input_channels != schema:
+            raise ValueError(
+                "Spatial normalization requires identical field channel specifications"
+            )
+        inactive = num_grid_cells - case.inputs.shape[0]
+        if inactive < 0:
+            raise ValueError("Native grid is smaller than the active-cell population")
+        if sparse and case.schedule_support is None:
+            raise ValueError("Sparse normalization needs a declared completion mask")
+        for t in range(case.inputs.shape[1]):
+            rows = case.inputs[:, t]
+            dense_values = rows[:, regular]
+            update("grid", dense_values)
+            fill = dense_values.new_zeros((1, len(regular)))
+            fill[:, clocks] = dense_values[:1, clocks]
+            update("grid", fill, repeats=inactive)
+            if sparse:
+                update("completion", rows[case.schedule_support[:, t]][:, sparse])
+            update("targets", case.targets[:, t])
+
+    if "targets" not in moments:
+        raise ValueError("Spatial normalization requires nonempty training cases")
+
+    def finish(key, dtype):
+        mean, m2, count = moments[key]
+        std = (m2 / max(count - 1, 1)).clamp_min(0).sqrt()
+        return mean.to(dtype), _apply_std_floor(
+            std, key, refuse_std_floor=refuse_std_floor
+        ).to(dtype)
+
+    means = torch.zeros(len(schema), dtype=input_dtype)
+    stds = torch.ones_like(means)
+    if regular:
+        means[regular], stds[regular] = finish("grid", input_dtype)
+    if "completion" in moments:
+        means[sparse], stds[sparse] = finish("completion", input_dtype)
+    elif sparse and refuse_std_floor:
+        raise ValueError("Sparse normalization has no training completion cells")
+    target_mean, target_std = finish("targets", target_dtype)
+    return NormStats(
+        *(v.reshape(1, 1, 1, -1) for v in (means, stds, target_mean, target_std))
+    )
+
+
 def _flatten_output_values(
     output: Tensor,
     num_output_channels: int,
@@ -331,16 +409,16 @@ def _apply_std_floor(std, label, *, refuse_std_floor):
     return torch.where(std > 1e-6, std, torch.ones_like(std))
 
 
-def _merge_shifted_moments(mean, m2, count, values):
+def _merge_shifted_moments(mean, m2, count, values, *, repeats=1):
     """Merge one chunk using the parallel Welford/shifted-moments recurrence."""
-    chunk_count = values.shape[0]
+    chunk_count = values.shape[0] * repeats
     if chunk_count == 0:
         return mean, m2, count
     anchor = values[0]
     shifted = values - anchor
     shifted_mean = shifted.mean(dim=0)
     chunk_mean = anchor + shifted_mean
-    chunk_m2 = (shifted - shifted_mean).square().sum(dim=0)
+    chunk_m2 = (shifted - shifted_mean).square().sum(dim=0) * repeats
     if count == 0:
         return chunk_mean, chunk_m2, chunk_count
     total = count + chunk_count

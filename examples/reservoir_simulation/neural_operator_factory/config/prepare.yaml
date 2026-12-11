@@ -59,4 +59,5 @@ split:
   held_out_cases: null
 
 normalization:
+  input_population: ${oc.select:case.field_input_population,active_cells}
   refuse_std_floor: false

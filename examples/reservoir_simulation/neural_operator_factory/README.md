@@ -7,7 +7,9 @@ forecasting. It preserves the identity of each active cell across report steps
 and keeps entire realizations together when splitting the ensemble. The same
 reader supports oil/water and oil/water/gas forecasts. The field model uses a
 temporal neural operator with separate branches for known inputs and previous
-reservoir states.
+reservoir states. A learned well head uses predicted fields at the completions
+to forecast bottomhole pressure (BHP) and phase rates. Analytically computed
+BHP feeds the next field prediction.
 
 ## Quick start
 
@@ -26,57 +28,102 @@ For each realization, supply a deck and its matching binary outputs in the same
 directory. A case named `case01` needs the following files.
 
 - `case01.DATA` or `case01.AFI`, plus `case01.INIT` and `case01.EGRID`.
-- `case01.UNRST` or numbered restart files such as `case01.X0001`.
+- `case01.UNRST` or numbered restart files such as `case01.X0001`, including
+  field states, report times and well/completion records.
+- The schedule and its include files, with known well controls and completion
+  locations. The defaults use METRIC units.
+- `case01.SMSPEC` and `case01.UNSMRY` (or numbered `.S####` files) for well
+  responses. For restart-based well responses, see [step 4](#4-prepare-well-inputs).
 
-The default inputs are log-base-10 permeability (`PERMX`) and elapsed simulator
-time in days. Pressure keeps the simulator's pressure unit. Water and gas
-saturation are fractions. Use the same unit system for all realizations.
+Use INIT files containing `PERMX`, `PERMZ`, `PORO`, `PORV` and `NTG`.
+Supply matching METRIC fluid and rock tables for the analytic well calculation.
+The [feedback inputs](#analytic-bhp-feedback) list the required region and fluid properties
+for each phase configuration. Pressure is in bar and saturations are fractions.
 
 ### 2. Configure the case
 
-Set paths, report steps, split sizes and channels in the
-[Norne case profile](config/case/norne.yaml). Supply three positive split sizes in train,
-validation and test order. Their sum must equal the number of selected cases.
-The [preparation config](config/prepare.yaml) controls file discovery,
-geometry selection and normalization.
+All stages select [`case=norne`](config/case/norne.yaml) by default. Set these
+paths once in that file before running the commands below.
 
-For a unified restart file, use zero-based report positions. For numbered
-restart files, use their numeric suffixes. For example, `case01.X0007` is
-step 7. The reader measures whole days from the first available restart report.
-Select reports with strictly increasing calendar dates.
+| Case setting | What to supply |
+| --- | --- |
+| `simulation_root` | Directory containing your simulations. |
+| `corpus_root` | New field-corpus directory outside the simulator directory. |
+| `well_root` | New well-corpus directory outside the simulator and field directories. |
+| `feedback_fluid` | Your METRIC fluid and rock tables in JSON format. |
+| `run_root` | New training output directory, reused for evaluation. |
+
+For another reservoir, copy the Norne case YAML to `config/case/my_reservoir.yaml`,
+edit its dataset ID, paths, report IDs, split sizes and available input channels,
+and pass `case=my_reservoir` to each command. Review the [well-control policy](#analytic-bhp-feedback)
+and the time-channel divisor for your simulations. The [preparation config](config/prepare.yaml)
+controls file discovery, geometry selection and normalization.
+
+Norne uses report 2 as the initial state and forecasts reports 3–63. Report
+IDs are zero-based positions in a unified restart and numeric suffixes in a
+numbered restart series. For example, `case01.X0007` is step 7. Select
+reports with strictly increasing elapsed simulator times. The default split is
+400/50/50. For your ensemble, supply three positive realization counts in
+train, validation and test order that sum to the number of selected cases.
 
 | Phase configuration | Preparation preset | Ordered targets |
 | --- | --- | --- |
 | Oil/water/gas | `prepare` (default) | Pressure, SWAT, SGAS |
 | Oil/water | [`prepare_oil_water`](config/prepare_oil_water.yaml) | Pressure, SWAT |
 
+#### Field and well inputs
+
+| Field branch 1 | Channels in stored order |
+| --- | --- |
+| Rock and active mask | `PERMX_log10, PERMZ_log10, PORO, PORV_norm, NTG, ACTNUM` |
+| Well indicator and grid | `WCID, grid_x, grid_y, grid_z, grid_t` |
+| Planned well controls | `ORAT, WWIR, WGIR, WELL_OPEN, IS_PRODUCER, IS_INJECTOR` |
+| BHP appended during rollout | `WBHP_PRD, WBHP_INJ` |
+
+The field preparer derives the mask from grid support, divides pore volume
+by the maximum over active cells and scales each physical cell-centre
+coordinate to the range [0, 1] on those cells. The geometry mapping uses
+logical IJK. The time feature uses elapsed simulator days from DOUBHEAD
+divided by 3,260. Set the time
+divisor to a duration appropriate to your own case. The well head uses physical
+elapsed days for its intervals.
+
+Supply the known operating schedule and explicit COMPDAT locations, including
+the deck's referenced schedule files. The rate channels contain declared
+targets. The signed well indicator uses scheduled-open producer (−1) and
+injector (+1) cells. The rate and role planes use each well's declared completion
+cells. The separate open flag carries well-level status. Each active completion
+cell must belong to a single well in the declared schedule.
+
+Normalization uses training realizations only. Rock, well indicator and
+coordinate inputs use the logical-grid population, with zero fill on inactive
+cells. Time covers the entire grid. Control and feedback scalers include
+physical zeros on completion support. Outside that support the standardized
+well-control planes stay zero. The reported BHP and rates come from the learned
+head. Observed BHP seeds the initial planes. The analytic solver supplies
+feedback on subsequent steps.
+
 ### 3. Prepare the corpus
 
-After editing the case profile, run `python preprocessing/prepare_reservoir.py`.
-For oil/water data, add `--config-name prepare_oil_water`. The two-phase preset
-does not require a gas-saturation keyword in the restart files.
-
-You can also override the profile on the command line. This example selects
-six report steps from an ensemble of five realizations. Set `SIM_OUTPUT` to
-your simulations and `NEW_CORPUS` to a new directory outside the source tree.
+From the example directory, run field preparation using the shared paths.
 
 ```bash
-python preprocessing/prepare_reservoir.py \
-  case.simulation_root="$SIM_OUTPUT" case.corpus_root="$NEW_CORPUS" \
-  'case.report_steps=[0,1,2,3,4,5]' 'case.split_sizes=[3,1,1]'
+python preprocessing/prepare_reservoir.py
 ```
+
+For oil/water data, run `python preprocessing/prepare_reservoir.py --config-name prepare_oil_water`
+instead. It reads pressure and water saturation as the two targets. Hydra
+also accepts case overrides, for example `'case.split_sizes=[3,1,1]'` and
+`'case.report_steps=[0,1,2,3,4,5]'` for a five-realization, six-report ensemble.
 
 ### 4. Prepare well inputs
 
-For forecasts with wells, set `case.well_root` in the shared case profile and
-run `python preprocessing/prepare_wells.py`. For the command below, set
-`NEW_WELLS` to a new directory outside the simulator and field directories.
-Field-only forecasts can proceed directly to step 5.
+Run well preparation after field preparation. It reads `case.feedback_fluid`
+and builds the analytic feedback inputs and training scalers. Field-only
+forecasts can proceed directly to step 5.
 
 ```bash
-python preprocessing/prepare_wells.py \
-  case.simulation_root="$SIM_OUTPUT" case.corpus_root="$NEW_CORPUS" \
-  case.well_root="$NEW_WELLS"
+python preprocessing/prepare_wells.py
 ```
 
 The [well stage](config/prepare_wells.yaml) uses the field manifest's phase
@@ -85,8 +132,8 @@ decks with uppercase, column-one schedule keywords and binary restart well
 tables. Supply the schedule used for that simulation, including its original
 `START` date for calendar events. Nested schedule include paths resolve from
 the main deck directory. Use matching oil/water or oil/water/gas simulator
-outputs. The field time channel currently supports whole-day report intervals.
-A realization may contain no wells.
+outputs and consistent elapsed report times for fields, well records and
+summaries. A realization may contain no wells.
 
 By default well rates and BHP come from the case's `.SMSPEC` and `.UNSMRY`
 (or numbered `.S####`) summary outputs. The stage matches each well by name
@@ -125,14 +172,13 @@ validity mask for wells with completions.
 
 ### 5. Check the field model
 
-Point `case.corpus_root` in the shared case profile at the prepared corpus,
-then run the following command from this example directory.
+Check the field operator against the prepared field corpus.
 
 ```bash
 python check_field_model.py
 ```
 
-The check builds a fresh field model, runs the first training realization
+This field-only check builds a fresh operator, runs the first training realization
 and prints its field order, report IDs and active prediction shape. It reads
 the number and order of output fields from the prepared manifest, so the same
 command works for either phase configuration.
@@ -142,7 +188,7 @@ the same prepared corpus.
 
 | `mapping.mode` | Input to the field model |
 | --- | --- |
-| `dense` | Dense native IJK grid, with inactive input cells filled with zero. |
+| `dense` | Full native IJK grid with active and inactive cells. |
 | `fixed_native` | Exact active-cell scatter and gather on the native IJK grid. |
 | `fixed_geometric` | Volume-weighted encoding on a regular latent grid. |
 
@@ -188,13 +234,11 @@ branch where you want a U-Net. The two selectors are independent.
 
 ### 6. Train a forecast model
 
-Set `RUN` to a new output directory, or set `case.run_root` in the shared
-case profile. The same command works for both phase configurations and uses
-the temporal well head by default.
+Both phase configurations use the learned temporal well head and analytic BHP
+feedback by default. Train from the prepared field and well corpora.
 
 ```bash
-python train.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
-  case.run_root="$RUN"
+python train.py
 ```
 
 The [training settings](config/train.yaml) control the random seed, epoch
@@ -213,11 +257,12 @@ response to future conditions, replaying those changes measures performance
 conditional on that geometry. Realized controls and observed responses are
 used to score eligible predictions.
 
-For a field-only run, set `RUN` to a separate output directory. You can skip
-well preparation and train directly from the field corpus.
+For a field-only run, select `well=off` and give that run its own directory.
+The field corpus still includes any schedule-derived channels declared in
+your case profile.
 
 ```bash
-python train.py well=off case.corpus_root="$NEW_CORPUS" case.run_root="$RUN"
+python train.py well=off case.run_root=./field_only_run
 ```
 
 Each epoch writes training and
@@ -225,23 +270,15 @@ validation metrics to `epochs.jsonl`. The lowest normalized validation field
 loss selects `best.pt`, which stores the selected architecture and weights.
 Choose a new run directory for each experiment.
 
-#### Optional analytic BHP feedback
+#### Analytic BHP feedback
 
-Set `case.feedback_fluid` in the shared case profile before preparing the
-well corpus. Supply your reservoir's METRIC material tables in a JSON file.
-During training select `well.feedback=analytic`. The two additional field
-inputs carry producer and injector pressure. Train the field model with the
-same setting that you intend to use at inference. Evaluation reads the choice
-from the checkpoint. The default `well.feedback=off` uses the ordinary field
-inputs and requires no material tables.
-
-```bash
-python preprocessing/prepare_wells.py case.simulation_root="$SIM_OUTPUT" \
-  case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
-  case.feedback_fluid="$FLUID_JSON"
-python train.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
-  case.run_root="$RUN" well.feedback=analytic
-```
+With the default `well.feedback=analytic`, producer and injector BHP supply
+two additional field inputs. The learned head supplies the reported well
+responses. Evaluation restores the training setting from the checkpoint.
+To train the learned head without returning BHP to the field model, select
+`well.feedback=off` at training. You can reuse the prepared well corpus.
+To prepare wells without material tables, set `feedback_fluid: null` and
+`feedback_scaling: observed_role` in your case YAML and train with feedback off.
 
 The fluid file has `schema_version: 1`, `unit_system: METRIC`, a
 `phase_profile`, and `pvt_regions` and `scal_regions` keyed by positive
@@ -277,23 +314,24 @@ records accepted, held and unavailable pressures alongside learned well errors.
 `reported_bhp_source` identifies the learned head when it is active.
 `bhp_feedback_source` identifies the pressure input used for the next field step.
 
-The default control policy handles declared producer surface-rate targets,
-injector surface rates and prescribed BHP. Supply the completion topology
-known at the forecast origin. The analytic solve honors explicit `COMPDAT`
-I/J/K ranges and connection-selective `WELOPEN` I/J/K declarations, using the
-same report-edge convention as the well controls. For changes to connection
+The Norne feedback policy, `legacy_orat`, uses the declared oil rate for
+producer history controls and a 600 bar injector cap. If your reservoir uses
+declared producer surface-rate targets, injector surface rates or prescribed
+BHP, review those assumptions and select `case.feedback_control_policy=declared`
+when appropriate. Supply the completion topology known at the forecast origin.
+The analytic solve honors explicit `COMPDAT` I/J/K ranges and
+connection-selective `WELOPEN` I/J/K declarations, using the same report-edge
+convention as the well controls. For changes to connection
 status, use explicit well names and grid cells. Automatic connection states
 and connection-number selectors require additional simulator semantics and
 raise an error. Observed binding modes remain
 reserved for response scoring. General reservoir-volume control requires a
-separate conversion. The optional `legacy_orat` policy uses the declared
-oil rate for producer history controls and a 600 bar injector cap.
+separate conversion.
 
 ### 7. Evaluate held-out realizations
 
 ```bash
-python evaluate.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
-  case.run_root="$RUN"
+python evaluate.py
 ```
 
 Evaluation restores the mapping, phase order and well configuration from

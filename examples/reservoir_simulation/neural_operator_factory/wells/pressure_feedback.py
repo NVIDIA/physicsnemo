@@ -67,12 +67,38 @@ def _solver_inputs(step):
     }
 
 
+def completion_gauges(step, owners):
+    """Return physical producer/injector pressures for each scheduled owner."""
+    values = {}
+    for well in step["wells"]:
+        name = well["name"]
+        if name in values:
+            raise ValueError("Expected unique well names in a pressure report")
+        value = well["responses"].get("wbhp")
+        if value is None:
+            value = 0.0
+        if not math.isfinite(value):
+            raise ValueError("Completion BHP must be finite or missing")
+        values[name] = (
+            (value, 0.0) if _declared_role(well) == "producer" else (0.0, value)
+        )
+    return [values.get(name, (0.0, 0.0)) for name in owners]
+
+
 class AnalyticFeedback:
     """Bind immutable per-role scaling, a physical solver and a case-static reader."""
 
     def __init__(
-        self, solver: Callable, role_stats: Mapping, load_case_static: Callable
+        self,
+        solver: Callable,
+        role_stats: Mapping,
+        load_case_static: Callable,
+        *,
+        scaling_policy="observed_role",
     ):
+        if scaling_policy not in {"observed_role", "completion_raster"}:
+            raise ValueError("Unknown BHP scaling policy")
+        self.scaling_policy = scaling_policy
         self.solver = solver
         self.load_case_static = load_case_static
         if set(role_stats) != set(CHANNELS):
@@ -95,21 +121,30 @@ class AnalyticFeedback:
     def bind(self, dataset, case_id, seed_step, device):
         """Start a new held-pressure history from the case's initial observed gauge."""
         active = dataset.grid.num_active
-        static = self.solver.bind_case(self.load_case_static(case_id), active, device)
+        material = dict(self.load_case_static(case_id))
+        support = (
+            material.pop("completion_rows")
+            if self.scaling_policy == "completion_raster"
+            else None
+        )
+        static = self.solver.bind_case(material, active, device)
         ijk = dataset.grid.logical_indices if dataset.layout == "dense" else None
-        return _CasePressures(self.solver, self.scaling, active, ijk, static, seed_step)
+        return _CasePressures(
+            self.solver, self.scaling, active, ijk, static, seed_step, support
+        )
 
 
 class _CasePressures:
     """Maintain the latest accepted gauge on each currently present well identity."""
 
-    def __init__(self, solver, scaling, active, ijk, static, seed):
+    def __init__(self, solver, scaling, active, ijk, static, seed, support):
         self.solver = solver
         self.scaling = scaling
         self.active = active
         self.ijk = ijk
         self.static = static
         self.report_id = seed["timestep_id"]
+        self.seed_support = support
         self.counts = Counter(
             dict.fromkeys(
                 (
@@ -153,6 +188,35 @@ class _CasePressures:
         # Use freshly zeroed planes: missing gauges and all off-support cells stay
         # at the exact normalized sentinel, including when a well changes role.
         planes = forcing.new_zeros((*forcing.shape[:-1], len(CHANNELS)))
+        if self.seed_support is not None:
+            support = self.seed_support
+            if support and any(row[2] == 0 for row in self.scaling):
+                raise ValueError("No training completion entries for pressure scaling")
+            cells = [cell for rows in support.values() for cell in rows]
+            if len(set(cells)) != len(cells) or any(
+                type(i) is not int or not 0 <= i < self.active for i in cells
+            ):
+                raise ValueError("Expected unique, active declared BHP completion rows")
+            if cells:
+                raw = completion_gauges(step, support)
+                values = planes.new_tensor(
+                    [
+                        value
+                        for rows, value in zip(support.values(), raw, strict=True)
+                        for _ in rows
+                    ]
+                )
+                mean, std, _ = zip(*self.scaling, strict=True)
+                position = (
+                    (cells,)
+                    if self.ijk is None
+                    else tuple(self.ijk[cells].T.to(planes.device).unbind())
+                )
+                planes[(*position, 0, slice(None))] = (
+                    values - planes.new_tensor(mean)
+                ) / planes.new_tensor(std)
+            return torch.cat((forcing, planes), dim=-1)
+
         entries = {}
         for well in step["wells"]:
             role = _declared_role(well)
@@ -199,6 +263,7 @@ class _CasePressures:
                 "Analytic feedback reports must advance in chronological order"
             )
         self.report_id = step["timestep_id"]
+        self.seed_support = None
         wells = step["wells"]
         if not wells:
             self.values.clear()

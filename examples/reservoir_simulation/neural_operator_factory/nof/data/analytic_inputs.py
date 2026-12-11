@@ -96,11 +96,17 @@ def prepare_case_static(source, grid, seed_id, fluid, uniform):
 class GaugeStatistics:
     """Fit the two sparse pressure planes from completed cells in training cases."""
 
-    def __init__(self):
+    def __init__(self, policy="observed_role"):
+        if policy not in {"observed_role", "completion_raster"}:
+            raise ValueError("Unknown BHP scaling policy")
+        self.policy = policy
         self.moments = {name: (0, 0.0, 0.0) for name in ("WBHP_PRD", "WBHP_INJ")}
 
-    def update(self, steps):
-        """Accumulate each positive gauge once per distinct cell of that well and report."""
+    def update(self, steps, completion_rows=None):
+        """Accumulate pressures on the selected training population."""
+        if self.policy == "completion_raster":
+            self._update_completion_raster(steps, completion_rows)
+            return
         for step in steps:
             for well in step["wells"]:
                 value = well["responses"].get("wbhp")
@@ -122,11 +128,49 @@ class GaugeStatistics:
                     m2 + delta * delta * n * weight / total,
                 )
 
+    def _update_completion_raster(self, steps, support):
+        """Include physical zeros on all scheduled slots, including absent owners."""
+        from wells.pressure_feedback import CHANNELS, completion_gauges
+
+        if support is None:
+            raise ValueError("Completion-raster scaling requires declared well support")
+        if not support or not steps:
+            return
+        weights = torch.tensor(
+            [len(rows) for rows in support.values()], dtype=torch.float64
+        )
+        count = int(weights.sum()) * len(steps)
+        if not count:
+            return
+        values = torch.tensor(
+            [completion_gauges(step, support) for step in steps], dtype=torch.float64
+        )
+        means = (values * weights[None, :, None]).sum((0, 1)) / count
+        sums = ((values - means).square() * weights[None, :, None]).sum((0, 1))
+        for name, mean, squared in zip(
+            CHANNELS, means.tolist(), sums.tolist(), strict=True
+        ):
+            n, previous, m2 = self.moments[name]
+            total = n + count
+            delta = mean - previous
+            self.moments[name] = (
+                total,
+                previous + delta * count / total,
+                m2 + squared + delta * delta * n * count / total,
+            )
+
     def finish(self):
         """Return population statistics with unit scaling for constant or empty channels."""
         result = {}
         for key, (count, mean, m2) in self.moments.items():
             std = math.sqrt(m2 / count) if count else 0.0
+            if self.policy == "completion_raster":
+                # The sparse completion sample uses Bessel's correction and FP32 storage.
+                std = math.sqrt(m2 / max(1, count - 1))
+                mean, std = (
+                    float(np.float32(mean)),
+                    float(np.float32(std if std > 1e-6 else 1.0)),
+                )
             result[key] = {
                 "count": count,
                 "mean": mean,
@@ -138,7 +182,7 @@ class GaugeStatistics:
 class FeedbackPreparation:
     """Bind the shared fluid tables and each realization's static data during preparation."""
 
-    def __init__(self, path, stage, manifest):
+    def __init__(self, path, stage, manifest, scaling_policy="observed_role"):
         from wells.analytic import AnalyticBHP
 
         self.fluid, self.uniform = read_fluid_input(path)
@@ -147,17 +191,34 @@ class FeedbackPreparation:
         self.stage = stage
         self.seed = manifest.timestep_ids[0]
         self.train_cases = tuple(manifest.splits["train"])
-        self.stats = GaugeStatistics()
+        self.stats = GaugeStatistics(scaling_policy)
         self.path = stage / "analytic_fluid.json"
         self.path.write_text(json.dumps(self.fluid, allow_nan=False), encoding="utf-8")
 
-    def add_case(self, source, grid, steps, phase, index, geometry):
+    def add_case(self, source, grid, steps, phase, index, geometry, context):
         """Persist the causal properties and update pressure statistics on training cases."""
         if self.fluid["phase_profile"] != phase:
             raise ValueError("Supplied fluid phases differ from the prepared case")
         static = prepare_case_static(source, grid, self.seed, self.fluid, self.uniform)
+        support = None
+        if self.stats.policy == "completion_raster":
+            from nof.data.schedule_rasters import declared_completion_rows
+
+            support = declared_completion_rows(context, grid.logical_indices)
+            owner_rows = {name: set(rows) for name, rows in support.items()}
+            for step in steps:
+                for well in step["wells"]:
+                    if any(
+                        c["cell"] not in owner_rows.get(well["name"], ())
+                        for c in well["completions"]
+                    ):
+                        raise ValueError(
+                            "Restart completion is missing from declared BHP raster support"
+                        )
         if source.case_id in self.train_cases:
-            self.stats.update(steps)
+            self.stats.update(steps, support)
+        if support is not None:
+            static["completion_rows"] = support
         rel = f"cases/{index:06d}_feedback.pt"
         torch.save(
             {
@@ -181,6 +242,11 @@ class FeedbackPreparation:
             "seed_id": self.seed,
             "fit_case_ids": list(self.train_cases),
             "channel_stats": self.stats.finish(),
+            **(
+                {"scaling_policy": self.stats.policy}
+                if self.stats.policy != "observed_role"
+                else {}
+            ),
             "fluid": {"path": self.path.name, "sha256": file_sha256(self.path)},
         }
 
@@ -194,7 +260,7 @@ def _checked_path(root, record):
     return path
 
 
-def load_feedback_inputs(well_root, field_manifest):
+def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_role"):
     """Verify fluid, train-only scalers and the case-local material assignments."""
     from nof.data.prepare_wells import _verified_index
 
@@ -204,6 +270,13 @@ def load_feedback_inputs(well_root, field_manifest):
     if not data:
         raise ValueError(
             "Prepare the well corpus with case.feedback_fluid to enable analytic feedback"
+        )
+    if (
+        scaling_policy not in {"observed_role", "completion_raster"}
+        or data.get("scaling_policy", "observed_role") != scaling_policy
+    ):
+        raise ValueError(
+            "Prepared BHP scaling policy differs from the requested profile"
         )
     if (
         data["schema_version"] != 1
@@ -247,8 +320,11 @@ def load_feedback_inputs(well_root, field_manifest):
         keys = {"PVTNUM", "SATNUM"}
         if fluid["phase_profile"] == "three_phase_v1":
             keys.add("RS_INIT")
-        if set(values) != keys or any(
-            value.shape != (receipt["active_cells"],) for value in values.values()
+        expected = keys | (
+            {"completion_rows"} if scaling_policy == "completion_raster" else set()
+        )
+        if set(values) != expected or any(
+            values[key].shape != (receipt["active_cells"],) for key in keys
         ):
             raise ValueError(
                 "Analytic feedback static rows differ from prepared geometry"

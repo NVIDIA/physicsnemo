@@ -199,8 +199,13 @@ def prepare_well_corpus(
     *,
     response_source="summary",
     feedback_fluid=None,
+    feedback_scaling="observed_role",
 ):
     """Build an immutable, case-local well corpus using the field split and reports."""
+    if feedback_scaling not in {"observed_role", "completion_raster"}:
+        raise ValueError("Unknown BHP scaling policy")
+    if feedback_scaling == "completion_raster" and feedback_fluid is None:
+        raise ValueError("Completion-raster BHP scaling needs case.feedback_fluid")
     if response_source not in {"summary", "restart"}:
         raise ValueError("response_source must be 'summary' or 'restart'")
     if not all((source_root, field_root, well_root)):
@@ -233,7 +238,9 @@ def prepare_well_corpus(
         if feedback_fluid is not None:
             from nof.data.analytic_inputs import FeedbackPreparation
 
-            feedback = FeedbackPreparation(feedback_fluid, stage, manifest)
+            feedback = FeedbackPreparation(
+                feedback_fluid, stage, manifest, feedback_scaling
+            )
         records = {}
         profiles = set()
         for index, record in enumerate(manifest.cases):
@@ -261,6 +268,13 @@ def prepare_well_corpus(
             steps, phase, context, response_info, schedule_hash = _build_steps(
                 src, field, grid, source_root, response_source
             )
+            if (
+                field.schedule_fingerprint is not None
+                and schedule_hash != field.schedule_fingerprint
+            ):
+                raise ValueError(
+                    f"Declared schedule differs from prepared field inputs for {record.case_id}"
+                )
             if feedback is not None:
                 apply_completion_schedule(steps, context)
             profiles.add(phase)
@@ -288,7 +302,7 @@ def prepare_well_corpus(
             }
             if feedback is not None:
                 records[record.case_id]["analytic_static"] = feedback.add_case(
-                    src, grid, steps, phase, index, record.geometry_fingerprint
+                    src, grid, steps, phase, index, record.geometry_fingerprint, context
                 )
         if len(profiles) != 1:
             raise ValueError("Well phase profiles differ across the corpus")

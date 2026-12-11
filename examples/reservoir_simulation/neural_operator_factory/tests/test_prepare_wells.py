@@ -34,7 +34,7 @@ from nof.data.prepared_artifact import load_prepared_manifest
 from nof.data.well_schedule import controls_for_report, read_well_schedule
 from omegaconf import OmegaConf
 
-from .reservoir_cli_fixture import write_simulation_cases
+from .reservoir_cli_fixture import FIELD_OVERRIDES, write_simulation_cases
 from .well_restart_fixture import write_well_restart
 from .well_summary_fixture import write_well_summary
 
@@ -127,6 +127,7 @@ def _fields(raw, fields, gas, steps, *, cli=False):
     """Use the phase preset in-process for repeat comparisons and via CLI for smoke tests."""
     name = "prepare" if gas else "prepare_oil_water"
     args = [
+        *FIELD_OVERRIDES,
         f"case.simulation_root={raw}",
         f"case.corpus_root={fields}",
         f"case.report_steps={steps}",
@@ -159,6 +160,7 @@ def _prepare(root, gas, extreme=0, *, cli=False):
                 f"case.simulation_root={raw}",
                 f"case.corpus_root={fields}",
                 f"case.well_root={wells}",
+                "case.feedback_scaling=observed_role",
             ],
             root / "well-log",
         )

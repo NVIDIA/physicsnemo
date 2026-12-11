@@ -444,6 +444,19 @@ def prepare_reservoir_corpus(
                     "or edge weights) differ across realizations; set an explicit "
                     "representation.mapping.property_policy"
                 )
+            schedule = None
+            schedule_files = ()
+            schedule_fingerprint = None
+            if any(channel.source == "schedule" for channel in input_channels):
+                from nof.data.well_schedule import read_well_schedule
+
+                # A field-only forecast can retain gas forcing while predicting
+                # a subset of the source simulation's state variables.
+                schedule = read_well_schedule(source_case.deck_path, source_root)
+                schedule_files = tuple(sorted(schedule[2]))
+                schedule_fingerprint = fingerprint_source_files(
+                    schedule_files, root=source_root
+                )
             prepared = case_from_ecl_reader(
                 reader,
                 mapping_grid,
@@ -452,6 +465,8 @@ def prepare_reservoir_corpus(
                 input_channels=input_channels,
                 target_channels=target_channels,
                 source_fingerprint=source_case.source_fingerprint,
+                schedule=schedule,
+                schedule_fingerprint=schedule_fingerprint,
             )
             records[source_case.case_id] = write_prepared_case(
                 stage, f"cases/{index:06d}.pt", prepared, mapping_grid
@@ -470,6 +485,13 @@ def prepare_reservoir_corpus(
                 "representation_reason": decision.reason,
                 "max_axis_residual": decision.max_axis_residual,
             }
+            if schedule_fingerprint is not None:
+                case_reports[source_case.case_id]["schedule_fingerprint"] = (
+                    schedule_fingerprint
+                )
+                case_reports[source_case.case_id]["schedule_files"] = [
+                    path.relative_to(source_root).as_posix() for path in schedule_files
+                ]
             # Release this realization's reader, fields and geometry before opening the next one.
             del reader, prepared, grid
 
@@ -491,20 +513,47 @@ def prepare_reservoir_corpus(
         write_prepared_manifest(stage / "manifest.json", manifest)
         by_id = {record.case_id: record for record in manifest.cases}
 
-        def chunks_for_case(case_id: str):
-            prepared = load_prepared_case(
+        def training_case(case_id):
+            return load_prepared_case(
                 stage / by_id[case_id].artifact, record=by_id[case_id]
             )
-            yield prepared.inputs.unsqueeze(0), prepared.targets.unsqueeze(0)
 
-        fit_normalization_artifact(
-            stage,
-            manifest,
-            chunks_for_case,
-            input_ndim=4,
-            output_population="active_cells",
-            refuse_std_floor=bool(normalization_cfg.get("refuse_std_floor", False)),
-        )
+        input_population = normalization_cfg.get("input_population", "active_cells")
+        refuse_floor = bool(normalization_cfg.get("refuse_std_floor", False))
+        if input_population == "grid_and_completions":
+            from nof.data.normalization import compute_spatial_norm_stats
+            from nof.data.prepared_artifact import write_normalization_artifact
+
+            stats = compute_spatial_norm_stats(
+                (training_case(i) for i in manifest.splits["train"]),
+                num_grid_cells=mapping_grid.active_mask.numel(),
+                refuse_std_floor=refuse_floor,
+            )
+            write_normalization_artifact(
+                stage,
+                stats,
+                manifest,
+                output_population="active_cells",
+                input_population=input_population,
+            )
+        elif input_population == "active_cells":
+
+            def chunks_for_case(case_id):
+                prepared = training_case(case_id)
+                yield prepared.inputs.unsqueeze(0), prepared.targets.unsqueeze(0)
+
+            fit_normalization_artifact(
+                stage,
+                manifest,
+                chunks_for_case,
+                input_ndim=4,
+                output_population="active_cells",
+                refuse_std_floor=refuse_floor,
+            )
+        else:
+            raise ValueError(
+                f"Unknown normalization.input_population {input_population!r}"
+            )
         report = {
             "schema_version": 1,
             "dataset_id": dataset_id,

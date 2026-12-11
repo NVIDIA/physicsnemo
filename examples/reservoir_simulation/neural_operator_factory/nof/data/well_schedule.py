@@ -98,7 +98,9 @@ def _control(keyword, row, gas):
     if status not in {"OPEN", "STOP", "SHUT"}:
         raise ValueError(f"Unsupported scheduled status {status!r} for {name}")
     phase = (_item(row, 1) or "").upper() if injector else None
-    if injector and phase not in ({"WATER", "OIL", "GAS"} if gas else {"WATER", "OIL"}):
+    if injector and (
+        phase not in {"WATER", "OIL", "GAS"} or (phase == "GAS" and gas is False)
+    ):
         raise ValueError(f"Unsupported injection phase {phase} for {name}")
     control = dict.fromkeys(_RATE_KEY.values())
     if injector:
@@ -110,7 +112,7 @@ def _control(keyword, row, gas):
         if not history:
             fields.update(lrat=6, resv=7, bhp_limit=8)
     control.update({k: _number(_item(row, i)) for k, i in fields.items()})
-    if not gas and (mode == "GRAT" or (control["grat"] or 0) > 0):
+    if gas is False and (mode == "GRAT" or (control["grat"] or 0) > 0):
         raise ValueError(f"Gas control conflicts with oil/water fields for {name}")
     if history and mode == "LRAT" and None not in (control["orat"], control["wrat"]):
         control["lrat"] = control["orat"] + control["wrat"]
@@ -193,8 +195,12 @@ def _events(path, root, sources, ancestors=()):
             yield key, records
 
 
-def read_well_schedule(deck, source_root, *, gas):
-    """Return control snapshots at interval starts and the exact source files read."""
+def read_well_schedule(deck, source_root, *, gas: bool | None = None):
+    """Read interval-start controls and their source files.
+
+    Pass the well model's gas-phase flag to validate controls for its physics.
+    Field-only input preparation accepts declared controls for any supported phase.
+    """
     sources = set()
     days = [0.0]
     states = [{}]
@@ -314,7 +320,16 @@ def _connection_rule(rules, keyword, row, heads):
     wildcard = not name or "*" in name or "?" in name
     if status == "OPEN" and (not rules if wildcard else name not in rules):
         return
-    if wildcard or status not in {"OPEN", "SHUT", "STOP"}:
+    _, selector = completion_selector(keyword, row, heads)
+    rules.setdefault(name, []).append(selector)
+
+
+def completion_selector(keyword, row, heads):
+    """Resolve one declared IJK interval; zeros in WELOPEN select all matches."""
+    name = _item(row, 0)
+    compdat = keyword == "COMPDAT"
+    status = (_item(row, 5 if compdat else 1) or "OPEN").upper()
+    if not name or "*" in name or "?" in name or status not in {"OPEN", "SHUT", "STOP"}:
         raise ValueError(
             f"Unsupported analytic {keyword} completion name or status: {row}"
         )
@@ -337,4 +352,4 @@ def _connection_rule(rules, keyword, row, heads):
             raise ValueError(
                 f"Use IJK for analytic WELOPEN completion selectors: {row}"
             )
-    rules.setdefault(name, []).append((x, y, lo, hi, status == "OPEN"))
+    return name, (x, y, lo, hi, status == "OPEN")

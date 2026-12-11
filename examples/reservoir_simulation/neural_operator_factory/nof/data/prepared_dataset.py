@@ -26,7 +26,7 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from nof.data.causal_inputs import field_only_input_issues
-from nof.data.normalization import build_normalize_transform
+from nof.data.normalization import build_normalize_transform, sparse_input_indices
 from nof.data.prepared_artifact import (
     PreparedDatasetManifest,
     load_normalization_artifact,
@@ -155,6 +155,8 @@ class PreparedReservoirDataset(Dataset):
         self.normalize = bool(normalize)
         self.normalize_target = bool(normalize)
         self._normalizer = None
+        self._completion_features = []
+        self._dense_input_fill = None
         if self.normalize:
             artifact = load_normalization_artifact(self.root, manifest=manifest)
             if artifact.output_population != "active_cells":
@@ -162,6 +164,17 @@ class PreparedReservoirDataset(Dataset):
                     "prepared reservoir normalization must use active_cells output "
                     f"population, got {artifact.output_population!r}"
                 )
+            if artifact.input_population == "grid_and_completions":
+                self._completion_features = sparse_input_indices(
+                    self.input_channel_specs
+                )
+                if self.layout == "dense":
+                    # Non-clock dense fields have physical zero outside active rock.
+                    fill = (
+                        -artifact.stats.input_mean / artifact.stats.input_std
+                    ).reshape(-1)
+                    fill[self._completion_features] = 0
+                    self._dense_input_fill = fill
             self._stats = artifact.stats
             self._normalizer = build_normalize_transform(self._stats)
             self.normalization_population_status = "declared_train_split"
@@ -176,9 +189,16 @@ class PreparedReservoirDataset(Dataset):
     def __len__(self) -> int:
         return len(self.records)
 
-    def _dense(self, values: Tensor) -> Tensor:
+    def _dense(self, values: Tensor, *, input_fields: bool = False) -> Tensor:
         shape = self.grid.grid_shape + tuple(values.shape[1:])
-        dense = values.new_zeros(shape)
+        dense = values.new_empty(shape)
+        if input_fields and self._dense_input_fill is not None:
+            dense[...] = self._dense_input_fill
+            for channel, spec in enumerate(self.input_channel_specs):
+                if spec.source == "time":
+                    dense[..., channel] = values[0, :, channel]
+        else:
+            dense.zero_()
         i, j, k = self.grid.logical_indices.unbind(dim=1)
         dense[i, j, k] = values
         return dense
@@ -329,6 +349,11 @@ class PreparedReservoirDataset(Dataset):
                     f"prepared case {case.case_id} cannot serve a field-only "
                     f"forecast: {'; '.join(issues)}"
                 )
+        support = case.schedule_support if self._completion_features else None
+        if self._completion_features and support is None:
+            raise ValueError(
+                "Sparse normalization requires declared completion support"
+            )
         if self._normalizer is not None:
             from tensordict import TensorDict
 
@@ -336,8 +361,16 @@ class PreparedReservoirDataset(Dataset):
                 TensorDict({"input": inputs, "output": targets}, batch_size=[])
             )
             inputs, targets = result["input"], result["output"]
+            if support is not None:
+                values = inputs[..., self._completion_features]
+                inputs[..., self._completion_features] = values.masked_fill(
+                    ~support[..., None], 0.0
+                )
         if self.layout == "dense":
-            inputs, targets = self._dense(inputs), self._dense(targets)
+            inputs, targets = (
+                self._dense(inputs, input_fields=True),
+                self._dense(targets),
+            )
         if self.num_output_channels == 1:
             targets = targets.squeeze(-1)
         return inputs, targets

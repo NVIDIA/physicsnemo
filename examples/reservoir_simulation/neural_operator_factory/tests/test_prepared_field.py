@@ -24,7 +24,7 @@ from nof.data.prepare import prepare_reservoir_corpus
 from nof.field import build_field_operator, open_field_dataset
 from omegaconf import OmegaConf
 
-from .reservoir_cli_fixture import write_simulation_cases
+from .reservoir_cli_fixture import FIELD_OVERRIDES, write_simulation_cases
 
 _CONFIG = Path(__file__).resolve().parents[1] / "config"
 
@@ -49,6 +49,7 @@ def corpus(tmp_path_factory, request):
     cfg = _compose(
         "prepare" if gas else "prepare_oil_water",
         [
+            *FIELD_OVERRIDES,
             f"case.simulation_root={raw}",
             f"case.corpus_root={prepared}",
             "case.report_steps=[0,1,2,3,4,5]",
