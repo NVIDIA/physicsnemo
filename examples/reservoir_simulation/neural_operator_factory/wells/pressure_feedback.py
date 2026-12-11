@@ -13,7 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Route detached analytic bottom-hole pressures to the field operator's inputs."""
+"""Route detached bottom-hole pressures to the field operator's inputs."""
 
 from __future__ import annotations
 
@@ -85,22 +85,13 @@ def completion_gauges(step, owners):
     return [values.get(name, (0.0, 0.0)) for name in owners]
 
 
-class AnalyticFeedback:
-    """Bind immutable per-role scaling, a physical solver and a case-static reader."""
+class _PressureFeedback:
+    """Share training-set gauge normalization and binding to each case's active cells."""
 
-    def __init__(
-        self,
-        solver: Callable,
-        role_stats: Mapping,
-        load_case_static: Callable,
-        *,
-        scaling_policy="observed_role",
-    ):
+    def __init__(self, role_stats, scaling_policy):
         if scaling_policy not in {"observed_role", "completion_raster"}:
             raise ValueError("Unknown BHP scaling policy")
         self.scaling_policy = scaling_policy
-        self.solver = solver
-        self.load_case_static = load_case_static
         if set(role_stats) != set(CHANNELS):
             raise ValueError(f"Expected feedback scaling for {CHANNELS}")
         scaling = []
@@ -118,31 +109,131 @@ class AnalyticFeedback:
             scaling.append((mean, std, count))
         self.scaling = tuple(scaling)
 
+    def _bind(self, dataset, seed, propose, support):
+        ijk = dataset.grid.logical_indices if dataset.layout == "dense" else None
+        return _CasePressures(
+            propose, self.scaling, dataset.grid.num_active, ijk, seed, support
+        )
+
+
+class AnalyticFeedback(_PressureFeedback):
+    """Bind immutable per-role scaling, a physical solver and a case-static reader."""
+
+    source = "analytic"
+
+    def __init__(
+        self,
+        solver: Callable,
+        role_stats: Mapping,
+        load_case_static: Callable,
+        *,
+        scaling_policy="observed_role",
+    ):
+        super().__init__(role_stats, scaling_policy)
+        self.solver = solver
+        self.load_case_static = load_case_static
+
     def bind(self, dataset, case_id, seed_step, device):
         """Start a new held-pressure history from the case's initial observed gauge."""
-        active = dataset.grid.num_active
         material = dict(self.load_case_static(case_id))
         support = (
             material.pop("completion_rows")
             if self.scaling_policy == "completion_raster"
             else None
         )
-        static = self.solver.bind_case(material, active, device)
-        ijk = dataset.grid.logical_indices if dataset.layout == "dense" else None
-        return _CasePressures(
-            self.solver, self.scaling, active, ijk, static, seed_step, support
+        static = self.solver.bind_case(material, dataset.grid.num_active, device)
+
+        def propose(step, fields):
+            detached = {k: v.detach() for k, v in fields.items()}
+            return self.solver(_solver_inputs(step), detached, static)
+
+        return self._bind(dataset, seed_step, propose, support)
+
+
+class LearnedFeedback(_PressureFeedback):
+    """Feed the temporal head's physical BHP into the next field forecast."""
+
+    source = "learned"
+
+    def __init__(
+        self,
+        role_stats: Mapping,
+        load_case_support=None,
+        *,
+        scaling_policy="observed_role",
+    ):
+        super().__init__(role_stats, scaling_policy)
+        if scaling_policy == "completion_raster" and not callable(load_case_support):
+            raise ValueError(
+                "Completion-raster BHP feedback requires prepared case support"
+            )
+        self.load_case_support = load_case_support
+
+    def bind(self, dataset, case_id, seed_step, device):
+        """Seed a case from the origin gauge and its declared completion support."""
+        support = (
+            self.load_case_support(case_id)
+            if self.scaling_policy == "completion_raster"
+            else None
         )
+        return self._bind(dataset, seed_step, _learned_pressure, support)
+
+
+def _learned_pressure(step, frame):
+    """Admit current physical BHP using predicted inputs and declared controls only."""
+    wells = step["wells"]
+    if (
+        frame is None
+        or frame.names != tuple(w["name"] for w in wells)
+        or frame.time_days != step["time_days"]
+    ):
+        raise ValueError("Learned BHP forecast and feedback report identities differ")
+    if (
+        frame.target_keys.count("wbhp") != 1
+        or frame.predictions.shape != (len(wells), len(frame.target_keys))
+        or frame.valid.shape != (len(wells),)
+        or frame.valid.dtype != torch.bool
+    ):
+        raise ValueError(
+            "Learned feedback requires one identified BHP and validity flag per well"
+        )
+    pressure = frame.predictions[:, frame.target_keys.index("wbhp")].detach()
+    prescribed = []
+    for well in wells:
+        _declared_role(well)
+        control = well["control"]
+        flowing = (
+            well["completions"]
+            and control["status"] == "OPEN"
+            and control["mode"] not in {"NONE", "SHUT"}
+        )
+        limit = control.get("bhp_limit")
+        target = 0.0
+        if flowing and control["mode"] == "BHP":
+            if limit is None or not math.isfinite(limit) or limit <= 0:
+                raise ValueError(
+                    "Learned feedback requires a finite positive prescribed BHP"
+                )
+            target = limit
+        elif flowing and limit is not None:
+            raise ValueError(
+                "Learned feedback does not support BHP limit switching on rate controls"
+            )
+        prescribed.append(target)
+    if any(prescribed):
+        targets = pressure.new_tensor(prescribed)
+        pressure = torch.where(targets > 0, targets, pressure)
+    return pressure, frame.valid & (pressure > 0)
 
 
 class _CasePressures:
     """Maintain the latest accepted gauge on each currently present well identity."""
 
-    def __init__(self, solver, scaling, active, ijk, static, seed, support):
-        self.solver = solver
+    def __init__(self, propose, scaling, active, ijk, seed, support):
+        self.propose = propose
         self.scaling = scaling
         self.active = active
         self.ijk = ijk
-        self.static = static
         self.report_id = seed["timestep_id"]
         self.seed_support = support
         self.counts = Counter(
@@ -256,30 +347,28 @@ class _CasePressures:
         return torch.cat((forcing, planes), dim=-1)
 
     @torch.no_grad()
-    def advance(self, step, physical_fields):
-        """Solve at this report and hold an earlier accepted value only for present wells."""
+    def advance(self, step, prediction):
+        """Accept this report's pressure or hold a present well's previous gauge."""
         if step["timestep_id"] <= self.report_id:
             raise ValueError(
-                "Analytic feedback reports must advance in chronological order"
+                "Pressure feedback reports must advance in chronological order"
             )
-        self.report_id = step["timestep_id"]
-        self.seed_support = None
         wells = step["wells"]
         if not wells:
             self.values.clear()
+            self.report_id = step["timestep_id"]
+            self.seed_support = None
             return
         if len({w["name"] for w in wells}) != len(wells):
             raise ValueError("Well names must be unique within a feedback report")
-        provided = _solver_inputs(step)
-        fields = {k: v.detach() for k, v in physical_fields.items()}
-        pressure, accepted = self.solver(provided, fields, self.static)
+        pressure, accepted = self.propose(step, prediction)
         if (
             pressure.shape != (len(wells),)
             or accepted.shape != pressure.shape
             or accepted.dtype != torch.bool
         ):
             raise ValueError(
-                "The analytic solver must return one pressure and acceptance flag per well"
+                "Feedback must supply one pressure and acceptance flag per well"
             )
         values = {}
         for well, candidate, accept in zip(
@@ -287,7 +376,7 @@ class _CasePressures:
         ):
             name = well["name"]
             connected = bool(well["completions"])
-            # The solver owns the control-specific admission policy, including
+            # The pressure source owns the control-specific admission policy, including
             # the signed-pressure convention of the legacy control profile.
             valid = accept and connected and math.isfinite(candidate)
             self.counts["well_reports"] += 1
@@ -302,3 +391,5 @@ class _CasePressures:
             else:
                 self.counts["unavailable"] += 1
         self.values = values
+        self.report_id = step["timestep_id"]
+        self.seed_support = None

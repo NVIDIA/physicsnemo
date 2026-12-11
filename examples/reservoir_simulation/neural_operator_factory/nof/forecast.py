@@ -274,6 +274,7 @@ def run_forecast_epoch(
         raise ValueError(
             "Supplemental well ratios require a validation or test forecast"
         )
+    learned_feedback = getattr(feedback, "source", None) == "learned"
     if query_locations is not None:
         if training or dataset.mode not in {"val", "test"}:
             raise ValueError(
@@ -291,7 +292,7 @@ def run_forecast_epoch(
         raise ValueError("An optimizer may only be used on the training split")
     if feedback is not None and well_model is None:
         raise ValueError(
-            "Analytic feedback requires prepared well data and a temporal response model"
+            "BHP feedback requires prepared well data and a temporal response model"
         )
     if (well_model is None) != (well_cases is None):
         raise ValueError("Supply the well model and prepared well cases together")
@@ -514,25 +515,17 @@ def run_forecast_epoch(
                     field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
                     field_leads[lead - 1, 1] += delta.square().sum(dim=0)
                     field_leads[lead - 1, 2] += delta.shape[0]
-                if case_feedback is not None:
-                    predicted_fields = dict(
-                        zip(physical_keys, physical.unbind(-1), strict=True)
-                    )
-                    case_feedback.advance(steps[lead], predicted_fields)
                 if steps is not None:
-                    coverage["forecast_reports"] += 1
-                    if not steps[lead]["wells"]:
-                        history.clear()
-                if steps is not None and steps[lead]["wells"]:
                     step = steps[lead]
+                    fields = dict(zip(physical_keys, physical.unbind(-1), strict=True))
+                    coverage["forecast_reports"] += 1
+                    if case_feedback is not None and not learned_feedback:
+                        case_feedback.advance(step, fields)
+                    frame = None
+                    if not step["wells"]:
+                        history.clear()
+                if steps is not None and step["wells"]:
                     days = step["time_days"] - steps[lead - 1]["time_days"]
-                    fields = dict(
-                        zip(
-                            physical_keys,
-                            physical.unbind(-1),
-                            strict=True,
-                        )
-                    )
                     frame = well_model(
                         step, fields, delta_time_days=days, history=history
                     )
@@ -558,6 +551,8 @@ def run_forecast_epoch(
                         well_objective += well_term.detach()
                         if well_loss_weight:
                             objective = objective + well_loss_weight * well_term
+                if case_feedback is not None and learned_feedback:
+                    case_feedback.advance(step, frame)
                 if not torch.isfinite(objective):
                     raise ValueError(
                         f"Nonfinite objective for {name} at report {report_ids[lead]}"

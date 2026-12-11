@@ -237,11 +237,19 @@ def prepare_well_corpus(
     response_source="summary",
     feedback_fluid=None,
     feedback_scaling="observed_role",
+    feedback_source=None,
 ):
     """Build an immutable, case-local well corpus using the field split and reports."""
     if feedback_scaling not in {"observed_role", "completion_raster"}:
         raise ValueError("Unknown BHP scaling policy")
-    if feedback_scaling == "completion_raster" and feedback_fluid is None:
+    if feedback_source not in {None, "off", "analytic", "learned"}:
+        raise ValueError("Unknown well feedback source")
+    learned = feedback_source == "learned"
+    if (
+        feedback_scaling == "completion_raster"
+        and feedback_fluid is None
+        and not learned
+    ):
         raise ValueError("Completion-raster BHP scaling needs case.feedback_fluid")
     if response_source not in {"summary", "restart"}:
         raise ValueError("response_source must be 'summary' or 'restart'")
@@ -272,11 +280,11 @@ def prepare_well_corpus(
         stage = Path(temp) / "corpus"
         (stage / "cases").mkdir(parents=True)
         feedback = None
-        if feedback_fluid is not None:
+        if feedback_fluid is not None or learned:
             from nof.data.analytic_inputs import FeedbackPreparation
 
             feedback = FeedbackPreparation(
-                feedback_fluid, stage, manifest, feedback_scaling
+                None if learned else feedback_fluid, stage, manifest, feedback_scaling
             )
         records = {}
         profiles = set()
@@ -312,7 +320,7 @@ def prepare_well_corpus(
                 raise ValueError(
                     f"Declared schedule differs from prepared field inputs for {record.case_id}"
                 )
-            if feedback is not None:
+            if feedback is not None and not learned:
                 apply_completion_schedule(steps, context)
             profiles.add(phase)
             rel = f"cases/{index:06d}.json"
@@ -329,7 +337,7 @@ def prepare_well_corpus(
                     "schedule_context": context,
                     **(
                         {"analytic_connection_policy": ANALYTIC_CONNECTION_POLICY}
-                        if feedback
+                        if feedback is not None and not learned
                         else {}
                     ),
                 },
@@ -343,9 +351,13 @@ def prepare_well_corpus(
                 "well_count": len({w["name"] for s in steps for w in s["wells"]}),
             }
             if feedback is not None:
-                records[record.case_id]["analytic_static"] = feedback.add_case(
+                static = feedback.add_case(
                     src, grid, steps, phase, index, record.geometry_fingerprint, context
                 )
+                if static is not None:
+                    records[record.case_id][
+                        "pressure_static" if learned else "analytic_static"
+                    ] = static
         if len(profiles) != 1:
             raise ValueError("Well phase profiles differ across the corpus")
         phase = profiles.pop()
@@ -376,7 +388,11 @@ def prepare_well_corpus(
                 "cases": records,
                 "temporal_scaling": scaler_info,
                 **(
-                    {"analytic_feedback": feedback.manifest_record()}
+                    {
+                        "pressure_feedback"
+                        if learned
+                        else "analytic_feedback": feedback.manifest_record()
+                    }
                     if feedback is not None
                     else {}
                 ),
