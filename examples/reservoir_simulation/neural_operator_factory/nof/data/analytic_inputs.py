@@ -180,26 +180,33 @@ class GaugeStatistics:
 
 
 class FeedbackPreparation:
-    """Bind the shared fluid tables and each realization's static data during preparation."""
+    """Fit pressure planes and optionally prepare the analytic solver's material inputs."""
 
     def __init__(self, path, stage, manifest, scaling_policy="observed_role"):
-        from wells.analytic import AnalyticBHP
+        self.fluid = None
+        if path is not None:
+            from wells.analytic import AnalyticBHP
 
-        self.fluid, self.uniform = read_fluid_input(path)
-        # Validate all declared regions before publishing the corpus.
-        AnalyticBHP(self.fluid, phase_profile=self.fluid["phase_profile"])
+            self.fluid, self.uniform = read_fluid_input(path)
+            AnalyticBHP(self.fluid, phase_profile=self.fluid["phase_profile"])
+            self.path = stage / "analytic_fluid.json"
+            self.path.write_text(
+                json.dumps(self.fluid, allow_nan=False), encoding="utf-8"
+            )
         self.stage = stage
         self.seed = manifest.timestep_ids[0]
         self.train_cases = tuple(manifest.splits["train"])
         self.stats = GaugeStatistics(scaling_policy)
-        self.path = stage / "analytic_fluid.json"
-        self.path.write_text(json.dumps(self.fluid, allow_nan=False), encoding="utf-8")
 
     def add_case(self, source, grid, steps, phase, index, geometry, context):
         """Persist the causal properties and update pressure statistics on training cases."""
-        if self.fluid["phase_profile"] != phase:
-            raise ValueError("Supplied fluid phases differ from the prepared case")
-        static = prepare_case_static(source, grid, self.seed, self.fluid, self.uniform)
+        static = {}
+        if self.fluid is not None:
+            if self.fluid["phase_profile"] != phase:
+                raise ValueError("Supplied fluid phases differ from the prepared case")
+            static = prepare_case_static(
+                source, grid, self.seed, self.fluid, self.uniform
+            )
         support = None
         if self.stats.policy == "completion_raster":
             from nof.data.schedule_rasters import declared_completion_rows
@@ -219,6 +226,8 @@ class FeedbackPreparation:
             self.stats.update(steps, support)
         if support is not None:
             static["completion_rows"] = support
+        if not static:
+            return None
         rel = f"cases/{index:06d}_feedback.pt"
         torch.save(
             {
@@ -247,7 +256,11 @@ class FeedbackPreparation:
                 if self.stats.policy != "observed_role"
                 else {}
             ),
-            "fluid": {"path": self.path.name, "sha256": file_sha256(self.path)},
+            **(
+                {"fluid": {"path": self.path.name, "sha256": file_sha256(self.path)}}
+                if self.fluid is not None
+                else {"pressure_unit": "bar"}
+            ),
         }
 
 
@@ -255,22 +268,32 @@ def _checked_path(root, record):
     path = (root / record["path"]).resolve()
     if not path.is_relative_to(root) or file_sha256(path) != record["sha256"]:
         raise ValueError(
-            "Prepared analytic feedback artifact differs from its manifest"
+            "Prepared pressure feedback artifact differs from its manifest"
         )
     return path
 
 
-def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_role"):
-    """Verify fluid, train-only scalers and the case-local material assignments."""
+def _feedback_inputs(well_root, field_manifest, scaling_policy, *, learned):
+    """Verify the shared train-only gauge contract and bind the case-static reader."""
     from nof.data.prepare_wells import _verified_index
 
     root = Path(well_root).resolve()
     index = _verified_index(root, field_manifest)
     data = index.get("analytic_feedback")
-    if not data:
+    analytic = data is not None
+    if not analytic and learned:
+        data = index.get("pressure_feedback")
+    if not isinstance(data, dict):
+        if learned:
+            raise ValueError(
+                "Prepare the well corpus with case.well_feedback=learned to enable learned feedback"
+            )
         raise ValueError(
             "Prepare the well corpus with case.feedback_fluid to enable analytic feedback"
         )
+    # Earlier analytic corpora only admitted METRIC input and do not have a unit key.
+    if data.get("pressure_unit", "bar" if analytic else None) != "bar":
+        raise ValueError("Prepared feedback requires BHP in bar")
     if (
         scaling_policy not in {"observed_role", "completion_raster"}
         or data.get("scaling_policy", "observed_role") != scaling_policy
@@ -283,10 +306,7 @@ def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_
         or data["fit_case_ids"] != list(field_manifest.splits["train"])
         or data["seed_id"] != field_manifest.timestep_ids[0]
     ):
-        raise ValueError("Analytic feedback scaling population or seed differs")
-    fluid = json.loads(_checked_path(root, data["fluid"]).read_text(encoding="utf-8"))
-    if fluid["phase_profile"] != index["phase_profile"]:
-        raise ValueError("Analytic fluid phases differ from the well corpus")
+        raise ValueError("Pressure feedback scaling population or seed differs")
     stats = data["channel_stats"]
     if set(stats) != {"WBHP_PRD", "WBHP_INJ"} or any(
         type(row["count"]) is not int
@@ -296,27 +316,67 @@ def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_
         or row["std"] <= 0
         for row in stats.values()
     ):
-        raise ValueError("Invalid analytic pressure-channel statistics")
+        raise ValueError("Invalid pressure-channel statistics")
 
     geometries = {
         case.case_id: case.geometry_fingerprint for case in field_manifest.cases
     }
 
-    def read_case(case_id):
-        """Return verified per-active-cell properties for one realization."""
+    def read_static(case_id):
+        """Return verified static values and their active-cell count for one realization."""
         record = index["cases"][case_id]
-        receipt = record["analytic_static"]
+        if record["geometry_fingerprint"] != geometries[case_id]:
+            raise ValueError("Pressure feedback geometry differs from the field corpus")
+        key = "analytic_static" if analytic else "pressure_static"
+        if key not in record:
+            raise ValueError(f"Missing prepared feedback support for {case_id}")
+        receipt = record[key]
         payload = torch.load(
             _checked_path(root, receipt), weights_only=True, map_location="cpu"
         )
         if (
             payload["case_id"] != case_id
             or payload["geometry"] != record["geometry_fingerprint"]
-            or payload["geometry"] != geometries[case_id]
             or payload["seed_id"] != data["seed_id"]
         ):
-            raise ValueError("Analytic feedback case, geometry or seed differs")
-        values = payload["static"]
+            raise ValueError("Pressure feedback case, geometry or seed differs")
+        return payload["static"], receipt["active_cells"]
+
+    return root, index, data, read_static
+
+
+def load_learned_feedback_inputs(
+    well_root, field_manifest, *, scaling_policy="observed_role"
+):
+    """Load METRIC gauge scaling and optional scheduled support without opening fluid tables."""
+    _, _, data, read_static = _feedback_inputs(
+        well_root, field_manifest, scaling_policy, learned=True
+    )
+
+    def support(case_id):
+        """Return case-local seed support for the completion-raster policy."""
+        if scaling_policy == "observed_role":
+            return {}
+        values, _ = read_static(case_id)
+        if "completion_rows" not in values:
+            raise ValueError(f"Missing declared BHP completion rows for {case_id}")
+        return values["completion_rows"]
+
+    return data["channel_stats"], support
+
+
+def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_role"):
+    """Verify fluid, train-only scalers and the case-local material assignments."""
+    root, index, data, read_static = _feedback_inputs(
+        well_root, field_manifest, scaling_policy, learned=False
+    )
+    fluid = json.loads(_checked_path(root, data["fluid"]).read_text(encoding="utf-8"))
+    if fluid["phase_profile"] != index["phase_profile"]:
+        raise ValueError("Analytic fluid phases differ from the well corpus")
+
+    def read_case(case_id):
+        """Return verified per-active-cell properties for the analytic solver."""
+        values, active_cells = read_static(case_id)
         keys = {"PVTNUM", "SATNUM"}
         if fluid["phase_profile"] == "three_phase_v1":
             keys.add("RS_INIT")
@@ -324,11 +384,11 @@ def load_feedback_inputs(well_root, field_manifest, *, scaling_policy="observed_
             {"completion_rows"} if scaling_policy == "completion_raster" else set()
         )
         if set(values) != expected or any(
-            values[key].shape != (receipt["active_cells"],) for key in keys
+            values[key].shape != (active_cells,) for key in keys
         ):
             raise ValueError(
                 "Analytic feedback static rows differ from prepared geometry"
             )
         return values
 
-    return fluid, stats, read_case
+    return fluid, data["channel_stats"], read_case

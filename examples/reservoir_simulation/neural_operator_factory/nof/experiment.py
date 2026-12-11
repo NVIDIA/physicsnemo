@@ -70,12 +70,10 @@ def _models(case, spec, dataset, device):
     well_cfg = spec["well"]
     mode = well_cfg["mode"]
     feedback_source = well_cfg.get("feedback", "off")
-    if feedback_source not in {"off", "analytic"}:
-        raise ValueError("well.feedback must be off or analytic")
+    if feedback_source not in {"off", "analytic", "learned"}:
+        raise ValueError("well.feedback must be off, analytic or learned")
     if mode == "off" and feedback_source != "off":
-        raise ValueError(
-            "Analytic BHP feedback requires the active temporal well model"
-        )
+        raise ValueError("BHP feedback requires the active temporal well model")
     if mode not in {"off", "temporal"}:
         raise ValueError(f"Unknown well mode {mode!r}")
     feedback_channels = ()
@@ -84,7 +82,7 @@ def _models(case, spec, dataset, device):
 
         well_root = _path(case, "well_root")
         bundle = load_well_scalers(well_root, field_root / "manifest.json")
-        if bundle is not None and feedback_source == "analytic":
+        if bundle is not None and feedback_source != "off":
             from wells.pressure_feedback import CHANNELS
 
             feedback_channels = CHANNELS
@@ -135,59 +133,74 @@ def _models(case, spec, dataset, device):
             f"selected {', '.join(fields)}. Use well=off for a partial field state."
         )
     feedback = None
-    if feedback_source == "analytic":
-        from wells.analytic import AnalyticBHP
-        from wells.pressure_feedback import AnalyticFeedback
-
-        from nof.data.analytic_inputs import load_feedback_inputs
-        from nof.data.well_schedule import ANALYTIC_CONNECTION_POLICY
-
-        read_case = partial(
-            load_well_case, well_root, dataset.manifest, analytic_completions=True
-        )
+    if feedback_channels:
         existing = {v.name.upper() for v in dataset.input_channel_specs}
         existing.update(
             v.keyword.upper() for v in dataset.input_channel_specs if v.keyword
         )
         if existing.intersection(feedback_channels):
             raise ValueError(
-                "Analytic feedback creates its own BHP planes; remove stored BHP inputs"
+                "Feedback creates its own BHP planes; remove stored BHP inputs"
             )
-        control_policy = well_cfg.get("feedback_control_policy", "declared")
-        scaling_policy = well_cfg.get("feedback_scaling", "observed_role")
-        fluid, scaling, read_static = load_feedback_inputs(
-            well_root, dataset.manifest, scaling_policy=scaling_policy
+        feedback, identity["bhp_feedback"] = _pressure_feedback(
+            well_cfg, well_root, dataset.manifest, head.phase_profile, device
+        )
+        if feedback_source == "analytic":
+            read_case = partial(
+                load_well_case, well_root, dataset.manifest, analytic_completions=True
+            )
+    return field, head, read_case, feedback, identity
+
+
+def _pressure_feedback(well_cfg, well_root, manifest, phase_profile, device):
+    """Build the selected pressure source and the identity checked on restore."""
+    from wells.pressure_feedback import CHANNELS, AnalyticFeedback, LearnedFeedback
+
+    control = well_cfg.get("feedback_control_policy", "declared")
+    scaling = well_cfg.get("feedback_scaling", "observed_role")
+    identity = {"version": 1, "channels": list(CHANNELS), "control_policy": control}
+    if scaling != "observed_role":
+        identity["scaling_policy"] = scaling
+    if well_cfg["feedback"] == "learned":
+        from nof.data.analytic_inputs import load_learned_feedback_inputs
+
+        if control != "declared":
+            raise ValueError(
+                "Learned BHP feedback requires feedback_control_policy=declared"
+            )
+        stats, read_support = load_learned_feedback_inputs(
+            well_root, manifest, scaling_policy=scaling
+        )
+        feedback = LearnedFeedback(stats, read_support, scaling_policy=scaling)
+        identity.update(source="learned", pressure_unit="bar")
+    else:
+        from wells.analytic import AnalyticBHP
+
+        from nof.data.analytic_inputs import load_feedback_inputs
+        from nof.data.well_schedule import ANALYTIC_CONNECTION_POLICY
+
+        fluid, stats, read_static = load_feedback_inputs(
+            well_root, manifest, scaling_policy=scaling
         )
         solver = AnalyticBHP(
             fluid,
-            phase_profile=head.phase_profile,
-            control_policy=control_policy,
+            phase_profile=phase_profile,
+            control_policy=control,
             numerical_policy="stable_v1",
         ).to(device)
-        feedback = AnalyticFeedback(
-            solver, scaling, read_static, scaling_policy=scaling_policy
+        feedback = AnalyticFeedback(solver, stats, read_static, scaling_policy=scaling)
+        identity.update(
+            numerical_policy="stable_v1", connection_policy=ANALYTIC_CONNECTION_POLICY
         )
-        identity["bhp_feedback"] = {
-            "version": 1,
-            "channels": list(feedback_channels),
-            "control_policy": control_policy,
-            "numerical_policy": "stable_v1",
-            "connection_policy": ANALYTIC_CONNECTION_POLICY,
-            "role_scaling": scaling,
-            **(
-                {"scaling_policy": scaling_policy}
-                if scaling_policy != "observed_role"
-                else {}
-            ),
-        }
-    return field, head, read_case, feedback, identity
+    identity["role_scaling"] = stats
+    return feedback, identity
 
 
 def _bhp_sources(head, feedback):
     """Identify the configured reporting head and the field's pressure input."""
     return {
         "reported_bhp_source": "learned" if head is not None else None,
-        "bhp_feedback_source": "analytic" if feedback is not None else "off",
+        "bhp_feedback_source": feedback.source if feedback is not None else "off",
     }
 
 
@@ -255,10 +268,9 @@ def _train(cfg, device):
         root = _path(case, "corpus_root")
         run = _path(case, "run_root")
         spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
-        if (
-            case.get("feedback_scaling", "observed_role") != "observed_role"
-            and spec["well"].get("feedback") == "analytic"
-        ):
+        if case.get("feedback_scaling", "observed_role") != "observed_role" and spec[
+            "well"
+        ].get("feedback") in {"analytic", "learned"}:
             spec["well"] = {
                 **spec["well"],
                 "feedback_scaling": case["feedback_scaling"],

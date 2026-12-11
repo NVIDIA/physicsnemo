@@ -52,7 +52,7 @@ paths once in that file before running the commands below.
 | `simulation_root` | Directory containing your simulations. |
 | `corpus_root` | New field-corpus directory outside the simulator directory. |
 | `well_root` | New well-corpus directory outside the simulator and field directories. |
-| `feedback_fluid` | Your METRIC fluid and rock tables in JSON format. |
+| `feedback_fluid` | METRIC fluid and rock tables for analytic BHP feedback. Learned feedback accepts `null`. |
 | `run_root` | New training output directory, reused for evaluation. |
 
 For another reservoir, copy the Norne case YAML to `config/case/my_reservoir.yaml`,
@@ -145,9 +145,10 @@ is needed. The well preparation command is the same for both geometry policies.
 
 ### 4. Prepare well inputs
 
-Run well preparation after field preparation. It reads `case.feedback_fluid`
-and builds the analytic feedback inputs and training scalers. Field-only
-forecasts can proceed directly to step 5.
+Run well preparation after field preparation. The Norne profile reads
+`case.feedback_fluid` and fits the feedback scalers on training cases. For
+[learned BHP feedback](#learned-bhp-feedback), set the source in your case
+profile before preparing the wells. Field-only forecasts can proceed directly to step 5.
 
 ```bash
 python preprocessing/prepare_wells.py
@@ -323,7 +324,7 @@ The [well head](config/well/temporal.yaml)
 samples predicted fields at current active completions, uses the declared
 controls, and applies three Fourier layers along each well's report history.
 Well loss propagates into the field operator through these completion values.
-The learned head supplies the reported BHP with either feedback setting.
+The learned head supplies the reported BHP for all three feedback settings.
 
 Use this forecast when the future well schedule and completion geometry are
 known at the forecast origin. If simulator decisions change completions in
@@ -351,9 +352,9 @@ next step consumes the model's own selected predictions. For branch inputs
 that name a previous state explicitly, choose a field in the selection.
 
 A populated learned well head needs predicted pressure and water saturation
-for oil/water, plus gas saturation for oil/water/gas, with either BHP feedback
-setting. Use `well=off` for a partial state. Evaluation restores the saved
-field order automatically. For training resume, use the original selection.
+for oil/water, plus gas saturation for oil/water/gas, for all feedback settings.
+Use `well=off` for a partial state. Evaluation restores the saved field order
+automatically. For training resume, use the original selection.
 
 For a field-only run, select `well=off` and give that run its own directory.
 The field corpus still includes any schedule-derived channels declared in
@@ -373,7 +374,7 @@ python evaluate.py case.run_root=./fno_analytic
 ```
 
 Use `well.feedback=off` in a new run directory to train the same learned head
-without feeding pressure back. In both settings the head reports BHP and free
+without feeding pressure back. The head reports BHP and free
 rates from predicted fields at active completions. Use `model=fno3d well=off`
 for a field-only run with one target or either joint phase configuration.
 
@@ -417,7 +418,7 @@ python train.py model=mionet 'arch.branch2.inputs=[state:*,forcing:PERMX_log10]'
 python evaluate.py case.run_root=./mionet_run
 ```
 
-With analytic well feedback, include both `forcing:WBHP_PRD` and
+With analytic or learned well feedback, include both `forcing:WBHP_PRD` and
 `forcing:WBHP_INJ` across the branches. The default `forcing:*` includes
 both. Fixed mapping encodes the selected channels on each realization's grid.
 Checkpoints record the resolved channel names and their order for evaluation
@@ -536,6 +537,35 @@ across workers, including for uneven splits. The primary worker writes the
 checkpoints and reports. You can evaluate its selected checkpoint on one
 device or with multiple workers.
 
+#### Learned BHP feedback
+
+For a reservoir with known controls, completion locations and observed BHP at
+the forecast origin, the temporal head can also supply pressure to the next
+field step. Set these entries in your case profile before well preparation.
+
+```yaml
+well_feedback: learned
+feedback_control_policy: declared
+feedback_scaling: observed_role
+feedback_fluid: null
+```
+
+Run `python preprocessing/prepare_wells.py`, then `python train.py`, with the
+same case profile. Use fresh output directories for new artifacts. The
+`observed_role` policy fits separate producer and injector pressure scalers
+from training gauges. You can also use `completion_raster` when the deck
+declares the completion cells. A well corpus prepared for analytic feedback
+already contains the gauge statistics for its scaling policy.
+
+The initial gauge seeds the rollout. At each subsequent report, the head reads
+the predicted completion fields once. Its BHP in bar is detached and placed
+on the producer or injector plane for the **next** field forecast. The well
+loss still trains the head and the field model. Declared BHP controls supply
+their scheduled target. Learned feedback supports declared rate controls
+without a BHP limit; use the analytic source for rate controls that can switch
+at a pressure limit. Evaluation restores the pressure source from the
+checkpoint. Changing that source requires a fresh training run.
+
 #### Analytic BHP feedback
 
 With the default `well.feedback=analytic`, producer and injector BHP supply
@@ -596,7 +626,7 @@ separate conversion.
 
 To train with hydraulic mapping, use the per-realization field corpus from
 step 3 and the prepared wells from step 4. The head reads decoded fields
-at the original completion cells. Analytic feedback enters the next field
+at the original completion cells. Either pressure source enters the next field
 step through the same realization's encoder.
 
 ```bash

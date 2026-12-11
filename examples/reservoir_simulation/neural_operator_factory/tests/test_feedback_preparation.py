@@ -26,7 +26,7 @@ from nof.data.prepare import discover_simulator_cases
 from nof.data.prepare_wells import load_well_case
 from nof.data.prepared_artifact import file_sha256, load_prepared_manifest
 from nof.data.prepared_case import load_reservoir_grid
-from nof.experiment import _models, evaluate, train
+from nof.experiment import _models, _pressure_feedback, evaluate, train
 from nof.field import open_field_dataset
 from nof.forecast import run_forecast_epoch
 
@@ -92,6 +92,21 @@ def test_material_and_gauge_populations(material_corpus):
         ]
         assert stats[name]["count"] == len(values)
         assert stats[name]["mean"] == pytest.approx(sum(values) / len(values))
+
+
+def test_analytic_solver_uses_field_device(material_corpus):
+    """Move the analytic material tables together with a field model on any device."""
+    _, fields, wells, gas = material_corpus
+    manifest = load_prepared_manifest(fields / "manifest.json")
+    feedback, _ = _pressure_feedback(
+        {"feedback": "analytic", "feedback_control_policy": "declared"},
+        wells,
+        manifest,
+        "three_phase_v1" if gas else "oil_water_v1",
+        "meta",
+    )
+    buffers = list(feedback.solver.buffers())
+    assert buffers and all(buffer.device.type == "meta" for buffer in buffers)
 
 
 @pytest.mark.parametrize("feedback", ["off", "analytic"])
@@ -162,6 +177,51 @@ def _well_training_options(
     cfg = _compose("train", options)
     cfg["device"] = "cpu"
     return cfg
+
+
+@pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
+def test_train_learned_feedback_without_fluid(tmp_path, gas):
+    """Use one case setting in preparation and training, then restore it for scoring."""
+    raw, fields, wells, run = [
+        tmp_path / name for name in ("raw", "fields", "wells", "run")
+    ]
+    _sources(raw, gas, populated_test=True)
+    _fields(raw, fields, gas, "[1,2,3,4,5]")
+    options = [
+        f"case.simulation_root={raw}",
+        f"case.corpus_root={fields}",
+        f"case.well_root={wells}",
+        "case.well_feedback=learned",
+        "case.feedback_control_policy=declared",
+        "case.feedback_scaling=observed_role",
+    ]
+    _run("prepare_wells.py", options, tmp_path / "well-log")
+    assert not (wells / "analytic_fluid.json").exists()
+    cfg = _compose(
+        "train",
+        [
+            *_small(),
+            *options,
+            f"case.run_root={run}",
+            "well=temporal",
+            "well.head.width=4",
+            "well.head.modes=2",
+            "well.head.history=4",
+            "well.head.decoder_width=4",
+            f"mapping.mode={'fixed_native' if gas else 'dense'}",
+        ],
+    )
+    assert cfg["well"]["feedback"] == "learned"
+    cfg["device"] = "cpu"
+    train(cfg)
+    report = evaluate({"case": cfg["case"], "device": "cpu", "split": "test"})
+    assert report["bhp_feedback_source"] == report["reported_bhp_source"] == "learned"
+    assert report["bhp_feedback"]["accepted"] > 0
+    assert (
+        report["field"]["pressure"]["count"] == 28
+        and report["wells"]["BHP"]["count"] > 0
+    )
+    assert ("WGPR" in report["wells"]) == gas
 
 
 @pytest.mark.parametrize("feedback", ["off", "analytic"])

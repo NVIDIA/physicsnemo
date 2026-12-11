@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reservoir forecasts can use analytically solved or learned bottom-hole pressure
+  for the next field step. Learned feedback uses the existing temporal well head
+  and can run without fluid or rock tables.
 - Reservoir training can select individual or joint field targets from one
   prepared corpus and reuse their train-only normalization statistics.
 - Vector-input reservoir operators can report field forecasts at named logical IJK
@@ -47,8 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reservoir recipe trains free-running field and temporal well forecasts and
   evaluates held-out active cells and free well responses for either phase setup.
   Evaluation also reports water cut and, when gas is present, gas–oil ratio.
-- Reservoir forecasts can feed analytically solved producer and injector pressures
-  into the next field step while reporting learned well responses.
 - `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
   trailing output channel removed while preserving batch, spatial, and query axes.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in

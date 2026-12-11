@@ -22,11 +22,16 @@ from copy import deepcopy
 
 import pytest
 import torch
-from nof import experiment
-from nof.models.unet_operator import FieldOperator
+from nof import experiment, forecast
 from wells import forecast as well_forecast
 
+from . import test_case_geometry_forecast as geometry_fixtures
 from .distributed_fixture import prepare_training
+from .test_experiment import _small
+from .test_feedback_preparation import _well_training_options
+from .test_resume_recovery import _published
+
+case_geometry_corpus = geometry_fixtures.case_geometry_corpus
 
 
 def assert_exact(actual, expected):
@@ -48,7 +53,7 @@ def assert_exact(actual, expected):
 def _test_forecast(cfg, monkeypatch):
     """Record the deployed evaluator's field predictions and scored well responses."""
     fields, wells = [], []
-    predict = FieldOperator.forward
+    predict = forecast.predict_from_state
     score = well_forecast.measure_well_responses
 
     def capture_fields(*args, **kwargs):
@@ -64,7 +69,7 @@ def _test_forecast(cfg, monkeypatch):
         return sums
 
     with monkeypatch.context() as hooks:
-        hooks.setattr(FieldOperator, "forward", capture_fields)
+        hooks.setattr(forecast, "predict_from_state", capture_fields)
         hooks.setattr(well_forecast, "measure_well_responses", capture_wells)
         report = experiment.evaluate(
             {"case": cfg["case"], "device": "cpu", "split": "test"}
@@ -83,6 +88,50 @@ def test_resume_matches_uninterrupted_training(gas, tmp_path, monkeypatch):
     full["training"]["epochs"] = 3
     split = deepcopy(full)
     split["case"]["run_root"] = str(split_run)
+    _check_resume(
+        full,
+        split,
+        gas,
+        tmp_path,
+        monkeypatch,
+        "analytic",
+        3,
+        ["case2", "case3", "case5"],
+        84,
+    )
+
+
+def test_resume_variable_geometry(case_geometry_corpus, tmp_path, monkeypatch):
+    """Compare three training epochs with a one-epoch interruption and the same budget."""
+    _check_feedback_resume(case_geometry_corpus, tmp_path, monkeypatch, "analytic")
+
+
+def test_resume_learned_bhp_feedback(case_geometry_corpus, tmp_path, monkeypatch):
+    """Continue the same learned pressure source across different realization grids."""
+    _check_feedback_resume(case_geometry_corpus, tmp_path, monkeypatch, "learned")
+
+
+def _check_feedback_resume(case_geometry_corpus, tmp_path, monkeypatch, feedback):
+    fields, wells, gas = case_geometry_corpus
+    full_run, split_run = tmp_path / "full", tmp_path / "split"
+
+    def config(run):
+        cfg = _well_training_options(
+            fields, wells, run, "fixed_hydraulic", feedback, model_options=_small
+        )
+        cfg["training"]["epochs"] = 3
+        return cfg
+
+    full, split = config(full_run), config(split_run)
+    _check_resume(
+        full, split, gas, tmp_path, monkeypatch, feedback, 2, ["case2", "case4"], 40
+    )
+
+
+def _check_resume(
+    full, split, gas, tmp_path, monkeypatch, feedback, updates, cases, count
+):
+    full_run, split_run = tmp_path / "full", tmp_path / "split"
     draws = []
     run_epoch = experiment.run_forecast_epoch
 
@@ -102,6 +151,17 @@ def test_resume_matches_uninterrupted_training(gas, tmp_path, monkeypatch):
     assert first["epoch"] == 1 and first["scheduler_state"]["T_max"] == 3
     torch.manual_seed(98765)
     split["training"].update(resume=True, stop_after_epoch=None)
+    switched = {
+        **split,
+        "well": {
+            **split["well"],
+            "feedback": "analytic" if feedback == "learned" else "learned",
+        },
+    }
+    published = _published(split_run)
+    with pytest.raises(ValueError, match="Resume spec differs"):
+        experiment.train(switched)
+    assert _published(split_run) == published
     resumed = experiment.train(split)
     assert draws == full_draws and len(draws) == 3
     assert resumed["best_epoch"] == result["best_epoch"]
@@ -125,7 +185,8 @@ def test_resume_matches_uninterrupted_training(gas, tmp_path, monkeypatch):
         assert_exact(actual[key], expected[key])
     assert actual["optimizer_state"]["state"]
     assert (
-        max(s["step"].item() for s in actual["optimizer_state"]["state"].values()) == 9
+        max(s["step"].item() for s in actual["optimizer_state"]["state"].values())
+        == 3 * updates
     )
     for key in ("field_state", "well_state"):
         assert any(not torch.equal(t, first[key][k]) for k, t in actual[key].items())
@@ -138,20 +199,20 @@ def test_resume_matches_uninterrupted_training(gas, tmp_path, monkeypatch):
     assert history == (full_run / "epochs.jsonl").read_text()
     entries = [json.loads(line) for line in history.splitlines()]
     assert [row["epoch"] for row in entries] == [1, 2, 3]
-    assert all(row["train"]["optimizer_updates"] == 3 for row in entries)
+    assert all(row["train"]["optimizer_updates"] == updates for row in entries)
     assert len({tuple(row["train"]["case_ids"]) for row in entries}) > 1
 
     restored = _test_forecast(split, monkeypatch)
     assert_exact(restored, _test_forecast(full, monkeypatch))
     report, _, _ = restored
-    assert report["case_ids"] == ["case2", "case3", "case5"]
+    assert report["case_ids"] == cases
     assert report["forecast_report_ids"] == [2, 3, 4, 5]
     assert report["reported_bhp_source"] == "learned"
     assert (
-        report["bhp_feedback_source"] == "analytic"
+        report["bhp_feedback_source"] == feedback
         and report["bhp_feedback"]["accepted"] > 0
     )
     assert list(report["field"]) == ["pressure", "swat"] + (["sgas"] if gas else [])
-    assert all(m["count"] == 84 for m in report["field"].values())
+    assert all(m["count"] == count for m in report["field"].values())
     assert all(m["count"] > 0 for m in report["wells"].values())
-    assert report["by_case_well"]["case5"] == {}
+    assert report["by_case_well"][cases[-1]] == {}
