@@ -558,6 +558,7 @@ def _evaluate(cfg, device):
         field_weights=_field_weights(checkpoint["training"], dataset),
         field_loss_types=[loss_types[key] for key in keywords],
         min_reference_norm=norm_floor,
+        score_well_ratios=True,
         device=device,
         well_model=head,
         well_cases=read_case,

@@ -9,7 +9,8 @@ reader supports oil/water and oil/water/gas forecasts. The field model uses a
 temporal neural operator with separate branches for known inputs and previous
 reservoir states. A learned well head uses predicted fields at the completions
 to forecast bottomhole pressure (BHP) and phase rates. Analytically computed
-BHP feeds the next field prediction.
+BHP feeds the next field prediction. The default Norne case uses the input layout,
+architecture and well coupling evaluated in the [61-step Norne forecast](#norne-test-results).
 
 ## Quick start
 
@@ -24,7 +25,8 @@ cd examples/reservoir_simulation/neural_operator_factory
 python -m pip install -r requirements.txt
 ```
 
-For each realization, supply a deck and its matching binary outputs in the same
+You supply the simulator outputs and train the model you will evaluate. For
+each realization, place its deck and matching binary outputs in the same
 directory. A case named `case01` needs the following files.
 
 - `case01.DATA` or `case01.AFI`, plus `case01.INIT` and `case01.EGRID`.
@@ -112,8 +114,12 @@ python preprocessing/prepare_reservoir.py
 ```
 
 For oil/water data, run `python preprocessing/prepare_reservoir.py --config-name prepare_oil_water`
-instead. It reads pressure and water saturation as the two targets. Hydra
-also accepts case overrides, for example `'case.split_sizes=[3,1,1]'` and
+instead. This is the only stage that needs a different phase preset. Well
+preparation, training and evaluation read the field order from the prepared
+corpus or checkpoint. If you run both phase configurations, give each its own
+`corpus_root`, `well_root` and `run_root`.
+
+Hydra also accepts case overrides, for example `'case.split_sizes=[3,1,1]'` and
 `'case.report_steps=[0,1,2,3,4,5]'` for a five-realization, six-report ensemble.
 
 ### 4. Prepare well inputs
@@ -411,13 +417,77 @@ training because every training and validation completion set was empty,
 supply the well corpus at evaluation. The evaluator checks the requested
 split and reports an error if it contains completions without fitted scalers.
 
-The default `test_metrics.json` reports MAE, RMSE and scored counts in physical units
-on the test split, excluding the
-seed report and inactive cells. Well BHP is in bar and production rates are
+The evaluator writes `test_metrics.json` in your `case.run_root`, next to
+the selected `best.pt`. It reports MAE, RMSE and scored counts in physical
+units on the test split. Field scores exclude the seed report and inactive
+cells. Well BHP is in bar and production rates are
 in surface m³/day. Oil/water runs score BHP, oil and water rates. Oil/water/gas
 runs also score gas rate. Missing, shut-in and prescribed responses are
 excluded from the corresponding metrics. A count of zero gives a null
 error. Use `split=val` to score validation instead.
+
+The `well_ratios` section reports producer water cut (WWCT) as the fraction
+of liquid production that is water, `WWPR / (WOPR + WWPR)`. Three-phase runs
+also report the surface gas–oil volume ratio (WGOR), `WGPR / WOPR`. Both
+constituent rates must be observed and at least one must be free. Rates must
+be finite and nonnegative. The denominator must exceed 0.001 sm³/day for
+both the observation and the forecast.
+
+Each ratio reports the eligible observation count, the scored count, and how
+many eligible observations had an invalid prediction. MAE and RMSE use the
+scored observations. Compare models on the same well reports when coverage
+differs. With wells off, `well_ratios` is empty.
+
+## Norne test results
+
+This three-phase forecast used 400 training, 50 validation and 50 held-out test
+realizations. Field validation loss selected the model at epoch 215. Report 2
+supplied the initial state. The model then forecast reports 3–63 in sequence,
+feeding its own predictions into the next step. Each forecast step was scored
+on 44,431 active cells per realization.
+
+The field model used `mapping.mode=fixed_native` on the 46 × 112 × 22 logical
+IJK grid. Its first branch received 17 rock, grid, time and well-schedule
+channels plus producer and injector BHP feedback. Its second branch received
+the previous pressure, water saturation and gas saturation. The
+[temporal well head](config/well/temporal.yaml) predicted BHP and phase rates.
+Analytic BHP supplied feedback for the next field step
+(`well.feedback=analytic`, `well.feedback_control_policy=legacy_orat`).
+The [default Norne profile](config/case/norne.yaml) configures this input
+layout, fixed mapping and well coupling for user-supplied simulations.
+Fresh training fits scalers to your training split. The benchmark trained on
+eight devices. The Norne training defaults match its Adam settings, with
+`1e-4` field weight decay outside the two branches, zero well-head decay,
+and a 300-epoch cosine schedule from `1e-3` to `1e-6`. Validation field loss
+selects the epoch for each new run.
+
+| Field | Unit | Scored values | MAE | RMSE |
+| --- | --- | ---: | ---: | ---: |
+| Pressure | bar | 135,514,550 | 0.466297 | 0.822295 |
+| Water saturation (SWAT) | fraction | 135,514,550 | 0.00308346 | 0.00922263 |
+| Gas saturation (SGAS) | fraction | 135,514,550 | 0.00257881 | 0.01171422 |
+
+Mean absolute error (MAE) and root mean squared error (RMSE) are pooled over
+the scored values. For wells, each response has its own eligibility mask.
+This benchmark used declared controls to exclude prescribed responses. The
+BHP row includes producing and injecting wells with observed BHP strictly
+above 1 bar. The production-rate rows cover producers. For newly prepared
+simulations, eligibility uses both declared and realized controls and accepts
+positive observed BHP. These rules can give different scored counts.
+
+| Well response | Unit | Scored values | MAE | RMSE |
+| --- | --- | ---: | ---: | ---: |
+| Bottomhole pressure (BHP) | bar | 52,300 | 1.60422 | 2.44172 |
+| Oil production rate (WOPR) | sm³/day | 25,800 | 46.9390 | 88.4775 |
+| Water production rate (WWPR) | sm³/day | 34,700 | 21.7174 | 89.8957 |
+| Gas production rate (WGPR) | sm³/day | 34,700 | 6,608.31 | 16,572.38 |
+| Water cut (WWCT) | fraction | 25,800 | 0.0138929 | 0.0509855 |
+| Gas–oil ratio (WGOR) | sm³/sm³ | 25,799 | 53.4853 | 475.0830 |
+
+Water cut and gas–oil ratio are supplemental measures derived from the
+predicted phase rates. Water cut divides water rate by total liquid rate.
+Gas–oil ratio divides gas rate by oil rate. The scored counts reflect the
+usable observations for each ratio. In the table, sm³ denotes a standard cubic metre.
 
 ## Geometry and verification
 

@@ -62,19 +62,25 @@ class WellResponseSums:
         ).sum().clamp_min(1)
 
 
-def measure_well_responses(frame: WellForecast, step: dict) -> WellResponseSums:
-    """Score only measured, free responses after the caller has made its forecast."""
+def _verified_report_rows(frame: WellForecast, step: dict):
+    """Match the report and verify each prepared well's free-response mask."""
     wells = step["wells"]
     if (
         tuple(w["name"] for w in wells) != frame.names
         or step["time_days"] != frame.time_days
     ):
         raise ValueError("Well forecast and target report identities differ")
-    masks, values = [], []
     for well in wells:
         eligibility = well_response_eligibility(well, frame.phase_profile)
         if well.get("response_eligible") != eligibility:
             raise ValueError("Prepared well eligibility differs from the report")
+        yield well, eligibility
+
+
+def measure_well_responses(frame: WellForecast, step: dict) -> WellResponseSums:
+    """Score only measured, free responses after the caller has made its forecast."""
+    masks, values = [], []
+    for well, eligibility in _verified_report_rows(frame, step):
         masks.append([eligibility[k] for k in frame.target_keys])
         values.append(
             [well["responses"][k] if eligibility[k] else 0.0 for k in frame.target_keys]
@@ -101,6 +107,66 @@ def measure_well_responses(frame: WellForecast, step: dict) -> WellResponseSums:
         torch.where(mask, errors, 0).sum(0),
         absolute,
         mask,
+    )
+
+
+def _surface_ratios(rates: Tensor) -> tuple[Tensor, Tensor]:
+    """Return producer water cut and optional gas/oil ratio with their validity."""
+    oil = rates[:, :1]
+    numerator = rates[:, 1:]
+    liquid = oil + rates[:, 1:2]
+    denominator = torch.cat((liquid, oil), dim=1) if rates.shape[1] == 3 else liquid
+    defined = (
+        torch.isfinite(oil)
+        & (oil >= 0)
+        & torch.isfinite(numerator)
+        & (numerator >= 0)
+        & torch.isfinite(denominator)
+        & (denominator > 1e-3)
+    )
+    ratio = numerator / torch.where(defined, denominator, 1.0)
+    return ratio, defined & torch.isfinite(ratio)
+
+
+@torch.no_grad()
+def measure_well_ratios(frame: WellForecast, step: dict) -> Tensor:
+    """Sum absolute/squared errors, scored and eligible counts by derived response.
+
+    Columns are water cut, then gas/oil ratio when gas is present. A prescribed
+    phase rate can contribute to a ratio when its other constituent is free.
+    """
+    keys = ("wopr", "wwpr", "wgpr") if "wgpr" in frame.target_keys else ("wopr", "wwpr")
+    prediction = frame.predictions[:, [frame.target_keys.index(k) for k in keys]]
+    references = []
+    eligible_rates = []
+    for well, eligibility in _verified_report_rows(frame, step):
+        observed = well["responses"]
+        references.append(
+            [observed[k] if observed.get(k) is not None else math.nan for k in keys]
+        )
+        eligible_rates.append(
+            [well["role"] == "producer" and eligibility[k] for k in keys]
+        )
+    # The summary join marks REAL observations; restart XWEL observations are DOUB.
+    reference_dtype = torch.float32 if "summary_time_days" in step else torch.float64
+    target = prediction.new_tensor(references, dtype=reference_dtype).reshape_as(
+        prediction
+    )
+    free = prediction.new_tensor(eligible_rates, dtype=torch.bool).reshape_as(
+        prediction
+    )
+    reference, reference_defined = _surface_ratios(target)
+    estimated, prediction_defined = _surface_ratios(prediction)
+    eligible = reference_defined & (free[:, :1] | free[:, 1:])
+    scored = eligible & frame.valid[:, None] & prediction_defined
+    difference = torch.where(scored, estimated.double() - reference.double(), 0.0)
+    return torch.stack(
+        (
+            difference.abs().sum(0),
+            difference.square().sum(0),
+            scored.sum(0),
+            eligible.sum(0),
+        )
     )
 
 

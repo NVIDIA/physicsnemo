@@ -262,6 +262,10 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas):
             "well_loss",
         ):
             _compare(report[key], serial[key])
+        if split == "test":
+            _compare(report["well_ratios"], serial["well_ratios"])
+            assert set(report["well_ratios"]) == ({"WWCT", "WGOR"} if gas else {"WWCT"})
+            assert all(r["eligible_count"] > 0 for r in report["well_ratios"].values())
         assert all(m["count"] == count for m in report["field"].values())
     cfg["training"]["resume"] = True
     with pytest.raises(ValueError, match="(?i)distributed|training checkpoint"):

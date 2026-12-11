@@ -167,6 +167,7 @@ def run_forecast_epoch(
     field_loss_types: Sequence[str] | None = None,
     min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
+    score_well_ratios: bool = False,
 ) -> dict:
     """Train or score one split using only its initial field and known forcing.
 
@@ -180,6 +181,10 @@ def run_forecast_epoch(
     Metrics pool physical errors across all cases, active cells and forecast leads.
     """
     training = optimizer is not None
+    if score_well_ratios and (training or dataset.mode not in {"val", "test"}):
+        raise ValueError(
+            "Supplemental well ratios require a validation or test forecast"
+        )
     if grad_clip_norm is not None and (
         not math.isfinite(grad_clip_norm) or grad_clip_norm <= 0
     ):
@@ -235,11 +240,15 @@ def run_forecast_epoch(
     physical_keys = [k.lower() for k in keywords]
     field_names = dataset.output_channel_names
     well_names = () if well_model is None else well_model.target_names
+    ratio_names = ()
+    if score_well_ratios and well_model is not None:
+        ratio_names = ("WWCT", "WGOR") if "WGPR" in well_names else ("WWCT",)
     field_sums = torch.zeros((3, len(keywords)), dtype=torch.float64, device=device)
     lead_count = len(report_ids) - 1
     field_leads = field_sums.new_zeros((lead_count, 3, len(keywords)))
     well_leads = field_sums.new_zeros((lead_count, 3, len(well_names)))
     well_sums = field_sums.new_zeros((3, len(well_names)))
+    ratio_sums = field_sums.new_zeros((4, len(ratio_names)))
     field_objective = field_sums.new_zeros(())
     well_objective = field_sums.new_zeros(())
     coverage = {
@@ -253,7 +262,7 @@ def run_forecast_epoch(
     well_cases_scored = 0
     model.train(training)
     if well_model is not None:
-        from wells.forecast import measure_well_responses
+        from wells.forecast import measure_well_ratios, measure_well_responses
 
         well_model.train(training)
     mask = dataset.get_static_mask()
@@ -391,6 +400,8 @@ def run_forecast_epoch(
                         step, fields, delta_time_days=days, history=history
                     )
                     stats = measure_well_responses(frame, step)
+                    if ratio_names:
+                        ratio_sums += measure_well_ratios(frame, step)
                     seen += stats.count
                     coverage["well_rows"] += len(step["wells"])
                     coverage["valid_feature_rows"] += int(frame.valid.sum())
@@ -439,8 +450,8 @@ def run_forecast_epoch(
                 field_leads.new_tensor([well_cases_scored, *coverage.values()]),
             )
         )
-        field_leads, well_leads, totals = fused_all_reduce(
-            (field_leads, well_leads, totals)
+        field_leads, well_leads, totals, ratio_sums = fused_all_reduce(
+            (field_leads, well_leads, totals, ratio_sums)
         )
         field_objective, well_objective, well_cases_scored, *counts = totals.tolist()
         coverage = dict(zip(coverage, map(int, counts), strict=True))
@@ -450,7 +461,7 @@ def run_forecast_epoch(
     field_sums = field_leads.sum(dim=0)
     well_sums = well_leads.sum(dim=0)
     coverage["eligible_responses"] = int(well_sums[2].sum())
-    return {
+    report = {
         "split": dataset.mode,
         "case_ids": case_ids,
         "seed_report_id": report_ids[0],
@@ -474,3 +485,14 @@ def run_forecast_epoch(
         "bhp_feedback": dict(feedback_counts) if feedback is not None else None,
         "optimizer_updates": (len(order) + size - 1) // size if training else 0,
     }
+    if score_well_ratios:
+        report["well_ratios"] = {}
+        if ratio_names:
+            ratios = _report_metrics(ratio_names, ratio_sums[:3])
+            for name, eligible in zip(ratio_names, ratio_sums[3].tolist(), strict=True):
+                ratios[name]["eligible_count"] = int(eligible)
+                ratios[name]["invalid_prediction_count"] = (
+                    int(eligible) - ratios[name]["count"]
+                )
+            report["well_ratios"] = ratios
+    return report
