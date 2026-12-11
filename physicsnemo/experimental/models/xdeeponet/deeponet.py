@@ -56,6 +56,8 @@ References
 
 from __future__ import annotations
 
+import copy
+import math
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -67,6 +69,7 @@ from torch import Tensor
 from physicsnemo.core.meta import ModelMetaData
 from physicsnemo.core.module import Module
 from physicsnemo.experimental.models.xdeeponet._padding import (
+    compute_minimum_right_padding,
     compute_right_pad_to_multiple,
     pad_spatial_right,
 )
@@ -147,26 +150,27 @@ class DeepONet(Module):
         the xFNO operator shape and is the recommended entry point for
         Fourier-only operators that don't need coordinate queries.
     branch2 : torch.nn.Module, optional
-        Secondary branch for MIONet / TNO variants.  Must produce the same
-        output rank as ``branch1`` (both spatial or both flat); the
-        constructor rejects mixed configurations up front.
+        Secondary branch for trunked MIONet / TNO variants. A spatial primary branch
+        accepts a matching grid or a global vector per batch member. A global
+        primary branch requires a global secondary branch.
     dimension : Literal[2, 3], optional
         Spatial dimensionality of the inputs.  Must be ``2`` (default) or
         ``3``.
     width : int, optional
         Latent width.  Must match the output channel dim of ``branch1``,
         ``branch2`` (if any), and (when present) ``trunk``.
-    out_channels : int, optional
-        Number of output channels.  Default ``1``.  The decoder's final
-        layer maps the latent width to ``out_channels``; the output
-        tensor always carries an explicit trailing channel dim of size
-        ``out_channels``.
+    out_channels : int, optional, default=1
+        Number of output channels. The decoder maps the latent width to this
+        size along the trailing axis.
+    squeeze_unit_channel : bool, optional, default=False
+        Omit the trailing channel axis when predicting a single field. Batch,
+        spatial and query axes retain their dimensions.
     decoder_type : Literal["mlp", "conv", "temporal_projection"], optional
         Decoder choice: ``"mlp"`` queries the trunk at each target
         timestep and applies an MLP decoder; ``"conv"`` uses a
-        convolutional decoder; ``"temporal_projection"`` queries the
-        trunk once and projects the combined latent to K timesteps via a
-        learned linear head for fast autoregressive bundling.
+        convolutional decoder; ``"temporal_projection"`` evaluates the
+        trunk at each reference location and projects the combined latent to K
+        timesteps via a learned linear head for fast autoregressive bundling.
         ``"temporal_projection"`` requires a trunk.
         Mixed-case strings are accepted at runtime and lowercased.
     decoder_width : int, optional
@@ -187,14 +191,22 @@ class DeepONet(Module):
         round-tripping straightforward.  When omitted,
         :meth:`set_output_window` must be called before the first forward
         pass.
-    auto_pad : bool, optional
-        When ``True`` (default ``False``) the packed-input forward path
-        right-pads the spatial dims to a multiple of 8 (with a floor of
-        ``padding``) before running the core operator and crops back
-        afterwards.
-    padding : int, optional
-        Minimum right-side padding for the spatial dims when
-        ``auto_pad=True``.  Rounded up to a multiple of 8.  Default ``8``.
+    auto_pad : bool, optional, default=False
+        Use the packed-input forward path and crop its predictions to the
+        original spatial extent. Default ``False``.
+    padding : int or {"auto"}, optional, default=8
+        With ``auto_pad=True``, a positive integer sets a right-padding floor
+        rounded up to a multiple of eight. Each padded axis also aligns to
+        eight. Zero disables spatial padding. Default ``8``.
+        Use ``"auto"`` with built-in grid branches for the smallest spatial
+        extent supporting their Fourier modes and U-Net pooling stages.
+        An axis already meeting those requirements receives zero padding.
+        Added cells replicate the boundary values. Fourier transforms then use
+        the extended axis as their period. A global secondary branch consumes
+        its original vector. In trunkless time-bundling mode the
+        spatial rule applies after the time extension described below.
+        In training, BatchNorm additionally needs at least two values per
+        channel across batch and space wherever it is applied.
     trunk_input : Literal["time", "grid"], optional
         Used by trunked packed-input mode to decide how trunk coordinates
         are extracted from the channel dimension of the packed input.
@@ -210,11 +222,29 @@ class DeepONet(Module):
         :math:`\max(T_{in} + K, 2 \cdot \texttt{time\_modes})` before the
         branch runs, then cropped to the K future steps.  Must equal
         the Fourier-modes count along the time axis of the branch.
+    query_layout : Literal["aligned_grid", "independent"], optional, default=None
+        Use explicit space-time coordinates with a grid-input trunk. A spatial
+        branch uses ``"aligned_grid"`` with coordinates shaped
+        :math:`(B, S_1, \ldots, S_d, T, d+1)`. A vector branch uses
+        ``"independent"`` with coordinates shaped :math:`(B, Q, d+1)`.
+        Pass them as ``model(x, query_coordinates=coords, x_branch2=...)``.
+        Coordinates are ordered by spatial axes, then time, in caller-defined
+        units. Supply finite coordinates on the branch input's device and with
+        its floating-point dtype. Each trunk row describes one query in one
+        batch member.
+
+        With an MLP or convolutional decoder the output retains the query
+        axes and appends ``out_channels``. Temporal projection takes one
+        reference time per cell or independent point and returns
+        :math:`(B, S_1, \ldots, S_d, K, C_{out})` or :math:`(B, Q, K, C_{out})`.
+        The convolutional decoder requires a spatial branch.
+
     Forward
     -------
-    Six valid call conventions, dispatched by :attr:`auto_pad` and
-    whether :attr:`trunk` is ``None``.  The output tensor's trailing
-    dim is always :attr:`out_channels` (no implicit squeeze).
+    The default ``query_layout=None`` supports six call conventions depending on
+    :attr:`auto_pad` and whether :attr:`trunk` is ``None``. The shapes below show
+    the default channel-last layout. With ``squeeze_unit_channel=True`` and one
+    output channel, omit the final ``oc`` axis.
 
     +------------+-----------------+--------+--------------------------+---------------------------------+
     | ``auto_pad``| ``trunk``      | branch | call style               | output shape                    |
@@ -297,15 +327,17 @@ class DeepONet(Module):
         dimension: Literal[2, 3] = 2,
         width: int = 64,
         out_channels: int = 1,
+        squeeze_unit_channel: bool = False,
         decoder_type: _DecoderTypeStr = "mlp",
         decoder_width: int = 128,
         decoder_layers: int = 2,
         decoder_activation_fn: str = "relu",
         output_window: int | None = None,
         auto_pad: bool = False,
-        padding: int = 8,
+        padding: int | Literal["auto"] = 8,
         trunk_input: Literal["time", "grid"] = "time",
         time_modes: int | None = None,
+        query_layout: Literal["aligned_grid", "independent"] | None = None,
     ):
         super().__init__(meta=_DeepONetMetaData())
 
@@ -319,6 +351,7 @@ class DeepONet(Module):
         if out_channels < 1:
             raise ValueError(f"out_channels must be >= 1, got {out_channels}.")
         self.out_channels = out_channels
+        self.squeeze_unit_channel = squeeze_unit_channel
 
         decoder_type_lc = decoder_type.lower()
         if decoder_type_lc not in _VALID_DECODER_TYPES:
@@ -335,18 +368,48 @@ class DeepONet(Module):
             )
         self.trunk_input = trunk_input
 
-        # Auto-padding: when enabled, the packed-input forward path
-        # right-pads the spatial dims to a multiple of 8 (with a floor of
-        # ``padding``) before running the core operator and crops back
-        # afterwards.
-        if padding < 0:
-            raise ValueError(f"padding must be non-negative, got {padding}.")
         self.auto_pad = auto_pad
-        # Round the padding up to a multiple of 8 so the UNet pooling
-        # chain stays evenly divisible.  Stored even when
-        # ``auto_pad=False`` so callers can inspect the value, but the
-        # forward path only consults it when ``auto_pad=True``.
-        self.padding = ((padding + 7) // 8) * 8 if padding % 8 != 0 else padding
+        self._automatic_padding_contract = None
+        if padding == "auto":
+            if not auto_pad:
+                raise ValueError("padding='auto' requires a packed spatial grid path")
+            requirements = []
+            for name, branch in (("branch1", branch1), ("branch2", branch2)):
+                if name == "branch2" and not isinstance(branch, SpatialBranch):
+                    # A global vector places no constraints on the spatial grid.
+                    continue
+                if type(branch) is not SpatialBranch:
+                    raise ValueError(
+                        "padding='auto' requires built-in grid SpatialBranch modules"
+                    )
+                if branch.dimension != dimension:
+                    raise ValueError(
+                        "automatic padding branch dimension must match the model"
+                    )
+                requirements.append(
+                    {"name": name, **branch.automatic_padding_requirements()}
+                )
+            self._automatic_padding_contract = {
+                "version": 1,
+                "policy": "minimum_grid_v1",
+                "branches": requirements,
+                "alignment": [
+                    math.lcm(*(r["alignment"][axis] for r in requirements))
+                    for axis in range(dimension)
+                ],
+                "minimum_shape": [
+                    max(r["minimum_shape"][axis] for r in requirements)
+                    for axis in range(dimension)
+                ],
+            }
+            self.padding = "auto"
+        else:
+            if isinstance(padding, str):
+                raise ValueError("padding must be a non-negative integer or 'auto'")
+            if padding < 0:
+                raise ValueError(f"padding must be non-negative, got {padding}.")
+            # Preserve historical numeric rounding and packed-input behavior.
+            self.padding = ((padding + 7) // 8) * 8 if padding % 8 != 0 else padding
 
         # Time-axis-extend: when set together with ``trunk=None`` and
         # ``auto_pad=True``, the packed-input forward path interprets the
@@ -414,6 +477,18 @@ class DeepONet(Module):
             branch2, SpatialBranch
         )
 
+        self.query_layout = query_layout
+        if query_layout is not None:
+            if trunk is None or trunk_input != "grid":
+                raise ValueError(
+                    "An explicit query_layout requires a grid-input trunk."
+                )
+            expected = "independent" if self._branch1_is_mlp else "aligned_grid"
+            if query_layout != expected:
+                raise ValueError(
+                    f"Expected query_layout={expected!r} for this primary branch."
+                )
+
         # ``temporal_projection`` decoder only makes sense with a trunk
         # (it projects the trunk-queried combined latent to ``K`` output
         # timesteps via a learned linear head).  Without a trunk there is
@@ -424,14 +499,11 @@ class DeepONet(Module):
                 "use decoder_type='mlp' or 'conv' for trunkless operators."
             )
 
-        # ``temporal_projection`` and ``conv`` decoders need a spatial
-        # ``combined`` tensor.  MLP-branch forward produces a flat 3D
-        # tensor of shape (B, T, width), incompatible with both: ``conv``
-        # crashes inside the decoder; ``temporal_projection`` silently
-        # drops the temporal head.  Fail fast at construction.
-        if self._branch1_is_mlp and self.decoder_type in (
-            "temporal_projection",
-            "conv",
+        # A global branch supports temporal projection for independent queries,
+        # where each point has its own reference time and predicted window.
+        if self._branch1_is_mlp and (
+            self.decoder_type == "conv"
+            or (self.decoder_type == "temporal_projection" and query_layout is None)
         ):
             raise ValueError(
                 f"decoder_type={self.decoder_type!r} is not supported with "
@@ -506,6 +578,57 @@ class DeepONet(Module):
             )
 
     @property
+    def padding_contract(self) -> dict | None:
+        r"""Get a copy of the spatial requirements recorded at construction.
+
+        Returns
+        -------
+        dict or None
+            Per-branch constraints and their common alignment and minimum size.
+            Numeric padding has no automatically derived constraints.
+        """
+        return copy.deepcopy(self._automatic_padding_contract)
+
+    @property
+    def _has_spatial_padding(self) -> bool:
+        r"""Check whether to resolve spatial padding for a packed input.
+
+        Returns
+        -------
+        bool
+            True for automatic padding or a positive numeric padding floor.
+        """
+        return self.auto_pad and (self.padding == "auto" or self.padding > 0)
+
+    def _spatial_right_padding(self, spatial_shape: tuple[int, ...]) -> tuple[int, ...]:
+        r"""Resolve one shared extension for every participating grid branch.
+
+        Parameters
+        ----------
+        spatial_shape : tuple[int, ...]
+            Unpadded extent of each spatial axis.
+
+        Returns
+        -------
+        tuple[int, ...]
+            Number of cells to append to each axis.
+        """
+        if self.padding == "auto":
+            contract = self._automatic_padding_contract
+            return compute_minimum_right_padding(
+                spatial_shape,
+                alignment=contract["alignment"],
+                minimum_shape=contract["minimum_shape"],
+            )
+        if not self._has_spatial_padding:
+            return (0,) * len(spatial_shape)
+        return compute_right_pad_to_multiple(
+            spatial_shape,
+            multiple=8,
+            min_right_pad=self.padding,
+        )
+
+    @property
     def has_temporal_projection(self) -> bool:
         """Whether the model was constructed with the temporal-projection
         decoder (``decoder_type="temporal_projection"``).
@@ -518,8 +641,8 @@ class DeepONet(Module):
     def set_output_window(self, K: int):
         """Create the temporal-projection head for K output timesteps.
 
-        The head projects to ``K * out_channels`` so the trailing
-        out-channels dim is preserved in the output.  Only effective
+        The head projects to ``K * out_channels`` before applying the
+        requested output layout. Only effective
         when ``decoder_type="temporal_projection"``.
         """
         if self._temporal_projection:
@@ -567,10 +690,17 @@ class DeepONet(Module):
         *args: Float[Tensor, "..."],
         x_branch2: Float[Tensor, "..."] | None = None,
         target_times: Float[Tensor, "..."] | None = None,
+        query_coordinates: Float[Tensor, "batch *spatial queries coordinates"]
+        | None = None,
     ) -> Float[Tensor, "..."]:
-        """Forward pass.
+        r"""Evaluate the operator at shared or batch-specific coordinates.
 
-        Dispatched by the :attr:`auto_pad` constructor flag:
+        With an explicit :attr:`query_layout`, call ``model(x, query_coordinates=coords)``.
+        Supply a configured second branch via ``x_branch2=...``.
+        Each sample supplies its own queries, optionally on a spatial grid.
+        With ``auto_pad=True`` the coordinates refer to the original, unpadded grid.
+
+        For shared queries (the default), :attr:`auto_pad` selects the call convention:
 
         - **Packed mode** (``auto_pad=True``): ``model(x)`` (or
           ``model(x, x_branch2)`` for MIONet-style dual-branch variants).
@@ -578,7 +708,7 @@ class DeepONet(Module):
           and trunk / grid coordinates encoded in the channel dimension.
           The model extracts the spatial branch input and trunk
           coordinates itself (using :attr:`trunk_input`), right-pads the
-          spatial dims when :attr:`padding` is positive, runs the core
+          spatial dims according to :attr:`padding`, runs the core
           operator, and crops the output back to the original spatial
           extent.  ``target_times`` (keyword) selects an explicit set of
           trunk query coordinates.
@@ -591,9 +721,48 @@ class DeepONet(Module):
           coordinates themselves.  ``target_times`` must be ``None``
           in this mode.
 
-        ``x_branch2`` may be passed positionally (second arg in packed
-        mode, third arg in core mode) or by keyword.
+        In the shared-query conventions, ``x_branch2`` may be passed
+        positionally (second arg in packed mode, third in core mode) or by keyword.
         """
+        output = self._dispatch_forward(
+            *args,
+            x_branch2=x_branch2,
+            target_times=target_times,
+            query_coordinates=query_coordinates,
+        )
+        if self.squeeze_unit_channel and self.out_channels == 1:
+            return output.squeeze(-1)
+        return output
+
+    def _dispatch_forward(
+        self,
+        *args: Float[Tensor, "..."],
+        x_branch2: Float[Tensor, "..."] | None,
+        target_times: Float[Tensor, "..."] | None,
+        query_coordinates: Float[Tensor, "..."] | None,
+    ) -> Float[Tensor, "..."]:
+        r"""Evaluate the selected input convention with an explicit channel axis."""
+        if self.query_layout is not None:
+            if len(args) != 1 or query_coordinates is None or target_times is not None:
+                raise ValueError(
+                    "Explicit queries require one branch input and query_coordinates; "
+                    "pass x_branch2 by keyword and omit target_times."
+                )
+            x = args[0]
+            if self.has_branch2 != (x_branch2 is not None):
+                raise ValueError(
+                    "Supply x_branch2 exactly when a secondary branch is configured."
+                )
+            if not torch.compiler.is_compiling():
+                self._validate_query_inputs(x, query_coordinates, x_branch2)
+            if self.auto_pad:
+                return self._forward_packed(
+                    x, x_branch2=x_branch2, query_coordinates=query_coordinates
+                )
+            return self._forward_core(x, query_coordinates, x_branch2=x_branch2)
+        if query_coordinates is not None:
+            raise ValueError("query_coordinates requires an explicit query_layout.")
+
         # Branch on the four (auto_pad, trunk-is-None) combinations.
         if self.auto_pad:
             if self.trunk is None:
@@ -671,25 +840,202 @@ class DeepONet(Module):
             )
         return self._forward_core(x_branch1, x_time, x_branch2=b2)
 
+    def _validate_query_inputs(
+        self, x: Tensor, coords: Tensor, x_branch2: Tensor | None
+    ) -> None:
+        r"""Check the original coordinate lattice before packing or broadcasting.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Primary branch input, with batch size :math:`B` and spatial axes
+            :math:`S_1, \ldots, S_d` for a spatial branch.
+        coords : torch.Tensor
+            Coordinates of shape :math:`(B, Q, d+1)` or
+            :math:`(B, S_1, \ldots, S_d, Q, d+1)`.
+        x_branch2 : torch.Tensor or None
+            Optional second branch input on the same batch or spatial grid.
+
+        Returns
+        -------
+        None
+            Raises a value error if the inputs violate the query contract.
+        """
+        independent = self.query_layout == "independent"
+        rank = 2 if independent else self._spatial_branch_ndim + int(self.auto_pad)
+        if x.ndim != rank or (self.auto_pad and x.shape[-2] == 0):
+            raise ValueError(
+                f"Expected rank {rank} branch input with nonempty packed history, "
+                f"got shape {tuple(x.shape)}."
+            )
+        prefix = x.shape[:1] if independent else x.shape[: 1 + self.dimension]
+        if (
+            coords.ndim != len(prefix) + 2
+            or coords.shape[:-2] != prefix
+            or coords.shape[-1] != self.dimension + 1
+            or coords.shape[-2] == 0
+        ):
+            axes = ", ".join(str(size) for size in prefix)
+            raise ValueError(
+                f"Expected query_coordinates of shape ({axes}, Q, {self.dimension + 1}) "
+                f"with Q > 0, got {tuple(coords.shape)}."
+            )
+        if self._temporal_projection and not independent and coords.shape[-2] != 1:
+            raise ValueError(
+                f"Temporal projection requires one reference time per cell, "
+                f"got {coords.shape[-2]}."
+            )
+        if (
+            coords.device != x.device
+            or coords.dtype != x.dtype
+            or not coords.is_floating_point()
+        ):
+            raise ValueError(
+                "Expected query_coordinates to match the floating-point branch input "
+                f"({x.dtype}, {x.device}), got ({coords.dtype}, {coords.device})."
+            )
+        finite = torch.isfinite(coords).all()
+        message = "query_coordinates must be finite."
+        if coords.is_cuda and torch.cuda.is_current_stream_capturing():
+            torch._assert_async(finite, message)
+        elif not bool(finite):
+            raise ValueError(message)
+
+        if x_branch2 is not None:
+            self._validate_secondary_input(x, x_branch2)
+
+    def _validate_secondary_input(self, x: Tensor, x_branch2: Tensor) -> None:
+        r"""Check the batch and spatial axes before joint evaluation.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Primary branch input.
+        x_branch2 : torch.Tensor
+            Global secondary input or a field on the primary grid.
+
+        Raises
+        ------
+        ValueError
+            If the secondary input cannot be paired with the primary input.
+        """
+        prefix = x.shape[: self.dimension + 1]
+        rank = self._spatial_branch_ndim + int(self.auto_pad)
+        if self._branch2_is_mlp:
+            if x_branch2.ndim != 2 or x_branch2.shape[0] != x.shape[0]:
+                raise ValueError(
+                    f"Expected global x_branch2 of shape ({x.shape[0]}, C), "
+                    f"got {tuple(x_branch2.shape)}."
+                )
+        elif (
+            x_branch2.ndim not in (self._spatial_branch_ndim, rank)
+            or x_branch2.shape[: len(prefix)] != prefix
+            or (
+                x_branch2.ndim == self._spatial_branch_ndim + 1
+                and x_branch2.shape[-2] == 0
+            )
+        ):
+            raise ValueError(
+                f"Expected spatial x_branch2 on grid {tuple(prefix)} with a "
+                f"channel axis and optional nonempty packed history, "
+                f"got {tuple(x_branch2.shape)}."
+            )
+
+    def _decode_queries(
+        self, coords: Tensor, branch: Tensor, second: Tensor | None
+    ) -> Tensor:
+        r"""Pair each trunk query with its batch member and, for grids, its cell.
+
+        Parameters
+        ----------
+        coords : torch.Tensor
+            Coordinates with shape :math:`(B, \ldots, Q, d+1)`.
+        branch : torch.Tensor
+            Primary branch features with shape :math:`(B, \ldots, W)`.
+        second : torch.Tensor or None
+            Optional features of shape :math:`(B, W)` or the primary branch shape.
+
+        Returns
+        -------
+        torch.Tensor
+            Channel-last predictions at the requested points or forecast windows.
+        """
+        if not torch.compiler.is_compiling() and branch.shape != (
+            *coords.shape[:-2],
+            self.width,
+        ):
+            raise ValueError(
+                f"Expected primary branch output of shape {(*coords.shape[:-2], self.width)}, "
+                f"got {tuple(branch.shape)}."
+            )
+        if second is not None:
+            if self._branch2_is_mlp:
+                if not torch.compiler.is_compiling() and second.shape != (
+                    branch.shape[0],
+                    self.width,
+                ):
+                    raise ValueError(
+                        f"Expected secondary vector output of shape {(branch.shape[0], self.width)}, "
+                        f"got {tuple(second.shape)}."
+                    )
+                second = second.reshape(
+                    branch.shape[0], *([1] * (branch.ndim - 2)), self.width
+                )
+            elif not torch.compiler.is_compiling() and second.shape != branch.shape:
+                raise ValueError(
+                    f"Expected secondary spatial output of shape {tuple(branch.shape)}, "
+                    f"got {tuple(second.shape)}."
+                )
+            branch = branch * second
+        flat = coords.reshape(-1, self.dimension + 1)
+        features = self.trunk(flat)
+        if not torch.compiler.is_compiling() and features.shape != (
+            flat.shape[0],
+            self.width,
+        ):
+            raise ValueError(
+                f"Expected trunk output of shape {(flat.shape[0], self.width)}, "
+                f"got {tuple(features.shape)}."
+            )
+        # Broadcast each branch vector over its own queries only. Restore the
+        # branch lattice so a singleton batch or spatial axis cannot be shared.
+        query_features = features.reshape(*coords.shape[:-1], self.width)
+        combined = branch.unsqueeze(-2).expand_as(query_features) * query_features
+        if self._temporal_projection and self.query_layout == "aligned_grid":
+            return self._project_window(combined.reshape_as(branch))
+        combined = combined.reshape(*branch.shape[:-1], coords.shape[-2], self.width)
+        if self._temporal_projection:
+            return self._project_window(combined)
+        if self.decoder_type == "conv":
+            return self._decode_spatial_conv(combined.movedim(-2, 1))
+        return self.decoder(combined)
+
     def _forward_packed(
         self,
         x: Float[Tensor, "..."],
         *,
         x_branch2: Float[Tensor, "..."] | None = None,
         target_times: Float[Tensor, "..."] | None = None,
+        query_coordinates: Tensor | None = None,
     ) -> Float[Tensor, "..."]:
-        """Trunked packed-input forward: unpack ``x`` and (optionally) auto-pad.
+        r"""Evaluate a packed spatial branch at shared or explicit coordinates.
 
-        ``x`` has shape :math:`(B, *spatial, T, C)`; this method:
+        Parameters
+        ----------
+        x : torch.Tensor
+            Packed input of shape :math:`(B, S_1, \ldots, S_d, T, C)`. The first
+            time slice supplies the spatial branch input.
+        x_branch2 : torch.Tensor or None
+            Optional global or spatial secondary input.
+        target_times : torch.Tensor or None
+            Optional shared target times used to construct the trunk input.
+        query_coordinates : torch.Tensor or None
+            Explicit coordinates on the original grid, padded along with the inputs.
 
-        1. Optionally right-pads the spatial dims to a multiple of 8
-           when :attr:`auto_pad` is ``True``.
-        2. Extracts the spatial branch input as ``x[..., 0, :]`` (the
-           ``T=0`` slice).
-        3. Builds the trunk coordinates from ``x`` (or ``target_times``
-           when provided) according to :attr:`trunk_input`.
-        4. Runs :meth:`_forward_core` and crops back to the original
-           spatial extent if auto-padding was applied.
+        Returns
+        -------
+        torch.Tensor
+            Channel-last predictions cropped to the input's spatial extent.
         """
         dim = self.dimension
         expected_ndim = dim + 3  # batch + spatial + time + channels
@@ -708,16 +1054,26 @@ class DeepONet(Module):
                     f"got {target_times.ndim}D tensor with shape "
                     f"{tuple(target_times.shape)}."
                 )
+            if (
+                self.padding == "auto"
+                and query_coordinates is None
+                and x_branch2 is not None
+            ):
+                self._validate_secondary_input(x, x_branch2)
 
         spatial_shape = x.shape[1 : 1 + dim]
 
-        # Right-pad the spatial axes (always to a multiple of 8, with the
-        # configured floor) when auto-padding is enabled.
-        if self.auto_pad and self.padding > 0:
-            pads = compute_right_pad_to_multiple(
-                spatial_shape, multiple=8, min_right_pad=self.padding
-            )
+        # Apply the same spatial extension to both grid inputs.
+        if self._has_spatial_padding:
+            pads = self._spatial_right_padding(spatial_shape)
             x = pad_spatial_right(x, spatial_ndim=dim, right_pad=pads, mode="replicate")
+            if query_coordinates is not None:
+                query_coordinates = pad_spatial_right(
+                    query_coordinates,
+                    spatial_ndim=dim,
+                    right_pad=pads,
+                    mode="replicate",
+                )
             if x_branch2 is not None and x_branch2.dim() > 2:
                 x_branch2 = pad_spatial_right(
                     x_branch2,
@@ -738,8 +1094,10 @@ class DeepONet(Module):
         if x_branch2 is not None and x_branch2.ndim == expected_ndim:
             x_branch2 = x_branch2[idx_strip_T]
 
-        # Build the trunk input.  All paths produce a (T_out, in_features) tensor.
-        if target_times is not None:
+        # Explicit coordinates retain their batch and spatial axes.
+        if query_coordinates is not None:
+            x_trunk = query_coordinates
+        elif target_times is not None:
             if self.trunk_input == "grid":
                 t_vals = (
                     target_times
@@ -776,7 +1134,7 @@ class DeepONet(Module):
         # Crop back to original spatial extent when auto-padding shifted
         # the padded dims out beyond ``spatial_shape``.  Trailing two
         # axes (T_out, out_channels) are preserved in full.
-        if self.auto_pad and self.padding > 0:
+        if self._has_spatial_padding:
             crop_idx = (
                 (slice(None),)
                 + tuple(slice(0, s) for s in spatial_shape)
@@ -791,17 +1149,15 @@ class DeepONet(Module):
         *,
         target_times: Float[Tensor, "..."] | None = None,
     ) -> Float[Tensor, "..."]:
-        """Trunkless packed-input forward (xFNO-style operator).
+        r"""Trunkless packed-input forward (xFNO-style operator).
 
         ``x`` is channels-last ``(B, *spatial, C)``.  Steps:
 
         1. **Time-axis extension** (only when ``self.time_modes is not
            None`` and ``target_times`` is provided with length
-           :math:`K \\neq T_{in}`): replicate-pad the last spatial axis
-           to :math:`\\max(T_{in} + K, 2 \\cdot \\texttt{time\\_modes})`.
-        2. **Spatial padding** (when ``self.auto_pad`` and
-           ``self.padding > 0``): right-pad all spatial dims to a
-           multiple of 8 with a floor of ``self.padding``.
+           :math:`K \neq T_{in}`): replicate-pad the last spatial axis
+           to :math:`\max(T_{in} + K, 2 \cdot \texttt{time\_modes})`.
+        2. **Spatial padding**: apply the configured spatial extension.
         3. Run the trunkless core forward (branch + decoder).
         4. **Crop** the output back to the original spatial shape.  In
            the time-axis-extend case, the last spatial axis is sliced to
@@ -857,12 +1213,10 @@ class DeepONet(Module):
                     x, spatial_ndim=dim, right_pad=time_pad, mode="replicate"
                 )
 
-        # Spatial padding to a multiple of 8 (after any time extension).
-        if self.auto_pad and self.padding > 0:
+        # Apply spatial padding after extending the time axis.
+        if self._has_spatial_padding:
             current_spatial = x.shape[1 : 1 + dim]
-            pads = compute_right_pad_to_multiple(
-                current_spatial, multiple=8, min_right_pad=self.padding
-            )
+            pads = self._spatial_right_padding(current_spatial)
             x = pad_spatial_right(x, spatial_ndim=dim, right_pad=pads, mode="replicate")
 
         # Trunkless core forward.
@@ -893,22 +1247,24 @@ class DeepONet(Module):
         x_time: Float[Tensor, "..."] | None,
         x_branch2: Float[Tensor, "..."] | None = None,
     ) -> Float[Tensor, "..."]:
-        """Raw branch + (optional) trunk + decoder forward.
+        r"""Combine branch features with optional trunk features and decode.
 
-        ``x_branch1`` is either 2D ``(B, D_in)`` (MLP branches) or
-        ``(dimension + 2)``-D channels-last spatial input.  ``x_time`` is
-        1D ``(T,)``, 2D ``(T, D_trunk)``, or ``None`` (trunkless
-        operator).  Called by :meth:`forward` in core mode and internally
-        by :meth:`_forward_packed`.
+        Parameters
+        ----------
+        x_branch1 : torch.Tensor
+            Global input of shape :math:`(B, D_{in})` or channel-last spatial input.
+        x_time : torch.Tensor or None
+            Shared coordinates of shape :math:`(T,)` or :math:`(T, D_{trunk})`,
+            batch-specific coordinates for the selected layout, or ``None``
+            for a trunkless operator.
+        x_branch2 : torch.Tensor or None
+            Optional global or spatial secondary input.
 
-        Output shape:
-
-        - Spatial branch + trunk: ``(B, *spatial, T, out_channels)``
-        - Spatial branch + trunkless: ``(B, *spatial, out_channels)``
-        - Spatial branch + ``temporal_projection``:
-          ``(B, *spatial, output_window, out_channels)``
-        - MLP branch + trunk: ``(B, T, out_channels)``
-        - MLP branch + trunkless: ``(B, out_channels)``
+        Returns
+        -------
+        torch.Tensor
+            Predictions with the output channel last. A trunk retains the query
+            axes, and temporal projection returns a forecast window per reference.
         """
         spatial_ndim = self._spatial_branch_ndim
 
@@ -923,15 +1279,18 @@ class DeepONet(Module):
                     f"branches, got {x_branch1.ndim}D tensor with shape "
                     f"{tuple(x_branch1.shape)}"
                 )
-            if x_time is not None and x_time.ndim not in (1, 2):
+            if (
+                self.query_layout is None
+                and x_time is not None
+                and x_time.ndim not in (1, 2)
+            ):
                 raise ValueError(
                     f"Expected x_time to be 1D (T,) or 2D (T, D), got "
                     f"{x_time.ndim}D tensor with shape {tuple(x_time.shape)}"
                 )
             if self.has_branch2 and x_branch2 is None:
                 raise ValueError(
-                    "branch2 is configured but x_branch2 was not provided "
-                    "to forward()."
+                    "branch2 is configured but x_branch2 was not provided to forward()."
                 )
 
         b1_out = self.branch1(x_branch1)
@@ -940,6 +1299,11 @@ class DeepONet(Module):
             if x_branch2 is None:
                 raise ValueError("x_branch2 required for mionet/tno variants")
             b2_out = self.branch2(x_branch2)
+
+        if self.query_layout is not None:
+            return self._decode_queries(
+                x_time, b1_out, b2_out if self.has_branch2 else None
+            )
 
         # ---- Trunkless path (xFNO-style operator) ----------------------
         if self.trunk is None:
@@ -978,20 +1342,7 @@ class DeepONet(Module):
                         for _ in range(self.dimension):
                             b2_exp = b2_exp.unsqueeze(1)
                         combined = combined * b2_exp
-                combined = self.decoder(combined)
-                if self.temporal_head is None:
-                    raise RuntimeError(
-                        "decoder_type='temporal_projection' requires either "
-                        "output_window to be provided at construction time, "
-                        "or set_output_window(K) to be called before forward."
-                    )
-                # temporal_head: width -> (output_window * out_channels);
-                # reshape splits the trailing dim into (output_window,
-                # out_channels) so the final shape is
-                # (B, *spatial, output_window, out_channels).
-                head_out = self.temporal_head(combined)
-                head_shape = head_out.shape
-                return head_out.reshape(*head_shape[:-1], -1, self.out_channels)
+                return self._project_window(combined)
 
             # Insert a time axis at position 1 in the branch output:
             # (B, *spatial, width) -> (B, 1, *spatial, width)
@@ -1021,22 +1372,7 @@ class DeepONet(Module):
                 # (B, *spatial, T, out_channels).
                 return self.decoder(combined).permute(*self._mlp_decoder_permute)
 
-            # ``conv`` decoder: needs channel-first (B*T, width, *spatial)
-            # input, returns (B*T, out_channels, *spatial).
-            shape = combined.shape
-            batch_size, n_t = shape[0], shape[1]
-            spatial_shape = shape[2:-1]
-            ch = shape[-1]
-            combined = combined.permute(*self._conv_decoder_in_permute).reshape(
-                batch_size * n_t, ch, *spatial_shape
-            )
-            decoded = self.decoder(combined)
-            # decoded: (B*T, out_channels, *spatial)
-            decoded = decoded.reshape(
-                batch_size, n_t, self.out_channels, *spatial_shape
-            )
-            # -> (B, *spatial, T, out_channels)
-            return decoded.permute(*self._conv_decoder_out_permute)
+            return self._decode_spatial_conv(combined)
 
         # MLP branch + trunk path (no spatial axes).
         b1_out = b1_out.unsqueeze(1)
@@ -1046,6 +1382,51 @@ class DeepONet(Module):
         else:
             combined = b1_out * trunk_out
         return self.decoder(combined)
+
+    def _project_window(self, combined: Tensor) -> Tensor:
+        r"""Project each reference latent to a window of predictions.
+
+        Parameters
+        ----------
+        combined : torch.Tensor
+            Combined branch and trunk features of shape :math:`(B, \ldots, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Forecasts of shape :math:`(B, \ldots, K, C_{out})`.
+        """
+        if self.temporal_head is None:
+            raise RuntimeError(
+                "decoder_type='temporal_projection' requires either "
+                "output_window to be provided at construction time, "
+                "or set_output_window(K) to be called before forward."
+            )
+        head = self.temporal_head(self.decoder(combined))
+        return head.unflatten(-1, (-1, self.out_channels))
+
+    def _decode_spatial_conv(self, combined: Tensor) -> Tensor:
+        r"""Apply the spatial decoder independently to each batch and time slice.
+
+        Parameters
+        ----------
+        combined : torch.Tensor
+            Features of shape :math:`(B, T, S_1, \ldots, S_d, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Predictions of shape :math:`(B, S_1, \ldots, S_d, T, C_{out})`.
+        """
+        batch, times = combined.shape[:2]
+        spatial_shape = combined.shape[2:-1]
+        channel_first = combined.permute(*self._conv_decoder_in_permute).reshape(
+            batch * times, self.width, *spatial_shape
+        )
+        decoded = self.decoder(channel_first).reshape(
+            batch, times, self.out_channels, *spatial_shape
+        )
+        return decoded.permute(*self._conv_decoder_out_permute)
 
     def _apply_decoder_trunkless(
         self,
