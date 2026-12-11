@@ -17,6 +17,7 @@
 dataset_id: norne
 simulation_root: null  # Directory containing your simulation outputs.
 corpus_root: null  # New output directory outside simulation_root.
+well_root: null  # New well output directory outside the source and field corpus.
 report_steps: null  # Increasing report IDs present in every selected realization.
 split_sizes: [400, 50, 50]  # Train, validation, test. Set these for your ensemble.
 split_seed: 42
