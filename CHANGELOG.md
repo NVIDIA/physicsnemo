@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all allow this, such as Muon with fused AdamW. The unified external
   aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
   path.
+- Experimental `DeepONet` accepts per-sample space-time queries for vector
+  branches and per-cell queries for spatial branches.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
