@@ -64,6 +64,24 @@ python preprocessing/prepare_reservoir.py \
   'case.report_steps=[0,1,2,3,4,5]' 'case.split_sizes=[3,1,1]'
 ```
 
+## Working with active-cell fields
+
+From this example directory, use the fixed mapping with a prepared reservoir
+geometry and a floating-point tensor in active-cell order. The tensor axes are
+batch, active cell, report time and channel.
+
+```python
+from nof.geometry import build_field_map
+
+mapping = build_field_map("fixed_native", geometry)
+grid = mapping.encode(active_values)
+active_again = mapping.decode(grid)
+```
+
+The native mapping preserves each active value in a round trip. For fixed
+trilinear interpolation, select `fixed_geometric` and provide a regular
+`latent_shape`. This mapping uses logical IJK positions and cell measure.
+
 ## Geometry and verification
 
 Target rows follow active-cell order. The reader interpolates each corner along
