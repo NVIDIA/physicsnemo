@@ -59,6 +59,7 @@ pipeline:
   transforms:
     - _target_: ${dp:CenterMesh}
       use_area_weighting: false
+      store_center_as: center
     - _target_: ${dp:ComputeSurfaceNormals}
       store_as: cell_data
       field_name: normals

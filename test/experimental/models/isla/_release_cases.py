@@ -18,15 +18,12 @@
 with, shared with the tests that compare against those files, and the writers of the
 reference outputs and checkpoints (:data:`WRITERS`).
 
-Regenerate reference files on the CPU with::
-
-    python -m test.experimental.models.isla._release_cases FILE ... | all
-
-Regenerate only what a change is meant to move, and say so in the commit.
+Regenerate reference files with ``goldens/record.py --regenerate`` (its docstring),
+the one command that writes ``data/``. Regenerate only what a change is meant to move,
+and say so in the commit.
 """
 
 import dataclasses
-import sys
 from pathlib import Path
 
 import torch
@@ -130,9 +127,9 @@ V2_CONFIGS = {
     "dtt_draw_f32": ("dtt_draw", F),  # the in-model draw
 }
 
-#: The release cases' curved meshes, from the exact builders of ``_model_cases.py``
-#: (the shared builders' float32 icosphere and circle change with the CPU; the shell's
-#: points are exact).
+#: The release cases' curved meshes, from the exact float64 builders of
+#: ``_model_cases.py`` (the shared builders' icosphere is float32 and their circle
+#: changes with the CPU; the shell's points are exact).
 V2_MESHES = {
     "dtt": {"wall": lambda: C._exact_sphere_cells(2)},
     "dtt_2d": {"wall": C._exact_circle_cells},
@@ -178,7 +175,7 @@ def _chunks_golden(device: str) -> dict:
     gen = torch.Generator().manual_seed(95)
     proj, scale = [], []
     for p in model.parameters():
-        r = torch.randn(p.shape, generator=gen, dtype=D)
+        r = C.randn(p.shape, generator=gen)
         g = p.grad.detach().cpu().double()
         proj.append((g * r).sum())
         scale.append((g * r).abs().sum())
@@ -254,11 +251,3 @@ def regenerate(names=None, log=print) -> None:
         if names is None or name in names:
             WRITERS[name]()
             log(f"wrote {DATA_DIR / name} ({(DATA_DIR / name).stat().st_size} bytes)")
-
-
-if __name__ == "__main__":
-    wanted = sys.argv[1:]
-    if not wanted or (wanted != ["all"] and not set(wanted) <= set(WRITERS)):
-        sys.exit(f"name the files to write ({', '.join(WRITERS)}) or `all`")
-    torch.set_num_threads(1)  # the reference files are recorded on one CPU thread
-    regenerate(None if wanted == ["all"] else set(wanted))

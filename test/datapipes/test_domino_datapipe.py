@@ -34,7 +34,7 @@ from physicsnemo.datapipes.cae.domino_datapipe import (
     create_domino_dataset,
 )
 from physicsnemo.models.domino.utils import normalize, standardize
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 if not check_version_spec("zarr", hard_fail=False):
     pytest.skip(
