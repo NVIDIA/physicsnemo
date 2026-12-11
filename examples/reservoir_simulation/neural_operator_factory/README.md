@@ -245,6 +245,37 @@ The [training settings](config/train.yaml) control the random seed, epoch
 budget, field loss weights and optimizer. Training uses one realization per
 update on a single device. The initial report seeds the field state. Each later
 step uses the previous prediction and the known forcing.
+
+Choose a loss for each simulator keyword in `training.field_losses`. Norne uses
+relative L2 for pressure and water saturation, and mean absolute error (`l1`)
+for gas saturation. To use mean squared error for water saturation, run
+`python train.py training.field_losses.SWAT=mse`. List the fields you predict.
+For oil/water, the recipe uses the pressure and water saturation entries in the
+prepared output order. At each forecast lead it computes each loss over the
+normalized original active cells and applies its `training.field_weights`
+entry. A missing weight defaults to 1. Evaluation reports MAE and RMSE in
+physical units.
+
+Relative L2 divides the error norm by the larger of the reference norm and
+`training.relative_l2_min_norm`. With the supplied loss map and the default
+`null`, fresh training uses a norm floor of `1e-3` (a squared-norm floor of
+`1e-6`). On resume, `null` inherits the saved floor. An exact match has zero
+loss and zero gradient. Checkpoints created before per-field loss configuration
+retain their original per-keyword losses and `1e-8` norm floor.
+For an older custom case, `training.field_losses=null`
+restores the original keyword rule (L1 for SGAS and relative L2 otherwise).
+Changing a selected loss, weight or floor requires a fresh training run.
+
+Adam applies coupled L2 decay (`training.field_weight_decay`) to trainable
+field parameters outside the named `branch1` and `branch2` modules. Both
+branches are exempt, including their biases. Trunk and decoder biases receive
+the same decay as their weights. The well head uses `training.well_weight_decay`.
+The scheduler advances once per completed training epoch from
+`training.learning_rate` to `training.min_learning_rate` over the full
+`training.epochs` budget. A shorter invocation keeps that schedule.
+To resume a checkpoint created before these settings were available, set
+both weight decays and the minimum learning rate to zero.
+
 The [well head](config/well/temporal.yaml)
 samples predicted fields at current active completions, uses the declared
 controls, and applies three Fourier layers along each well's report history.

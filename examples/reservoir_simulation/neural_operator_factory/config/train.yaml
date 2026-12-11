@@ -26,5 +26,11 @@ training:
   resume: false
   stop_after_epoch: null  # Optional absolute epoch for this invocation.
   learning_rate: 0.001
+  field_weight_decay: 1.0e-4  # Coupled Adam decay outside branch1 and branch2.
+  well_weight_decay: 0.0
+  min_learning_rate: 1.0e-6  # End of the full cosine schedule.
   grad_clip_norm: 1.0
   field_weights: {PRESSURE: 1.25, SWAT: 1.0, SGAS: 1.0}
+  field_losses: {PRESSURE: relative_l2, SWAT: relative_l2, SGAS: l1}
+  # Use 1e-3 for a fresh run with this loss map, or the checkpoint floor on resume.
+  relative_l2_min_norm: null

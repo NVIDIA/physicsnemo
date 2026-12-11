@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   U-Net selection per branch and dense or fixed active-cell mapping.
 - The reservoir recipe can train and evaluate across local workers and resume
   from a completed epoch with the original worker count and training schedule.
+- The reservoir recipe supports selecting relative L2, L1 or MSE for each
+  predicted field and restores its loss settings on resume and evaluation.
+- The Norne recipe configures field and well Adam weight decay separately
+  and resumes its epoch-based cosine learning-rate schedule.
 - The reservoir recipe prepares case-local well controls, completions and responses
   from simulator outputs and fits well scalers on training realizations.
 - The reservoir recipe trains free-running field and temporal well forecasts and
