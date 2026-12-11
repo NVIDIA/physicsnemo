@@ -30,9 +30,13 @@ def main(cfg: DictConfig) -> None:
     if not cfg.case.corpus_root:
         raise ValueError("Set case.corpus_root to a prepared reservoir corpus")
     secondary = cfg.arch.get("branch2")
-    if secondary is not None and secondary.source != "previous_state":
+    if (
+        secondary is not None
+        and cfg.arch.get("kind") != "mionet"
+        and secondary.get("source") != "previous_state"
+    ):
         raise ValueError(
-            "This prepared-data check accepts previous_state or no second branch; "
+            "Select model=mionet for named secondary inputs, or use previous_state; "
             "pass independent second inputs directly to the field operator"
         )
     if (cfg.arch.get("trunk") or {}).get("query_layout") is not None:

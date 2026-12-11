@@ -380,7 +380,9 @@ def build_field_model(
         Architecture block from the recipe configuration. Each grid branch
         independently selects Fourier, convolution and U-Net layers. A missing
         secondary branch gives a single-branch operator. A secondary branch
-        uses either previous state or a separate user-supplied field.
+        uses either previous state or a separate user-supplied field. For
+        ``kind=mionet``, the caller supplies the two resolved branches in
+        declared channel order plus one explicit scheduled target time.
 
     in_channels : int, optional
         FNO4D input width, including known forcing and prior field channels.
@@ -398,6 +400,30 @@ def build_field_model(
         coordinates via ``query_coordinates``. The output is
         ``(B, *grid, K, out_channels)``.
     """
+    mionet = arch.get("kind") == "mionet"
+    if mionet:
+        # Field preparation resolves the channel selectors against its manifest.
+        # The native two-branch operator receives the resulting grid tensors.
+        arch = dict(arch)
+        arch.pop("kind")
+        for name in ("branch1", "branch2"):
+            branch = dict(arch.get(name) or {})
+            if "inputs" not in branch:
+                raise ValueError(f"{name}.inputs is required for MIONet")
+            branch.pop("inputs")
+            arch[name] = branch
+        if arch["branch2"].setdefault("source", "second_input") != "second_input":
+            raise ValueError("MIONet requires branch2.source=second_input")
+        trunk = arch.get("trunk")
+        if not isinstance(trunk, Mapping) or (
+            trunk.get("input_type", "time") != "time"
+            or trunk.get("query_layout") is not None
+        ):
+            raise ValueError(
+                "MIONet grid forecasts require an explicit scheduled time and a time trunk"
+            )
+        if _positive_int(arch.get("output_window", 1), "arch.output_window") != 1:
+            raise ValueError("MIONet grid forecasts require arch.output_window=1")
     if arch.get("kind") == "fno4d":
         return _build_fno4d(arch, in_channels)
     if arch.get("kind") == "fno3d":
@@ -468,5 +494,8 @@ def build_field_model(
         **query_options,
     )
     model.branch2_source = source
-    model.consumes_previous_state = source == "previous_state"
+    model.consumes_previous_state = mionet or source == "previous_state"
+    model.requires_target_times = mionet
+    if mionet:
+        model.mionet_inputs = None  # The prepared dataset binds these before rollout.
     return model

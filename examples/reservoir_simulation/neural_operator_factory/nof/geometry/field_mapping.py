@@ -367,6 +367,8 @@ class FixedPointCloudOperator(nn.Module):
         self.input_window = getattr(core, "input_window", 1)
         self.branch2_source = getattr(core, "branch2_source", None)
         self.has_branch2 = getattr(core, "has_branch2", False)
+        if hasattr(core, "mionet_inputs"):
+            self.mionet_inputs = core.mionet_inputs
         self.consumes_previous_state = getattr(core, "consumes_previous_state", False)
         self.previous_state_in_primary = getattr(
             core, "previous_state_in_primary", False
@@ -416,7 +418,11 @@ class FixedPointCloudOperator(nn.Module):
                 grid, query_coordinates=query_coordinates, x_branch2=second
             )
         else:
-            if target_times is None and not self.previous_state_in_primary:
+            if (
+                target_times is None
+                and not self.previous_state_in_primary
+                and not getattr(self.model, "requires_target_times", False)
+            ):
                 # The shared-time convention puts time in the final input
                 # channel. The first dense corner can be an inactive zero.
                 target_times = x[0, 0, :, -1]
@@ -439,6 +445,8 @@ class CaseFieldOperator(nn.Module):
     ):
         super().__init__()
         self.model = core
+        if hasattr(core, "mionet_inputs"):
+            self.mionet_inputs = core.mionet_inputs
         self.consumes_previous_state = getattr(core, "consumes_previous_state", False)
         self.previous_state_in_primary = getattr(
             core, "previous_state_in_primary", False
