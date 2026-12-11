@@ -60,6 +60,17 @@ def test_output_shapes(simple_tensor, domain_length):
     assert wxx.shape == (1, 2, 4, 4)
 
 
+@pytest.mark.parametrize("n", [8, 9, 16, 17])
+def test_derivatives_match_analytic(n):
+    # Highest resolvable mode; odd n used to get the wrong wavenumber here.
+    ell = 1.0
+    x = torch.arange(n, dtype=torch.float64) * ell / n
+    w = 2 * torch.pi * ((n - 1) // 2) / ell
+    wx, wxx = fourier_derivatives(torch.sin(w * x).reshape(1, 1, n), [ell])
+    torch.testing.assert_close(wx.flatten(), w * torch.cos(w * x))
+    torch.testing.assert_close(wxx.flatten(), -(w**2) * torch.sin(w * x))
+
+
 def test_mismatched_dimensions(simple_tensor):
     wrong_domain_length = [2.0]
     with pytest.raises(ValueError, match=r"input shape doesn't match domain dims"):

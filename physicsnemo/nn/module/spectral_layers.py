@@ -663,13 +663,9 @@ def fourier_derivatives(x: Tensor, ell: List[float]) -> Tuple[Tensor, Tensor]:
     k_x = []
     for i, nx in enumerate(n):
         k_x.append(
-            torch.cat(
-                (
-                    torch.arange(start=0, end=nx // 2, step=1, device=device),
-                    torch.arange(start=-nx // 2, end=0, step=1, device=device),
-                ),
-                0,
-            ).reshape((i + 2) * [1] + [nx] + (dim - i - 1) * [1])
+            torch.fft.fftfreq(nx, d=1.0 / nx, device=device).reshape(
+                (i + 2) * [1] + [nx] + (dim - i - 1) * [1]
+            )
         )
 
     # compute laplacian in fourier space
