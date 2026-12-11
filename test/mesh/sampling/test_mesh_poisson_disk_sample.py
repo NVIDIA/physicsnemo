@@ -18,8 +18,10 @@ import numpy as np
 import pytest
 import torch
 
-from physicsnemo.nn.functional import mesh_poisson_disk_sample
-from physicsnemo.nn.functional.geometry import MeshPoissonDiskSample
+from physicsnemo.mesh.functional import (
+    MeshPoissonDiskSample,
+    mesh_poisson_disk_sample,
+)
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

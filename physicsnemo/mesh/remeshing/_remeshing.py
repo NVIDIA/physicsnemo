@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, TypeAlias
 import torch
 from tensordict import TensorDict
 
-from physicsnemo.nn.functional.geometry.remeshing.remeshing import (
+from physicsnemo.mesh.remeshing._kernels.remeshing import (
     _remeshing_with_mapping,
 )
 
@@ -532,9 +532,7 @@ def remesh(
     on the whole mesh, so a small feature can still lose volume within it, and
     a result near the 5% limit can take either path, on CUDA from run to run.
     Output vertices are compacted by connectivity but are not welded by
-    position. Backend-specific tuning remains available through
-    :func:`physicsnemo.nn.functional.remeshing`. These advanced parameters may
-    change as the implementation evolves.
+    position.
     """
     from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
 

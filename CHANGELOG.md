@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
+  a neighbor graph to use instead of the mesh's own, such as a
+  k-nearest-neighbor graph on a point cloud. It and
+  `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
@@ -290,7 +294,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation with interacting surface/volume anchors, reusable query
   contexts, input scaling and chunked forward decoding, and a finite-difference
   vorticity helper that undoes coordinate and velocity scaling.
-
 - `physicsnemo.mesh.sampling.sample_cells_systematic` draws a fixed number of
   a mesh's cells with probability proportional to their measure, with
   Horvitz-Thompson weights for unbiased sums. The sample is spread over the
@@ -766,6 +769,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The stream-based ring helpers `perform_ring_iteration_async` and
   `get_comm_stream` are removed; use `perform_ring_iteration_funcol` with
   `wait=False` and `finish_ring_iteration` for overlap.
+- Mesh LSQ point gradients, and the derivative, divergence, and curl functions
+  built on them, run on Warp by default for volumes and planar meshes that are
+  not `float64`, where it is faster and gives the same answer.
+  `physicsnemo.mesh.functional.mesh_lsq_gradient` (and its deprecated
+  `physicsnemo.nn.functional` alias) follows the same rule, so
+  `float64` inputs and `weight_power` other than 2 now run on PyTorch.
 - Promotes GLOBE out of `experimental` to `physicsnemo.models.globe.GLOBE`, the
   package's only export. Legacy import shims keep the old
   `physicsnemo.experimental.models.globe` paths and saved checkpoints working
@@ -784,6 +793,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `weighted_multinomial` and `WeightedMultinomial` moved from
   `physicsnemo.nn.functional` to `physicsnemo.utils`. Importing them from
   `physicsnemo.nn.functional` still works but emits `LegacyFeatureWarning`.
+- Mesh functionals moved from `physicsnemo.nn.functional` to
+  `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
+  `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
+  so that `physicsnemo.mesh` can become its own library. Their old names in
+  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
+  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
+  `physicsnemo.nn.functional.geometry.deform`, no longer import.
 - Unified external aerodynamics recipe: `training.loss_type: rmse` is
   deprecated in favour of `relative_mse`, which names what it always
   computed (target-normalized relative MSE, no square root) and delegates
@@ -845,6 +861,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Warp backend of the mesh least-squares gradient now works with
+  `torch.compile` through its backward pass, and gives second derivatives that
+  agree with its first derivatives.
 - GLOBE now splits a large set of prediction points into random chunks instead
   of chunks in input order. At `theta` > 0 each chunk's far-field approximation
   depends on the points in it, so chunks of neighboring points shifted
