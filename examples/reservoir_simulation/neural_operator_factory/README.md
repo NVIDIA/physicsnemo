@@ -66,7 +66,64 @@ python preprocessing/prepare_reservoir.py \
   'case.report_steps=[0,1,2,3,4,5]' 'case.split_sizes=[3,1,1]'
 ```
 
-### 4. Check the field model
+### 4. Prepare well inputs
+
+For forecasts with wells, set `case.well_root` in the shared case profile and
+run `python preprocessing/prepare_wells.py`. For the command below, set
+`NEW_WELLS` to a new directory outside the simulator and field directories.
+Field-only forecasts can proceed directly to step 5.
+
+```bash
+python preprocessing/prepare_wells.py \
+  case.simulation_root="$SIM_OUTPUT" case.corpus_root="$NEW_CORPUS" \
+  case.well_root="$NEW_WELLS"
+```
+
+The [well stage](config/prepare_wells.yaml) uses the field manifest's phase
+configuration, realizations, split and report IDs. Supply METRIC OPM/ECLIPSE
+decks with uppercase, column-one schedule keywords and binary restart well
+tables. Supply the schedule used for that simulation, including its original
+`START` date for calendar events. Nested schedule include paths resolve from
+the main deck directory. Use matching oil/water or oil/water/gas simulator
+outputs. The field time channel currently supports whole-day report intervals.
+A realization may contain no wells.
+
+By default well rates and BHP come from the case's `.SMSPEC` and `.UNSMRY`
+(or numbered `.S####`) summary outputs. The stage matches each well by name
+and its report time within 0.001 day. If only restart responses are available,
+set `response_source=restart` for the whole corpus. The manifest records the
+chosen source. Rates and BHP from the two sources can differ.
+
+The case files join completions to active field rows by logical IJK and keep
+well identity local to each realization and report. This supports producers,
+injectors, changing locations, and opening or shutting wells. Declared controls
+come from `WCONPROD`, `WCONINJE`, `WCONHIST` and whole-well `WELOPEN`.
+At a `DATES` or `TSTEP` edge the reported flow belongs to the interval ending
+there. History RESV retains its declared phase rates. Each case also records
+dated schedule context, including group injection constraints, completion
+declarations and well tests. These events support provenance. The feature
+builder consumes individual well controls, and a realized group-controlled
+report is excluded from response scoring. An unsupported individual control
+(such as GRUP or THP) or unrecognized schedule keyword raises an error.
+
+`manifest.json` indexes the case files and binds them to the field manifest.
+Each completion contains physical **reference** fields for fitting the well
+input scalers. During forecasting, supply predicted fields at those locations.
+Observed responses and realized controls are label and scoring data. The
+eligibility mask excludes prescribed or missing responses. The well stage
+fits `temporal_scaling.pt` from training realizations only. Its absence is
+explicit in the manifest when training contains no usable well inputs.
+
+Use `load_well_case` and `load_well_scalers` from `nof.data.prepare_wells` to
+verify the artifacts against the field manifest. To construct the learned
+head's inputs at forecast time, call `nof.data.well_scalers.build_well_features`
+with the report, phase profile, elapsed interval, and **predicted** active-cell
+pressure and saturation tensors in physical units. For a future forecast,
+supply the wells and completion locations known at that lead, including any
+planned workovers. The function returns well names, the feature matrix and a
+validity mask for wells with completions.
+
+### 5. Check the field model
 
 Point `case.corpus_root` in the shared case profile at the prepared corpus,
 then run the following command from this example directory.
