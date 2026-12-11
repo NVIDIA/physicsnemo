@@ -136,3 +136,89 @@ def test_reference_first_keeps_artifact_order_and_releases_readers(tmp_path):
     assert all(row["mapping_geometry_fingerprint"] == fixed for row in report["cases"])
     assert report["cases"][2]["realization_property_fingerprint"] == fixed
     assert report["cases"][0]["realization_property_fingerprint"] != fixed
+
+
+def _prepared_transmissibility_grid(tmp_path, transmissibility, **grid_options):
+    write_simulation_cases(
+        tmp_path / "raw", gas=False, transmissibility=transmissibility, **grid_options
+    )
+    result = prepare_reservoir_corpus(_config(tmp_path, "case2", ["case0"]))
+    return PreparedReservoirDataset(result.root, result.manifest, split="test").grid
+
+
+@pytest.mark.parametrize("nnc", [None, (1, 7)], ids=["faces", "faces-and-nnc"])
+def test_missing_transmissibility_preserves_unweighted_topology(tmp_path, nnc):
+    """Missing simulator keywords must not create artificial closed connections."""
+    grid = _prepared_transmissibility_grid(tmp_path, {}, nnc=nnc)
+    assert grid.edges.shape == (2, 10 if nnc else 9)
+    assert grid.edge_weights is None
+    assert grid.edge_weight_semantics == "absent"
+    if nnc:
+        assert grid.edges[:, -1].tolist() == [0, 6]
+
+
+@pytest.mark.parametrize("zeros", [False, True], ids=["vary-by-face", "closed"])
+def test_reported_transmissibility_preserves_face_and_nnc_weights(tmp_path, zeros):
+    """Retain physical zeros and match each recorded weight to its original edge."""
+    keywords = ("TRANX", "TRANY", "TRANZ")
+    data = {
+        key: [0 if zeros else 10 * axis + row for row in range(7)]
+        for axis, key in enumerate(keywords)
+    }
+    data["TRANNNC"] = [0 if zeros else 99]
+    grid = _prepared_transmissibility_grid(tmp_path, data, nnc=(1, 7))
+    assert grid.edge_weight_semantics == "transmissibility"
+    assert grid.edges.shape == (2, 10)
+    expected = []
+    for left, right in grid.edges[:, :-1].T.tolist():
+        delta = (grid.logical_indices[right] - grid.logical_indices[left]).tolist()
+        assert sum(delta) == 1
+        expected.append(data[keywords[delta.index(1)]][left])
+    assert grid.edges[:, -1].tolist() == [0, 6]
+    assert grid.edge_weights.tolist() == expected + data["TRANNNC"]
+
+
+def test_inactive_nnc_leaves_measured_face_transmissibilities_intact(tmp_path):
+    """An NNC to an inactive cell contributes neither an edge nor a missing weight."""
+    data = {key: list(range(1, 8)) for key in ("TRANX", "TRANY", "TRANZ")}
+    ref_path, nnc_path = tmp_path / "faces", tmp_path / "with_nnc"
+    ref_path.mkdir()
+    nnc_path.mkdir()
+    reference = _prepared_transmissibility_grid(ref_path, data)
+    actual = _prepared_transmissibility_grid(nnc_path, data, nnc=(1, 8))
+    assert actual.edges.tolist() == reference.edges.tolist()
+    assert actual.edge_weights.tolist() == reference.edge_weights.tolist()
+
+
+def test_transmissibility_needs_only_directions_with_active_faces(tmp_path):
+    """Y has no active neighbors and Z is a singleton, so only TRANX is required."""
+    grid = _prepared_transmissibility_grid(
+        tmp_path,
+        {"TRANX": [4, 8, 12]},
+        shape=(4, 2, 1),
+        active_mask=[1, 1, 1, 0, 0, 0, 0, 0],
+    )
+    assert grid.edges.T.tolist() == [[0, 1], [1, 2]]
+    assert grid.edge_weights.tolist() == [4, 8]
+
+
+@pytest.mark.parametrize(
+    "change,nnc,keyword",
+    [
+        ({"TRANY": []}, None, "TRANY"),
+        ({"TRANX": [1]}, None, "TRANX"),
+        ({}, (1, 7), "TRANNNC"),
+        ({"TRANNNC": [3, 5]}, (1, 7), "TRANNNC"),
+    ],
+    ids=["missing-face", "short-face", "missing-nnc", "long-nnc"],
+)
+def test_incomplete_transmissibility_refuses_partial_corpus(
+    tmp_path, change, nnc, keyword
+):
+    """Reject partial records instead of broadcasting a weight or inventing a zero."""
+    data = {key: [1] * 7 for key in ("TRANX", "TRANY", "TRANZ")}
+    data.update(change)
+    data = {key: values for key, values in data.items() if values}
+    with pytest.raises(ValueError, match=keyword):
+        _prepared_transmissibility_grid(tmp_path, data, nnc=nnc)
+    assert not (tmp_path / "out").exists()

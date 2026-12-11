@@ -32,31 +32,51 @@ def _record(key, values, dtype):
     return header + size + data + size
 
 
-def write_simulation_cases(root, gas, *, shear=0.0):
+def write_simulation_cases(
+    root,
+    gas,
+    *,
+    shear=0.0,
+    shape=(2, 2, 2),
+    active_mask=None,
+    transmissibility=None,
+    nnc=None,
+):
     """Write synthetic simulator files for multiple realizations and report steps."""
     root.mkdir()
+    nx, ny, nz = shape
+    if active_mask is None:
+        active_mask = [1] * (nx * ny * nz - 1) + [0]
+    active = sum(active_mask)
+    if transmissibility is None:
+        transmissibility = {key: np.ones(active) for key in ("TRANX", "TRANY", "TRANZ")}
     pillars = [
-        (i + j * shear, j, 0, i + j * shear, j, 2) for j in range(3) for i in range(3)
+        (i + j * shear, j, 0, i + j * shear, j, nz)
+        for j in range(ny + 1)
+        for i in range(nx + 1)
     ]
     grid = _record("FILEHEAD", [0] * 100, ">i4") + _record("COORD", pillars, ">f4")
-    grid += _record("ZCORN", np.repeat([0, 1, 1, 2], 16), ">f4")
+    depths = [(k + 1) // 2 for k in range(2 * nz)]
+    grid += _record("ZCORN", np.repeat(depths, 4 * nx * ny), ">f4")
+    if nnc is not None:
+        grid += _record("NNC1", [nnc[0]], ">i4") + _record("NNC2", [nnc[1]], ">i4")
     for realization in range(3):
         case = root / f"case{realization}"
         case.with_suffix(".DATA").write_text("-- manufactured binary output fixture\n")
         case.with_suffix(".EGRID").write_bytes(grid)
         head = np.zeros(100, dtype=np.int32)
-        head[8:11] = (2, 2, 2)
-        init = _record("INTEHEAD", head, ">i4") + _record("PORV", [1] * 7 + [0], ">f4")
-        init += _record("PERMX", np.arange(1, 8), ">f4")
-        for key in ("TRANX", "TRANY", "TRANZ"):
-            init += _record(key, np.ones(7), ">f4")
+        head[8:11] = shape
+        init = _record("INTEHEAD", head, ">i4") + _record("PORV", active_mask, ">f4")
+        init += _record("PERMX", np.arange(1, active + 1), ">f4")
+        for key, values in transmissibility.items():
+            init += _record(key, values, ">f4")
         case.with_suffix(".INIT").write_bytes(init)
         with case.with_suffix(".UNRST").open("wb") as stream:
             for step in range(6):
                 head[64:67] = (step + 1, 1, 2020)
                 stream.write(_record("SEQNUM", [step], ">i4"))
                 stream.write(_record("INTEHEAD", head, ">i4"))
-                space = np.arange(7)
+                space = np.arange(active)
                 stream.write(
                     _record("PRESSURE", 220 + space + step + realization, ">f4")
                 )

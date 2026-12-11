@@ -55,14 +55,8 @@ __all__ = [
 
 _CASE_SCHEMA_VERSION = 1
 _GRID_SCHEMA_VERSION = 1
-_GRID_INIT_KEYS = (
-    "INTEHEAD",
-    "PORV",
-    "TRANX",
-    "TRANY",
-    "TRANZ",
-    "TRANNNC",
-)
+_FACE_TRAN_KEYS = ("TRANX", "TRANY", "TRANZ")
+_GRID_INIT_KEYS = ("INTEHEAD", "PORV", *_FACE_TRAN_KEYS, "TRANNNC")
 _GRID_EGRID_KEYS = ("COORD", "ZCORN", "FILEHEAD", "NNC1", "NNC2")
 
 
@@ -403,6 +397,65 @@ def case_from_ecl_reader(
     )
 
 
+def _grid_transmissibilities(
+    init_data: Mapping[str, np.ndarray], egrid_data: Mapping[str, np.ndarray]
+) -> Dict[str, np.ndarray]:
+    """Return measured weights only when they cover every retained connection."""
+    active = np.asarray(init_data["PORV"]) > 0
+    nnc1, nnc2 = egrid_data["NNC1"], egrid_data["NNC2"]
+    if nnc1.ndim != 1 or nnc1.shape != nnc2.shape:
+        raise ValueError("NNC1 and NNC2 must be paired connection endpoint vectors")
+    if nnc1.size and any(
+        not np.issubdtype(ids.dtype, np.integer)
+        or np.any(ids < 1)
+        or np.any(ids > active.size)
+        for ids in (nnc1, nnc2)
+    ):
+        raise ValueError("NNC1 and NNC2 must contain one-based grid cell indices")
+
+    observed = {}
+    n_active = np.count_nonzero(active)
+    for key in (*_FACE_TRAN_KEYS, "TRANNNC"):
+        values = np.asarray(init_data.get(key, ()))
+        if not values.size:
+            continue
+        count = nnc1.size if key == "TRANNNC" else n_active
+        if values.shape != (count,):
+            raise ValueError(
+                f"{key} must have {count} entries, got shape {values.shape}"
+            )
+        observed[key] = values
+    if not observed:
+        return {}
+
+    shape = tuple(int(n) for n in init_data["INTEHEAD"][8:11])
+    active_grid = active.reshape(shape, order="F")
+    required = set()
+    for axis, key in enumerate(_FACE_TRAN_KEYS):
+        # Grid omits vertical faces for a single matrix/fracture layer pair.
+        if axis == 2 and shape[2] == 2 and egrid_data["FILEHEAD"][5] in (1, 2):
+            continue
+        planes = np.moveaxis(active_grid, axis, 0)
+        if np.any(planes[:-1] & planes[1:]):
+            required.add(key)
+    if nnc1.size and np.any(active[nnc1 - 1] & active[nnc2 - 1]):
+        required.add("TRANNNC")
+
+    # An observed keyword may apply only to faces outside the active grid.
+    if required.isdisjoint(observed):
+        return {}
+    missing = required.difference(observed)
+    if missing:
+        raise ValueError(
+            "incomplete transmissibility for active connections; missing "
+            + ", ".join(sorted(missing))
+        )
+    if nnc1.size and "TRANNNC" not in observed:
+        # Grid masks inactive NNCs after assembling its full connection vector.
+        observed["TRANNNC"] = np.full(nnc1.size, np.nan)
+    return observed
+
+
 def reservoir_grid_from_ecl_reader(
     reader: Any,
     *,
@@ -431,12 +484,11 @@ def reservoir_grid_from_ecl_reader(
     ]
     if missing:
         raise ValueError(f"simulator grid output is missing required data: {missing}")
-    for key in _GRID_INIT_KEYS:
-        init_data.setdefault(key, np.array([]))
-    for key in _GRID_EGRID_KEYS:
-        egrid_data.setdefault(key, np.array([]))
+    egrid_data = {key: np.asarray(egrid_data.get(key, ())) for key in _GRID_EGRID_KEYS}
+    grid_init = {key: init_data[key] for key in required_init}
+    grid_init.update(_grid_transmissibilities(init_data, egrid_data))
     return reservoir_grid_from_sim_utils(
-        Grid(init_data, egrid_data),
+        Grid(grid_init, egrid_data),
         coordinate_units=coordinate_units,
         source_fingerprint=source_fingerprint,
     )
