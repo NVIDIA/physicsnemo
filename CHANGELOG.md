@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The reservoir Neural Operator Factory example prepares active-cell field
   datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
+- Reads case-local well restart and summary records for reservoir simulations.
 - Adds configurable field operators to the reservoir recipe, with independent
   U-Net selection per branch and dense or fixed active-cell mapping.
 - `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
