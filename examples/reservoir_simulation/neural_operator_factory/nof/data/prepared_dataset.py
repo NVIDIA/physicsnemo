@@ -25,13 +25,18 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
+from nof.data.causal_inputs import field_only_input_issues
 from nof.data.normalization import build_normalize_transform
 from nof.data.prepared_artifact import (
     PreparedDatasetManifest,
     load_normalization_artifact,
     verify_prepared_case_artifacts,
 )
-from nof.data.prepared_case import load_prepared_case, load_reservoir_grid
+from nof.data.prepared_case import (
+    PreparedReservoirCase,
+    load_prepared_case,
+    load_reservoir_grid,
+)
 from nof.data.reservoir_grid import select_grid_representation
 
 __all__ = ["PreparedReservoirDataset"]
@@ -297,10 +302,10 @@ class PreparedReservoirDataset(Dataset):
             "source_fingerprint": self.grid.source_fingerprint,
         }
 
-    def __getitem__(self, index: int) -> Tuple[Tensor, Tensor]:
-        """Load the selected realization's complete input and target trajectories."""
-        record = self.records[index]
-        case = load_prepared_case(self.root / record.artifact, record=record)
+    def _format_case(
+        self, case: PreparedReservoirCase, *, require_causal_inputs: bool = False
+    ) -> Tuple[Tensor, Tensor]:
+        """Validate, normalize and lay out an already verified realization."""
         if case.inputs.shape[0] != self.grid.num_active:
             raise ValueError(
                 f"prepared case {case.case_id} has {case.inputs.shape[0]} cells; "
@@ -317,6 +322,13 @@ class PreparedReservoirDataset(Dataset):
                 f"prepared case {case.case_id} target channel specifications differ"
             )
         inputs, targets = case.inputs, case.targets
+        if require_causal_inputs:
+            issues = field_only_input_issues(case)
+            if issues:
+                raise ValueError(
+                    f"prepared case {case.case_id} cannot serve a field-only "
+                    f"forecast: {'; '.join(issues)}"
+                )
         if self._normalizer is not None:
             from tensordict import TensorDict
 
@@ -329,6 +341,18 @@ class PreparedReservoirDataset(Dataset):
         if self.num_output_channels == 1:
             targets = targets.squeeze(-1)
         return inputs, targets
+
+    def load_forecast_case(self, index: int) -> Tuple[Tensor, Tensor, Tensor]:
+        """Read causal forcing, targets and the original physical report clock together."""
+        record = self.records[index]
+        case = load_prepared_case(self.root / record.artifact, record=record)
+        inputs, targets = self._format_case(case, require_causal_inputs=True)
+        return inputs, targets, case.time_values
+
+    def __getitem__(self, index: int) -> Tuple[Tensor, Tensor]:
+        record = self.records[index]
+        case = load_prepared_case(self.root / record.artifact, record=record)
+        return self._format_case(case)
 
     @property
     def input_mean(self) -> Optional[Tensor]:

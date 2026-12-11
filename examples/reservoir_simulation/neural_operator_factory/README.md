@@ -186,6 +186,68 @@ instead. Both branches default to `custom_unet` in this preset. When editing
 the Fourier preset directly, also set `num_unet_layers` above zero on each
 branch where you want a U-Net. The two selectors are independent.
 
+### 6. Train a forecast model
+
+Set `RUN` to a new output directory, or set `case.run_root` in the shared
+case profile. The same command works for both phase configurations and uses
+the temporal well head by default.
+
+```bash
+python train.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
+  case.run_root="$RUN"
+```
+
+The [training settings](config/train.yaml) control the random seed, epoch
+budget, field loss weights and optimizer. Training uses one realization per
+update on a single device. The initial report seeds the field state. Each later
+step uses the previous prediction and the known forcing.
+The [well head](config/well/temporal.yaml)
+samples predicted fields at current active completions, uses the declared
+controls, and applies three Fourier layers along each well's report history.
+Well loss propagates into the field operator through these completion values.
+Field feedback uses the previous predicted field state. Well BHP is a
+reported output.
+
+Use this forecast when the future well schedule and completion geometry are
+known at the forecast origin. If simulator decisions change completions in
+response to future conditions, replaying those changes measures performance
+conditional on that geometry. Realized controls and observed responses are
+used to score eligible predictions.
+
+For a field-only run, set `RUN` to a separate output directory. You can skip
+well preparation and train directly from the field corpus.
+
+```bash
+python train.py well=off case.corpus_root="$NEW_CORPUS" case.run_root="$RUN"
+```
+
+Each epoch writes training and
+validation metrics to `epochs.jsonl`. The lowest normalized validation field
+loss selects `best.pt`, which stores the selected architecture and weights.
+Choose a new run directory for each experiment.
+
+### 7. Evaluate held-out realizations
+
+```bash
+python evaluate.py case.corpus_root="$NEW_CORPUS" case.well_root="$NEW_WELLS" \
+  case.run_root="$RUN"
+```
+
+Evaluation restores the mapping, phase order and well configuration from
+`best.pt`. Supply the prepared inputs used for training. A model trained with `well=off`
+requires only the field corpus. If `well=temporal` fell back to field-only
+training because every training and validation completion set was empty,
+supply the well corpus at evaluation. The evaluator checks the requested
+split and reports an error if it contains completions without fitted scalers.
+
+The default `test_metrics.json` reports MAE, RMSE and scored counts in physical units
+on the test split, excluding the
+seed report and inactive cells. Well BHP is in bar and production rates are
+in surface m³/day. Oil/water runs score BHP, oil and water rates. Oil/water/gas
+runs also score gas rate. Missing, shut-in and prescribed responses are
+excluded from the corresponding metrics. A count of zero gives a null
+error. Use `split=val` to score validation instead.
+
 ## Geometry and verification
 
 Target rows follow active-cell order. The reader interpolates each corner along
@@ -212,5 +274,6 @@ PhysicsNeMo repository root with `python -m pip install --group dev`
 (pip 25.1 or newer). In the same environment, run `python -m pytest tests`
 from this example directory. The tests generate simulator outputs for both
 phase configurations, check corner geometry and U-Net branch selection,
-train one field-model step, restore its weights and forecast active-cell
-fields for a held-out realization with dense and fixed mappings.
+and run the public training and evaluation commands with wells enabled and
+disabled. Held-out checks cover active-cell field errors, free well responses,
+scored counts and checkpoint restoration.

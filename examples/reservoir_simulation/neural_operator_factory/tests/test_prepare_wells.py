@@ -53,11 +53,13 @@ def _run(script, args, work):
     assert result.returncode == 0, result.stderr
 
 
-def _sources(raw, gas, extreme=0, empty=False):
+def _sources(raw, gas, extreme=0, empty=False, *, populated_test=False, empty_cases=()):
     """Emit one mixed population, one injector-only population and an empty case."""
     write_simulation_cases(raw, gas)
     for n in range(3):
         case = raw / f"case{n}"
+        mixed = n == 1 or (n == 2 and populated_test)
+        no_wells = empty or n in empty_cases or (n == 2 and not populated_test)
         case.with_suffix(".DATA").write_text(
             f"RUNSPEC\nMETRIC\nSTART\n 1 JAN 2020 /\nSCHEDULE\nINCLUDE\n 'case{n}.inc' /\nEND\n"
         )
@@ -68,9 +70,7 @@ def _sources(raw, gas, extreme=0, empty=False):
             "TSTEP\n 1 /\nWELOPEN\n 'P' SHUT /\n/\n"
             "TSTEP\n 1 /\nWCONPROD\n 'I' OPEN WRAT 1* 6 /\n/\n"
         )
-        schedule = (
-            "" if empty or n == 2 else injector + (producer + change if n == 1 else "")
-        )
+        schedule = "" if no_wells else injector + (producer + change if mixed else "")
         case.with_suffix(".inc").write_text(schedule)
         steps = []
         for t in range(6):
@@ -82,7 +82,7 @@ def _sources(raw, gas, extreme=0, empty=False):
                 ijk=[[0, n % 2, 0]],
                 responses={"wbhp": 210 + t},
             )
-            if n == 1 and t == 5:
+            if mixed and t == 5:
                 injection = dict(
                     name="I", role="producer", active_control="WRAT", ijk=[[0, 1, 0]]
                 )
@@ -99,15 +99,15 @@ def _sources(raw, gas, extreme=0, empty=False):
                     "wgpr": 100 + t,
                 },
             )
-            rows = [] if empty or n == 2 else [injection]
-            if n == 1 and not empty:
+            rows = [] if no_wells else [injection]
+            if mixed and not no_wells:
                 if t != 1:
                     rows.append(production)
                 if t % 2:
                     rows.reverse()
             steps.append(rows)
         write_well_restart(case, steps, gas=gas)
-        if n == 0 and not empty:
+        if n == 0 and not no_wells:
             for t, wells in enumerate(steps):
                 wells[0]["responses"]["wbhp"] = 310 + t + extreme
         if any(steps):
