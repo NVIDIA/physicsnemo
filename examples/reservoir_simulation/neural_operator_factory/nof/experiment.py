@@ -113,14 +113,19 @@ def _models(case, spec, dataset, device):
                 "Analytic feedback creates its own BHP planes; remove stored BHP inputs"
             )
         control_policy = well_cfg.get("feedback_control_policy", "declared")
-        fluid, scaling, read_static = load_feedback_inputs(well_root, dataset.manifest)
+        scaling_policy = well_cfg.get("feedback_scaling", "observed_role")
+        fluid, scaling, read_static = load_feedback_inputs(
+            well_root, dataset.manifest, scaling_policy=scaling_policy
+        )
         solver = AnalyticBHP(
             fluid,
             phase_profile=head.phase_profile,
             control_policy=control_policy,
             numerical_policy="stable_v1",
         ).to(device)
-        feedback = AnalyticFeedback(solver, scaling, read_static)
+        feedback = AnalyticFeedback(
+            solver, scaling, read_static, scaling_policy=scaling_policy
+        )
         identity["bhp_feedback"] = {
             "version": 1,
             "channels": list(CHANNELS),
@@ -128,6 +133,11 @@ def _models(case, spec, dataset, device):
             "numerical_policy": "stable_v1",
             "connection_policy": ANALYTIC_CONNECTION_POLICY,
             "role_scaling": scaling,
+            **(
+                {"scaling_policy": scaling_policy}
+                if scaling_policy != "observed_role"
+                else {}
+            ),
         }
     return field, head, read_case, feedback, identity
 
@@ -162,6 +172,11 @@ def train(cfg):
     root = _path(case, "corpus_root")
     run = _path(case, "run_root")
     spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
+    if (
+        case.get("feedback_scaling", "observed_role") != "observed_role"
+        and spec["well"].get("feedback") == "analytic"
+    ):
+        spec["well"] = {**spec["well"], "feedback_scaling": case["feedback_scaling"]}
     options = cfg["training"]
     epochs, lr = options["epochs"], options["learning_rate"]
     if type(epochs) is not int or epochs < 1 or not math.isfinite(lr) or lr <= 0:

@@ -95,28 +95,60 @@ def _fingerprint(value: Any, label: str) -> str:
 
 @dataclass(frozen=True)
 class FieldChannel:
-    """One configured channel copied from INIT, restart, or simulator time."""
+    """One simulator quantity or declared derived feature, in saved model order."""
 
     name: str
     source: str
     keyword: Optional[str] = None
     transform: str = "identity"
     floor: Optional[float] = None
+    divisor: Optional[float] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _name(self.name, "channel name"))
         source = str(self.source).strip().lower()
-        if source not in {"init", "restart", "time"}:
-            raise ValueError("channel source must be init, restart, or time")
+        if source not in {"init", "restart", "time", "grid", "schedule"}:
+            raise ValueError(f"Unknown field channel source {source!r}")
         object.__setattr__(self, "source", source)
         if source == "time":
             if self.keyword is not None:
                 raise ValueError("time channel must not declare a keyword")
         else:
-            object.__setattr__(self, "keyword", _name(self.keyword, "keyword"))
+            if self.keyword is None:
+                raise ValueError(f"{source} channel requires a keyword")
+            keyword = _name(self.keyword, "keyword")
+            object.__setattr__(self, "keyword", keyword)
         transform = str(self.transform).strip().lower()
-        if transform not in {"identity", "log10"}:
-            raise ValueError("channel transform must be identity or log10")
+        transforms = {
+            "init": {"identity", "log10", "active_max"},
+            "restart": {"identity", "log10"},
+            "time": {"identity", "log10", "scale"},
+            "grid": {"minmax"} if self.keyword in ("X", "Y", "Z") else {"identity"},
+            "schedule": {"identity"},
+        }
+        if transform not in transforms[source]:
+            raise ValueError(f"Invalid {source} transform {transform!r}")
+        if source == "grid" and self.keyword not in {"X", "Y", "Z", "ACTNUM"}:
+            raise ValueError("Grid keyword must be X, Y, Z, or ACTNUM")
+        if source == "schedule":
+            from nof.data.schedule_rasters import SCHEDULE_KEYWORDS
+
+            if self.keyword not in SCHEDULE_KEYWORDS:
+                raise ValueError(f"Unknown schedule raster {self.keyword!r}")
+        if transform == "scale":
+            divisor = self.divisor
+            if (
+                isinstance(divisor, bool)
+                or not isinstance(divisor, (int, float))
+                or not np.isfinite(divisor)
+                or divisor <= 0
+            ):
+                raise ValueError(
+                    "Scaled time requires a finite positive divisor in days"
+                )
+            object.__setattr__(self, "divisor", float(divisor))
+        elif self.divisor is not None:
+            raise ValueError("divisor is valid only for a scaled clock")
         object.__setattr__(self, "transform", transform)
         if transform == "log10":
             floor = 1e-30 if self.floor is None else float(self.floor)
@@ -134,6 +166,7 @@ class FieldChannel:
             "keyword": self.keyword,
             "transform": self.transform,
             "floor": self.floor,
+            **({"divisor": self.divisor} if self.divisor is not None else {}),
         }
 
     @classmethod
@@ -148,6 +181,18 @@ def _apply_transform(values: np.ndarray, channel: FieldChannel) -> np.ndarray:
         raise ValueError(f"channel {channel.name!r} contains non-finite values")
     if channel.transform == "log10":
         result = np.log10(np.maximum(result, channel.floor)).astype(np.float32)
+    elif channel.transform == "active_max":
+        maximum = result.max()
+        if maximum <= 0 or result.min() < 0:
+            raise ValueError(
+                f"Channel {channel.name!r} needs nonnegative active values and a positive maximum"
+            )
+        result = result / maximum
+    elif channel.transform == "minmax":
+        low, high = result.min(), result.max()
+        result = (result - low) / (high - low) if high > low else np.zeros_like(result)
+    elif channel.transform == "scale":
+        result = result / channel.divisor
     return result
 
 
@@ -173,6 +218,7 @@ def _restart_steps(
     timestep_ids: Sequence[int],
     *,
     require_time: bool,
+    simulator_days: bool = False,
 ) -> Tuple[Dict[str, Sequence[Any]], np.ndarray]:
     """Normalize both public EclReader restart return layouts."""
     steps = tuple(int(value) for value in timestep_ids)
@@ -192,6 +238,11 @@ def _restart_steps(
         selected = {
             keyword: [series[keyword][step] for step in steps] for keyword in keywords
         }
+        if simulator_days:
+            headers = raw.get("DOUBHEAD")
+            if headers is None or len(headers) != count:
+                raise ValueError("Missing DOUBHEAD elapsed simulator days")
+            return selected, _simulator_days([headers[step] for step in steps])
         times = raw.get("TIME")
         if times is None or np.shape(times) != (count,):
             if require_time:
@@ -221,10 +272,27 @@ def _restart_steps(
             raise KeyError(f"restart timestep {step} is missing keyword(s) {missing}")
         for keyword in keywords:
             selected[keyword].append(payload[keyword])
+        if simulator_days:
+            times.append(payload.get("DOUBHEAD"))
+            continue
         if require_time and payload.get("TIME") is None:
             raise ValueError(f"restart timestep {step} is missing elapsed TIME")
         times.append(payload.get("TIME", float(step)))
+    if simulator_days:
+        return selected, _simulator_days(times)
     return selected, _elapsed_times(times, steps)
+
+
+def _simulator_days(headers: Sequence[Any]) -> np.ndarray:
+    """Read DOUBHEAD[0] from the simulation origin at native precision."""
+    if any(h is None or np.size(h) == 0 for h in headers):
+        raise ValueError("Missing DOUBHEAD elapsed simulator days")
+    days = np.array([np.asarray(h).reshape(-1)[0] for h in headers], dtype=np.float64)
+    if not np.isfinite(days).all() or np.any(days < 0) or np.any(np.diff(days) <= 0):
+        raise ValueError(
+            "DOUBHEAD elapsed simulator days must be finite, nonnegative and increasing"
+        )
+    return days
 
 
 def _elapsed_times(times: Sequence[Any], steps: Sequence[int]) -> np.ndarray:
@@ -253,6 +321,8 @@ class PreparedReservoirCase:
     target_channels: Tuple[FieldChannel, ...]
     grid_fingerprint: str
     source_fingerprint: Optional[str] = None
+    schedule_fingerprint: Optional[str] = None
+    schedule_support: Optional[Tensor] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "case_id", _name(self.case_id, "case_id"))
@@ -303,6 +373,39 @@ class PreparedReservoirCase:
             "grid_fingerprint",
             _fingerprint(self.grid_fingerprint, "grid_fingerprint"),
         )
+        schedule_cols = [
+            i
+            for i, channel in enumerate(input_channels)
+            if channel.source == "schedule"
+        ]
+        if schedule_cols:
+            support = self.schedule_support
+            if (
+                support is None
+                or support.dtype != torch.bool
+                or support.shape != self.inputs.shape[:2]
+            ):
+                raise ValueError(
+                    "Schedule features require a Boolean completion support mask for each cell and report"
+                )
+            if self.schedule_fingerprint is None:
+                raise ValueError(
+                    "Schedule features require the declared schedule fingerprint"
+                )
+            object.__setattr__(
+                self,
+                "schedule_fingerprint",
+                _fingerprint(self.schedule_fingerprint, "schedule_fingerprint"),
+            )
+            for col in schedule_cols:
+                if bool(torch.any(self.inputs[..., col][~support] != 0)):
+                    raise ValueError(
+                        "Schedule raster contains values outside declared completions"
+                    )
+        elif self.schedule_fingerprint is not None or self.schedule_support is not None:
+            raise ValueError(
+                "Unexpected schedule metadata for a case without schedule inputs"
+            )
         if self.source_fingerprint is not None:
             object.__setattr__(
                 self,
@@ -324,6 +427,8 @@ def case_from_ecl_reader(
     input_channels: Sequence[FieldChannel],
     target_channels: Sequence[FieldChannel],
     source_fingerprint: Optional[str] = None,
+    schedule=None,
+    schedule_fingerprint: Optional[str] = None,
 ) -> PreparedReservoirCase:
     """Read configured fields through an existing ``sim_utils.EclReader``."""
     inputs = tuple(input_channels)
@@ -348,7 +453,15 @@ def case_from_ecl_reader(
     if missing_init:
         raise KeyError(f"INIT output is missing keyword(s) {missing_init}")
     require_time = any(channel.source == "time" for channel in inputs)
+    schedule_keys = [
+        channel.keyword for channel in inputs if channel.source == "schedule"
+    ]
+    simulator_days = bool(schedule_keys) or any(
+        channel.transform == "scale" for channel in inputs
+    )
     requested_keys = list(restart_keywords)
+    if simulator_days and "DOUBHEAD" not in requested_keys:
+        requested_keys.append("DOUBHEAD")
     if require_time:
         from sim_utils import EclReader
 
@@ -358,17 +471,43 @@ def case_from_ecl_reader(
             requested_keys.append("INTEHEAD")
     raw_restart = reader.read_restart(requested_keys)
     restart, time_values = _restart_steps(
-        raw_restart, restart_keywords, timestep_ids, require_time=require_time
+        raw_restart,
+        restart_keywords,
+        timestep_ids,
+        require_time=require_time,
+        simulator_days=simulator_days,
     )
+    schedule_support = None
+    schedule_values = {}
+    if schedule_keys:
+        from nof.data.schedule_rasters import schedule_rasters
+
+        if schedule is None or schedule_fingerprint is None:
+            raise ValueError(
+                "Schedule channels require a fingerprinted simulator deck schedule"
+            )
+        schedule_values, schedule_support = schedule_rasters(
+            schedule, grid.logical_indices, time_values, schedule_keys
+        )
 
     def materialize(channel: FieldChannel) -> np.ndarray:
-        if channel.source == "init":
-            vector = active_cell_vector(
-                init_data[channel.keyword], grid, channel.keyword
-            )
-            values = np.broadcast_to(
+        if channel.source in {"init", "grid"}:
+            if channel.source == "init":
+                vector = active_cell_vector(
+                    init_data[channel.keyword], grid, channel.keyword
+                )
+            elif channel.keyword == "ACTNUM":
+                vector = np.ones(grid.num_active, dtype=np.float32)
+            else:
+                vector = grid.cell_centers[
+                    :, ("X", "Y", "Z").index(channel.keyword)
+                ].numpy()
+            vector = _apply_transform(vector, channel)
+            return np.broadcast_to(
                 vector[:, None], (grid.num_active, len(timestep_ids))
             )
+        elif channel.source == "schedule":
+            values = schedule_values[channel.keyword]
         elif channel.source == "time":
             values = np.broadcast_to(
                 time_values[None, :], (grid.num_active, len(timestep_ids))
@@ -392,11 +531,15 @@ def case_from_ecl_reader(
         inputs=input_tensor,
         targets=target_tensor,
         timestep_ids=tuple(timestep_ids),
-        time_values=torch.as_tensor(time_values, dtype=torch.float32),
+        time_values=torch.from_numpy(time_values),
         input_channels=inputs,
         target_channels=targets,
         grid_fingerprint=grid.fingerprint,
         source_fingerprint=source_fingerprint,
+        schedule_fingerprint=schedule_fingerprint,
+        schedule_support=None
+        if schedule_support is None
+        else torch.as_tensor(schedule_support),
     )
 
 
@@ -576,6 +719,9 @@ def write_prepared_case(
         "grid_fingerprint": case.grid_fingerprint,
         "source_fingerprint": case.source_fingerprint,
     }
+    if case.schedule_support is not None:
+        payload["schedule_support"] = case.schedule_support.cpu()
+        payload["schedule_fingerprint"] = case.schedule_fingerprint
     _atomic_torch_save(case_path, payload, overwrite=overwrite)
     return PreparedCaseArtifact(
         case_id=case.case_id,

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
 - Reads case-local well restart and summary records for reservoir simulations.
 - Adds an analytic bottomhole pressure solver for reservoir well controls.
+- Configures Norne grid, time and scheduled well inputs in a shared case profile.
 - Adds configurable field operators to the reservoir recipe, with independent
   U-Net selection per branch and dense or fixed active-cell mapping.
 - The reservoir recipe prepares case-local well controls, completions and responses

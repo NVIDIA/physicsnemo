@@ -53,6 +53,7 @@ def material_corpus(tmp_path_factory, request):
             f"case.corpus_root={fields}",
             f"case.well_root={wells}",
             f"case.feedback_fluid={fluid}",
+            "case.feedback_scaling=observed_role",
         ],
         root / "well-log",
     )
@@ -102,6 +103,8 @@ def test_learned_reports_with_feedback_cli(material_corpus, tmp_path, feedback):
         *common,
         *_small(),
         f"well.feedback={feedback}",
+        "well.feedback_control_policy=declared",
+        "case.feedback_scaling=observed_role",
         "well.head.width=4",
         "well.head.modes=2",
         "well.head.history=4",

@@ -20,6 +20,13 @@ import struct
 
 import numpy as np
 
+# Use the two forcing channels supplied by the minimal field fixture.
+FIELD_OVERRIDES = (
+    "case.inputs=[{name:log_permx,source:init,keyword:PERMX,transform:log10,floor:1.0e-30},"
+    "{name:time,source:time}]",
+    "normalization.input_population=active_cells",
+)
+
 
 def _record(key, values, dtype):
     """One unformatted ECLIPSE keyword with a single Fortran data record."""

@@ -37,7 +37,7 @@ from nof.data.prepared_case import (
 )
 from sim_utils import EclReader
 
-from .reservoir_cli_fixture import _record, write_simulation_cases
+from .reservoir_cli_fixture import FIELD_OVERRIDES, _record, write_simulation_cases
 
 
 @pytest.mark.parametrize(
@@ -55,6 +55,7 @@ def test_prepare_phase_fields(tmp_path, preset, gas, layout):
             str(script),
             "--config-name",
             preset,
+            *FIELD_OVERRIDES,
             f"case.simulation_root={raw}",
             f"case.corpus_root={corpus}",
             "case.dataset_id=example",

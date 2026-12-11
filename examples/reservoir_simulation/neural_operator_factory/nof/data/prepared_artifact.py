@@ -410,6 +410,7 @@ class NormalizationArtifact:
     output_population: str
     tensor_fingerprint: str
     tensor_file_sha256: str
+    input_population: str = "active_cells"
 
 
 def _validate_stats(stats: NormStats, manifest: PreparedDatasetManifest) -> None:
@@ -439,11 +440,14 @@ def write_normalization_artifact(
     manifest: PreparedDatasetManifest,
     *,
     output_population: str,
+    input_population: str = "active_cells",
     overwrite: bool = False,
 ) -> NormalizationArtifact:
     """Persist statistics with an exact train-case and timestep witness."""
     from nof.data.normalization import normalization_fingerprint
 
+    if input_population not in {"active_cells", "grid_and_completions"}:
+        raise ValueError(f"Unknown normalization input population {input_population!r}")
     _validate_stats(stats, manifest)
     root = Path(root)
     tensor_path = root / "normalization.pt"
@@ -484,6 +488,8 @@ def write_normalization_artifact(
         "target_channel_names": list(manifest.target_channel_names),
         "output_population": _identity(output_population, "output_population"),
     }
+    if input_population != "active_cells":
+        payload["input_population"] = input_population
     _atomic_write(
         metadata_path,
         json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n",
@@ -576,7 +582,11 @@ def load_normalization_artifact(
     fingerprint = normalization_fingerprint(stats)
     if fingerprint != _digest(metadata.get("tensor_fingerprint"), "tensor_fingerprint"):
         raise ValueError("normalization tensor fingerprint does not match")
+    input_population = metadata.get("input_population", "active_cells")
+    if input_population not in {"active_cells", "grid_and_completions"}:
+        raise ValueError(f"Unknown normalization input population {input_population!r}")
     return NormalizationArtifact(
+        input_population=input_population,
         stats=stats,
         manifest_fingerprint=manifest.fingerprint,
         source_case_ids=tuple(metadata["source_case_ids"]),

@@ -16,8 +16,8 @@
 
 mode: temporal
 loss_weight: 1.4714303064934613
-feedback: "off"  # Set to analytic to feed solved BHP into the field operator.
-feedback_control_policy: declared
+feedback: ${oc.select:case.well_feedback,'off'}  # Set to analytic to feed solved BHP into the field operator.
+feedback_control_policy: ${oc.select:case.feedback_control_policy,declared}
 head:
   arm: history_pressure_residual
   history: 16

@@ -91,6 +91,7 @@ def test_train_evaluate_cli(tmp_path, prepared, enabled):
     well = (
         [
             "well=temporal",
+            "well.feedback=off",
             "well.head.width=4",
             "well.head.modes=2",
             "well.head.history=4",
@@ -184,6 +185,7 @@ def test_selects_first_lowest_validation_field_loss(tmp_path, prepared, monkeypa
     run = tmp_path / "run"
     options = [
         *_small(),
+        "well.feedback=off",
         f"case.corpus_root={fields}",
         f"case.well_root={wells}",
         f"case.run_root={run}",

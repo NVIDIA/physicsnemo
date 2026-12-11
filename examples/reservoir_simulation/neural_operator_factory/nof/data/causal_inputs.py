@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from nof.data.prepared_case import PreparedReservoirCase
+from nof.data.prepared_case import PreparedReservoirCase, _apply_transform
 
 
 def field_only_input_issues(case: PreparedReservoirCase) -> list[str]:
@@ -33,16 +33,22 @@ def field_only_input_issues(case: PreparedReservoirCase) -> list[str]:
                 f"restart input {channel.name!r} ({channel.keyword}) has no "
                 "per-channel availability/substitution witness"
             )
-        elif channel.source == "init":
+        elif channel.source in {"init", "grid"}:
             expected = values[:, :1].expand_as(values)
             if not torch.equal(values, expected):
-                issues.append(f"INIT input {channel.name!r} varies by report")
-        elif channel.source == "time":
-            if channel.transform != "identity":
                 issues.append(
-                    f"time input {channel.name!r} must use identity transform"
+                    f"{channel.source.upper()} input {channel.name!r} varies by report"
                 )
-            elif not torch.equal(values, case.time_values[None, :].expand_as(values)):
+        elif channel.source == "time":
+            if channel.transform not in {"identity", "scale"}:
+                issues.append(
+                    f"time input {channel.name!r} must be an identity or scaled clock"
+                )
+                continue
+            clock = torch.from_numpy(
+                _apply_transform(case.time_values.cpu().numpy(), channel)
+            ).to(values)
+            if not torch.equal(values, clock[None, :].expand_as(values)):
                 issues.append(
                     f"time input {channel.name!r} differs from recorded report times"
                 )
