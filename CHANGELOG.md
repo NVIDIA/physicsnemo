@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reservoir Neural Operator Factory example prepares active-cell field
   datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
 - Adds reusable native and fixed geometric maps for active-cell reservoir fields.
+- `DeepONet(squeeze_unit_channel=True)` can return a scalar field with its
+  trailing output channel removed while preserving batch, spatial, and query axes.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
@@ -20,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all allow this, such as Muon with fused AdamW. The unified external
   aerodynamics recipe now builds its AdamW fused, so its optimizer takes this
   path.
+- Experimental `DeepONet` accepts per-sample space-time queries for vector
+  branches and per-cell queries for spatial branches.
 - `physicsnemo.mesh.spatial.sdf_normals` gives the unit direction from the
   closest surface point to each query point, and the hit face's normal for a
   query on the surface. The unified external aerodynamics recipe's
@@ -45,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
   path or its reference, and on CUDA a reference path warns once with its
   reason (`ISLAReferencePathWarning`).
+- Packed xDeepONet models can pad to the minimum grid extent required by their
+  Fourier modes and U-Net pooling stages.
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
