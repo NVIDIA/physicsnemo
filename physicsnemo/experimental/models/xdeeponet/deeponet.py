@@ -56,6 +56,8 @@ References
 
 from __future__ import annotations
 
+import copy
+import math
 from dataclasses import dataclass
 from typing import Literal, get_args
 
@@ -67,6 +69,7 @@ from torch import Tensor
 from physicsnemo.core.meta import ModelMetaData
 from physicsnemo.core.module import Module
 from physicsnemo.experimental.models.xdeeponet._padding import (
+    compute_minimum_right_padding,
     compute_right_pad_to_multiple,
     pad_spatial_right,
 )
@@ -188,14 +191,22 @@ class DeepONet(Module):
         round-tripping straightforward.  When omitted,
         :meth:`set_output_window` must be called before the first forward
         pass.
-    auto_pad : bool, optional
-        When ``True`` (default ``False``) the packed-input forward path
-        right-pads the spatial dims to a multiple of 8 (with a floor of
-        ``padding``) before running the core operator and crops back
-        afterwards.
-    padding : int, optional
-        Minimum right-side padding for the spatial dims when
-        ``auto_pad=True``.  Rounded up to a multiple of 8.  Default ``8``.
+    auto_pad : bool, optional, default=False
+        Use the packed-input forward path and crop its predictions to the
+        original spatial extent. Default ``False``.
+    padding : int or {"auto"}, optional, default=8
+        With ``auto_pad=True``, a positive integer sets a right-padding floor
+        rounded up to a multiple of eight. Each padded axis also aligns to
+        eight. Zero disables spatial padding. Default ``8``.
+        Use ``"auto"`` with built-in grid branches for the smallest spatial
+        extent supporting their Fourier modes and U-Net pooling stages.
+        An axis already meeting those requirements receives zero padding.
+        Added cells replicate the boundary values. Fourier transforms then use
+        the extended axis as their period. A global secondary branch consumes
+        its original vector. In trunkless time-bundling mode the
+        spatial rule applies after the time extension described below.
+        In training, BatchNorm additionally needs at least two values per
+        channel across batch and space wherever it is applied.
     trunk_input : Literal["time", "grid"], optional
         Used by trunked packed-input mode to decide how trunk coordinates
         are extracted from the channel dimension of the packed input.
@@ -323,7 +334,7 @@ class DeepONet(Module):
         decoder_activation_fn: str = "relu",
         output_window: int | None = None,
         auto_pad: bool = False,
-        padding: int = 8,
+        padding: int | Literal["auto"] = 8,
         trunk_input: Literal["time", "grid"] = "time",
         time_modes: int | None = None,
         query_layout: Literal["aligned_grid", "independent"] | None = None,
@@ -357,18 +368,48 @@ class DeepONet(Module):
             )
         self.trunk_input = trunk_input
 
-        # Auto-padding: when enabled, the packed-input forward path
-        # right-pads the spatial dims to a multiple of 8 (with a floor of
-        # ``padding``) before running the core operator and crops back
-        # afterwards.
-        if padding < 0:
-            raise ValueError(f"padding must be non-negative, got {padding}.")
         self.auto_pad = auto_pad
-        # Round the padding up to a multiple of 8 so the UNet pooling
-        # chain stays evenly divisible.  Stored even when
-        # ``auto_pad=False`` so callers can inspect the value, but the
-        # forward path only consults it when ``auto_pad=True``.
-        self.padding = ((padding + 7) // 8) * 8 if padding % 8 != 0 else padding
+        self._automatic_padding_contract = None
+        if padding == "auto":
+            if not auto_pad:
+                raise ValueError("padding='auto' requires a packed spatial grid path")
+            requirements = []
+            for name, branch in (("branch1", branch1), ("branch2", branch2)):
+                if name == "branch2" and not isinstance(branch, SpatialBranch):
+                    # A global vector places no constraints on the spatial grid.
+                    continue
+                if type(branch) is not SpatialBranch:
+                    raise ValueError(
+                        "padding='auto' requires built-in grid SpatialBranch modules"
+                    )
+                if branch.dimension != dimension:
+                    raise ValueError(
+                        "automatic padding branch dimension must match the model"
+                    )
+                requirements.append(
+                    {"name": name, **branch.automatic_padding_requirements()}
+                )
+            self._automatic_padding_contract = {
+                "version": 1,
+                "policy": "minimum_grid_v1",
+                "branches": requirements,
+                "alignment": [
+                    math.lcm(*(r["alignment"][axis] for r in requirements))
+                    for axis in range(dimension)
+                ],
+                "minimum_shape": [
+                    max(r["minimum_shape"][axis] for r in requirements)
+                    for axis in range(dimension)
+                ],
+            }
+            self.padding = "auto"
+        else:
+            if isinstance(padding, str):
+                raise ValueError("padding must be a non-negative integer or 'auto'")
+            if padding < 0:
+                raise ValueError(f"padding must be non-negative, got {padding}.")
+            # Preserve historical numeric rounding and packed-input behavior.
+            self.padding = ((padding + 7) // 8) * 8 if padding % 8 != 0 else padding
 
         # Time-axis-extend: when set together with ``trunk=None`` and
         # ``auto_pad=True``, the packed-input forward path interprets the
@@ -537,6 +578,57 @@ class DeepONet(Module):
             )
 
     @property
+    def padding_contract(self) -> dict | None:
+        r"""Get a copy of the spatial requirements recorded at construction.
+
+        Returns
+        -------
+        dict or None
+            Per-branch constraints and their common alignment and minimum size.
+            Numeric padding has no automatically derived constraints.
+        """
+        return copy.deepcopy(self._automatic_padding_contract)
+
+    @property
+    def _has_spatial_padding(self) -> bool:
+        r"""Check whether to resolve spatial padding for a packed input.
+
+        Returns
+        -------
+        bool
+            True for automatic padding or a positive numeric padding floor.
+        """
+        return self.auto_pad and (self.padding == "auto" or self.padding > 0)
+
+    def _spatial_right_padding(self, spatial_shape: tuple[int, ...]) -> tuple[int, ...]:
+        r"""Resolve one shared extension for every participating grid branch.
+
+        Parameters
+        ----------
+        spatial_shape : tuple[int, ...]
+            Unpadded extent of each spatial axis.
+
+        Returns
+        -------
+        tuple[int, ...]
+            Number of cells to append to each axis.
+        """
+        if self.padding == "auto":
+            contract = self._automatic_padding_contract
+            return compute_minimum_right_padding(
+                spatial_shape,
+                alignment=contract["alignment"],
+                minimum_shape=contract["minimum_shape"],
+            )
+        if not self._has_spatial_padding:
+            return (0,) * len(spatial_shape)
+        return compute_right_pad_to_multiple(
+            spatial_shape,
+            multiple=8,
+            min_right_pad=self.padding,
+        )
+
+    @property
     def has_temporal_projection(self) -> bool:
         """Whether the model was constructed with the temporal-projection
         decoder (``decoder_type="temporal_projection"``).
@@ -598,7 +690,8 @@ class DeepONet(Module):
         *args: Float[Tensor, "..."],
         x_branch2: Float[Tensor, "..."] | None = None,
         target_times: Float[Tensor, "..."] | None = None,
-        query_coordinates: Float[Tensor, "batch *spatial queries coordinates"] | None = None,
+        query_coordinates: Float[Tensor, "batch *spatial queries coordinates"]
+        | None = None,
     ) -> Float[Tensor, "..."]:
         r"""Evaluate the operator at shared or batch-specific coordinates.
 
@@ -615,7 +708,7 @@ class DeepONet(Module):
           and trunk / grid coordinates encoded in the channel dimension.
           The model extracts the spatial branch input and trunk
           coordinates itself (using :attr:`trunk_input`), right-pads the
-          spatial dims when :attr:`padding` is positive, runs the core
+          spatial dims according to :attr:`padding`, runs the core
           operator, and crops the output back to the original spatial
           extent.  ``target_times`` (keyword) selects an explicit set of
           trunk query coordinates.
@@ -809,25 +902,44 @@ class DeepONet(Module):
             raise ValueError(message)
 
         if x_branch2 is not None:
-            if self._branch2_is_mlp:
-                if x_branch2.ndim != 2 or x_branch2.shape[0] != x.shape[0]:
-                    raise ValueError(
-                        f"Expected global x_branch2 of shape ({x.shape[0]}, C), "
-                        f"got {tuple(x_branch2.shape)}."
-                    )
-            elif (
-                x_branch2.ndim not in (self._spatial_branch_ndim, rank)
-                or x_branch2.shape[: len(prefix)] != prefix
-                or (
-                    x_branch2.ndim == self._spatial_branch_ndim + 1
-                    and x_branch2.shape[-2] == 0
-                )
-            ):
+            self._validate_secondary_input(x, x_branch2)
+
+    def _validate_secondary_input(self, x: Tensor, x_branch2: Tensor) -> None:
+        r"""Check the batch and spatial axes before joint evaluation.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Primary branch input.
+        x_branch2 : torch.Tensor
+            Global secondary input or a field on the primary grid.
+
+        Raises
+        ------
+        ValueError
+            If the secondary input cannot be paired with the primary input.
+        """
+        prefix = x.shape[: self.dimension + 1]
+        rank = self._spatial_branch_ndim + int(self.auto_pad)
+        if self._branch2_is_mlp:
+            if x_branch2.ndim != 2 or x_branch2.shape[0] != x.shape[0]:
                 raise ValueError(
-                    f"Expected spatial x_branch2 on grid {tuple(prefix)} with a "
-                    f"channel axis and optional nonempty packed history, "
+                    f"Expected global x_branch2 of shape ({x.shape[0]}, C), "
                     f"got {tuple(x_branch2.shape)}."
                 )
+        elif (
+            x_branch2.ndim not in (self._spatial_branch_ndim, rank)
+            or x_branch2.shape[: len(prefix)] != prefix
+            or (
+                x_branch2.ndim == self._spatial_branch_ndim + 1
+                and x_branch2.shape[-2] == 0
+            )
+        ):
+            raise ValueError(
+                f"Expected spatial x_branch2 on grid {tuple(prefix)} with a "
+                f"channel axis and optional nonempty packed history, "
+                f"got {tuple(x_branch2.shape)}."
+            )
 
     def _decode_queries(
         self, coords: Tensor, branch: Tensor, second: Tensor | None
@@ -942,15 +1054,18 @@ class DeepONet(Module):
                     f"got {target_times.ndim}D tensor with shape "
                     f"{tuple(target_times.shape)}."
                 )
+            if (
+                self.padding == "auto"
+                and query_coordinates is None
+                and x_branch2 is not None
+            ):
+                self._validate_secondary_input(x, x_branch2)
 
         spatial_shape = x.shape[1 : 1 + dim]
 
-        # Right-pad the spatial axes (always to a multiple of 8, with the
-        # configured floor) when auto-padding is enabled.
-        if self.auto_pad and self.padding > 0:
-            pads = compute_right_pad_to_multiple(
-                spatial_shape, multiple=8, min_right_pad=self.padding
-            )
+        # Apply the same spatial extension to both grid inputs.
+        if self._has_spatial_padding:
+            pads = self._spatial_right_padding(spatial_shape)
             x = pad_spatial_right(x, spatial_ndim=dim, right_pad=pads, mode="replicate")
             if query_coordinates is not None:
                 query_coordinates = pad_spatial_right(
@@ -1019,7 +1134,7 @@ class DeepONet(Module):
         # Crop back to original spatial extent when auto-padding shifted
         # the padded dims out beyond ``spatial_shape``.  Trailing two
         # axes (T_out, out_channels) are preserved in full.
-        if self.auto_pad and self.padding > 0:
+        if self._has_spatial_padding:
             crop_idx = (
                 (slice(None),)
                 + tuple(slice(0, s) for s in spatial_shape)
@@ -1034,17 +1149,15 @@ class DeepONet(Module):
         *,
         target_times: Float[Tensor, "..."] | None = None,
     ) -> Float[Tensor, "..."]:
-        """Trunkless packed-input forward (xFNO-style operator).
+        r"""Trunkless packed-input forward (xFNO-style operator).
 
         ``x`` is channels-last ``(B, *spatial, C)``.  Steps:
 
         1. **Time-axis extension** (only when ``self.time_modes is not
            None`` and ``target_times`` is provided with length
-           :math:`K \\neq T_{in}`): replicate-pad the last spatial axis
-           to :math:`\\max(T_{in} + K, 2 \\cdot \\texttt{time\\_modes})`.
-        2. **Spatial padding** (when ``self.auto_pad`` and
-           ``self.padding > 0``): right-pad all spatial dims to a
-           multiple of 8 with a floor of ``self.padding``.
+           :math:`K \neq T_{in}`): replicate-pad the last spatial axis
+           to :math:`\max(T_{in} + K, 2 \cdot \texttt{time\_modes})`.
+        2. **Spatial padding**: apply the configured spatial extension.
         3. Run the trunkless core forward (branch + decoder).
         4. **Crop** the output back to the original spatial shape.  In
            the time-axis-extend case, the last spatial axis is sliced to
@@ -1100,12 +1213,10 @@ class DeepONet(Module):
                     x, spatial_ndim=dim, right_pad=time_pad, mode="replicate"
                 )
 
-        # Spatial padding to a multiple of 8 (after any time extension).
-        if self.auto_pad and self.padding > 0:
+        # Apply spatial padding after extending the time axis.
+        if self._has_spatial_padding:
             current_spatial = x.shape[1 : 1 + dim]
-            pads = compute_right_pad_to_multiple(
-                current_spatial, multiple=8, min_right_pad=self.padding
-            )
+            pads = self._spatial_right_padding(current_spatial)
             x = pad_spatial_right(x, spatial_ndim=dim, right_pad=pads, mode="replicate")
 
         # Trunkless core forward.

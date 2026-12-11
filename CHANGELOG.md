@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
   path or its reference, and on CUDA a reference path warns once with its
   reason (`ISLAReferencePathWarning`).
+- Packed xDeepONet models can pad to the minimum grid extent required by their
+  Fourier modes and U-Net pooling stages.
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
