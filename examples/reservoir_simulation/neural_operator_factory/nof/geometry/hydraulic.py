@@ -25,7 +25,7 @@ import torch
 from torch import Tensor, nn
 
 from nof.data.reservoir_grid import ReservoirGridData
-from nof.geometry.field_mapping import FixedGridMap
+from nof.geometry.field_mapping import FixedGridMap, logical_frame
 
 
 def _anchors(points: Tensor, stencil: FixedGridMap, bounds):
@@ -146,6 +146,7 @@ class HydraulicGridMap(nn.Module):
         transmissibility: Tensor,
         *,
         latent_shape: Sequence[int] | None = None,
+        logical_shape: Sequence[int] | None = None,
         transmissibility_cutoff: float = 0.0,
         dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -170,17 +171,12 @@ class HydraulicGridMap(nn.Module):
             )
         # Construct once on CPU in simulator active-row order. The geometric
         # stencil supplies candidate anchors only; its weights do not transfer fields.
-        ijk = geometry.logical_indices.detach().cpu()
-        extent = ijk.new_tensor(geometry.grid_shape).sub(1).clamp_min(1)
-        points = ijk.float() / extent
-        bounds = list(
-            zip(points.amin(0).tolist(), points.amax(0).tolist(), strict=True)
+        points, bounds, latent_shape = logical_frame(
+            geometry.logical_indices.detach().cpu(),
+            geometry.grid_shape,
+            latent_shape,
+            logical_shape,
         )
-        if latent_shape is None:
-            latent_shape = tuple(
-                1 if lo == hi else size
-                for size, (lo, hi) in zip(geometry.grid_shape, bounds, strict=True)
-            )
         stencil = FixedGridMap(points, points.new_ones(n), latent_shape, bounds)
         self.shape = stencil.shape
         self.num_cells = n

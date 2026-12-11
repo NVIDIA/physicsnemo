@@ -95,7 +95,23 @@ def load_well_case(well_root, field_manifest, case_id, *, analytic_completions=F
     """Load one verified case using the identity of the prepared field manifest."""
     root = Path(well_root).resolve()
     index = _verified_index(root, field_manifest)
-    case = _checked_case(root, index["cases"][case_id], case_id)
+    record = index["cases"][case_id]
+    case = _checked_case(root, record, case_id)
+    expected = next(
+        (c.geometry_fingerprint for c in field_manifest.cases if c.case_id == case_id),
+        None,
+    )
+    if (
+        expected is None
+        or record["geometry_fingerprint"] != expected
+        or (
+            field_manifest.geometry_policy == "per_realization"
+            and case.get("geometry_fingerprint") != expected
+        )
+    ):
+        raise ValueError(
+            f"Well completions belong to a different field geometry for {case_id}"
+        )
     if [step["timestep_id"] for step in case["steps"]] != list(
         field_manifest.timestep_ids
     ):
@@ -110,6 +126,27 @@ def load_well_case(well_root, field_manifest, case_id, *, analytic_completions=F
     ):
         raise ValueError("Unrecognized analytic connection status policy")
     return case
+
+
+def validate_well_completion_rows(steps, logical_indices):
+    """Check that each distinct restart completion still selects its physical IJK."""
+    coordinates = {}
+    for step in steps:
+        for well in step["wells"]:
+            for completion in well["completions"]:
+                row, ijk = completion["cell"], list(completion["ijk"])
+                if (
+                    type(row) is not int
+                    or not 0 <= row < len(logical_indices)
+                    or len(ijk) != 3
+                    or any(type(i) is not int for i in ijk)
+                    or coordinates.setdefault(row, ijk) != ijk
+                ):
+                    raise ValueError("Invalid case-local well completion row or IJK")
+    if coordinates and logical_indices[list(coordinates)].tolist() != list(
+        coordinates.values()
+    ):
+        raise ValueError("Well completion IJK differs from its case-local active row")
 
 
 def _build_steps(source, field, grid, source_root, response_source):
@@ -283,6 +320,11 @@ def prepare_well_corpus(
                 stage / rel,
                 {
                     "case_id": record.case_id,
+                    **(
+                        {"geometry_fingerprint": record.geometry_fingerprint}
+                        if manifest.geometry_policy == "per_realization"
+                        else {}
+                    ),
                     "steps": steps,
                     "schedule_context": context,
                     **(

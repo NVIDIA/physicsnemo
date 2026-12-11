@@ -29,7 +29,7 @@ from nof.data.prepared_artifact import (
 from nof.data.prepared_dataset import PreparedReservoirDataset
 from nof.distributed import rank
 from nof.geometry import build_field_map, compose_field_mapping
-from nof.geometry.field_mapping import CaseHydraulicOperator
+from nof.geometry.field_mapping import CaseFieldOperator
 from nof.models import build_field_model
 
 
@@ -95,8 +95,9 @@ def build_field_operator(
     mode: str,
     latent_shape: Sequence[int] | None = None,
     transmissibility_cutoff: float = 0.0,
+    logical_shape: Sequence[int] | None = None,
 ) -> nn.Module:
-    """Build the configured operator using the prepared field order and shared geometry.
+    """Build the field operator with the prepared field order and geometry policy.
 
     For FNO3D the primary input packs known forcing followed by previous state
     in manifest target order. A two-branch forecast receives state history
@@ -107,7 +108,7 @@ def build_field_operator(
         raise ValueError(
             f"Field mapping {mode!r} cannot consume dataset layout {dataset.layout!r}"
         )
-    if arch.get("dimension") != len(dataset.grid.grid_shape):
+    if arch.get("dimension") != 3:
         raise ValueError(
             "arch.dimension must match the spatial rank of the prepared grid"
         )
@@ -120,15 +121,26 @@ def build_field_operator(
         or transmissibility_cutoff < 0
     ):
         raise ValueError("transmissibility_cutoff must be finite and nonnegative")
+    if mode != "fixed_hydraulic" and transmissibility_cutoff != 0:
+        raise ValueError("transmissibility_cutoff applies only to fixed_hydraulic")
+    variable = dataset.manifest.geometry_policy == "per_realization"
+    if logical_shape is not None and not variable:
+        raise ValueError(
+            "mapping.logical_shape applies only to per-realization geometry"
+        )
+    if mode == "dense" and latent_shape is not None:
+        raise ValueError("dense input uses its native grid shape")
     core = build_field_model({**arch, "out_channels": fields})
-    if mode == "fixed_hydraulic":
-        return CaseHydraulicOperator(
+    if mode == "fixed_hydraulic" or variable:
+        if variable and logical_shape is None:
+            logical_shape = dataset.training_grid_shape
+        return CaseFieldOperator(
             core,
-            dataset.records[0].geometry_fingerprint,
+            mode,
+            None if variable else dataset.records[0].geometry_fingerprint,
+            logical_shape,
             latent_shape,
             transmissibility_cutoff,
         )
-    if transmissibility_cutoff != 0:
-        raise ValueError("transmissibility_cutoff applies only to fixed_hydraulic")
     mapper = build_field_map(mode, dataset.grid, latent_shape=latent_shape)
     return compose_field_mapping(core, mapper)

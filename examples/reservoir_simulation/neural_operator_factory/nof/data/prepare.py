@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import shutil
@@ -275,9 +276,20 @@ def _mapping_policy(
     mapping_cfg = representation_cfg.get("mapping", {})
     if not isinstance(mapping_cfg, Mapping):
         raise ValueError("representation.mapping must be a mapping")
-    policy = str(mapping_cfg.get("property_policy", "require_shared")).strip().lower()
+    policy = str(mapping_cfg.get("property_policy", "auto")).strip().lower()
+    if policy == "auto":
+        policy = (
+            "case_local"
+            if representation_cfg.get("geometry_policy") == "per_realization"
+            else "require_shared"
+        )
+    if (
+        policy == "case_local"
+        and representation_cfg.get("geometry_policy") != "per_realization"
+    ):
+        raise ValueError("case_local properties require per_realization geometry")
     reference_case = mapping_cfg.get("reference_case")
-    if policy in {"require_shared", "per_realization"}:
+    if policy in {"require_shared", "per_realization", "case_local"}:
         if reference_case is not None:
             raise ValueError(
                 "representation.mapping.reference_case must be null when "
@@ -287,8 +299,8 @@ def _mapping_policy(
 
     if policy != "reference_case":
         raise ValueError(
-            "representation.mapping.property_policy must be 'require_shared', "
-            "'reference_case' or 'per_realization'"
+            "representation.mapping.property_policy must be 'auto', 'require_shared', "
+            "'reference_case', 'case_local' or 'per_realization'"
         )
     if reference_case is None or not str(reference_case).strip():
         raise ValueError(
@@ -390,6 +402,14 @@ def prepare_reservoir_corpus(
     mapping_policy, mapping_reference_case = _mapping_policy(
         representation_cfg, splits["train"]
     )
+    geometry_policy = representation_cfg.get("geometry_policy", "shared")
+    if geometry_policy not in {"shared", "per_realization"}:
+        raise ValueError(
+            "representation.geometry_policy must be shared or per_realization"
+        )
+    case_geometry = geometry_policy == "per_realization"
+    if case_geometry and mapping_reference_case is not None:
+        raise ValueError("reference_case requires shared geometry")
     if output_root.exists():
         raise FileExistsError(
             f"refusing to replace existing prepared corpus: {output_root}"
@@ -415,6 +435,8 @@ def prepare_reservoir_corpus(
         )
         records = {}
         case_reports = {}
+        native_shapes = {}
+        properties_by_support = {}
         for index, source_case in ordered:
             reader = factory(str(source_case.deck_path))
             if mapping_policy == "per_realization":
@@ -431,10 +453,14 @@ def prepare_reservoir_corpus(
                 mapping_support = support
                 mapping_properties = properties
                 layout = decision.layout
-            elif support != mapping_support:
+            elif not case_geometry and support != mapping_support:
                 raise ValueError(
                     "the prepared corpus requires one shared grid support fingerprint"
                 )
+            elif case_geometry:
+                if decision.layout != layout:
+                    # Rows are stored in active order for both source layouts.
+                    layout = "points"
             elif decision.layout != layout:
                 raise ValueError(
                     "automatic representation selection differs across cases; request "
@@ -448,6 +474,15 @@ def prepare_reservoir_corpus(
                     "or edge weights) differ across realizations; set an explicit "
                     "representation.mapping.property_policy"
                 )
+            if case_geometry:
+                mapping_grid = grid
+                expected = properties_by_support.setdefault(support, properties)
+                if mapping_policy == "require_shared" and expected != properties:
+                    raise ValueError(
+                        "Cases on the same support have different mapping properties; "
+                        "use auto for geometric mapping or per_realization for hydraulic sources"
+                    )
+            native_shapes[source_case.case_id] = grid.grid_shape
             schedule = None
             schedule_files = ()
             schedule_fingerprint = None
@@ -476,7 +511,7 @@ def prepare_reservoir_corpus(
                 stage, f"cases/{index:06d}.pt", prepared, mapping_grid
             )
             if mapping_policy == "per_realization":
-                if properties != mapping_properties:
+                if not case_geometry and properties != mapping_properties:
                     write_hydraulic_properties(stage, grid, properties)
                 records[source_case.case_id] = replace(
                     records[source_case.case_id], hydraulic_fingerprint=properties
@@ -491,7 +526,9 @@ def prepare_reservoir_corpus(
                 "source_fingerprint": source_case.source_fingerprint,
                 "support_fingerprint": support,
                 "realization_property_fingerprint": properties,
-                "mapping_geometry_fingerprint": mapping_properties,
+                "mapping_geometry_fingerprint": records[
+                    source_case.case_id
+                ].geometry_fingerprint,
                 "representation_reason": decision.reason,
                 "max_axis_residual": decision.max_axis_residual,
             }
@@ -510,6 +547,17 @@ def prepare_reservoir_corpus(
             representation=layout,
             geometry_atol=atol,
             geometry_rtol=rtol,
+            geometry_policy=geometry_policy,
+            training_grid_shape=(
+                tuple(
+                    map(
+                        max,
+                        zip(*(native_shapes[i] for i in splits["train"]), strict=True),
+                    )
+                )
+                if case_geometry
+                else None
+            ),
             cases=[records[case.case_id] for case in cases],
             split_sizes=split_sizes,
             held_out_cases=held_out,
@@ -519,7 +567,8 @@ def prepare_reservoir_corpus(
             target_channel_names=tuple(channel.name for channel in target_channels),
             simulator_format=str(config.get("simulator_format", "OPM/ECLIPSE")),
         )
-        manifest.require_shared_geometry()
+        if not case_geometry:
+            manifest.require_shared_geometry()
         write_prepared_manifest(stage / "manifest.json", manifest)
         by_id = {record.case_id: record for record in manifest.cases}
 
@@ -536,7 +585,9 @@ def prepare_reservoir_corpus(
 
             stats = compute_spatial_norm_stats(
                 (training_case(i) for i in manifest.splits["train"]),
-                num_grid_cells=mapping_grid.active_mask.numel(),
+                num_grid_cells={
+                    i: math.prod(native_shapes[i]) for i in manifest.splits["train"]
+                },
                 refuse_std_floor=refuse_floor,
             )
             write_normalization_artifact(
@@ -591,12 +642,22 @@ def prepare_reservoir_corpus(
             "verification_gates": {
                 "source_files_fingerprinted": True,
                 "case_artifact_digests": True,
-                "shared_grid_support": True,
+                "shared_grid_support": len(
+                    {entry["support_fingerprint"] for entry in case_reports.values()}
+                )
+                == 1,
                 "explicit_mapping_properties": True,
                 "train_only_normalization": True,
                 "runtime_adapter": True,
             },
         }
+        if case_geometry:
+            report["mapping"].update(
+                geometry_policy=geometry_policy,
+                support_fingerprint=None,
+                geometry_fingerprint=None,
+                distinct_geometries=len(manifest.geometry_fingerprints),
+            )
         if mapping_policy == "per_realization":
             report["mapping"].update(
                 unit_system="METRIC",
@@ -609,6 +670,7 @@ def prepare_reservoir_corpus(
         reloaded = load_prepared_manifest(stage / "manifest.json")
         verify_prepared_case_artifacts(stage, reloaded)
         load_normalization_artifact(stage, manifest=reloaded)
+        verified_geometries = set()
         verified_hydraulics = set()
         for split in ("train", "val", "test"):
             # The complete staged corpus was just verified. Exercise the reader
@@ -617,6 +679,11 @@ def prepare_reservoir_corpus(
                 stage, reloaded, split=split, verify_artifacts=False
             )
             dataset[0]
+            if case_geometry:
+                for record in dataset.records:
+                    if record.geometry_fingerprint not in verified_geometries:
+                        dataset.grid_for_case(record.case_id)
+                        verified_geometries.add(record.geometry_fingerprint)
             if mapping_policy == "per_realization":
                 for case_id in dataset.case_names:
                     key = dataset.hydraulic_key(case_id)

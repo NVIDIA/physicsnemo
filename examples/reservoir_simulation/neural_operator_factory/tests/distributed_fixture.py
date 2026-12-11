@@ -31,6 +31,19 @@ from .test_prepared_field import _compose
 
 def prepare_training(root, gas, *, mapping="fixed_native"):
     """Generate three training, one validation and three test realizations."""
+    geometry_options = {}
+    prepare_options = []
+    if mapping == "fixed_hydraulic":
+        from .test_case_geometry_forecast import _GRIDS, _completion
+
+        geometry_options = {
+            "case_grids": (*_GRIDS, _GRIDS[3], _GRIDS[1]),
+            "completion_ijk": _completion,
+        }
+        prepare_options = [
+            "representation.geometry_policy=per_realization",
+            "representation.mapping.property_policy=per_realization",
+        ]
     fields, wells, raw = (root / k for k in ("fields", "wells", "raw"))
     _sources(
         raw,
@@ -39,12 +52,14 @@ def prepare_training(root, gas, *, mapping="fixed_native"):
         empty_cases=(4, 5, 6),
         feedback_inputs=True,
         count=7,
+        **geometry_options,
     )
     prepare_reservoir_corpus(
         _compose(
             "prepare" if gas else "prepare_oil_water",
             [
                 *FIELD_OVERRIDES,
+                *prepare_options,
                 f"case.simulation_root={raw}",
                 f"case.corpus_root={fields}",
                 "case.report_steps=[1,2,3,4,5]",

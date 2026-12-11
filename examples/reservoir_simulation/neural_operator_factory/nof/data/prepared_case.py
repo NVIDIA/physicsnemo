@@ -721,7 +721,7 @@ def load_reservoir_grid(
     grid = ReservoirGridData(**payload)
     if recorded != grid.fingerprint:
         raise ValueError("prepared grid fingerprint does not match its content")
-    if expected_fingerprint is not None and grid.fingerprint != expected_fingerprint:
+    if expected_fingerprint is not None and recorded != expected_fingerprint:
         raise ValueError("prepared grid does not match the requested geometry")
     return grid
 

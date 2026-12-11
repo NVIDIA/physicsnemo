@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -68,11 +69,6 @@ class PreparedReservoirDataset(Dataset):
             raise ValueError(f"prepared {self.mode} split is empty")
         if verify_artifacts:
             verify_prepared_case_artifacts(self.root, manifest)
-        geometry_fingerprint = manifest.require_shared_geometry()
-        self.grid = load_reservoir_grid(
-            self.root / "geometry" / f"{geometry_fingerprint}.pt",
-            expected_fingerprint=geometry_fingerprint,
-        )
         self.source_layout = manifest.representation
         self.layout = (
             self.source_layout if layout is None else str(layout).strip().lower()
@@ -113,17 +109,16 @@ class PreparedReservoirDataset(Dataset):
         self.dimensions = "points" if self.layout == "points" else "4d"
         self.use_mask = bool(mask_enabled)
         self.mask_channel = None
-        self.mask_per_sample = False
-        if self.layout == "dense" and not projects_points_to_dense:
-            select_grid_representation(
-                self.grid,
-                requested="dense",
-                atol=manifest.geometry_atol,
-                rtol=manifest.geometry_rtol,
-            )
-        if self.layout == "points":
-            # Validate the model-facing coordinates and connection weights on open.
-            self.grid.point_cloud_geometry()
+        self.mask_per_sample = (
+            manifest.geometry_policy == "per_realization" and self.layout == "dense"
+        )
+        self._check_dense = self.layout == "dense" and not projects_points_to_dense
+        self._last_geometry = (None, None)
+        self._grid = (
+            self._load_grid(manifest.require_shared_geometry())
+            if manifest.geometry_policy == "shared"
+            else None
+        )
         by_id = {record.case_id: record for record in manifest.cases}
         self.records = tuple(by_id[case_id] for case_id in manifest.splits[self.mode])
         self.case_names = tuple(record.case_id for record in self.records)
@@ -188,6 +183,62 @@ class PreparedReservoirDataset(Dataset):
             self.normalization_source_case_names = None
             self.normalization_source_timestep_ids = None
 
+    def _load_grid(self, key):
+        previous_key, previous_grid = self._last_geometry
+        if key == previous_key:
+            return previous_grid
+        grid = load_reservoir_grid(
+            self.root / "geometry" / f"{key}.pt", expected_fingerprint=key
+        )
+        if self._check_dense:
+            select_grid_representation(
+                grid,
+                requested="dense",
+                atol=self.manifest.geometry_atol,
+                rtol=self.manifest.geometry_rtol,
+            )
+        if self.layout == "points":
+            grid.point_cloud_geometry()
+        self._last_geometry = (key, grid)
+        return grid
+
+    @property
+    def grid(self):
+        """Return the shared or explicitly bound realization's grid."""
+        if self._grid is None:
+            raise ValueError("Bind per-realization geometry with for_case(case_id)")
+        return self._grid
+
+    @property
+    def training_grid_shape(self):
+        """Return the common logical extent determined from training realizations."""
+        return self.manifest.training_grid_shape or self.grid.grid_shape
+
+    def grid_for_case(self, case_id: str):
+        """Load and verify this realization's grid within the selected split."""
+        if case_id not in self._case_records:
+            raise ValueError(
+                f"Geometry case {case_id!r} is outside the {self.mode} split or bound case"
+            )
+        if self._grid is not None:
+            return self._grid
+        return self._load_grid(self._case_records[case_id].geometry_fingerprint)
+
+    def for_case(self, case_id: str) -> "PreparedReservoirDataset":
+        """Bind geometry-dependent operations and row zero to one named realization."""
+        grid = self.grid_for_case(case_id)
+        if self._grid is grid and self.case_names == (case_id,):
+            return self
+        view = copy(self)
+        record = self._case_records[case_id]
+        view.records = (record,)
+        view.case_names = (case_id,)
+        view._case_records = {case_id: record}
+        view.num_samples = 1
+        view.mask_per_sample = False
+        view._grid = grid
+        return view
+
     def hydraulic_key(self, case_id: str) -> str:
         """Return this split's verified preparation identity for shared support, PV and T."""
         if case_id not in self._case_records:
@@ -206,9 +257,9 @@ class PreparedReservoirDataset(Dataset):
         """Load linear METRIC pore volume and transmissibility in active-cell and edge order."""
         return load_hydraulic_properties(
             self.root,
-            self.grid,
+            self.grid_for_case(case_id),
             self.hydraulic_key(case_id),
-            self.records[0].geometry_fingerprint,
+            self._case_records[case_id].geometry_fingerprint,
         )
 
     def __len__(self) -> int:
@@ -404,13 +455,15 @@ class PreparedReservoirDataset(Dataset):
         """Read causal forcing, targets and the original physical report clock together."""
         record = self.records[index]
         case = load_prepared_case(self.root / record.artifact, record=record)
-        inputs, targets = self._format_case(case, require_causal_inputs=True)
+        view = self if self._grid is not None else self.for_case(record.case_id)
+        inputs, targets = view._format_case(case, require_causal_inputs=True)
         return inputs, targets, case.time_values
 
     def __getitem__(self, index: int) -> Tuple[Tensor, Tensor]:
         record = self.records[index]
         case = load_prepared_case(self.root / record.artifact, record=record)
-        return self._format_case(case)
+        view = self if self._grid is not None else self.for_case(record.case_id)
+        return view._format_case(case)
 
     @property
     def input_mean(self) -> Optional[Tensor]:

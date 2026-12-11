@@ -47,10 +47,13 @@ representation:
   requested: auto
   atol: 1.0e-6
   rtol: 1.0e-6
-  # All cases share grid topology. Use per_realization for hydraulic mapping.
+  # Use per_realization when active cells, coordinates or connections change.
+  geometry_policy: shared
+  # Use per_realization for measured hydraulic properties on either geometry policy.
   # Use reference_case only to select one training case for geometric weights.
   mapping:
-    property_policy: require_shared
+    # auto uses shared properties on shared geometry and each case's own otherwise.
+    property_policy: auto
     reference_case: null
 
 split:

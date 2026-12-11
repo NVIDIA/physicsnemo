@@ -282,9 +282,15 @@ def run_forecast_epoch(
         from wells.forecast import measure_well_ratios, measure_well_responses
 
         well_model.train(training)
-    mask = dataset.get_static_mask()
-    if mask is not None:
-        mask = mask.to(device)
+    variable = (
+        getattr(getattr(dataset, "manifest", None), "geometry_policy", "shared")
+        == "per_realization"
+    )
+    if variable and well_model is not None:
+        from nof.data.prepare_wells import validate_well_completion_rows
+    shared_mask = None if variable else dataset.get_static_mask()
+    if shared_mask is not None:
+        shared_mask = shared_mask.to(device)
     size = world_size()
     if (
         training
@@ -304,14 +310,20 @@ def run_forecast_epoch(
         for index in epoch_cases(order, rank(), size, optimizer, grad_clip_norm):
             name = dataset.case_names[index]
             local_ids.append(name)
-            case_field = field_for_case(model, dataset, name)
-            inputs, targets, physical_times = dataset.load_forecast_case(index)
+            case_data = dataset.for_case(name) if variable else dataset
+            case_field = field_for_case(model, case_data, name)
+            mask = case_data.get_static_mask() if variable else shared_mask
+            if variable and mask is not None:
+                mask = mask.to(device)
+            inputs, targets, physical_times = case_data.load_forecast_case(
+                0 if variable else index
+            )
             inputs, targets = inputs.to(device), targets.to(device)
             if len(keywords) == 1:
                 targets = targets.unsqueeze(-1)
-            times = dataset.project_to_active_cells(inputs[..., clock], batched=False)[
-                0
-            ]
+            times = case_data.project_to_active_cells(
+                inputs[..., clock], batched=False
+            )[0]
             if not torch.isfinite(times).all() or not (torch.diff(times) > 0).all():
                 raise ValueError(
                     f"Simulation times must be finite and increasing for {name}"
@@ -324,9 +336,11 @@ def run_forecast_epoch(
             case_feedback = None
             if well_model is not None:
                 steps = _well_steps(well_cases, name, report_ids, physical_times)
+                if variable:
+                    validate_well_completion_rows(steps, case_data.grid.logical_indices)
                 if feedback is not None:
                     case_feedback = feedback.bind(
-                        dataset, name, steps[0], inputs.device
+                        case_data, name, steps[0], inputs.device
                     )
                 if not training:
                     well_index = {
@@ -350,13 +364,13 @@ def run_forecast_epoch(
                     )
                 history = {}
                 if steps[0]["wells"]:
-                    initial = dataset.project_to_active_cells(
+                    initial = case_data.project_to_active_cells(
                         state[..., 0, :], batched=False
                     )
                     with torch.no_grad():
                         well_model(
                             steps[0],
-                            _physical_fields(dataset, initial, physical_keys),
+                            _physical_fields(case_data, initial, physical_keys),
                             delta_time_days=seed_days,
                             history=history,
                         )
@@ -377,10 +391,10 @@ def run_forecast_epoch(
                 state = prediction[0].detach()
                 if mask is not None:
                     state = state.masked_fill(~mask[..., None, None], 0)
-                active = dataset.project_to_active_cells(
+                active = case_data.project_to_active_cells(
                     prediction[0, ..., 0, :], batched=False
                 )
-                truth = dataset.project_to_active_cells(
+                truth = case_data.project_to_active_cells(
                     targets[..., lead, :], batched=False
                 )
                 field_term = _field_loss(
@@ -388,10 +402,11 @@ def run_forecast_epoch(
                 ) / (len(report_ids) - 1)
                 objective = field_term
                 field_objective += field_term.detach()
-                physical = dataset.restore_target_units(active)
+                physical = case_data.restore_target_units(active)
                 with torch.no_grad():
                     delta = (
-                        physical.double() - dataset.restore_target_units(truth).double()
+                        physical.double()
+                        - case_data.restore_target_units(truth).double()
                     )
                     field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
                     field_leads[lead - 1, 1] += delta.square().sum(dim=0)

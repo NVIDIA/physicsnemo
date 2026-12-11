@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The reservoir recipe supports different static grids across realizations
+  and joins learned well responses and BHP feedback to each case's completion cells.
 - Adds conservative hydraulic point-cloud mapping to the reservoir recipe.
   Realizations can share a grid and use their own connection transmissibilities
   and pore volumes for field forecasts and well responses.
