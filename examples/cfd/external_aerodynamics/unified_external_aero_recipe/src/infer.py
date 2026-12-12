@@ -402,27 +402,30 @@ def attach_and_save(
 
 
 def _allreduce_sums(
-    totals: dict[str, float], count: int, device: torch.device | str
-) -> tuple[dict[str, float], int]:
-    """All-reduce a ``{key: running_sum}`` dict and the sample count.
+    totals: dict[str, float], counts: tuple[int, ...], device: torch.device | str
+) -> tuple[dict[str, float], tuple[int, ...]]:
+    """All-reduce a ``{key: running_sum}`` dict and integer counts.
 
     Sums the per-key running sums across ranks via
     :func:`physicsnemo.distributed.fused_all_reduce` (a detached no-op when not
-    distributed). The integer sample count is reduced in its own ``int64``
-    collective so it stays exact for any magnitude -- no ``int -> float -> int``
-    round-trip. Returns the reduced sums and global count for the caller to
-    divide; ``train._reduce_and_average`` is the analogous reducer that returns
-    means directly.
+    distributed). The integer counts are reduced together in their own ``int64``
+    collective, skipped when there are none, so they stay exact for any
+    magnitude -- no ``int -> float -> int`` round-trip. Returns the reduced sums
+    and global counts for the caller to divide; ``train._reduce_and_average`` is
+    the analogous reducer that returns means directly.
     """
     reduced_sums = fused_all_reduce(
         {key: torch.tensor(value) for key, value in totals.items()}, device=device
     )
-    reduced_count = fused_all_reduce(
-        torch.tensor(count, dtype=torch.int64), device=device
-    )
+    reduced_counts = ()
+    if counts:
+        reduced = fused_all_reduce(
+            torch.tensor(counts, dtype=torch.int64), device=device
+        )
+        reduced_counts = tuple(reduced.tolist())
     return (
         {key: tensor.item() for key, tensor in reduced_sums.items()},
-        int(reduced_count.item()),
+        reduced_counts,
     )
 
 
@@ -805,10 +808,10 @@ def main(cfg: DictConfig) -> None:
             logger.info(f"  [{i + 1}/{n_samples}] {sample_id}  {metrics_str}")
 
     # -- Aggregate (all-reduce when distributed) --------------------------------
-    totals, count = _allreduce_sums(totals, count, device)
-    valid, _ = _allreduce_sums(valid, 0, device)
-    force_acc.totals, force_acc.count = _allreduce_sums(
-        force_acc.totals, force_acc.count, device
+    totals, (count,) = _allreduce_sums(totals, (count,), device)
+    valid, _ = _allreduce_sums(valid, (), device)
+    force_acc.totals, (force_acc.count, force_acc.skipped) = _allreduce_sums(
+        force_acc.totals, (force_acc.count, force_acc.skipped), device
     )
 
     averages = {
@@ -843,15 +846,22 @@ def main(cfg: DictConfig) -> None:
                 tablefmt="pretty",
             )
             logger.info(
-                f"\nForce / moment coefficients over {force_acc.count} samples:\n"
+                f"\nForce / moment coefficients over {force_acc.count} samples, "
+                f"skipping {force_acc.skipped} with non-finite coefficients:\n"
                 f"{ftable}\n"
             )
             log_jsonl(
                 {
                     "phase": "infer_forces_summary",
                     "num_samples": force_acc.count,
+                    "num_skipped": force_acc.skipped,
                     "coefficients": coeff_summary,
                 }
+            )
+        elif force_acc.skipped:
+            logger.warning(
+                f"All {force_acc.skipped} surface samples have non-finite force "
+                "coefficients, so they have no force summary."
             )
 
     logger.info(f"Inference complete! Predictions written to {pred_dir}")

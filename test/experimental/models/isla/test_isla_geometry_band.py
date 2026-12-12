@@ -32,7 +32,6 @@ import pytest
 import torch
 
 from physicsnemo.experimental.models.isla import _geometry as geometry
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.mesh.geometry import compute_cell_normals
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from test.experimental.models.isla._geometry_cases import (
@@ -42,6 +41,7 @@ from test.experimental.models.isla._geometry_cases import (
     _exact_d2,
     _quad_diagonals,
     _renumbered,
+    exact_boundary_geometry,
 )
 from test.experimental.models.isla._marks import requires_cuda
 from test.experimental.models.isla._meshes import orthogonal
@@ -129,7 +129,7 @@ def test_on_a_planar_star_u_is_the_plane_s_normal(posed, device):
     of the stored vertices, so their least-norm point is within it too."""
     q, p, c, n = _star(posed)
     q, p, c = q.to(device), p.to(device), c.to(device)
-    _, _, _, _, on_wall, _ = _search(q, p, c)
+    _, _, _, _, on_wall, *_ = _search(q, p, c)
     assert bool(on_wall.all())
     d, u = exact_boundary_geometry(q, p, c)
     assert bool((d == 0).all())
@@ -151,7 +151,7 @@ def test_near_equal_directions_off_the_surface_tie_only_where_certified(dtype):
     c = torch.tensor([[0, 2, 1], [0, 1, 3]])
     x = torch.linspace(0.3, 0.7, 9, dtype=D)
     q = torch.stack([x, 0 * x, 0 * x + 1e-3], -1).to(dtype)
-    _, tied, _, _, on_wall, _ = _search(q, p, c)
+    _, tied, _, _, on_wall, *_ = _search(q, p, c)
     _, u = exact_boundary_geometry(q, p, c)
     assert not bool(on_wall.any())
     u = u.double()
