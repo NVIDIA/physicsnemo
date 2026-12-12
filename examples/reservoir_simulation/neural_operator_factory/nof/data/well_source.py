@@ -183,8 +183,8 @@ def _decode(records, timestep, report, active_rows, gas, read_responses):
         raise ValueError("negative well or connection dimensions")
     if not count:
         if any(
-            records.get(key, np.empty(0)).size
-            for key in ("IWEL", "ZWEL", "ICON", "XWEL")
+            key in records and records[key].size
+            for key in ("IWEL", "ZWEL", "SWEL", "XWEL", "ICON", "SCON")
         ):
             raise ValueError("NWELLS is zero but well arrays are populated")
         return result
@@ -201,6 +201,8 @@ def _decode(records, timestep, report, active_rows, gas, read_responses):
         scons = _matrix(records, "SCON", count * capacity, ns_c, 12).reshape(
             count, capacity, ns_c
         )
+    elif any(key in records and records[key].size for key in ("ICON", "SCON")):
+        raise ValueError("connection capacity is zero with populated ICON or SCON")
     seen = set()
     for pos, (entry, iwel, swel) in enumerate(zip(names, integers, props)):
         name = entry[0].decode("ascii").strip()
