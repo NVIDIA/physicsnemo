@@ -29,6 +29,10 @@ The tests use mock handlers to verify that:
 - Function-level and dispatch-level interception paths don't interfere with each other
 """
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -209,3 +213,19 @@ def test_dispatch_registration_with_shard_tensors(setup_registry, device_mesh):
     assert len(torch_function_paths) == 0, (
         "torch_dispatch intercepts should not trigger torch_function intercepts"
     )
+
+
+def test_custom_ops_registered_without_cuda():
+    # Import in a fresh process with CUDA hidden, as on a CPU-only machine.
+    code = (
+        "import torch\n"
+        "from physicsnemo.domain_parallel import ShardTensor\n"
+        "assert not torch.cuda.is_available()\n"
+        "assert torch.mean in ShardTensor._function_registry\n"
+        "assert torch.unbind in ShardTensor._function_registry\n"
+    )
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
