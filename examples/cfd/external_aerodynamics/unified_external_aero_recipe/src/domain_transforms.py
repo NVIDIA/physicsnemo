@@ -15,10 +15,12 @@
 # limitations under the License.
 
 """
-Boundaries of the flow domain that a case file does not store.
+Mesh transforms of this recipe.
 
 - :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
   CFD box), built from constants.
+- :class:`AreaPoissonSubsampleMesh`: a draw of a surface's cells that is
+  uniform over its area, whatever the mesher's refinement, for scoring.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
@@ -35,7 +37,9 @@ import torch
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus.measure import scale_measures
 from physicsnemo.mesh.primitives.planar import structured_grid
+from physicsnemo.mesh.repair import remove_isolated_points
 
 _BOX_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
 
@@ -182,3 +186,82 @@ class AddBoxBoundaries(MeshTransform):
             f"bounds={self.bounds.tolist()}, faces={self.faces}, "
             f"n_per_side={self.n_per_side}"
         )
+
+
+@register()
+class AreaPoissonSubsampleMesh(MeshTransform):
+    r"""Keep each cell independently with probability proportional to its area.
+
+    Cell :math:`i`, of area :math:`a_i`, is kept with probability
+    :math:`\pi_i = \min(1, c\, a_i)`. One pass sets :math:`c`: it starts from
+    an expected count of ``n_cells_expected`` without the cap, then spreads
+    the deficit that the capped cells leave over the others. The expected
+    count is ``n_cells_expected`` unless that pass caps more cells, when it
+    falls short. Each kept cell's measure is divided by its
+    :math:`\pi_i`, so a measure-weighted sum over the kept cells is an
+    unbiased (Horvitz-Thompson) estimate of the integral over the surface.
+
+    The kept cells sample the surface uniformly by area, whatever the mesher's
+    refinement, where :class:`SubsampleMesh` samples uniformly over cells and
+    so follows the refinement. Scoring a model on this draw shows how much its
+    error depends on the mesh that samples the surface. The kept count varies
+    per sample around ``n_cells_expected``. A mesh with ``n_cells_expected``
+    cells or fewer passes unchanged, and cells of zero or non-finite area are
+    never kept. Points that no kept cell uses are removed.
+
+    Parameters
+    ----------
+    n_cells_expected : int
+        The expected number of kept cells.
+
+    Raises
+    ------
+    ValueError
+        If a mesh to subsample has no cell of positive, finite area, or if the
+        draw keeps no cell. The chance of an empty draw is about
+        :math:`e^{-n}` for ``n_cells_expected`` :math:`= n`, so only tiny
+        budgets meet it.
+    """
+
+    def __init__(self, n_cells_expected: int) -> None:
+        super().__init__()
+        self.n_cells_expected = int(n_cells_expected)
+        self._generator: torch.Generator | None = None
+
+    def __call__(self, mesh: Mesh) -> Mesh:
+        """Draw the cells and divide each kept cell's measure by its probability."""
+        n = mesh.n_cells
+        if n <= self.n_cells_expected:
+            return mesh
+        areas = mesh.cell_areas
+        areas = torch.where(torch.isfinite(areas), areas, torch.zeros_like(areas))
+        total = areas.sum()
+        ### No host sync until the draw. With a zero total every pi is NaN, so
+        ### no cell is kept, and the check below refuses the mesh.
+        pi = (self.n_cells_expected * areas / total).clamp(max=1.0)
+        free = (pi > 0) & (pi < 1)
+        deficit = (self.n_cells_expected - pi.sum()).clamp(min=0.0)
+        boost = 1.0 + deficit / torch.where(free, pi, 0.0).sum()
+        pi = torch.where(free, (pi * boost).clamp(max=1.0), pi)
+        u = torch.rand(n, device=pi.device, dtype=pi.dtype, generator=self._generator)
+        ### The kept count is data-dependent: this nonzero, and the point
+        ### compaction after it (as in SubsampleMesh), are the draw's host syncs.
+        kept = (u < pi).nonzero(as_tuple=True)[0]
+        if kept.numel() == 0:
+            if not bool(total > 0):
+                raise ValueError(
+                    "AreaPoissonSubsampleMesh: no cell has a positive, finite area"
+                )
+            raise ValueError(
+                f"AreaPoissonSubsampleMesh: the draw kept none of {n} cells; raise "
+                f"n_cells_expected ({self.n_cells_expected}), since the chance of "
+                "an empty draw is about exp(-n_cells_expected)"
+            )
+        kept_pi = pi[kept]
+        mesh, _ = remove_isolated_points(mesh.slice_cells(kept))
+        scale_measures(mesh, 1.0 / kept_pi)
+        return mesh
+
+    def extra_repr(self) -> str:
+        """The expected kept count."""
+        return f"n_cells_expected={self.n_cells_expected}"

@@ -74,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so far (`relative_std`), that checkpoints as a file of its own next to the
   model's. The unified external aero recipe uses it for `training.ema_decay` or
   `training.ema_relative_std`, off by default.
+- Unified external aero recipe: the new `drivaer_ml_surface_area` dataset
+  scores any surface model on cells drawn in proportion to their area. This
+  shows how much a model's error depends on the mesher's point density.
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
