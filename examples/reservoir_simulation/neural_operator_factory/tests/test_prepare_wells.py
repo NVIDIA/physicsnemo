@@ -76,7 +76,7 @@ def _sources(
         injector = "WCONINJE\n 'I' WATER OPEN RATE 30 /\n/\n"
         change = (
             "DATES\n 3 JAN 2020 /\n/\nWCONPROD\n 'P' OPEN BHP 5* 150 /\n/\n"
-            "TSTEP\n 1 /\nWELOPEN\n 'P' SHUT /\n/\n"
+            "TSTEP\n 1 /\nWELOPEN\n 'P' SHUT 5* /\n 'P' OPEN 0 0 0 /\n/\n"
             "TSTEP\n 1 /\nWCONPROD\n 'I' OPEN WRAT 1* 6 /\n/\n"
         )
         schedule = "" if no_wells else injector + (producer + change if mixed else "")
@@ -179,7 +179,15 @@ def test_well_preparation_from_binary_output(tmp_path, gas):
     assert all(
         not step["wells"] for step in load_well_case(wells, fm, "case2")["steps"]
     )
-    steps = load_well_case(wells, fm, "case1")["steps"]
+    mixed = load_well_case(wells, fm, "case1")
+    assert mixed["schedule_context"] == [
+        {
+            "time_days": 3,
+            "keyword": "WELOPEN",
+            "records": [["P", "OPEN", "0", "0", "0"]],
+        }
+    ]
+    steps = mixed["steps"]
     named = [{well["name"]: well for well in s["wells"]} for s in steps]
     assert named[4]["I"]["control"]["kind"] == "INJ"
     assert named[5]["I"]["control"]["kind"] == "PRD"
@@ -191,6 +199,7 @@ def test_well_preparation_from_binary_output(tmp_path, gas):
         "BHP",
     ]
     assert named[4]["P"]["control"]["status"] == "SHUT"
+    assert named[4]["P"]["completions"][0]["open"]
     assert not any(named[4]["P"]["response_eligible"].values())
     assert not named[2]["P"]["response_eligible"]["wbhp"]
     assert not named[2]["P"]["response_eligible"]["wopr"]
@@ -299,17 +308,18 @@ def test_schedule_switches_role_and_injector_requires_a_phase(tmp_path):
         read_well_schedule(deck, tmp_path, gas=False)
 
 
-def test_empty_training_wells_do_not_borrow_held_out_statistics(tmp_path):
+@pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
+def test_empty_training_wells_do_not_borrow_held_out_statistics(tmp_path, gas):
     """Allow a corpus with no training wells without fitting a held-out scaler."""
     raw, fields, wells = tmp_path / "raw", tmp_path / "field", tmp_path / "wells"
-    _sources(raw, False, empty=True)
+    _sources(raw, gas, empty=True)
     # Prepare a held-out case with wells, leaving the training realization empty.
     other = tmp_path / "other"
-    _sources(other, False)
+    _sources(other, gas)
     for suffix in (".inc", ".UNRST", ".SMSPEC", ".UNSMRY"):
         path = other / ("case0" + suffix)
         (raw / path.name).write_bytes(path.read_bytes())
-    _fields(raw, fields, False, "[1,3,5]")
+    _fields(raw, fields, gas, "[1,3,5]")
     prepare_well_corpus(raw, fields, wells)
     assert load_well_scalers(wells, fields / "manifest.json") is None
     assert not (wells / "temporal_scaling.pt").exists()
