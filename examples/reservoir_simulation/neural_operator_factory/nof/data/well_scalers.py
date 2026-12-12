@@ -247,21 +247,30 @@ def build_well_features(
     schema = well_feature_schema(phase_profile)
     phase = schema["phase_schema"]
     fields = phase["completion_fields"]
-    if set(completion_fields) != set(fields):
-        raise ValueError(f"Supply exactly these physical active-cell fields: {fields}")
+    if not torch.compiler.is_compiling():
+        if set(completion_fields) != set(fields):
+            raise ValueError(
+                f"Supply exactly these physical active-cell fields: {fields}"
+            )
+        ref = completion_fields[fields[0]]
+        for name in fields:
+            value = completion_fields[name]
+            if not isinstance(value, torch.Tensor) or not value.is_floating_point():
+                raise ValueError(
+                    f"{name}: expected a floating-point active-cell tensor"
+                )
+            if value.ndim != 1:
+                raise ValueError(
+                    f"{name}: Expected tensor of shape (N,) but got tensor of shape {tuple(value.shape)}"
+                )
+            if value.shape != ref.shape:
+                raise ValueError(
+                    f"{name}: Expected tensor of shape {tuple(ref.shape)} "
+                    f"but got tensor of shape {tuple(value.shape)}"
+                )
+            if value.dtype != ref.dtype or value.device != ref.device:
+                raise ValueError("Completion fields must share dtype and device")
     ref = completion_fields[fields[0]]
-    if not torch.is_tensor(ref) or ref.ndim != 1 or not ref.is_floating_point():
-        raise ValueError("Completion fields must be floating active-cell vectors")
-    if any(
-        not torch.is_tensor(v)
-        or v.shape != ref.shape
-        or v.dtype != ref.dtype
-        or v.device != ref.device
-        for v in completion_fields.values()
-    ):
-        raise ValueError(
-            "All completion fields must share active rows, dtype and device"
-        )
     time = step["time_days"]
     if (
         not math.isfinite(time)

@@ -128,7 +128,15 @@ class AnalyticBHP(nn.Module):
     select fluid and saturation-function regions. For live oil, RS_INIT is the
     initial solution ratio. Predicted gas saturation determines the transition
     from that initial value to saturated oil. Gas PVT uses the saturated locus.
-    Returned pressures are in bar. The paired mask identifies accepted solutions.
+    With declared controls, a positive surface-rate target draws down producer
+    pressure or raises injector pressure. Accepted rate solves respect the
+    producer's minimum or the injector's maximum BHP. A rate solve with
+    vanishing mobility or an unconstrained pressure magnitude of 10,000 bar
+    or more is refused before applying these limits. An open BHP-controlled
+    well with an open connection uses its prescribed pressure directly.
+
+    Returned pressures are in bar and use the field pressure dtype. A false
+    entry in the paired acceptance mask is accompanied by a NaN.
     """
 
     def __init__(
@@ -322,10 +330,11 @@ class AnalyticBHP(nn.Module):
         pressure = num / torch.where(ok, den, 1)
         pressure = torch.where(has_open, pressure.clamp(min=low, max=high), pressure)
         pressure = torch.where(has_open & pinned.bool(), target, pressure)
+        pressure = pressure.to(ref.dtype)
         ok = (ok | (has_open & pinned.bool())) & torch.isfinite(pressure)
         if self.control_policy == "declared":
             ok = ok & (pressure > 0)
-        return torch.where(ok, pressure, torch.nan).to(ref.dtype), ok
+        return torch.where(ok, pressure, torch.nan), ok
 
     def _fluid(self, p, sg, rs_init, region):
         """Gather each completion's PVT properties from its declared fluid region."""

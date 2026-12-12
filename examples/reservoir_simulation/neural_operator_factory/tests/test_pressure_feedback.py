@@ -108,9 +108,10 @@ class _Field(torch.nn.Module):
 class _Head(torch.nn.Module):
     """Report a deliberately distinct learned BHP, independently of analytic feedback."""
 
-    def __init__(self, phase):
+    def __init__(self, phase, reported_bhp=88.0):
         super().__init__()
         self.phase = phase
+        self.reported_bhp = reported_bhp
         schema = well_feature_schema(phase)["phase_schema"]
         self.target_keys, self.target_names = (
             tuple(schema["target_keys"]),
@@ -118,9 +119,11 @@ class _Head(torch.nn.Module):
         )
 
     def forward(self, step, fields, **kwargs):
+        predictions = torch.full((len(step["wells"]), len(self.target_keys)), 88.0)
+        predictions[:, self.target_names.index("BHP")] = self.reported_bhp
         return WellForecast(
             tuple(w["name"] for w in step["wells"]),
-            torch.full((len(step["wells"]), len(self.target_keys)), 88.0),
+            predictions,
             torch.ones(len(step["wells"]), dtype=torch.bool),
             step["time_days"],
             self.phase,
@@ -137,13 +140,13 @@ def test_origin_only_measurements_and_independent_reported_bhp(layout, phases):
     phase = "oil_water_v1" if phases == 2 else "three_phase_v1"
     dataset, case = _dataset(phases, layout), _case(phase)
 
-    def evaluate(solver):
+    def evaluate(solver, reported_bhp=88.0):
         field = _Field()
         result = run_forecast_epoch(
             field,
             dataset,
             device="cpu",
-            well_model=_Head(phase),
+            well_model=_Head(phase, reported_bhp),
             well_cases=lambda _: case,
             feedback=_feedback(solver),
         )
@@ -151,6 +154,11 @@ def test_origin_only_measurements_and_independent_reported_bhp(layout, phases):
 
     result, forcing = evaluate(_solver())
     assert result["wells"]["BHP"]["mae"] == 32.0
+    changed_head, same_forcing = evaluate(_solver(), reported_bhp=115.0)
+    assert changed_head["wells"]["BHP"]["mae"] == 5.0
+    assert changed_head["field"] == result["field"]
+    for original, later in zip(forcing, same_forcing, strict=True):
+        assert torch.equal(original, later)
     assert result["bhp_feedback"]["seeded"] == 1
     assert result["bhp_feedback"]["accepted"] == 2
     for inputs, expected in zip(forcing, [2.0, 4.0], strict=True):
@@ -255,3 +263,24 @@ def test_seed_interval_uses_declared_elapsed_days(seed_days):
         evaluate()
         times = [s["time_days"] for s in case["steps"]]
         assert observed == [seed_days or 0.0, times[1] - times[0], times[2] - times[1]]
+
+
+@pytest.mark.parametrize("layout", ["dense", "points"])
+def test_normalized_pressure_must_fit_the_field_input(layout):
+    """Check that the next field input can represent a finite analytic gauge."""
+    dataset = _dataset(layout=layout)
+    seed, next_step, _ = _case("oil_water_v1")["steps"]
+    stats = _stats()
+    stats["WBHP_PRD"].update(mean=120.0, std=0.0001)
+    feedback = AnalyticFeedback(
+        _solver(130.0), stats, lambda _: {"PVTNUM": [1, 1]}
+    ).bind(dataset, "sample", seed, "cpu")
+    inputs, _, _ = dataset.load_forecast_case(0)
+    forcing = inputs[..., :1, :]
+    assert feedback.augment(forcing.half(), seed)[..., -2:].eq(0).all()
+    feedback.advance(next_step, {"pressure": torch.ones(2)})
+
+    # A ten-bar change normalizes to 100,000 with this training scale.
+    assert feedback.augment(forcing, next_step)[..., -2].max().item() == 100_000
+    with pytest.raises(ValueError, match="Normalized BHP.*torch.float16"):
+        feedback.augment(forcing.half(), next_step)

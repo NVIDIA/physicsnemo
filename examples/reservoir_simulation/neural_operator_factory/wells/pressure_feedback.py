@@ -246,6 +246,13 @@ class _CasePressures:
                 (v - self.scaling[c][0]) / self.scaling[c][1]
                 for (_, c), v in entries.items()
             ]
+            limit = torch.finfo(forcing.dtype).max
+            if not all(abs(value) <= limit for value in values):
+                raise ValueError(
+                    f"Normalized BHP feedback exceeds the range of {forcing.dtype} "
+                    f"at report {self.report_id}. Check the training gauge scales "
+                    "or use a wider field input dtype."
+                )
             if self.ijk is None:
                 position = (list(rows),)
             else:
