@@ -19,6 +19,7 @@
 import hashlib
 import json
 import os
+import socket
 import sys
 from contextlib import contextmanager, redirect_stdout
 
@@ -46,6 +47,8 @@ def forecast_device(requested):
             "Multiple workers require a PyTorch build with distributed support"
         )
     local_count = int(os.environ.get("LOCAL_WORLD_SIZE", count))
+    if count > 1 and local_count != count:
+        raise ValueError("Distributed forecasts require all workers on one machine")
     if requested == "auto":
         if active and count > 1:
             requested = "cuda" if dist.get_backend() == "nccl" else "cpu"
@@ -89,6 +92,14 @@ def forecast_device(requested):
     else:
         dist.init_process_group(backend=backend)
     try:
+        # A caller-owned group or a manual launch has no guaranteed local topology.
+        if active or "LOCAL_WORLD_SIZE" not in os.environ:
+            hosts = [None] * count
+            dist.all_gather_object(hosts, socket.gethostname())
+            if len(set(hosts)) != 1:
+                raise ValueError(
+                    "Distributed forecasts require all workers on one machine"
+                )
         yield device
     finally:
         if not active:
