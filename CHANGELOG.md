@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
+- Unified external aero recipe: `FixedRandomPose` scores any model on cases
+  turned by a random rotation keyed by each case's name, so every run sees the
+  same poses. It runs through the new run key `dataset_protocol_transforms`,
+  and the README's "Posed evaluation" gives the `infer.py` command.
 
 ### Changed
 
