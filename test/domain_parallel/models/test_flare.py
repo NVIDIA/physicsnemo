@@ -38,6 +38,7 @@ from torch.distributed.tensor.placement_types import Shard
 
 from physicsnemo.domain_parallel import scatter_tensor
 from physicsnemo.models.flare import FLARE
+from physicsnemo.utils._chunked_sdpa import _any_sharded, _num_chunks
 from test.domain_parallel.models.harness import (
     DomainParallelModelCase,
     run_domain_parallel_model_check,
@@ -211,13 +212,18 @@ def test_flare_unified_pos_buffer_sharded(distributed_mesh_2d):
 
 @pytest.mark.multigpu_static
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("large_n", [False, True], ids=["small_n", "large_n"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=str)
-def test_flare_compile_matches_eager(distributed_mesh, dtype):
+def test_flare_compile_matches_eager(distributed_mesh, dtype, large_n):
     r"""``torch.compile(FLARE)`` on token-sharded inputs matches eager.
 
     FLARE's learned global queries are a plain parameter that meets the
     sharded keys/values in SDPA; under tracing it reaches the ShardTensor
     handler as a ``FakeTensor`` and must still be promoted to ``Replicate``.
+    ``large_n`` uses ``8192 * world_size + 3`` points: uneven per-rank shards
+    with ``N_local >= 4096`` on any rank count, so pass 2 takes the chunked
+    decode path (asserted below). The model is compiled with
+    ``fullgraph=True`` so a graph break on ShardTensor inputs fails the test.
     Compares the compiled forward output and parameter gradients to eager on
     the same sharded input. The fp16 case runs the replicated-query SDPA on
     the flash kernel where PyTorch supports it; there compiled and eager are
@@ -225,8 +231,8 @@ def test_flare_compile_matches_eager(distributed_mesh, dtype):
     compiled error must stay within twice eager's (inductor's fp16 rounding
     differs from eager's, so a direct fp16-vs-fp16 bound would be arbitrary).
     """
-    n_points = 4096
     device = torch.device("cuda", torch.cuda.current_device())
+    n_points = 8192 * distributed_mesh.size(0) + 3 if large_n else 4096
     model = _build_flare(None)(device).to(dtype)
     model.eval()
 
@@ -246,10 +252,14 @@ def test_flare_compile_matches_eager(distributed_mesh, dtype):
         return out, [p.grad.clone() for p in mod.parameters() if p.grad is not None]
 
     sharded_fx, sharded_embedding = shard(fx), shard(embedding)
+    if large_n:
+        # _build_flare: n_head=4 heads, slice_num=8 global queries.
+        n_local = sharded_fx.to_local().shape[1]
+        assert _num_chunks(1, 4, n_local, 8, device) > 1
     eager_out, eager_grads = run(model, model, sharded_fx, sharded_embedding)
     torch._dynamo.reset()
     compiled_out, compiled_grads = run(
-        torch.compile(model), model, sharded_fx, sharded_embedding
+        torch.compile(model, fullgraph=True), model, sharded_fx, sharded_embedding
     )
 
     _check_output(n_points)(compiled_out)
@@ -284,3 +294,34 @@ def test_flare_compile_matches_eager(distributed_mesh, dtype):
             f"{name}: compiled fp16 rel err {e_c:.3e} vs eager fp16 {e_e:.3e} "
             "(both against fp32 eager)"
         )
+
+
+@pytest.mark.multigpu_static
+@pytest.mark.timeout(300)
+def test_any_sharded_under_compile(distributed_mesh):
+    r"""FLARE's single-GPU chunking steps aside for a ShardTensor, compiled too.
+
+    The chunked encode and decode run only on plain tensors; a ShardTensor must
+    reach the domain-parallel handlers instead. The check has to say so under
+    ``torch.compile`` as well as in eager: a ``has_torch_function`` test is False
+    for a ShardTensor while tracing, which sent compiled domain-parallel FLARE
+    down the single-GPU path. The two branches below give different results, so
+    the test sees which one the compiled graph took.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    src = dist.get_global_rank(distributed_mesh.get_group(), 0)
+    plain = torch.randn(1, 64, 8, device=device)
+    sharded = scatter_tensor(
+        plain, src, distributed_mesh, (Shard(1),), requires_grad=False
+    )
+
+    def branch(x):
+        return x * 2.0 if _any_sharded(x) else x + 1.0
+
+    assert _any_sharded(sharded)
+    assert not _any_sharded(plain)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(branch, backend="aot_eager", fullgraph=True)
+    torch.testing.assert_close(compiled(sharded).to_local(), sharded.to_local() * 2.0)
+    torch.testing.assert_close(compiled(plain), plain + 1.0)

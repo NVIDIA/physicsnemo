@@ -1136,3 +1136,4 @@ def test_prediction_sets_train_and_infer(layout: str, tmp_path: Path) -> None:
     ]
     forces = [r for r in records if r.get("phase") == "infer_forces_summary"]
     assert forces and forces[0]["num_samples"] == len(raw)
+    assert forces[0]["num_skipped"] == 0

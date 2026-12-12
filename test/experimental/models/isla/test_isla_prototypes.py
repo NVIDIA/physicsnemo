@@ -94,3 +94,46 @@ def test_centered_prototypes_equal_the_seeds_on_identical_tokens():
     torch.testing.assert_close(
         protos, rl.weight[None].expand_as(protos), rtol=0, atol=1e-6
     )
+
+
+def test_a_negative_gain_bounds_the_prototypes_as_its_magnitude_does():
+    """The bound reads the gain's magnitude. With the gain itself, the quotient
+    ``b / (rms(Delta_c) + b)``, ``b = g rms(seeds)``, has a pole at
+    ``g = -rms(Delta_c) / rms(seeds)``, a different gain for each sample: there the
+    sample's prototypes are infinite, and between two samples' poles they leave the
+    seeds by many times ``|g| rms(seeds)``. With the magnitude every gain (each
+    sample's pole, gains beyond them all, zero) gives finite prototypes within
+    ``|g| rms(seeds)`` of the seeds in rms, with a finite gradient, and a positive
+    gain gives the prototypes of the formula with the gain itself, bit for bit."""
+    torch.manual_seed(21)
+    rl = _RoutingLogits(32, 12).double()
+    spread = torch.tensor([1.0, 0.3, 2.5], dtype=torch.float64)[:, None, None]
+    x = torch.randn(3, 70, 32, dtype=torch.float64) * spread
+    lw = torch.log(torch.rand(3, 70, 1, dtype=torch.float64) + 0.1)
+    with torch.no_grad():
+        att = torch.softmax(
+            torch.einsum("sh,bnh->bsn", rl.weight, rl.k_proj(x)) * rl.scale
+            + lw[..., 0][:, None, :],
+            -1,
+        )
+        raw = torch.einsum("bsn,bnh->bsh", att, rl.v_proj(x))
+        raw = raw - raw.mean(dim=1, keepdim=True)
+        rms_raw = raw.square().mean(dim=(1, 2), keepdim=True).sqrt()
+        rms_seeds = rl.weight.square().mean().sqrt()
+        poles = (-rms_raw / rms_seeds).flatten()
+        for gain in (*poles.tolist(), -0.5, -3.0, -1e-3, 0.0, 0.1, 0.02):
+            rl.gain.fill_(gain)
+            protos = rl.prototypes(x, lw)
+            assert torch.isfinite(protos).all(), gain
+            left = (protos - rl.weight).square().mean(dim=(1, 2)).sqrt()
+            assert (left <= abs(gain) * rms_seeds * (1 + 1e-12)).all(), gain
+            if gain > 0:
+                bound = rl.gain * rms_seeds
+                assert torch.equal(
+                    protos, rl.weight[None] + raw * (bound / (rms_raw + bound))
+                )
+    rl.gain.data.fill_(poles[0].item() + 1e-6)
+    x.requires_grad_()
+    rl.prototypes(x, lw).square().sum().backward()
+    assert torch.isfinite(rl.gain.grad) and rl.gain.grad.abs() < 1e3
+    assert torch.isfinite(x.grad).all()

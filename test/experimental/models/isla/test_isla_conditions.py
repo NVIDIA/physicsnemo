@@ -29,7 +29,6 @@ import torch
 
 from physicsnemo.experimental.models.isla import ISLA
 from physicsnemo.mesh import Mesh
-from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
 from test.experimental.models.isla._forced import in_another_thread_while_compiling
 from test.experimental.models.isla._meshes import (
     cloud,
@@ -39,6 +38,7 @@ from test.experimental.models.isla._meshes import (
     outputs,
     points_mesh,
     soup,
+    split_cells,
     transform,
 )
 
@@ -203,20 +203,6 @@ def test_a_condition_s_cells_permute_with_its_outputs():
         assert torch.allclose(out[k][n:], base[k][n:], atol=1e-10, rtol=0.0)
 
 
-def _split(mesh: Mesh) -> Mesh:
-    """Every cell as two coincident half-measure copies carrying its fields: the
-    same discrete boundary measure and the same data, re-represented."""
-    data = mesh.cell_data.apply(
-        lambda t: t.repeat_interleave(2, 0), batch_size=[2 * mesh.n_cells]
-    )
-    data[EFFECTIVE_MEASURE_KEY] = (
-        mesh.cell_data[EFFECTIVE_MEASURE_KEY].repeat_interleave(2) / 2
-    )
-    return Mesh(
-        points=mesh.points, cells=mesh.cells.repeat_interleave(2, 0), cell_data=data
-    )
-
-
 @pytest.mark.parametrize("name", list(SCHEMAS))
 def test_remeshing_one_condition_changes_no_interior_prediction(name):
     """Splitting every cell of one condition into two half-measure copies with its
@@ -229,7 +215,7 @@ def test_remeshing_one_condition_changes_no_interior_prediction(name):
     m.tree_read_theta = 0.0
     meshes = _meshes()
     base = _run(m, meshes, q=Q)
-    out = _run(m, {**meshes, name: _split(meshes[name])}, q=Q)
+    out = _run(m, {**meshes, name: split_cells(meshes[name])}, q=Q)
     for k in base:
         assert torch.allclose(out[k], base[k], atol=1e-10, rtol=0.0), k
 
@@ -444,7 +430,7 @@ def test_every_condition_s_parameters_train_even_when_it_is_absent():
     assert all(torch.isfinite(v).all() for v in out.values())
 
 
-@pytest.mark.slow  # 12 s on CPU: one compile per subset
+@pytest.mark.slow  # one compile per subset
 def test_a_change_of_condition_subset_compiles_once_per_subset():
     """Under the whole-model compile (the surface task's), cases of one subset with
     other cell counts reuse a graph; another subset is another graph, compiled once,
