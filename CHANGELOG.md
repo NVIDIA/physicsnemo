@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `index_select` and integer-tensor indexing along a `ShardTensor`'s sharded
+  dimension no longer block the host to copy the shard boundaries to the GPU.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
   `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
   `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
@@ -184,6 +186,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
+  triangle at all, as it already fans the polygons VTK splits wrongly. It used
+  to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
+- `from_pyvista` needs much less time and memory to check VTK's polygon splits on
+  surfaces of millions of polygons, with the same output. The check now runs a few
+  thousand polygons at a time.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
