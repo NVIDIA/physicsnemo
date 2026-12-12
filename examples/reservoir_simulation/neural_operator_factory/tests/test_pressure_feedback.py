@@ -284,3 +284,29 @@ def test_normalized_pressure_must_fit_the_field_input(layout):
     assert feedback.augment(forcing, next_step)[..., -2].max().item() == 100_000
     with pytest.raises(ValueError, match="Normalized BHP.*torch.float16"):
         feedback.augment(forcing.half(), next_step)
+
+
+@pytest.mark.parametrize("layout", ["dense", "points"])
+@pytest.mark.parametrize("std", [2.0, 0.0001])
+def test_completion_seed_pressure_range(layout, std):
+    """Normalize the physical seed and check its range before casting to the field dtype."""
+    dataset = _dataset(layout=layout)
+    seed = _case("oil_water_v1")["steps"][0]
+    seed["wells"][0]["responses"]["wbhp"] = 70_000.0
+    stats = _stats()
+    stats["WBHP_PRD"].update(mean=69_990.0, std=std)
+    feedback = AnalyticFeedback(
+        _solver(),
+        stats,
+        lambda _: {"completion_rows": {"A": [1]}},
+        scaling_policy="completion_raster",
+    ).bind(dataset, "sample", seed, "cpu")
+    inputs, _, _ = dataset.load_forecast_case(0)
+    forcing = inputs[..., :1, :]
+    expected = 10.0 / std
+    assert feedback.augment(forcing, seed)[..., -2].max().item() == expected
+    if std == 2.0:
+        assert feedback.augment(forcing.half(), seed)[..., -2].max().item() == expected
+    else:
+        with pytest.raises(ValueError, match="Normalized BHP.*torch.float16"):
+            feedback.augment(forcing.half(), seed)
