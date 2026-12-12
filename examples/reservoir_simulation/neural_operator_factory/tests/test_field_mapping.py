@@ -342,21 +342,35 @@ def test_autocast_spatial_operator_reaches_both_point_branches_and_linear_weight
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_geometric_checkpoint_restores_across_scatter_reduction_orders():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_geometric_checkpoint_restores_across_scatter_reduction_orders(dtype):
     """Resume a many-to-one point projection on a different device."""
     generator = torch.Generator().manual_seed(7)
     points = torch.rand(10000, 3, generator=generator)
     measures = torch.rand(10000, generator=generator)
     shape = (3, 4, 5)
     bounds = [(0.0, 1.0)] * 3
-    cpu = FixedGridMap(points, measures, shape, bounds)
-    cuda = FixedGridMap(points.cuda(), measures.cuda(), shape, bounds)
+    cpu = FixedGridMap(points, measures, shape, bounds).to(dtype)
+    cuda = FixedGridMap(points.cuda(), measures.cuda(), shape, bounds).to(dtype)
     cuda.load_state_dict(cpu.state_dict(), strict=True)
     torch.testing.assert_close(cuda.mass.cpu(), cpu.mass, atol=0, rtol=0)
     bad = cpu.state_dict()
     bad["mass"] = bad["mass"] * 1.5
     with pytest.raises(RuntimeError, match="geometry"):
         cuda.load_state_dict(bad)
+
+
+def test_double_map_restores_mass_accumulated_in_float32():
+    """Accept an alternate float32 summation order after converting buffers."""
+    points = torch.zeros(3, 3)
+    measures = torch.tensor([1e8, 4.0, 4.0])
+    mapping = FixedGridMap(points, measures, (1, 1, 1), [(0.0, 0.0)] * 3).double()
+    state = mapping.state_dict()
+    alternate = (measures[0] + (measures[1] + measures[2])).double().reshape(1)
+    assert not torch.equal(mapping.mass, alternate)
+    state["mass"] = alternate
+    mapping.load_state_dict(state, strict=True)
+    torch.testing.assert_close(mapping.mass, alternate, rtol=0, atol=0)
 
 
 def test_composition_exposes_history_and_window_and_has_one_copy_of_the_core():
