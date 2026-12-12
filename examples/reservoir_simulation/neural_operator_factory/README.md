@@ -262,7 +262,8 @@ The supplied-state approximation uses that initial composition as its
 undersaturated reference. The gas calculation uses the saturated PVTG curve.
 These assumptions should match the intended reservoir model.
 
-The seed report supplies observed BHP for connected wells. When the preceding
+If any wells are connected at the forecast origin, at least one of them must
+have a finite, positive observed BHP to seed the feedback. When the preceding
 restart report is available, its elapsed time sets the first interval for the
 temporal head. Without that report the interval defaults to zero. On later reports,
 the solver uses predicted completion fields, connection factors, depth and
@@ -272,7 +273,9 @@ present well. Missing pressures occupy zero in normalized input space.
 For a rate-controlled well, the solver checks the unconstrained pressure before
 applying the scheduled BHP limit. Very small mobility or an unconstrained
 pressure magnitude of 10,000 bar or more can therefore trigger a held gauge.
-The two role-specific scalers use training cases only. The evaluation report
+The two role-specific scalers use training cases only. If a normalized gauge
+exceeds the field input dtype's range, check the training gauge scales or
+select a wider input dtype. The evaluation report
 records accepted, held and unavailable pressures alongside learned well errors.
 `reported_bhp_source` identifies the learned head when it is active.
 `bhp_feedback_source` identifies the pressure input used for the next field step.

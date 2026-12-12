@@ -183,12 +183,13 @@ def test_legacy_case_binds_retained_selective_schedule_only_for_feedback(
     case_path = copied / receipt["path"]
     case = json.loads(case_path.read_text())
     case.pop("analytic_connection_policy")
-    case["schedule_context"].append(
+    case["schedule_context"].insert(
+        0,
         {
             "time_days": 0,
             "keyword": "WELOPEN",
             "records": [["I", "SHUT", "1", "1", "1"]],
-        }
+        },
     )
     case_path.write_text(json.dumps(case))
     receipt["sha256"] = file_sha256(case_path)
