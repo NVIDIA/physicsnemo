@@ -157,3 +157,36 @@ def test_empty_case_needs_no_summary_file(tmp_path):
     files, info = apply_summary_responses(tmp_path / "E", steps, gas=False)
     assert files == () and info["matched_reports"] == 0
     assert info["maximum_residual_days"] is None and "summary_time_days" not in steps[0]
+
+
+@pytest.mark.parametrize("gas", [False, True])
+def test_summary_row_cannot_label_a_different_well_population(tmp_path, gas):
+    """Reject a row matching both an empty report and a newly populated report."""
+    base = tmp_path / "CASE"
+    steps = [
+        {"report_step": 0, "time_days": 1.0, "wells": []},
+        _step(time=1.0005, idx=1),
+    ]
+    write_summary_tables(
+        base, [("", "time"), ("P", "wwpr")], ["DAYS", "SM3/DAY"], [[1.0, 0.0]]
+    )
+    before = copy.deepcopy(steps)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        apply_summary_responses(base, steps, gas=gas)
+    assert steps == before
+
+
+@pytest.mark.parametrize("gas", [False, True])
+def test_empty_reports_do_not_need_summary_matches(tmp_path, gas):
+    """Score only the populated report when the SUMMARY skips an empty report."""
+    base = tmp_path / "CASE"
+    empty = {"report_step": 0, "time_days": 1.0, "wells": []}
+    steps = [copy.deepcopy(empty), _step(time=2.0, idx=1)]
+    write_summary_tables(
+        base, [("", "time"), ("P", "wwpr")], ["DAYS", "SM3/DAY"], [[2.0, 7.0]]
+    )
+    _, info = apply_summary_responses(base, steps, gas=gas)
+    assert info["matched_reports"] == 1
+    assert info["maximum_residual_days"] == 0.0
+    assert steps[0] == empty
+    assert steps[1]["wells"][0]["responses"]["wwpr"] == 7.0

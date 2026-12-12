@@ -311,6 +311,69 @@ runs also score gas rate. Missing, shut-in and prescribed responses are
 excluded from the corresponding metrics. A count of zero gives a null
 error. Use `split=val` to score validation instead.
 
+## Working with active-cell fields
+
+Export `NEW_CORPUS` in your shell so Python can open the corpus created above.
+Select the first training realization.
+This example works for either prepared layout. The field tensor passed to
+the mapping has axes for batch, active cell, report time and channel.
+
+```python
+import os
+from pathlib import Path
+
+import torch
+
+from nof.data.prepared_artifact import load_prepared_manifest
+from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.geometry import build_field_map
+
+root = Path(os.environ["NEW_CORPUS"])
+manifest = load_prepared_manifest(root / "manifest.json")
+dataset = PreparedReservoirDataset(root, manifest, split="train", normalize=False)
+inputs, _ = dataset[0]
+active_values = dataset.project_to_active_cells(inputs, batched=False).unsqueeze(0)
+mapping = build_field_map("fixed_native", dataset.grid)
+grid = mapping.encode(active_values)
+active_again = mapping.decode(grid)
+torch.testing.assert_close(active_again, active_values, rtol=0, atol=0)
+```
+
+The native mapping preserves each active value in a round trip. For fixed
+trilinear interpolation, select `fixed_geometric` and provide a regular
+`latent_shape`. This mapping uses logical IJK positions and cell measure.
+
+### Restoring a fixed-map field operator
+
+The composed operator's PyTorch state dictionary contains the core weights
+and the mapping buffers. To restore it, keep the core architecture settings,
+mapping mode, latent shape and prepared geometry fingerprint with your run.
+Build a fresh core from the same settings. Use the verified geometry from
+the prepared corpus (the `grid` attribute of a `PreparedReservoirDataset` instance).
+
+For example, after saving `torch.save(operator.state_dict(), path)`, restore
+the operator with the following function.
+
+```python
+import torch
+
+from nof.geometry import build_field_map, compose_field_mapping
+
+
+def restore_operator(core, geometry, path, *, mode, latent_shape, fingerprint):
+    if geometry.fingerprint != fingerprint:
+        raise ValueError("The prepared geometry differs from the training run")
+    mapping = build_field_map(mode, geometry, latent_shape=latent_shape)
+    operator = compose_field_mapping(core, mapping)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    operator.load_state_dict(state, strict=True)
+    return operator.eval()
+```
+
+Use `fixed_native` or `fixed_geometric` with its original latent shape.
+The strict load checks the core and projection keys; the mapping also checks
+the rebuilt geometry buffers against the saved values.
+
 ## Geometry and verification
 
 Target rows follow active-cell order. The reader interpolates each corner along
