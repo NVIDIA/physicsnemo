@@ -91,6 +91,18 @@ def test_fourier_extends_only_missing_bins(modes, shape, expected):
     assert out.shape == (1, *shape, 1, 1)
 
 
+@pytest.mark.parametrize("padding", ["auto", 0, 8])
+def test_shared_packed_primary_requires_nonempty_history(padding):
+    model = _model(_branch(), padding=padding)
+    x = torch.empty(1, 4, 4, 0, 2)
+    message = (
+        r"Expected tensor of shape \(B, H, W, T, C\) but got tensor of shape "
+        r"\(1, 4, 4, 0, 2\).*nonempty history"
+    )
+    with pytest.raises(ValueError, match=message):
+        model(x)
+
+
 def test_fourier_preserves_periodic_shifts_on_an_admissible_grid():
     net = _model(_branch((3, 3)))
     x = torch.randn(1, 7, 5, 1, 2)
