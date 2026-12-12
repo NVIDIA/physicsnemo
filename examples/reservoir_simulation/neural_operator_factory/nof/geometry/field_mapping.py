@@ -194,7 +194,8 @@ class FixedGridMap(_FieldMap):
         count = torch.bincount(self.indices[contributes], minlength=self.mass.numel())
         actual = saved.double()
         expected = self.mass.double()
-        precision = torch.finfo(self.mass.dtype)
+        # Mass was accumulated in float32 even if the buffers were later cast.
+        precision = torch.finfo(torch.float32)
         # Each addition incurs at most half an epsilon times the final scale
         # for nonnegative terms. Allow that roundoff for both reduction orders.
         scale = torch.maximum(actual, expected).clamp_min(precision.tiny)
@@ -331,7 +332,20 @@ def build_field_map(
 
 
 class FixedPointCloudOperator(nn.Module):
-    """Apply a dense field operator to fixed-map active-cell inputs and history."""
+    r"""Apply a dense field operator on an ordered set of active cells.
+
+    Parameters
+    ----------
+    core : torch.nn.Module
+        Field operator that accepts channel-last grid inputs.
+    mapping : NativeGridMap or FixedGridMap
+        Prepared projection used for both encoding and decoding.
+
+    Notes
+    -----
+    For a PyTorch state-dictionary checkpoint, reconstruct the core and map
+    from their settings and verified geometry before loading the saved state.
+    """
 
     def __init__(self, core: nn.Module, mapping: NativeGridMap | FixedGridMap):
         super().__init__()
@@ -359,7 +373,28 @@ class FixedPointCloudOperator(nn.Module):
         *,
         query_coordinates: Tensor | None = None,
     ) -> Tensor:
-        """Encode ordered spatial inputs and gather forecasts back to their rows."""
+        r"""Evaluate the grid operator and return predictions in input cell order.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input features of shape ``(B, N, T, C)`` for ``N`` active cells.
+        target_times : torch.Tensor, optional
+            Shared forecast times passed to the core. When both query arguments
+            are omitted, the final feature of the first batch and cell supplies
+            the times, which must be shared across the batch.
+        x_branch2 : torch.Tensor, optional
+            Spatial history ``(B, N, T2, C2)`` on the same cells, or a global
+            vector ``(B, C2)`` passed directly to the core.
+        query_coordinates : torch.Tensor, optional
+            Explicit space-time queries on the latent grid, passed directly to
+            the core in place of ``target_times``.
+
+        Returns
+        -------
+        torch.Tensor
+            Forecasts of shape ``(B, N, K, C_out)`` for ``K`` query times.
+        """
         grid = self.mapping.encode(x)
         second = x_branch2
         if second is not None:

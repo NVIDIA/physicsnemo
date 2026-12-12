@@ -29,7 +29,34 @@ from .unet_operator import FieldOperator, RecipeSpatialBranch, RecipeUNetOperato
 
 
 class TrunkMLP(FullyConnected):
-    r"""Fully connected query trunk with an optional activation on its last layer."""
+    r"""Encode forecast coordinates with a configurable final activation.
+
+    Parameters
+    ----------
+    in_features : int
+        Number of coordinates per query.
+    layer_size : int
+        Width of each hidden layer.
+    out_features : int
+        Number of latent features produced per query.
+    num_layers : int
+        Number of hidden layers.
+    activation_fn : str
+        Activation for the hidden layers.
+    output_activation : bool or str
+        False selects a linear output. True uses the hidden activation. A string
+        selects the output activation by name.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Query coordinates with final dimension :math:`D_{in}`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Trunk features with the same leading axes and final dimension :math:`D_{out}`.
+    """
 
     def __init__(
         self,
