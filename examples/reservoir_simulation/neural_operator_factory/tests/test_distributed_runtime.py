@@ -19,6 +19,7 @@
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -37,6 +38,13 @@ def _publication_failure(rank, rendezvous):
         timeout=timedelta(seconds=45),
     )
     try:
+        # A caller-owned group can span machines without torchrun metadata.
+        with (
+            patch("socket.gethostname", return_value=f"host-{rank}"),
+            pytest.raises(ValueError, match="one machine"),
+            forecast_device("cpu"),
+        ):
+            pytest.fail("A process group on different hosts was admitted")
         with forecast_device("cpu") as device:
             assert device == torch.device("cpu")
             with matching_workers("matching") as identity:
@@ -188,3 +196,20 @@ def test_cpu_workers_require_gloo(monkeypatch):
     monkeypatch.setattr(distributed, "dist", backend)
     with pytest.raises(ValueError, match="Gloo"), forecast_device("cpu"):
         pytest.fail("CPU workers were admitted without Gloo")
+
+
+def test_torchrun_requires_one_machine_before_rendezvous(monkeypatch):
+    """Local trajectory checks are valid only when both workers share a host."""
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    backend = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: False,
+        is_gloo_available=lambda: True,
+        init_process_group=lambda **kw: pytest.fail(
+            "A multi-node launch reached rendezvous"
+        ),
+    )
+    monkeypatch.setattr(distributed, "dist", backend)
+    with pytest.raises(ValueError, match="one machine"), forecast_device("cpu"):
+        pytest.fail("A multi-node launch was admitted")
