@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
+  without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
+  raised or returned wrong results such as a wrong `mean()`.
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.

@@ -610,7 +610,8 @@ def perform_halo_collective(
         halo_from_left = torch.empty_like(template_halo)
 
         p2p_op_list = []
-        torch.cuda.set_device(template_halo.device)
+        if template_halo.device.type == "cuda":
+            torch.cuda.set_device(template_halo.device)
 
         # Post receives
         if id_of_right is not None:
