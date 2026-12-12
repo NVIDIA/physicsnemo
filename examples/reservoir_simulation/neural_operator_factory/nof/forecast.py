@@ -1,0 +1,372 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Free-running field and well forecasts on the prepared active-cell support."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+
+import torch
+from torch import nn
+
+from nof.data.prepared_dataset import PreparedReservoirDataset
+
+
+def _report_metrics(names, sums):
+    """Report population errors in simulator units, retaining empty populations."""
+    result = {}
+    for name, (absolute, squared, count) in zip(names, sums.T.tolist(), strict=True):
+        if not math.isfinite(absolute) or not math.isfinite(squared):
+            raise ValueError(f"Nonfinite physical error for {name}")
+        result[name] = {
+            "count": int(count),
+            "mae": absolute / count if count else None,
+            "rmse": math.sqrt(squared / count) if count else None,
+        }
+    return result
+
+
+def _field_loss(predicted, reference, keywords, weights):
+    """Combine active-cell relative L2 and the sparse gas saturation's L1 loss."""
+    errors = predicted - reference
+    relative = torch.linalg.vector_norm(errors, dim=0) / torch.linalg.vector_norm(
+        reference, dim=0
+    ).clamp_min(1e-8)
+    terms = [
+        errors[:, i].abs().mean() if key == "SGAS" else relative[i]
+        for i, key in enumerate(keywords)
+    ]
+    return weights.dot(torch.stack(terms))
+
+
+def _well_steps(data, case_id, report_ids, times):
+    """Check that controls and predicted fields describe the same report sequence."""
+    case = data(case_id)
+    steps = case["steps"]
+    if case["case_id"] != case_id or [s["timestep_id"] for s in steps] != report_ids:
+        raise ValueError(f"Well and field report identities differ for {case_id}")
+    days = torch.tensor([s["time_days"] for s in steps], dtype=torch.float64)
+    if not torch.isfinite(days).all() or not (torch.diff(days) > 0).all():
+        raise ValueError(f"Invalid well report times for {case_id}")
+    elapsed = times.detach().cpu().double()
+    if not torch.allclose(elapsed - elapsed[0], days - days[0], rtol=1e-6, atol=1e-5):
+        raise ValueError(f"Well and field report times differ for {case_id}")
+    return steps
+
+
+def _score_counts(steps, keys):
+    """Count eligible targets over forecast reports so sparse wells get correct weights."""
+    return [
+        sum(
+            well["response_eligible"][key]
+            for step in steps[1:]
+            for well in step["wells"]
+        )
+        for key in keys
+    ]
+
+
+def _physical_fields(dataset, values, fields):
+    """Restore named predicted completion inputs on the canonical active rows."""
+    physical = dataset.restore_target_units(values)
+    return dict(zip(fields, physical.unbind(dim=-1), strict=True))
+
+
+def run_forecast_epoch(
+    model: nn.Module,
+    dataset: PreparedReservoirDataset,
+    *,
+    device: torch.device | str,
+    optimizer: torch.optim.Optimizer | None = None,
+    well_model: nn.Module | None = None,
+    feedback=None,
+    well_cases: Callable[[str], Mapping] | None = None,
+    well_loss_weight: float = 0.0,
+    case_order: Sequence[int] | None = None,
+    field_weights: Sequence[float] | None = None,
+    grad_clip_norm: float | None = None,
+) -> dict:
+    """Train or score one split using only its initial field and known forcing.
+
+    Each training realization contributes one optimizer update. Detached predictions
+    seed the next report. The current report's well loss can differentiate through
+    its predicted completion fields. Each nonempty response channel is weighted
+    equally after averaging over its eligible observations within the realization.
+    Metrics pool physical errors across all cases, active cells and forecast leads.
+    """
+    training = optimizer is not None
+    if grad_clip_norm is not None and (
+        not math.isfinite(grad_clip_norm) or grad_clip_norm <= 0
+    ):
+        raise ValueError("grad_clip_norm must be positive and finite")
+    if training and dataset.mode != "train":
+        raise ValueError("An optimizer may only be used on the training split")
+    if feedback is not None and well_model is None:
+        raise ValueError(
+            "Analytic feedback requires prepared well data and a temporal response model"
+        )
+    if (well_model is None) != (well_cases is None):
+        raise ValueError("Supply the well model and prepared well cases together")
+    if well_loss_weight < 0 or not math.isfinite(well_loss_weight):
+        raise ValueError("well_loss_weight must be nonnegative and finite")
+    if well_model is None and well_loss_weight:
+        raise ValueError("A well loss requires an enabled well model")
+    if not getattr(model, "consumes_previous_state", False):
+        raise ValueError(
+            "Free-running forecasting requires a previous_state second branch"
+        )
+    report_ids = list(dataset.timestep_ids)
+    if len(report_ids) < 2:
+        raise ValueError("A forecast requires a seed and at least one later report")
+    order = list(range(len(dataset))) if case_order is None else list(case_order)
+    if sorted(order) != list(range(len(dataset))) or not order:
+        raise ValueError("case_order must contain each realization in the split once")
+    time_channels = [
+        i for i, c in enumerate(dataset.input_channel_specs) if c.source == "time"
+    ]
+    if len(time_channels) != 1:
+        raise ValueError("The time trunk requires one known simulation-time feature")
+    clock = time_channels[0]
+    keywords = [s.keyword.upper() for s in dataset.target_channel_specs]
+    if field_weights is None:
+        field_weights = [1.25 if key == "PRESSURE" else 1.0 for key in keywords]
+    if len(field_weights) != len(keywords) or any(
+        not math.isfinite(w) or w <= 0 for w in field_weights
+    ):
+        raise ValueError(
+            "Supply a finite positive field weight for each target channel"
+        )
+    device = torch.device(device)
+    physical_keys = [k.lower() for k in keywords]
+    field_names = dataset.output_channel_names
+    well_names = () if well_model is None else well_model.target_names
+    field_sums = torch.zeros((3, len(keywords)), dtype=torch.float64, device=device)
+    lead_count = len(report_ids) - 1
+    field_leads = field_sums.new_zeros((lead_count, 3, len(keywords)))
+    well_leads = field_sums.new_zeros((lead_count, 3, len(well_names)))
+    well_sums = field_sums.new_zeros((3, len(well_names)))
+    field_objective = field_sums.new_zeros(())
+    well_objective = field_sums.new_zeros(())
+    coverage = {
+        "forecast_reports": 0,
+        "well_rows": 0,
+        "valid_feature_rows": 0,
+        "eligible_responses": 0,
+    }
+    per_case_wells = {}
+    feedback_counts = Counter()
+    well_cases_scored = 0
+    model.train(training)
+    if well_model is not None:
+        from wells.forecast import measure_well_responses
+
+        well_model.train(training)
+    mask = dataset.get_static_mask()
+    if mask is not None:
+        mask = mask.to(device)
+    with torch.set_grad_enabled(training):
+        for index in order:
+            name = dataset.case_names[index]
+            inputs, targets, physical_times = dataset.load_forecast_case(index)
+            inputs, targets = inputs.to(device), targets.to(device)
+            if len(keywords) == 1:
+                targets = targets.unsqueeze(-1)
+            times = dataset.project_to_active_cells(inputs[..., clock], batched=False)[
+                0
+            ]
+            if not torch.isfinite(times).all() or not (torch.diff(times) > 0).all():
+                raise ValueError(
+                    f"Simulation times must be finite and increasing for {name}"
+                )
+            state = targets[..., :1, :]
+            if mask is not None:
+                state = state.masked_fill(~mask[..., None, None], 0)
+            weights = inputs.new_tensor(field_weights)
+            steps = None
+            case_feedback = None
+            if well_model is not None:
+                steps = _well_steps(well_cases, name, report_ids, physical_times)
+                if feedback is not None:
+                    case_feedback = feedback.bind(
+                        dataset, name, steps[0], inputs.device
+                    )
+                if not training:
+                    well_index = {
+                        w: i
+                        for i, w in enumerate(
+                            sorted({w["name"] for s in steps[1:] for w in s["wells"]})
+                        )
+                    }
+                    by_name = well_sums.new_zeros((len(well_index), 3, len(well_names)))
+                expected = well_sums.new_tensor(
+                    _score_counts(steps, well_model.target_keys)
+                )
+                seen = torch.zeros_like(expected)
+                observed = expected > 0
+                has_observations = bool(observed.any())
+                well_cases_scored += int(has_observations)
+                seed_days = float(steps[0].get("delta_time_days", 0.0))
+                if not math.isfinite(seed_days) or seed_days < 0:
+                    raise ValueError(
+                        "The initial well reporting interval must be finite and nonnegative"
+                    )
+                history = {}
+                if steps[0]["wells"]:
+                    initial = dataset.project_to_active_cells(
+                        state[..., 0, :], batched=False
+                    )
+                    with torch.no_grad():
+                        well_model(
+                            steps[0],
+                            _physical_fields(dataset, initial, physical_keys),
+                            delta_time_days=seed_days,
+                            history=history,
+                        )
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            for lead in range(1, len(report_ids)):
+                forcing = inputs[..., lead - 1 : lead, :]
+                if case_feedback is not None:
+                    forcing = case_feedback.augment(forcing, steps[lead - 1])
+                prediction = model(
+                    forcing.unsqueeze(0),
+                    x_branch2=state.unsqueeze(0),
+                    target_times=times[lead : lead + 1],
+                )
+                if prediction.shape != (1, *state.shape):
+                    raise ValueError(
+                        f"Expected one forecast for every field and cell at report {report_ids[lead]}"
+                    )
+                state = prediction[0].detach()
+                if mask is not None:
+                    state = state.masked_fill(~mask[..., None, None], 0)
+                active = dataset.project_to_active_cells(
+                    prediction[0, ..., 0, :], batched=False
+                )
+                truth = dataset.project_to_active_cells(
+                    targets[..., lead, :], batched=False
+                )
+                field_term = _field_loss(active, truth, keywords, weights) / (
+                    len(report_ids) - 1
+                )
+                objective = field_term
+                field_objective += field_term.detach()
+                physical = dataset.restore_target_units(active)
+                with torch.no_grad():
+                    delta = (
+                        physical.double() - dataset.restore_target_units(truth).double()
+                    )
+                    field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
+                    field_leads[lead - 1, 1] += delta.square().sum(dim=0)
+                    field_leads[lead - 1, 2] += delta.shape[0]
+                if case_feedback is not None:
+                    predicted_fields = dict(
+                        zip(physical_keys, physical.unbind(-1), strict=True)
+                    )
+                    case_feedback.advance(steps[lead], predicted_fields)
+                if steps is not None:
+                    coverage["forecast_reports"] += 1
+                    if not steps[lead]["wells"]:
+                        history.clear()
+                if steps is not None and steps[lead]["wells"]:
+                    step = steps[lead]
+                    days = step["time_days"] - steps[lead - 1]["time_days"]
+                    fields = dict(
+                        zip(
+                            physical_keys,
+                            physical.unbind(-1),
+                            strict=True,
+                        )
+                    )
+                    frame = well_model(
+                        step, fields, delta_time_days=days, history=history
+                    )
+                    stats = measure_well_responses(frame, step)
+                    seen += stats.count
+                    coverage["well_rows"] += len(step["wells"])
+                    coverage["valid_feature_rows"] += int(frame.valid.sum())
+                    well_leads[lead - 1, 0] += stats.absolute_sum.detach()
+                    well_leads[lead - 1, 1] += stats.squared_sum.detach()
+                    well_leads[lead - 1, 2] += stats.count
+                    if not training:
+                        rows = [well_index[w] for w in frame.names]
+                        absolute = stats.absolute_by_row
+                        by_name[rows] += torch.stack(
+                            (absolute, absolute.square(), stats.mask_by_row), dim=1
+                        )
+                    if has_observations and stats.count.any():
+                        well_term = (
+                            stats.loss_sum[observed] / expected[observed].to(active)
+                        ).mean()
+                        well_objective += well_term.detach()
+                        if well_loss_weight:
+                            objective = objective + well_loss_weight * well_term
+                if not torch.isfinite(objective):
+                    raise ValueError(
+                        f"Nonfinite objective for {name} at report {report_ids[lead]}"
+                    )
+                if training:
+                    objective.backward()
+            if case_feedback is not None:
+                feedback_counts.update(case_feedback.counts)
+            if steps is not None and not torch.equal(seen, expected):
+                raise ValueError(
+                    f"Well scoring coverage differs from prepared eligibility for {name}"
+                )
+            if steps is not None and not training:
+                by_name = by_name.cpu()
+                per_case_wells[name] = {
+                    w: _report_metrics(well_names, by_name[row])
+                    for w, row in well_index.items()
+                }
+            if training:
+                if grad_clip_norm is not None:
+                    parameters = [
+                        p for group in optimizer.param_groups for p in group["params"]
+                    ]
+                    torch.nn.utils.clip_grad_norm_(
+                        parameters, grad_clip_norm, error_if_nonfinite=True
+                    )
+                optimizer.step()
+    field_sums = field_leads.sum(dim=0)
+    well_sums = well_leads.sum(dim=0)
+    coverage["eligible_responses"] = int(well_sums[2].sum())
+    return {
+        "split": dataset.mode,
+        "case_ids": [dataset.case_names[i] for i in order],
+        "seed_report_id": report_ids[0],
+        "forecast_report_ids": report_ids[1:],
+        "field": _report_metrics(field_names, field_sums),
+        "wells": _report_metrics(well_names, well_sums),
+        "by_case_well": per_case_wells,
+        "by_report": [
+            {
+                "report_id": report_id,
+                "field": _report_metrics(field_names, field_leads[i]),
+                "wells": _report_metrics(well_names, well_leads[i]),
+            }
+            for i, report_id in enumerate(report_ids[1:])
+        ],
+        "field_loss": float(field_objective) / len(order),
+        "well_loss": float(well_objective) / well_cases_scored
+        if well_cases_scored
+        else None,
+        "well_coverage": coverage,
+        "bhp_feedback": dict(feedback_counts) if feedback is not None else None,
+        "optimizer_updates": len(order) if training else 0,
+    }
