@@ -19,6 +19,9 @@ Boundaries of the flow domain that a case file does not store.
 
 - :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
   CFD box), built from constants.
+- :class:`AddHemisphereBoundaries`: the far field of a half-model domain
+  inside a hemisphere (HiLift's), split into inlet and outlet by each case's
+  freestream.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
@@ -36,6 +39,7 @@ from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.primitives.planar import structured_grid
+from physicsnemo.mesh.primitives.surfaces import hemisphere
 
 _BOX_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
 
@@ -181,4 +185,150 @@ class AddBoxBoundaries(MeshTransform):
         return (
             f"bounds={self.bounds.tolist()}, faces={self.faces}, "
             f"n_per_side={self.n_per_side}"
+        )
+
+
+@register()
+class AddHemisphereBoundaries(MeshTransform):
+    r"""Add the far field of a half-model domain inside a hemisphere.
+
+    For datasets whose case files store the body alone while the CFD domain
+    is the half space ``y >= 0`` inside a hemisphere about the origin, as
+    HiLift's is. The far field is the library's hemisphere primitive of
+    ``radius``, turned so that its pole is on ``+y`` and its equator on the
+    plane ``y = 0``, with every normal toward the origin (into the fluid). Its
+    cells are split by each case's freestream ``global_data["U_inf"]``: a cell
+    whose centroid lies upstream (``dot(centroid, U_inf) <= 0``) is in
+    ``inlet``, the rest in ``outlet``. That is the rule of
+    physicsnemo-curator's ``HemisphereBoundaries``, which wrote the far field
+    that a few HiLift case files store. Both halves keep all of the
+    hemisphere's points, so each holds the points that only the other half's
+    cells use.
+
+    On a :class:`~physicsnemo.mesh.DomainMesh` the halves join its boundaries,
+    and ``U_inf`` is read from its ``global_data``. On a bare
+    :class:`~physicsnemo.mesh.Mesh` the result is a ``DomainMesh`` with the
+    mesh as its interior and the halves as its boundaries. Apply it in the
+    files' raw coordinates, before every pose, so that the later transforms
+    move the far field with the body (for example first in a model config's
+    ``dataset_prepend_transforms``). The hemisphere is built once, and copied
+    once to each device and dtype that samples use.
+
+    The split costs one host sync per sample, which reads the inlet's cell
+    count and checks that ``U_inf`` has a direction.
+
+    Parameters
+    ----------
+    radius : float
+        The hemisphere's radius, in the files' units.
+    theta_resolution : int, default 64
+        Points around the equator.
+    phi_resolution : int, default 32
+        Points from the equator to the pole, the pole included (3,904
+        triangles at the defaults).
+
+    Raises
+    ------
+    ValueError
+        If ``radius`` is unset (a dataset file without ``domain_hemisphere``)
+        or not positive, if the sample has no ``U_inf`` of shape ``(3,)``, if
+        ``U_inf`` is zero or not finite, or, on a ``DomainMesh``, if it has a
+        boundary named ``inlet`` or ``outlet`` already.
+    """
+
+    def __init__(
+        self,
+        radius: float,
+        theta_resolution: int = 64,
+        phi_resolution: int = 32,
+    ) -> None:
+        super().__init__()
+        if radius is None:
+            raise ValueError(
+                "AddHemisphereBoundaries: radius is unset; the dataset file must "
+                "define domain_hemisphere"
+            )
+        if not radius > 0:
+            raise ValueError(
+                f"AddHemisphereBoundaries: radius must be > 0, got {radius!r}"
+            )
+        self.radius = float(radius)
+        self.theta_resolution = int(theta_resolution)
+        self.phi_resolution = int(phi_resolution)
+        mesh = hemisphere.load(
+            radius=self.radius,
+            theta_resolution=self.theta_resolution,
+            phi_resolution=self.phi_resolution,
+        )
+        ### Swapping y and z puts the pole on +y and reverses the orientation,
+        ### so the primitive's outward normals point to the origin. Since
+        ### cos(pi / 2) is not 0 in float32, the equator lies just below
+        ### y = 0; put it on the plane.
+        points = mesh.points[:, [0, 2, 1]]
+        points[:, 1] = points[:, 1].clamp(min=0.0)
+        self._mesh = Mesh(points=points, cells=mesh.cells)
+        ### The hemisphere and its centroids on each device and dtype, copied once.
+        self._placed: dict[
+            tuple[torch.device, torch.dtype], tuple[Mesh, torch.Tensor]
+        ] = {}
+
+    def _boundaries(self, global_data, like: torch.Tensor) -> dict[str, Mesh]:
+        u_inf = global_data["U_inf"] if "U_inf" in global_data.keys() else None
+        if u_inf is None or tuple(u_inf.shape) != (3,):
+            raise ValueError(
+                "AddHemisphereBoundaries: the sample needs global_data['U_inf'] of "
+                f"shape (3,), got {None if u_inf is None else tuple(u_inf.shape)}"
+            )
+        key = (like.device, like.dtype)
+        if key not in self._placed:
+            mesh = self._mesh.to(device=like.device, dtype=like.dtype)
+            self._placed[key] = (mesh, mesh.cell_centroids)
+        mesh, centroids = self._placed[key]
+        u_inf = u_inf.to(like.dtype)
+        direction = u_inf / torch.linalg.vector_norm(u_inf)
+        upstream = centroids @ direction <= 0
+        order = torch.argsort((~upstream).to(torch.uint8), stable=True)
+        ### The one host sync: the inlet's cell count, and whether U_inf has a direction.
+        n_inlet, has_direction = torch.stack(
+            [upstream.sum(), torch.isfinite(direction).all().long()]
+        ).tolist()
+        if not has_direction:
+            raise ValueError(
+                "AddHemisphereBoundaries: U_inf must be finite and nonzero"
+            )
+        cells = mesh.cells[order]
+        return {
+            "inlet": Mesh(points=mesh.points, cells=cells[:n_inlet]),
+            "outlet": Mesh(points=mesh.points, cells=cells[n_inlet:]),
+        }
+
+    def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
+        """The mesh as the interior of a ``DomainMesh`` whose boundaries are the far field."""
+        return DomainMesh(
+            interior=mesh,
+            boundaries=self._boundaries(mesh.global_data, mesh.points),
+            global_data=mesh.global_data,
+        )
+
+    def apply_to_domain(self, domain: DomainMesh) -> DomainMesh:
+        """Add the inlet and the outlet beside the domain's boundaries."""
+        taken = [n for n in ("inlet", "outlet") if n in domain.boundary_names]
+        if taken:
+            raise ValueError(
+                f"AddHemisphereBoundaries: boundaries {taken!r} exist already"
+            )
+        return DomainMesh(
+            interior=domain.interior,
+            boundaries={
+                **{n: domain.boundaries[n] for n in domain.boundary_names},
+                **self._boundaries(domain.global_data, domain.interior.points),
+            },
+            global_data=domain.global_data,
+        )
+
+    def extra_repr(self) -> str:
+        """The radius and the grid size."""
+        return (
+            f"radius={self.radius}, theta_resolution={self.theta_resolution}, "
+            f"phi_resolution={self.phi_resolution}"
         )
