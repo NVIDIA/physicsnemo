@@ -924,14 +924,24 @@ class DeepONet(Module):
         Parameters
         ----------
         x : torch.Tensor
-            Primary branch input.
+            Vector of shape :math:`(B, C_1)`, spatial field of shape
+            :math:`(B, S_1, \ldots, S_d, C_1)` or packed field of shape
+            :math:`(B, S_1, \ldots, S_d, T_1, C_1)`.
         x_branch2 : torch.Tensor
-            Global secondary input or a field on the primary grid.
+            Global vector of shape :math:`(B, C_2)` or a field on the primary
+            grid of shape :math:`(B, S_1, \ldots, S_d, C_2)`. Packed mode
+            also accepts :math:`(B, S_1, \ldots, S_d, T_2, C_2)` with
+            :math:`T_2 > 0`.
+
+        Returns
+        -------
+        None
+            The two inputs can be paired.
 
         Raises
         ------
         ValueError
-            If the secondary input cannot be paired with the primary input.
+            If the batch, spatial axes or packed history are incompatible.
         """
         prefix = x.shape[: self.dimension + 1]
         rank = self._spatial_branch_ndim + int(self.auto_pad)
@@ -1040,30 +1050,35 @@ class DeepONet(Module):
         Parameters
         ----------
         x : torch.Tensor
-            Packed input of shape :math:`(B, S_1, \ldots, S_d, T, C)`. The first
-            time slice supplies the spatial branch input.
+            Packed input of shape :math:`(B, S_1, \ldots, S_d, T, C)` with
+            :math:`T > 0`. Its first time slice supplies the spatial branch.
         x_branch2 : torch.Tensor or None
-            Optional global or spatial secondary input.
+            Optional vector :math:`(B, C_2)` or field
+            :math:`(B, S_1, \ldots, S_d, C_2)`. A packed secondary field
+            :math:`(B, S_1, \ldots, S_d, T_2, C_2)` supplies its first slice.
         target_times : torch.Tensor or None
-            Optional shared target times used to construct the trunk input.
+            Optional shared target times of shape :math:`(Q,)` or :math:`(Q, 1)`.
         query_coordinates : torch.Tensor or None
-            Explicit coordinates on the original grid, padded along with the inputs.
+            Optional explicit coordinates :math:`(B, S_1, \ldots, S_d, Q, d+1)`
+            on the original cells, padded with the inputs.
 
         Returns
         -------
         torch.Tensor
-            Channel-last predictions cropped to the input's spatial extent.
+            Channel-last predictions of shape
+            :math:`(B, S_1, \ldots, S_d, N, C_{out})` on the original cells.
+            :math:`N` counts output query times or the projected time window.
         """
         dim = self.dimension
         expected_ndim = dim + 3  # batch + spatial + time + channels
 
         if not torch.compiler.is_compiling():
-            if x.ndim != expected_ndim:
+            if x.ndim != expected_ndim or x.shape[-2] == 0:
                 spatial_doc = "H, W" if dim == 2 else "X, Y, Z"
                 raise ValueError(
-                    f"Packed-input mode (trunked) expects {expected_ndim}D "
-                    f"input (B, {spatial_doc}, T, C), got {x.ndim}D tensor "
-                    f"with shape {tuple(x.shape)}."
+                    f"Packed trunked input: Expected tensor of shape "
+                    f"(B, {spatial_doc}, T, C) but got tensor of shape {tuple(x.shape)}. "
+                    f"Expected rank {expected_ndim} with nonempty history T."
                 )
             if target_times is not None and target_times.ndim not in (1, 2):
                 raise ValueError(
@@ -1168,7 +1183,25 @@ class DeepONet(Module):
     ) -> Float[Tensor, "..."]:
         r"""Trunkless packed-input forward (xFNO-style operator).
 
-        ``x`` is channels-last ``(B, *spatial, C)``.  Steps:
+        Parameters
+        ----------
+        x : torch.Tensor
+            Channel-last branch input of shape :math:`(B, S_1, \ldots, S_d, C)`.
+        target_times : torch.Tensor or None
+            When supplied, requires ``time_modes``. Only the leading length :math:`K`
+            of a tensor with shape :math:`(K,)` or :math:`(K, L)` is used.
+
+        Returns
+        -------
+        torch.Tensor
+            Channel-last fields of shape :math:`(B, S_1, \ldots, S_d, C_{out})`
+            when ``target_times`` is omitted or :math:`K = T_{in} = S_d`.
+            Otherwise the future window has shape
+            :math:`(B, S_1, \ldots, S_{d-1}, K, C_{out})`.
+
+        Notes
+        -----
+        The packed trunkless path applies the following operations.
 
         1. **Time-axis extension** (only when ``self.time_modes is not
            None`` and ``target_times`` is provided with length
@@ -1181,7 +1214,6 @@ class DeepONet(Module):
            :math:`[T_{in} : T_{in} + K]` (the predicted future steps);
            otherwise it's sliced to :math:`[:T_{in}]`.
 
-        Output shape: ``(B, *spatial_or_K, out_channels)``.
         """
         dim = self.dimension
         expected_ndim = dim + 2  # batch + spatial + channels
