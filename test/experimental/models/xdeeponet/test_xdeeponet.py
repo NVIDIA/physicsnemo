@@ -905,6 +905,62 @@ class TestDeepONetNonRegression:
         torch.testing.assert_close(y, golden["y"], rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "with_trunk,channels,decoder",
+    [
+        (True, 1, "mlp"),
+        (False, 1, "mlp"),
+        (True, 3, "mlp"),
+        (True, 1, "temporal_projection"),
+        (False, 1, "conv"),
+    ],
+)
+def test_squeeze_unit_channel(packed, with_trunk, channels, decoder, tmp_path):
+    """The optional output layout preserves values, gradients and singleton steps."""
+
+    def build(**options):
+        return DeepONet(
+            branch1=SpatialBranch(dimension=2, width=4, num_conv_layers=1),
+            trunk=_make_trunk(out_features=4) if with_trunk else None,
+            dimension=2,
+            width=4,
+            out_channels=channels,
+            decoder_type=decoder,
+            output_window=1 if decoder == "temporal_projection" else None,
+            auto_pad=packed,
+            padding=1 if packed else 0,
+            **options,
+        ).eval()
+
+    grid = torch.randn(1, 1, 5, 2, requires_grad=True)
+    if packed and with_trunk:
+        args = (grid.unsqueeze(-2),)
+    elif with_trunk:
+        args = (grid, torch.ones(1, 1))
+    else:
+        args = (grid,)
+
+    reference = build()
+    expected = reference(*args)
+    expected_shape = (1, 1, 5, 1, channels) if with_trunk else (1, 1, 5, channels)
+    assert expected.shape == expected_shape
+    model = build(squeeze_unit_channel=True)
+    model.load_state_dict(reference.state_dict())
+    actual = model(*args)
+    expected_layout = expected.squeeze(-1) if channels == 1 else expected
+    torch.testing.assert_close(actual, expected_layout, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), grid)[0],
+        torch.autograd.grad(expected.sum(), grid)[0],
+    )
+
+    checkpoint = tmp_path / "operator.mdlus"
+    model.save(str(checkpoint))
+    restored = Module.from_checkpoint(str(checkpoint)).eval()
+    torch.testing.assert_close(restored(*args), expected_layout, rtol=0, atol=0)
+
+
 class TestDeepONetTimeAxisExtend:
     """Time-axis-extend (xFNO-style autoregressive bundling).
 
