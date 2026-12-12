@@ -598,7 +598,8 @@ def test_gc_survivors_are_frozen_once_after_the_first_epoch(
             return 1
 
     loader = Loader()
-    data = (loader, loader, None, {"targets": {"pressure": "scalar"}})
+    info = {"targets": {"pressure": "scalar"}, "metric_spatial_dims": 3}
+    data = (loader, loader, None, info)
     for name, value in {
         "DistributedManager": Dist,
         "build_dataloaders": lambda cfg, **kwargs: data,

@@ -186,9 +186,10 @@ class MetricCalculator:
 
     Args:
         target_config: ``{name: scalar|vector}`` mapping.
-        n_spatial_dims: Vector field dimensionality (used to label
-            components when ``> len(VECTOR_COMPONENTS)`` falls back to
-            integer indices).
+        n_spatial_dims: Vector field dimensionality: the leading components
+            that get per-component keys (labels past
+            ``len(VECTOR_COMPONENTS)`` fall back to integer indices). The
+            aggregate vector key still covers every component.
         metrics: Names of metrics to compute. Subset of
             ``METRIC_FUNCTIONS``. Defaults to :data:`DEFAULT_METRICS`.
         prefix: Optional prefix on the returned metric keys.
@@ -337,9 +338,8 @@ class MetricCalculator:
                         self._metrics_for_tensor(p, t, (name,), weights, fraction)
                     )
                 else:  # vector
-                    n_components = p.shape[-1]
-                    ### Per-component metrics.
-                    for i in range(n_components):
+                    ### Per-component metrics, over the spatial axes only.
+                    for i in range(min(self.n_spatial_dims, p.shape[-1])):
                         comp = (
                             VECTOR_COMPONENTS[i]
                             if i < len(VECTOR_COMPONENTS)

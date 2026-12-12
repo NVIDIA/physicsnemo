@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- Unified external aero recipe: a dataset file's `metric_spatial_dims` caps the
+  per-axis metric keys. AirfRANS sets it to 2, since a relative error of its zero
+  z velocity is meaningless.
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
