@@ -188,6 +188,19 @@ class _CasePressures:
         # Use freshly zeroed planes: missing gauges and all off-support cells stay
         # at the exact normalized sentinel, including when a well changes role.
         planes = forcing.new_zeros((*forcing.shape[:-1], len(CHANNELS)))
+        limit = torch.finfo(forcing.dtype).max
+
+        def normalize(value, column):
+            mean, std, _ = self.scaling[column]
+            result = (value - mean) / std
+            if not -limit <= result <= limit:
+                raise ValueError(
+                    f"Normalized BHP feedback exceeds the range of {forcing.dtype} "
+                    f"at report {self.report_id}. Check the training gauge scales "
+                    "or use a wider field input dtype."
+                )
+            return result
+
         if self.seed_support is not None:
             support = self.seed_support
             if support and any(row[2] == 0 for row in self.scaling):
@@ -199,22 +212,17 @@ class _CasePressures:
                 raise ValueError("Expected unique, active declared BHP completion rows")
             if cells:
                 raw = completion_gauges(step, support)
-                values = planes.new_tensor(
-                    [
-                        value
-                        for rows, value in zip(support.values(), raw, strict=True)
-                        for _ in rows
-                    ]
-                )
-                mean, std, _ = zip(*self.scaling, strict=True)
+                values = []
+                for rows, pair in zip(support.values(), raw, strict=True):
+                    if rows:
+                        scaled = tuple(normalize(v, c) for c, v in enumerate(pair))
+                        values.extend([scaled] * len(rows))
                 position = (
                     (cells,)
                     if self.ijk is None
                     else tuple(self.ijk[cells].T.to(planes.device).unbind())
                 )
-                planes[(*position, 0, slice(None))] = (
-                    values - planes.new_tensor(mean)
-                ) / planes.new_tensor(std)
+                planes[(*position, 0, slice(None))] = planes.new_tensor(values)
             return torch.cat((forcing, planes), dim=-1)
 
         entries = {}
@@ -242,10 +250,7 @@ class _CasePressures:
                 entries[key] = value
         if entries:
             rows, columns = zip(*entries)
-            values = [
-                (v - self.scaling[c][0]) / self.scaling[c][1]
-                for (_, c), v in entries.items()
-            ]
+            values = [normalize(v, c) for (_, c), v in entries.items()]
             if self.ijk is None:
                 position = (list(rows),)
             else:

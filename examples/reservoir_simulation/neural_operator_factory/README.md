@@ -338,7 +338,8 @@ The supplied-state approximation uses that initial composition as its
 undersaturated reference. The gas calculation uses the saturated PVTG curve.
 These assumptions should match the intended reservoir model.
 
-The seed report supplies observed BHP for connected wells. When the preceding
+If any wells are connected at the forecast origin, at least one of them must
+have a finite, positive observed BHP to seed the feedback. When the preceding
 restart report is available, its elapsed time sets the first interval for the
 temporal head. Without that report the interval defaults to zero. On later reports,
 the solver uses predicted completion fields, connection factors, depth and
@@ -348,7 +349,9 @@ present well. Missing pressures occupy zero in normalized input space.
 For a rate-controlled well, the solver checks the unconstrained pressure before
 applying the scheduled BHP limit. Very small mobility or an unconstrained
 pressure magnitude of 10,000 bar or more can therefore trigger a held gauge.
-The two role-specific scalers use training cases only. The evaluation report
+The two role-specific scalers use training cases only. If a normalized gauge
+exceeds the field input dtype's range, check the training gauge scales or
+select a wider input dtype. The evaluation report
 records accepted, held and unavailable pressures alongside learned well errors.
 `reported_bhp_source` identifies the learned head when it is active.
 `bhp_feedback_source` identifies the pressure input used for the next field step.
@@ -387,6 +390,69 @@ in surface m³/day. Oil/water runs score BHP, oil and water rates. Oil/water/gas
 runs also score gas rate. Missing, shut-in and prescribed responses are
 excluded from the corresponding metrics. A count of zero gives a null
 error. Use `split=val` to score validation instead.
+
+## Working with active-cell fields
+
+Export `NEW_CORPUS` in your shell so Python can open the corpus created above.
+Select the first training realization.
+This example works for either prepared layout. The field tensor passed to
+the mapping has axes for batch, active cell, report time and channel.
+
+```python
+import os
+from pathlib import Path
+
+import torch
+
+from nof.data.prepared_artifact import load_prepared_manifest
+from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.geometry import build_field_map
+
+root = Path(os.environ["NEW_CORPUS"])
+manifest = load_prepared_manifest(root / "manifest.json")
+dataset = PreparedReservoirDataset(root, manifest, split="train", normalize=False)
+inputs, _ = dataset[0]
+active_values = dataset.project_to_active_cells(inputs, batched=False).unsqueeze(0)
+mapping = build_field_map("fixed_native", dataset.grid)
+grid = mapping.encode(active_values)
+active_again = mapping.decode(grid)
+torch.testing.assert_close(active_again, active_values, rtol=0, atol=0)
+```
+
+The native mapping preserves each active value in a round trip. For fixed
+trilinear interpolation, select `fixed_geometric` and provide a regular
+`latent_shape`. This mapping uses logical IJK positions and cell measure.
+
+### Restoring a fixed-map field operator
+
+The composed operator's PyTorch state dictionary contains the core weights
+and the mapping buffers. To restore it, keep the core architecture settings,
+mapping mode, latent shape and prepared geometry fingerprint with your run.
+Build a fresh core from the same settings. Use the verified geometry from
+the prepared corpus (the `grid` attribute of a `PreparedReservoirDataset` instance).
+
+For example, after saving `torch.save(operator.state_dict(), path)`, restore
+the operator with the following function.
+
+```python
+import torch
+
+from nof.geometry import build_field_map, compose_field_mapping
+
+
+def restore_operator(core, geometry, path, *, mode, latent_shape, fingerprint):
+    if geometry.fingerprint != fingerprint:
+        raise ValueError("The prepared geometry differs from the training run")
+    mapping = build_field_map(mode, geometry, latent_shape=latent_shape)
+    operator = compose_field_mapping(core, mapping)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    operator.load_state_dict(state, strict=True)
+    return operator.eval()
+```
+
+Use `fixed_native` or `fixed_geometric` with its original latent shape.
+The strict load checks the core and projection keys; the mapping also checks
+the rebuilt geometry buffers against the saved values.
 
 ## Geometry and verification
 

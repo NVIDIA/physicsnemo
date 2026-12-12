@@ -246,7 +246,10 @@ def read_well_schedule(deck, source_root, *, gas: bool | None = None):
                 status = (_item(row, 1) or "OPEN").upper()
                 if status not in {"OPEN", "SHUT", "STOP"} or name not in states[-1]:
                     raise ValueError(f"Unsupported WELOPEN declaration for {name!r}")
-                if any(v is not None and int(v) != 0 for v in row[2:]):
+                # Explicit zero selects all matching connections. Only defaulted
+                # selectors change the declared status of the whole well.
+                selectors = [int(value) for value in row[2:] if value is not None]
+                if selectors:
                     context.append(
                         {"time_days": days[-1], "keyword": key, "records": [row]}
                     )
