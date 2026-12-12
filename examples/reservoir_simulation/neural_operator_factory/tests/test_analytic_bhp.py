@@ -205,3 +205,54 @@ def test_undersaturated_oil_and_wet_gas_surface_rate():
     predicted, ok = solver({"wells": [_well("gas", "GRAT", 18.0)]}, fields, static)
     torch.testing.assert_close(predicted, predicted.new_tensor([249.0]))
     assert ok.tolist() == [True]
+
+
+@pytest.mark.parametrize("phase", ["oil_water_v1", "three_phase_v1"])
+def test_mixed_wells_switch_from_rate_to_bhp_control(phase):
+    """Reuse a case binding as the producer and injector change control modes."""
+    solver = AnalyticBHP(fluid_spec(phase), phase_profile=phase)
+    fields, static = _inputs(phase)
+    binding = solver.bind_case(static, 2, fields["pressure"].device)
+    producer = _well("producer", "WRAT", 5.0)
+    injector = _well("injector", "RATE", 20.0, injector=True, cell=1)
+    step = {"wells": [producer, injector]}
+
+    # Unit volume factors and viscosities give water and injection connection
+    # weights of 0.5 and 2.0. Production lowers BHP and injection raises it.
+    rates, ok = solver(step, fields, binding)
+    torch.testing.assert_close(rates, rates.new_tensor([190.0, 230.0]))
+    assert ok.all()
+
+    producer["control"]["bhp_limit"] = 195.0
+    injector["control"]["bhp_limit"] = 225.0
+    limited, ok = solver(step, fields, binding)
+    torch.testing.assert_close(limited, limited.new_tensor([195.0, 225.0]))
+    assert ok.all()
+
+    producer["control"].update(mode="BHP", bhp_limit=180.0)
+    injector["control"].update(mode="BHP", bhp_limit=240.0)
+    pinned, ok = solver(step, fields, binding)
+    assert pinned.tolist() == [180.0, 240.0]
+    assert ok.all()
+
+
+@pytest.mark.parametrize("phase", ["oil_water_v1", "three_phase_v1"])
+def test_bhp_acceptance_uses_returned_precision(phase):
+    """An unrepresentable prescribed pressure is refused for its well only."""
+    solver = AnalyticBHP(fluid_spec(phase), phase_profile=phase)
+    fields, static = _inputs(phase)
+    step = {
+        "wells": [
+            _well("producer", "BHP", 180),
+            _well("injector", "BHP", 70000, injector=True),
+        ]
+    }
+    full, valid = solver(step, fields, static)
+    assert valid.tolist() == [True, True]
+    assert full.tolist() == [180.0, 70000.0]
+
+    fields = {key: value.half() for key, value in fields.items()}
+    result, valid = solver(step, fields, static)
+    assert result.dtype == torch.float16
+    assert valid.tolist() == [True, False]
+    assert result[0].item() == 180.0 and result[1].isnan()
