@@ -122,8 +122,13 @@ def _owner_of(index_flat: torch.Tensor, offsets: list[int]) -> torch.Tensor:
     torch.Tensor
         Rank index in ``[0, W)`` per position.
     """
-    bounds = torch.tensor(offsets[1:-1], dtype=torch.int64, device=index_flat.device)
-    return torch.bucketize(index_flat, bounds, right=True)
+    # Python-int comparisons avoid building a device tensor of boundaries
+    # (a blocking host-to-device copy). Equivalent to
+    # ``bucketize(index_flat, offsets[1:-1], right=True)``.
+    owner = torch.zeros_like(index_flat, dtype=torch.int64)
+    for b in offsets[1:-1]:
+        owner += index_flat >= b
+    return owner
 
 
 def _rank_request_slice(n_requests: int, rank: int, world_size: int) -> tuple[int, int]:
