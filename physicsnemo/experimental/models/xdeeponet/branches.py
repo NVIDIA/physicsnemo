@@ -225,10 +225,15 @@ def _require_same_convolution(conv: nn.Conv2d | nn.Conv3d) -> None:
     conv : torch.nn.Conv2d or torch.nn.Conv3d
         Spatial convolution in a packed grid branch.
 
+    Returns
+    -------
+    None
+        The convolution preserves the grid extent.
+
     Raises
     ------
     ValueError
-        If the configuration does not preserve the extent on all axes.
+        If the kernel is even or a spatial extent changes.
     """
     if any(k % 2 == 0 for k in conv.kernel_size) or any(
         stride != 1 or 2 * pad != dilation * (kernel - 1)
