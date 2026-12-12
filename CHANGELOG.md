@@ -189,6 +189,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
+- `from_pyvista` needs much less time and memory to check VTK's polygon splits on
+  surfaces of millions of polygons, with the same output. The check now runs a few
+  thousand polygons at a time.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
