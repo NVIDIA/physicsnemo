@@ -603,17 +603,25 @@ def apply_grad_to_points(
     Returns:
         torch.Tensor: The gradient with respect to the input points.
     """
+    grad_dtype = grad_points_out.dtype
+    # Warp kernels operate on float32 vec3 arrays; accumulate in float32 and
+    # cast back when the upstream gradient is in reduced precision (e.g. bf16/fp16).
+    grad_points_f32 = (
+        grad_points_out.to(torch.float32)
+        if grad_dtype != torch.float32
+        else grad_points_out
+    )
     point_grads = torch.zeros(
-        points_shape, dtype=grad_points_out.dtype, device=grad_points_out.device
+        points_shape, dtype=torch.float32, device=grad_points_out.device
     )
 
     wp_launch_device, wp_launch_stream = FunctionSpec.warp_launch_context(
-        grad_points_out
+        grad_points_f32
     )
 
     # Make sure the inputs are contiguous:
-    if not grad_points_out.is_contiguous():
-        grad_points_out = grad_points_out.contiguous()
+    if not grad_points_f32.is_contiguous():
+        grad_points_f32 = grad_points_f32.contiguous()
     if not indexes.is_contiguous():
         indexes = indexes.contiguous()
     if not point_grads.is_contiguous():
@@ -633,7 +641,7 @@ def apply_grad_to_points(
                     for b_idx in range(B):
                         mask = indexes[0] == b_idx
                         b_indexes = indexes[1:, mask]
-                        b_grad_out = grad_points_out[mask]
+                        b_grad_out = grad_points_f32[mask]
                         if b_indexes.shape[1] > 0:
                             wp.launch(
                                 kernel=scatter_add_unlimited,
@@ -663,7 +671,7 @@ def apply_grad_to_points(
                         inputs=[
                             wp.from_torch(indexes, dtype=wp.int32, return_ctype=True),
                             wp.from_torch(
-                                grad_points_out, dtype=wp.vec3, return_ctype=True
+                                grad_points_f32, dtype=wp.vec3, return_ctype=True
                             ),
                             wp.from_torch(
                                 point_grads, dtype=wp.vec3, return_ctype=True
@@ -680,7 +688,7 @@ def apply_grad_to_points(
             if indexes.ndim == 2:
                 indexes = indexes.unsqueeze(0)
                 num_neighbors = num_neighbors.unsqueeze(0)
-                grad_points_out = grad_points_out.unsqueeze(0)
+                grad_points_f32 = grad_points_f32.unsqueeze(0)
                 point_grads = point_grads.unsqueeze(0)
 
             B = indexes.shape[0]
@@ -690,7 +698,7 @@ def apply_grad_to_points(
                 inputs=[
                     wp.from_torch(indexes, dtype=wp.int32, return_ctype=True),
                     wp.from_torch(num_neighbors, dtype=wp.int32, return_ctype=True),
-                    wp.from_torch(grad_points_out, dtype=wp.vec3, return_ctype=True),
+                    wp.from_torch(grad_points_f32, dtype=wp.vec3, return_ctype=True),
                     wp.from_torch(point_grads, dtype=wp.vec3, return_ctype=True),
                 ],
                 device=wp_launch_device,
@@ -700,6 +708,9 @@ def apply_grad_to_points(
 
             if point_grads.shape[0] == 1 and len(points_shape) == 2:
                 point_grads = point_grads.squeeze(0)
+
+    if grad_dtype != torch.float32:
+        point_grads = point_grads.to(grad_dtype)
 
     return point_grads
 

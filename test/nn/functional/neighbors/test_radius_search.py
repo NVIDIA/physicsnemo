@@ -973,3 +973,66 @@ def test_radius_search_warp_forward_leaves_grad_unset(device: str, dim: int):
     # With 1 or 2 coordinates, Warp gets padded copies, which are not leaf
     # tensors, so reading their .grad would warn.
     assert not [w for w in caught if ".grad attribute" in str(w.message)]
+
+
+# Validate reduced-precision backward gradients through Warp radius_search.
+@requires_module("warp")
+@pytest.mark.parametrize("precision", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("max_points", [16, None])
+@pytest.mark.parametrize("batched", [False, True])
+def test_radius_search_warp_reduced_precision_backward(
+    device: str,
+    precision: torch.dtype,
+    max_points: int | None,
+    batched: bool,
+):
+    torch.manual_seed(42)
+    batch = (2,) if batched else ()
+    pts_rp = torch.randn(*batch, 88, 3, device=device).to(precision)
+    qrs_rp = torch.randn(*batch, 57, 3, device=device).to(precision)
+
+    pts = pts_rp.detach().clone().requires_grad_(True)
+    qrs = qrs_rp.detach().clone().requires_grad_(True)
+    _, out_points = radius_search(
+        pts,
+        qrs,
+        radius=0.5,
+        max_points=max_points,
+        return_dists=False,
+        return_points=True,
+        implementation="warp",
+    )
+    assert out_points.dtype == precision
+    out_points.sum().backward()
+    assert pts.grad is not None
+    assert pts.grad.dtype == precision
+    assert torch.isfinite(pts.grad).all()
+
+    # Compare against float32 reference run on bit-identical coordinates.
+    pts_ref = pts_rp.detach().to(torch.float32).requires_grad_(True)
+    qrs_ref = qrs_rp.detach().to(torch.float32)
+    _, out_ref = radius_search(
+        pts_ref,
+        qrs_ref,
+        radius=0.5,
+        max_points=max_points,
+        return_dists=False,
+        return_points=True,
+        implementation="torch",
+    )
+    out_ref.sum().backward()
+    assert pts_ref.grad is not None
+    if max_points is None:
+        torch.testing.assert_close(
+            pts.grad.to(torch.float32), pts_ref.grad, atol=1e-2, rtol=1e-2
+        )
+    else:
+        # When saturated, Warp max_points order may differ from torch topk, but
+        # non-zero per-point integer counts stay bounded by query count and total
+        # gradient mass equals the total selected slots.
+        torch.testing.assert_close(
+            pts.grad.to(torch.float32).sum(),
+            pts_ref.grad.sum(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
