@@ -993,46 +993,72 @@ def test_radius_search_warp_reduced_precision_backward(
 
     pts = pts_rp.detach().clone().requires_grad_(True)
     qrs = qrs_rp.detach().clone().requires_grad_(True)
-    _, out_points = radius_search(
+    radius = 0.5
+    indices, out_points = radius_search(
         pts,
         qrs,
-        radius=0.5,
+        radius=radius,
         max_points=max_points,
         return_dists=False,
         return_points=True,
         implementation="warp",
     )
     assert out_points.dtype == precision
-    out_points.sum().backward()
+    grad_out = torch.randn_like(out_points)
+    out_points.backward(grad_out)
     assert pts.grad is not None
     assert pts.grad.dtype == precision
     assert torch.isfinite(pts.grad).all()
 
-    # Compare against float32 reference run on bit-identical coordinates.
-    pts_ref = pts_rp.detach().to(torch.float32).requires_grad_(True)
-    qrs_ref = qrs_rp.detach().to(torch.float32)
-    _, out_ref = radius_search(
-        pts_ref,
-        qrs_ref,
-        radius=0.5,
-        max_points=max_points,
-        return_dists=False,
-        return_points=True,
-        implementation="torch",
-    )
-    out_ref.sum().backward()
-    assert pts_ref.grad is not None
     if max_points is None:
+        # Compare against float32 reference run on bit-identical coordinates.
+        pts_ref = pts_rp.detach().to(torch.float32).requires_grad_(True)
+        qrs_ref = qrs_rp.detach().to(torch.float32)
+        _, out_ref = radius_search(
+            pts_ref,
+            qrs_ref,
+            radius=radius,
+            max_points=None,
+            return_dists=False,
+            return_points=True,
+            implementation="torch",
+        )
+        # Unlimited order can differ between backends, so compare uniform sum
+        # gradients per point against the torch float32 reference.
+        pts_u = pts_rp.detach().clone().requires_grad_(True)
+        _, out_u = radius_search(
+            pts_u,
+            qrs_rp,
+            radius=radius,
+            max_points=None,
+            return_dists=False,
+            return_points=True,
+            implementation="warp",
+        )
+        out_u.sum().backward()
+        out_ref.sum().backward()
+        assert pts_u.grad is not None and pts_ref.grad is not None
         torch.testing.assert_close(
-            pts.grad.to(torch.float32), pts_ref.grad, atol=1e-2, rtol=1e-2
+            pts_u.grad.to(torch.float32), pts_ref.grad, atol=1e-2, rtol=1e-2
         )
     else:
-        # When saturated, Warp max_points order may differ from torch topk, but
-        # non-zero per-point integer counts stay bounded by query count and total
-        # gradient mass equals the total selected slots.
+        # Verify exact per-point and per-batch gradient routing against Warp's
+        # selected indices and valid neighbor slots using non-uniform grad_out.
+        pts_f32 = pts_rp.detach().to(torch.float32)
+        qrs_f32 = qrs_rp.detach().to(torch.float32)
+        dist_sq = ((qrs_f32.unsqueeze(-2) - pts_f32.unsqueeze(-3)) ** 2).sum(dim=-1)
+        num_used = (dist_sq <= radius * radius).sum(dim=-1, keepdim=True).clamp(
+            max=max_points
+        )
+        used = torch.arange(max_points, device=device) < num_used
+        *batch_idx, _, _ = torch.nonzero(used, as_tuple=True)
+        point_idx = indices[used].to(torch.long)
+        expected = torch.zeros_like(pts_f32)
+        expected.index_put_(
+            (*batch_idx, point_idx),
+            grad_out[used].to(torch.float32),
+            accumulate=True,
+        )
         torch.testing.assert_close(
-            pts.grad.to(torch.float32).sum(),
-            pts_ref.grad.sum(),
-            atol=1e-2,
-            rtol=1e-2,
+            pts.grad.to(torch.float32), expected, atol=1e-2, rtol=1e-2
         )
