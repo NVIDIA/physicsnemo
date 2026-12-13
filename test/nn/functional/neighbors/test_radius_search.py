@@ -1012,4 +1012,23 @@ def test_radius_search_warp_many_points_few_queries(
         idx_w, pts_w, dist_w = res_w
         assert idx_w.shape == (*batch, 4, max_points)
         assert pts_w.shape == (*batch, 4, max_points, 3)
-        assert (dist_w <= radius + 1e-6).all()
+        assert dist_w.shape == (*batch, 4, max_points)
+
+        reference = torch.cdist(queries.double(), points.double())
+        within = reference <= radius
+        num_used = within.sum(dim=-1, keepdim=True).clamp(max=max_points)
+        used = torch.arange(max_points, device=device) < num_used
+        *batch_idx, query_idx, _ = torch.nonzero(used, as_tuple=True)
+        point_idx = idx_w[used].to(torch.long)
+        assert within[(*batch_idx, query_idx, point_idx)].all()
+        found = torch.zeros_like(within)
+        found[(*batch_idx, query_idx, point_idx)] = True
+        assert found.sum() == used.sum()
+        torch.testing.assert_close(pts_w[used], points[(*batch_idx, point_idx)])
+        torch.testing.assert_close(
+            dist_w[used],
+            reference[(*batch_idx, query_idx, point_idx)].to(dist_w.dtype),
+        )
+        assert (idx_w[~used] == 0).all()
+        assert (pts_w[~used] == 0).all()
+        assert (dist_w[~used] == 0).all()
