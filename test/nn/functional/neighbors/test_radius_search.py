@@ -973,3 +973,43 @@ def test_radius_search_warp_forward_leaves_grad_unset(device: str, dim: int):
     # With 1 or 2 coordinates, Warp gets padded copies, which are not leaf
     # tensors, so reading their .grad would warn.
     assert not [w for w in caught if ".grad attribute" in str(w.message)]
+
+
+# Validate HashGrid capacity reservation when N_points >> N_queries.
+@requires_module("warp")
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("max_points", [12, None])
+def test_radius_search_warp_many_points_few_queries(
+    device: str, batched: bool, max_points: int | None
+):
+    torch.manual_seed(7)
+    batch = (2,) if batched else ()
+    points = torch.randn(*batch, 512, 3, device=device)
+    queries = torch.randn(*batch, 4, 3, device=device)
+    radius = 0.65
+
+    res_w = radius_search(
+        points,
+        queries,
+        radius=radius,
+        max_points=max_points,
+        return_dists=True,
+        return_points=True,
+        implementation="warp",
+    )
+    res_t = radius_search(
+        points,
+        queries,
+        radius=radius,
+        max_points=max_points,
+        return_dists=True,
+        return_points=True,
+        implementation="torch",
+    )
+    if max_points is None:
+        RadiusSearch.compare_forward(res_w, res_t)
+    else:
+        idx_w, pts_w, dist_w = res_w
+        assert idx_w.shape == (*batch, 4, max_points)
+        assert pts_w.shape == (*batch, 4, max_points, 3)
+        assert (dist_w <= radius + 1e-6).all()
