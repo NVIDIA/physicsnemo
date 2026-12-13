@@ -68,19 +68,20 @@ def test_report_local_names_geometry_controls_and_signed_responses(tmp_path, gas
     assert steps[3]["wells"][0]["observed_status"] == "SHUT"
 
 
-def test_split_reports_preserve_filename_identity(tmp_path):
+@pytest.mark.parametrize("gas", [False, True])
+def test_split_reports_preserve_filename_identity(tmp_path, gas):
     """Join sparse split files by report ID whether or not they include SEQNUM."""
     a, b = tmp_path / "a.X0002", tmp_path / "a.X0011"
-    a.write_bytes(well_report(2, [], gas=True))
+    a.write_bytes(well_report(2, [], gas=gas))
     b.write_bytes(
         keyword("SEQNUM", [11], ">i4")
-        + well_report(11, [{"name": "P", "ijk": []}], gas=True)
+        + well_report(11, [{"name": "P", "ijk": []}], gas=gas)
     )
-    rows = read_well_steps([b, a], [2, 11], _GRID, gas=True)
+    rows = read_well_steps([b, a], [2, 11], _GRID, gas=gas)
     assert [s["timestep_id"] for s in rows] == [2, 11]
     assert rows[-1]["wells"][0]["completions"] == []
     with pytest.raises(ValueError, match="missing prepared timesteps"):
-        read_well_steps([a, b], [0], _GRID, gas=True)
+        read_well_steps([a, b], [0], _GRID, gas=gas)
 
 
 @pytest.mark.parametrize(
@@ -134,3 +135,24 @@ def test_missing_sentinel_is_not_a_zero_target(tmp_path):
     )
     targets = read_well_steps([path], [0], _GRID, gas=True)[0]["wells"][0]["responses"]
     assert targets["wbhp"] is None and targets["wwpr"] == 0
+
+
+@pytest.mark.parametrize(
+    "wells, key, dtype, reason",
+    [
+        ([], "SWEL", ">f4", "NWELLS is zero"),
+        ([], "SCON", ">f4", "NWELLS is zero"),
+        ([{"name": "P"}], "ICON", ">i4", "connection capacity is zero"),
+        ([{"name": "P"}], "SCON", ">f4", "connection capacity is zero"),
+    ],
+)
+def test_empty_dimensions_reject_populated_arrays(tmp_path, wells, key, dtype, reason):
+    """Distinguish a valid empty restart table from inconsistent header dimensions."""
+    path = tmp_path / "W.X0001"
+    report = well_report(1, wells, gas=False)
+    path.write_bytes(report + keyword(key, [], dtype))
+    rows = read_well_steps([path], [1], _GRID, gas=False)
+    assert [w["completions"] for w in rows[0]["wells"]] == [[] for _ in wells]
+    path.write_bytes(report + keyword(key, [1], dtype))
+    with pytest.raises(ValueError, match=reason):
+        read_well_steps([path], [1], _GRID, gas=False)

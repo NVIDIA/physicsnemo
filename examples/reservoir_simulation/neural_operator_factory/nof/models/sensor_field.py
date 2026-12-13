@@ -17,8 +17,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
 import torch
-from torch import nn
+from jaxtyping import Float
+from torch import Tensor, nn
 
 from nof.geometry.field_mapping import logical_frame
 
@@ -29,14 +33,44 @@ from .vector_operator import (
     predict_sensor_field,
 )
 
+if TYPE_CHECKING:
+    from nof.data.prepared_dataset import PreparedReservoirDataset
+    from nof.data.reservoir_grid import ReservoirGridData
+    from nof.geometry.field_mapping import _FieldMap
+
 
 class SensorField(nn.Module):
-    """Share one xDeepONet across the geometry bindings of a forecast."""
+    r"""Share a native vector operator across prepared geometry bindings.
+
+    Parameters
+    ----------
+    arch : Mapping[str, Any]
+        Ordered sensor branches and native vector-operator configuration.
+    dataset : PreparedReservoirDataset
+        Prepared forcing, target-channel order and geometry fingerprints.
+    feedback_names : Sequence[str]
+        Enabled feedback channels appended after the prepared forcing channels.
+    mode : str
+        Field mapping mode; determines active-cell or latent-grid sensors.
+
+    Notes
+    -----
+    This recipe adapter is bound to dataset context. Use the NoF training
+    checkpoint to restore configuration and geometry identity, then rebuild
+    the binding with :meth:`bind_grid`. Native core weights alone do not
+    describe the prepared dataset, sensor order or forecast history.
+    """
 
     consumes_previous_state = True
     previous_state_in_primary = True
 
-    def __init__(self, arch, dataset, feedback_names, mode):
+    def __init__(
+        self,
+        arch: Mapping[str, Any],
+        dataset: PreparedReservoirDataset,
+        feedback_names: Sequence[str],
+        mode: str,
+    ) -> None:
         super().__init__()
         self.branches = resolve_sensor_branches(
             arch,
@@ -74,18 +108,68 @@ class SensorField(nn.Module):
         }
         self.model = build_vector_operator(arch, [b.width for b in self.branches])
 
-    def bind_grid(self, grid, mapping, mode, logical_shape):
-        """Prepare exact gather indices and the query population for one geometry."""
+    def bind_grid(
+        self,
+        grid: ReservoirGridData,
+        mapping: _FieldMap | None,
+        mode: str,
+        logical_shape: Sequence[int] | None,
+    ) -> BoundSensorField:
+        r"""Prepare exact gathers and queries for one realization.
+
+        Parameters
+        ----------
+        grid : ReservoirGridData
+            Prepared native geometry and active-cell order.
+        mapping : _FieldMap or None
+            Fixed-grid encoder/decoder, or ``None`` for native values.
+        mode : str
+            Mapping mode used to construct the prepared dataset.
+        logical_shape : Sequence[int] or None
+            Common training envelope for variable logical grids.
+
+        Returns
+        -------
+        BoundSensorField
+            Adapter sharing this instance's native model parameters.
+        """
         return BoundSensorField(self, grid, mapping, mode, logical_shape)
 
 
 class BoundSensorField(nn.Module):
-    """Forecast on native cells or encode, sample, query and decode a fixed grid."""
+    r"""Forecast one report using a prepared geometry and ordered sensor history.
+
+    Parameters
+    ----------
+    core : SensorField
+        Dataset-bound adapter containing the shared native vector operator.
+    grid : ReservoirGridData
+        Native grid geometry and active-point row order.
+    mapping : _FieldMap or None
+        Optional encoder/decoder between native points and a fixed grid.
+    mode : str
+        Dense, direct-point or fixed-grid mapping mode.
+    logical_shape : Sequence[int] or None
+        Common logical coordinate envelope for variable grids.
+
+    Notes
+    -----
+    Query points and sensor selectors are nonpersistent buffers rebuilt from
+    the prepared geometry. This adapter uses the NoF checkpoint contract;
+    it does not provide a self-contained native ``.mdlus`` recipe export.
+    """
 
     consumes_previous_state = True
     previous_state_in_primary = True
 
-    def __init__(self, core, grid, mapping, mode, logical_shape):
+    def __init__(
+        self,
+        core: SensorField,
+        grid: ReservoirGridData,
+        mapping: _FieldMap | None,
+        mode: str,
+        logical_shape: Sequence[int] | None,
+    ) -> None:
         super().__init__()
         self.core = core
         self.input_window = core.input_window
@@ -121,16 +205,66 @@ class BoundSensorField(nn.Module):
             )
             self.selectors.append(selector)
 
-    def forward(self, history, *, target_times):
-        """Return one report with all field channels on the original geometry."""
-        if history.shape[1:] != (
-            *self.input_shape,
-            self.input_window,
-            self.core.input_width,
-        ):
-            raise ValueError(
-                "Sensor history differs from the bound grid, report window or channel count"
-            )
+    def forward(
+        self,
+        history: Float[Tensor, "batch *spatial history channels"],
+        *,
+        target_times: Float[Tensor, "..."],
+    ) -> Float[Tensor, "batch *spatial 1 fields"]:
+        r"""Return every field channel on the original geometry for one report.
+
+        Parameters
+        ----------
+        history : torch.Tensor
+            ``(B, I, J, K, L, C)`` dense values or ``(B, N, L, C)`` native
+            active points. Reports run oldest to newest; channels contain
+            prepared forcing, enabled feedback, then previous-state fields.
+        target_times : torch.Tensor
+            One scheduled report time per realization, shaped ``(B,)`` or
+            ``(B, 1)``, in the prepared dataset's time normalization.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(B, I, J, K, 1, F)`` dense or ``(B, N, 1, F)`` active-point
+            predictions in prepared target-channel order.
+
+        Raises
+        ------
+        ValueError
+            If eager inputs differ from the bound history or clock layout.
+        """
+        if not torch.compiler.is_compiling():
+            expected = (*self.input_shape, self.input_window, self.core.input_width)
+            if (
+                not isinstance(history, Tensor)
+                or history.ndim != len(expected) + 1
+                or history.shape[0] == 0
+                or history.shape[1:] != expected
+            ):
+                actual = (
+                    tuple(history.shape)
+                    if isinstance(history, Tensor)
+                    else type(history).__name__
+                )
+                raise ValueError(
+                    f"history: Expected tensor of shape (B, {', '.join(map(str, expected))}) "
+                    f"with B > 0 but got {actual}."
+                )
+            batch = history.shape[0]
+            if not isinstance(target_times, Tensor) or target_times.shape not in (
+                (batch,),
+                (batch, 1),
+            ):
+                actual = (
+                    tuple(target_times.shape)
+                    if isinstance(target_times, Tensor)
+                    else type(target_times).__name__
+                )
+                raise ValueError(
+                    f"target_times: Expected one scheduled target time per realization "
+                    f"with shape ({batch},) or ({batch}, 1) but got {actual}."
+                )
         values = history if self.mapping is None else self.mapping.encode(history)
         vectors = [
             gather_sensor_vector(values, s.indices, s.channels) for s in self.selectors
