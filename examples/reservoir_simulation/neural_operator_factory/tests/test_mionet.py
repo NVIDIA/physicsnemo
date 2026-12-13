@@ -21,6 +21,7 @@ from nof.experiment import evaluate, train
 from nof.field import build_field_operator, open_field_dataset
 from nof.forecast import predict_from_state, run_forecast_epoch
 from nof.models import build_field_model
+from nof.models.mionet_inputs import resolve_mionet_inputs
 
 from physicsnemo.experimental.models.xdeeponet import DeepONet
 
@@ -254,3 +255,102 @@ def test_raw_operator_requires_bound_state_or_explicit_inputs():
     ):
         with pytest.raises(ValueError, match="report|one time|one step"):
             model(first, x_branch2=second, target_times=time)
+
+
+@pytest.mark.parametrize(
+    "input_name,shape",
+    [
+        ("x", (2, 2, 3, 2, 2)),
+        ("x", (2, 2, 3, 2, 0, 2)),
+        ("x", (2, 2, 3, 2, 2, 2)),
+        ("x_branch2", (2, 2, 3, 2)),
+        ("x_branch2", (1, 2, 3, 2, 1, 2)),
+        ("x_branch2", (2, 3, 3, 2, 1, 2)),
+        ("x_branch2", (2, 2, 3, 2, 0, 2)),
+        ("x_branch2", (2, 2, 3, 2, 2, 2)),
+        ("target_times", None),
+        ("target_times", (0,)),
+        ("target_times", (2,)),
+        ("target_times", (1, 2)),
+    ],
+)
+def test_shape_errors_identify_expected_and_actual(input_name, shape):
+    """Reject invalid report/grid/query layouts at their public input boundary."""
+    arch = _compose("train", _mionet())["arch"]
+    model = build_field_model({**arch, "out_channels": 2})
+    args = {
+        "x": torch.randn(2, 2, 3, 2, 1, 2),
+        "x_branch2": torch.randn(2, 2, 3, 2, 1, 2),
+        "target_times": torch.tensor([1.0]),
+    }
+    args[input_name] = None if shape is None else torch.randn(shape)
+    with pytest.raises(ValueError) as caught:
+        model(**args)
+    message = str(caught.value)
+    assert f"{input_name}: Expected tensor of shape" in message
+    assert ("got None" if shape is None else f"got tensor of shape {shape}") in message
+    assert (
+        "scheduled target time" if input_name == "target_times" else "input report"
+    ) in message
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("prepacked", [False, True])
+def test_fullgraph_compilation(backend, prepacked):
+    """Compile both secondary layouts without changing outputs or derivatives."""
+    torch.manual_seed(73)
+    arch = _compose("train", _mionet())["arch"]
+    model = build_field_model({**arch, "out_channels": 2})
+    primary = torch.randn(2, 2, 3, 2, 1, 2, requires_grad=True)
+    secondary = torch.randn(2, 2, 3, 2, 1, 3, requires_grad=True)
+    if prepacked:
+        secondary = secondary.flatten(-2).detach().requires_grad_()
+    time = torch.tensor([[1.0]], requires_grad=True)
+    expected = model(primary, x_branch2=secondary, target_times=time)
+    variables = (primary, secondary, time, *model.parameters())
+    expected_grads = torch.autograd.grad(expected.square().sum(), variables)
+    torch.compiler.reset()
+    compiled = torch.compile(model, backend=backend, fullgraph=True)
+    actual = compiled(primary, x_branch2=secondary, target_times=time)
+    actual_grads = torch.autograd.grad(actual.square().sum(), variables)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_ordered_selection_fullgraph_and_views(backend):
+    """Retain source ordering, metadata, contiguous views and selected gradients."""
+    arch = {
+        "branch1": {"inputs": ["state:s", "forcing:c", "forcing:a"]},
+        "branch2": {"inputs": ["forcing:b", "forcing:c"]},
+    }
+    binding = resolve_mionet_inputs(arch, ("a", "b", "c"), ("p", "s"))
+    forcing = torch.randn(2, 2, 3, 1, 3, dtype=torch.float64, requires_grad=True)
+    state = torch.randn(2, 2, 3, 1, 2, dtype=torch.float64, requires_grad=True)
+    expected = (
+        torch.stack((state[..., 1], forcing[..., 2], forcing[..., 0]), dim=-1),
+        forcing[..., 1:3],
+    )
+    actual = binding.select(forcing, state)
+    assert binding.channels == (
+        ("state:s", "forcing:c", "forcing:a"),
+        ("forcing:b", "forcing:c"),
+    )
+    assert (
+        actual[1].untyped_storage().data_ptr() == forcing.untyped_storage().data_ptr()
+    )
+    torch.compiler.reset()
+    compiled = torch.compile(binding.select, backend=backend, fullgraph=True)
+    compiled_values = compiled(forcing, state)
+    for got, traced, ref in zip(actual, compiled_values, expected, strict=True):
+        assert got.device == forcing.device and got.dtype == forcing.dtype
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        torch.testing.assert_close(traced, ref, rtol=0, atol=0)
+    loss = sum(value.square().sum() for value in compiled_values)
+    gradients = torch.autograd.grad(loss, (forcing, state))
+    reference = torch.autograd.grad(
+        sum(value.square().sum() for value in expected), (forcing, state)
+    )
+    for got, ref in zip(gradients, reference, strict=True):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
