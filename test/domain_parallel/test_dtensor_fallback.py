@@ -248,10 +248,8 @@ def test_compiled_fallback_backward(distributed_mesh, backend):
     torch.testing.assert_close(local.grad, 2 * sigmoid * (1 - sigmoid))
 
 
-@pytest.mark.parametrize("aten", [False, True])
-def test_fallback_with_different_2d_group_boundaries(distributed_mesh_2d, aten):
-    """Only groups needing a given-axis rechunk participate in that collective."""
-    mesh = distributed_mesh_2d
+def _asymmetric_2d_shards(mesh):
+    """Build column groups with different outer-axis shard boundaries."""
     nrows, ncols = 2 * mesh.size(0) + 1, 2 * mesh.size(1) + 3
     row_rank, col_rank = mesh.get_coordinate()
     chunk_size = (nrows + mesh.size(0) - 1) // mesh.size(0)
@@ -286,6 +284,13 @@ def test_fallback_with_different_2d_group_boundaries(distributed_mesh_2d, aten):
         1: [(rows_for_column(c)[row_rank], size) for c, size in enumerate(cols)],
     }
     source = ShardTensor.from_local(local, mesh, (Shard(0), Shard(1)), shapes)
+    return source, local, full
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_fallback_with_different_2d_group_boundaries(distributed_mesh_2d, aten):
+    """Only groups needing a given-axis rechunk participate in that collective."""
+    source, local, full = _asymmetric_2d_shards(distributed_mesh_2d)
     if aten:
         with torch._C.DisableTorchFunctionSubclass():
             result = torch.ops.aten.sigmoid.default(source)
@@ -295,3 +300,130 @@ def test_fallback_with_different_2d_group_boundaries(distributed_mesh_2d, aten):
     result.sum().backward()
     sigmoid = local.detach().sigmoid()
     torch.testing.assert_close(local.grad, sigmoid * (1 - sigmoid))
+
+
+@pytest.mark.parametrize("api", ["method", "function", "aten"])
+def test_review_flatten_preserves_leading_dimension_order(distributed_mesh, api):
+    """Flattening leading dimensions cannot concatenate interleaved column shards."""
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    ncols = mesh.size(0) + 1
+    full = torch.arange(2 * ncols, device=device).float().reshape(2, ncols)
+    sizes = [1] * (mesh.size(0) - 1) + [ncols - mesh.size(0) + 1]
+    rank = mesh.get_local_rank(0)
+    start = sum(sizes[:rank])
+    local = full[:, start : start + sizes[rank]].clone().requires_grad_()
+    source = ShardTensor.from_local(
+        local, mesh, (Shard(1),), {0: [(2, size) for size in sizes]}
+    )
+    if api == "method":
+        result = source.flatten()
+    elif api == "function":
+        result = torch.flatten(source)
+    else:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.flatten.using_ints(source)
+    torch.testing.assert_close(_full(result), full.flatten())
+    result.square().sum().backward()
+    torch.testing.assert_close(local.grad, 2 * local.detach())
+
+
+@pytest.mark.parametrize("branches", [1, 3])
+def test_review_native_fallback_before_cross_backward(distributed_mesh, branches):
+    """Native fallback gradients must fit a custom backward's saved uneven shards."""
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    rows = [1] * (mesh.size(0) - 1) + [3]
+    a = torch.arange(sum(rows) * 3, device=device).float().reshape(-1, 3) / 10
+    b = torch.cos(a + 0.4)
+    a_ref, b_ref = a.clone().requires_grad_(), b.clone().requires_grad_()
+    expected = branches * torch.linalg.cross(a_ref, b_ref).sigmoid().sum()
+    expected.backward()
+    a_shard, a_local = _shard(a, mesh, rows, requires_grad=True)
+    b_shard, b_local = _shard(b, mesh, rows, requires_grad=True)
+
+    def compute_loss(left, right):
+        cross = torch.linalg.cross(left, right)
+        loss = None
+        for _ in range(branches):
+            with torch._C.DisableTorchFunctionSubclass():
+                value = torch.ops.aten.sigmoid.default(cross)
+            term = value.sum()
+            loss = term if loss is None else loss + term
+        return loss
+
+    loss = compute_loss(a_shard, b_shard)
+    torch.testing.assert_close(_full(loss), expected.detach())
+    loss.backward()
+    rank = mesh.get_local_rank(0)
+    offset = sum(rows[:rank])
+    torch.testing.assert_close(a_local.grad, a_ref.grad[offset : offset + rows[rank]])
+    torch.testing.assert_close(b_local.grad, b_ref.grad[offset : offset + rows[rank]])
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_review_fallback_after_partial_reduction(distributed_mesh, aten):
+    """A spatial rechunk must resolve another axis's pending reduction safely."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor.placement_types import Partial
+
+    dm = DistributedManager()
+    world = distributed_mesh.size()
+    mesh = init_device_mesh(
+        dm.device.type, (2, world // 2) if world >= 4 else (1, world)
+    )
+    batch_rank, spatial_rank = mesh.get_coordinate()
+    batch = 2 * mesh.size(0)
+    spatial = mesh.size(1) + 2
+    rows = [1] * (mesh.size(1) - 1) + [spatial - mesh.size(1) + 1]
+    offset = sum(rows[:spatial_rank])
+    full = (
+        torch.arange(batch * spatial * 3, device=dm.device)
+        .float()
+        .reshape(batch, spatial, 3)
+        / 100
+    )
+    local = (
+        full[2 * batch_rank : 2 * batch_rank + 2, offset : offset + rows[spatial_rank]]
+        .clone()
+        .requires_grad_()
+    )
+    source = ShardTensor.from_local(
+        local,
+        mesh,
+        (Shard(0), Shard(1)),
+        {
+            0: [(2, rows[spatial_rank], 3)] * mesh.size(0),
+            1: [(2, size, 3) for size in rows],
+        },
+    )
+    reduced = source.sum(dim=0)
+    assert reduced.placements == (Partial(), Shard(0))
+    if aten:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.sigmoid.default(reduced)
+    else:
+        result = reduced.sigmoid()
+    expected = full.sum(dim=0).sigmoid()
+    torch.testing.assert_close(_full(result), expected)
+    result.sum().backward()
+    derivative = expected * (1 - expected)
+    torch.testing.assert_close(
+        local.grad, derivative[offset : offset + rows[spatial_rank]].expand_as(local)
+    )
+
+
+@pytest.mark.parametrize("api", ["method", "function", "aten"])
+def test_review_flatten_asymmetric_2d_order(distributed_mesh_2d, api):
+    """Flatten preserves global order when 2D groups have different row extents."""
+    source, local, full = _asymmetric_2d_shards(distributed_mesh_2d)
+    if api == "method":
+        result = source.flatten()
+    elif api == "function":
+        result = torch.flatten(source)
+    else:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.flatten.using_ints(source)
+    torch.testing.assert_close(_full(result), full.flatten())
+    result.square().sum().backward()
+    torch.testing.assert_close(local.grad, 2 * local.detach())

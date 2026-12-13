@@ -61,6 +61,7 @@ from physicsnemo.domain_parallel._shard_tensor_spec import (
 )
 from physicsnemo.domain_parallel.shard_tensor import (
     ShardTensor,
+    _protect_native_gradient_boundary,
     _restore_gradient_sharding,
 )
 
@@ -438,14 +439,55 @@ def _compute_view_sharding_shapes(
 # ---------------------------------------------------------------------------
 
 
+def _view_input(tensor, target_shape, *, native=False):
+    r"""Gather shards interleaved by merging dimensions before their shard axis.
+
+    A local merge is contiguous globally only when all earlier dimensions
+    in the merged group are singleton. Otherwise each rank owns several
+    separated pieces of the flattened dimension, not one Shard placement.
+    """
+    if not isinstance(tensor, ShardTensor):
+        return tensor
+    old_shape = tuple(tensor.shape)
+    new_shape = _resolve_target_shape(target_shape, math.prod(old_shape))
+    groups = _match_view_dim_groups(old_shape, new_shape)
+    gather = {
+        axis
+        for axis, placement in enumerate(tensor.placements)
+        if isinstance(placement, Shard)
+        for old_dims, _ in groups
+        if placement.dim in old_dims
+        and math.prod(old_shape[d] for d in old_dims if d < placement.dim) > 1
+    }
+    if not gather:
+        return tensor
+    if native:
+        _protect_native_gradient_boundary(tensor)
+    # Gather axes in order. On an asymmetric 2D mesh, gathering an inner
+    # shard first could combine different local extents of the outer axis.
+    # A replicated input gives the merge the global element order.
+    if any(p.is_partial() for p in tensor.placements):
+        tensor = tensor.redistribute(
+            placements=tuple(
+                Replicate() if p.is_partial() else p for p in tensor.placements
+            )
+        )
+    for axis, placement in enumerate(tensor.placements):
+        if isinstance(placement, Shard):
+            placements = list(tensor.placements)
+            placements[axis] = Replicate()
+            tensor = tensor.redistribute(placements=placements)
+    return tensor
+
+
 def _sharded_view_forward(
     tensor: ShardTensor, target_shape: Sequence[int]
 ) -> ShardTensor:
     r"""Core view/reshape implementation for :class:`ShardTensor`.
 
     Makes the local tensor contiguous, computes the local target shape, and
-    constructs a new :class:`ShardTensor` with updated metadata.  All shape
-    information is derived locally — no collective communication is needed.
+    constructs a new :class:`ShardTensor` with updated metadata. Interleaved
+    shards are gathered first; otherwise shape changes remain local.
 
     Parameters
     ----------
@@ -459,6 +501,7 @@ def _sharded_view_forward(
     ShardTensor
         Viewed/reshaped ShardTensor.
     """
+    tensor = _view_input(tensor, target_shape, native=True)
     is_plain_dtensor = isinstance(tensor, DTensor) and not isinstance(
         tensor, ShardTensor
     )
@@ -699,6 +742,7 @@ def sharded_view(tensor: ShardTensor, target_shape: Sequence[int]) -> ShardTenso
     1D sharded on dim 0, view to 2D: ``st.view(2, -1)`` or
     ``sharded_view(st, (2, -1))``; the shard flows to the first new dimension.
     """
+    tensor = _view_input(tensor, target_shape)
     return ShardedView.apply(tensor, tuple(target_shape))
 
 

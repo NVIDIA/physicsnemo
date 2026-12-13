@@ -477,6 +477,47 @@ def _restore_gradient_sharding(
     return ShardTensor(local, spec, requires_grad=local.requires_grad)
 
 
+@dataclasses.dataclass(frozen=True)
+class _FallbackGradientBoundary:
+    r"""Restore native-fallback cotangents before the input's custom backward."""
+
+    spec: ShardTensorSpec
+
+    def __call__(self, gradient):
+        if isinstance(gradient, DTensor) and not isinstance(gradient, ShardTensor):
+            gradient = _dtensor_to_shard_tensor(
+                gradient, _resolve_spec_for_dtensor(gradient)
+            )
+        if isinstance(gradient, ShardTensor):
+            return _restore_gradient_sharding(gradient, self.spec)
+        return gradient
+
+
+def _protect_native_gradient_boundary(tensor: "ShardTensor") -> None:
+    r"""Install at most one input-boundary hook when native fallback changes layout.
+
+    Native Autograd owns the outer ATen node, so redistributions below its
+    dispatch cannot insert their own reverse edges. A tensor hook runs before
+    the producer's backward, including a custom backward using saved locals.
+    Keep eager hooks out of tracing so they cannot capture real-tensor
+    autograd state inside a FakeTensor graph.
+    """
+    if not tensor.requires_grad or _is_tracing((tensor,)):
+        return
+    hooks = tensor._backward_hooks
+    if hooks and any(
+        isinstance(hook, _FallbackGradientBoundary) for hook in hooks.values()
+    ):
+        return
+    spec = dataclasses.replace(
+        tensor._spec,
+        placements=tuple(
+            Replicate() if p.is_partial() else p for p in tensor.placements
+        ),
+    )
+    tensor.register_hook(_FallbackGradientBoundary(spec))
+
+
 def _check_fallback_mutation(func, args, kwargs) -> None:
     r"""Reject writes that would mutate a redistributed temporary instead of its input."""
     schema = getattr(func, "_schema", None)
@@ -613,6 +654,18 @@ def _convert_args_to_dtensor(
     """
     match arg:
         case ShardTensor():
+            needs_rechunk = not _has_chunk_sharding(arg)
+            if needs_rechunk and not use_autograd:
+                _protect_native_gradient_boundary(arg)
+            if needs_rechunk and any(p.is_partial() for p in arg.placements):
+                # The public redistribution API cannot target Partial. Resolve
+                # pending reductions first; nonlinear fallback operations need
+                # the complete value rather than rank-local contributions.
+                arg = arg.redistribute(
+                    placements=tuple(
+                        Replicate() if p.is_partial() else p for p in arg.placements
+                    )
+                )
             for mesh_dim, placement in enumerate(arg.placements):
                 if isinstance(placement, Shard) and not _has_chunk_sharding(
                     arg, mesh_dim
