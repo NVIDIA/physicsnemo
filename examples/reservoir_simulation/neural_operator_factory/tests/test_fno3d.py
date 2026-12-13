@@ -239,3 +239,25 @@ def test_fno3d_restore_checks_forcing_order(tmp_path, joint_corpus):
     )
     with pytest.raises(ValueError, match="differ from the selected checkpoint"):
         evaluate(cfg)
+
+
+@pytest.mark.parametrize(
+    "shape, target_shape, argument, expected",
+    [
+        ((2, 3, 4, 1, 3), (1,), "x", "(B, I, J, K, 1, forcing + state)"),
+        ((2, 3, 4, 1, 2, 3), (1,), "x", "(B, I, J, K, 1, forcing + state)"),
+        ((2, 3, 4, 1, 1, 1), (1,), "x", "(B, I, J, K, 1, forcing + state)"),
+        ((2, 3, 4, 1, 1, 3), (2,), "target_times", "(1,) or (1, 1)"),
+    ],
+)
+def test_fno3d_shape_errors_identify_expected_and_actual(
+    shape, target_shape, argument, expected
+):
+    """Reject malformed packed data at the public boundary with useful diagnostics."""
+    arch = _compose("train", _small_fno())["arch"]
+    model = build_field_model({**arch, "out_channels": 1})
+    with pytest.raises(ValueError) as error:
+        model(torch.zeros(shape), target_times=torch.zeros(target_shape))
+    actual = shape if argument == "x" else target_shape
+    assert f"{argument}: Expected tensor of shape {expected}" in str(error.value)
+    assert f"but got tensor of shape {actual}" in str(error.value)
