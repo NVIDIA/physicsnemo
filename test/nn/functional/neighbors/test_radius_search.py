@@ -1047,8 +1047,8 @@ def test_radius_search_warp_reduced_precision_backward(
         pts_f32 = pts_rp.detach().to(torch.float32)
         qrs_f32 = qrs_rp.detach().to(torch.float32)
         dist_sq = ((qrs_f32.unsqueeze(-2) - pts_f32.unsqueeze(-3)) ** 2).sum(dim=-1)
-        num_used = (dist_sq <= radius * radius).sum(dim=-1, keepdim=True).clamp(
-            max=max_points
+        num_used = (
+            (dist_sq <= radius * radius).sum(dim=-1, keepdim=True).clamp(max=max_points)
         )
         used = torch.arange(max_points, device=device) < num_used
         *batch_idx, _, _ = torch.nonzero(used, as_tuple=True)
