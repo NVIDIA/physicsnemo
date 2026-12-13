@@ -458,3 +458,38 @@ def test_review_flatten_permuted_2d_order(
     torch.testing.assert_close(_full(result), full.flatten())
     result.square().sum().backward()
     torch.testing.assert_close(local.grad, 2 * local.detach())
+
+
+@pytest.mark.parametrize("reshape", [False, True])
+@pytest.mark.parametrize(
+    "reverse_axes,transpose", [(False, False), (True, False), (False, True)]
+)
+def test_review_aot_interleaved_view(
+    distributed_mesh_2d, reshape, reverse_axes, transpose
+):
+    """AOT traces interleaved views without reading collective results into Python."""
+    from functorch.compile import make_boxed_func
+    from torch._functorch.aot_autograd import aot_function
+
+    source, local, full = _asymmetric_2d_shards(
+        distributed_mesh_2d, reverse_axes=reverse_axes, transpose=transpose
+    )
+    placements = source.placements
+    shapes = source._spec.sharding_shapes()
+    mesh = distributed_mesh_2d
+    graphs = []
+
+    def loss(value):
+        x = ShardTensor.from_local(value, mesh, placements, shapes)
+        viewed = x.reshape(-1) if reshape else x.flatten()
+        return viewed.square().sum().to_local()
+
+    def compiler(graph, _inputs):
+        graphs.append(graph)
+        return make_boxed_func(graph.forward)
+
+    result = aot_function(loss, fw_compiler=compiler, bw_compiler=compiler)(local)
+    torch.testing.assert_close(result, full.square().sum())
+    result.backward()
+    torch.testing.assert_close(local.grad, 2 * local.detach())
+    assert len(graphs) == 2  # Both the forward and backward graphs were traced.
