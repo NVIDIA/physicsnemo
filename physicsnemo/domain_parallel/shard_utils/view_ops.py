@@ -59,7 +59,10 @@ from physicsnemo.domain_parallel._shard_tensor_spec import (
     _stride_from_contiguous_shape_C_style,
     compute_sharding_shapes_from_chunking_global_shape,
 )
-from physicsnemo.domain_parallel.shard_tensor import ShardTensor
+from physicsnemo.domain_parallel.shard_tensor import (
+    ShardTensor,
+    _restore_gradient_sharding,
+)
 
 aten = torch.ops.aten
 
@@ -638,6 +641,7 @@ class ShardedView(torch.autograd.Function):
         tensor, _target_shape = inputs
         with torch._C.DisableTorchFunctionSubclass():
             ctx.input_global_shape = tuple(tensor.shape)
+            ctx.output_spec = output._spec
 
     @staticmethod
     def backward(
@@ -659,6 +663,7 @@ class ShardedView(torch.autograd.Function):
             Gradient for the input tensor, and ``None`` for ``target_shape``.
         """
 
+        grad_output = _restore_gradient_sharding(grad_output, ctx.output_spec)
         return (
             _sharded_view_forward(grad_output, ctx.input_global_shape),
             None,
@@ -796,6 +801,36 @@ def torch_reshape_wrapper(
     return sharded_view(tensor, shape)
 
 
+def flatten_wrapper(
+    func: Callable,
+    types: tuple[Any, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ShardTensor:
+    r"""Flatten consecutive dimensions using the uneven-shard reshape handler."""
+    tensor = args[0] if args else kwargs["input"]
+    start = args[1] if len(args) > 1 else kwargs.get("start_dim", 0)
+    end = args[2] if len(args) > 2 else kwargs.get("end_dim", -1)
+    # A meta tensor validates dimensions and handles scalars/empty shapes
+    # with the same rules as torch.flatten, without allocating tensor data.
+    shape = torch.empty(tuple(tensor.shape), device="meta").flatten(start, end).shape
+    if tuple(shape) == tuple(tensor.shape):
+        return tensor
+    return sharded_view(tensor, shape)
+
+
+def _flatten_dispatch(tensor, start_dim=0, end_dim=-1):
+    r"""Dispatch flatten through the local reshape implementation."""
+    shape = (
+        torch.empty(tuple(tensor.shape), device="meta")
+        .flatten(start_dim, end_dim)
+        .shape
+    )
+    if tuple(shape) == tuple(tensor.shape):
+        return tensor
+    return _sharded_view_forward(tensor, shape)
+
+
 # ---------------------------------------------------------------------------
 # __torch_dispatch__ handler
 # ---------------------------------------------------------------------------
@@ -870,6 +905,10 @@ def aten_view_wrapper(
 ShardTensor.register_function_handler(torch.Tensor.view, view_wrapper)
 ShardTensor.register_function_handler(torch.Tensor.reshape, reshape_wrapper)
 ShardTensor.register_function_handler(torch.reshape, torch_reshape_wrapper)
+ShardTensor.register_function_handler(torch.flatten, flatten_wrapper)
+ShardTensor.register_function_handler(torch.Tensor.flatten, flatten_wrapper)
+ShardTensor.register_function_handler(aten.flatten.using_ints, flatten_wrapper)
+ShardTensor.register_dispatch_handler(aten.flatten.using_ints, _flatten_dispatch)
 
 # ATen ops can also arrive at __torch_function__ (not just __torch_dispatch__)
 # when internal PyTorch code calls them directly on a tensor subclass.

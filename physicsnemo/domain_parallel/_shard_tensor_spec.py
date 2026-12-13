@@ -31,8 +31,6 @@ from torch.distributed.tensor.placement_types import (
     Shard,
 )
 
-from physicsnemo.distributed.utils import compute_split_shapes
-
 
 def _is_symbolic(spec: "ShardTensorSpec") -> bool:
     r"""Whether the spec's global shape or stride holds a SymInt."""
@@ -544,12 +542,21 @@ def compute_sharding_shapes_from_chunking_global_shape(
 
     # Compute the full per-rank chunk-size lists for each sharded mesh dim
     # (the same on every rank, derived purely from the global shape +
-    # mesh size via ``compute_split_shapes``).
+    # mesh size via ceil-sized chunking, including empty ranks).
     chunk_sizes_per_dim: dict[int, list[int]] = {}
     for m in range(mesh.ndim):
         if isinstance(placements[m], Shard):
             input_dim = global_shape[placements[m].dim]
-            chunk_sizes_per_dim[m] = compute_split_shapes(input_dim, mesh.size(m))
+            # DTensor uses ceil-sized torch.chunk shards, including trailing
+            # empty ranks when torch.chunk returns fewer pieces. The general
+            # compute_split_shapes helper avoids empty ranks by switching to
+            # floor-sized chunks, which is a different layout in that case.
+            mesh_size = mesh.size(m)
+            chunk_size = (input_dim + mesh_size - 1) // mesh_size
+            chunk_sizes_per_dim[m] = [
+                max(0, min(chunk_size, input_dim - rank * chunk_size))
+                for rank in range(mesh_size)
+            ]
 
     # This rank's chunk for each sharded mesh dim. Used to fill in tensor
     # dims sharded along *other* mesh dims when constructing a given mesh

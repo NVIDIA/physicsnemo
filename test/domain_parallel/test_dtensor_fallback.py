@@ -1,0 +1,297 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+r"""Fallback and flatten preserve data when local boundaries differ from chunking."""
+
+import warnings
+from unittest.mock import patch
+
+import pytest
+import torch
+from torch.distributed.tensor.placement_types import Replicate, Shard
+
+from physicsnemo.distributed import DistributedManager
+from physicsnemo.domain_parallel import ShardTensor
+
+pytestmark = [pytest.mark.multigpu_static, pytest.mark.timeout(120)]
+
+
+def _shard(full, mesh, rows=None, requires_grad=False):
+    """Build a tensor and retain its leaf for local-gradient comparisons."""
+    rank = mesh.get_local_rank(0)
+    placements = (Shard(0),) + (Replicate(),) * (mesh.ndim - 1)
+    if rows is None:
+        chunks = torch.chunk(full, mesh.size(0))
+        rows = [len(chunk) for chunk in chunks]
+        rows += [0] * (mesh.size(0) - len(rows))
+    offset = sum(rows[:rank])
+    local = full[offset : offset + rows[rank]].clone().requires_grad_(requires_grad)
+    shapes = {0: [(r, *full.shape[1:]) for r in rows]}
+    return ShardTensor.from_local(local, mesh, placements, shapes), local
+
+
+def _full(tensor):
+    return tensor.full_tensor() if isinstance(tensor, ShardTensor) else tensor
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_expand_reshaped_shards(distributed_mesh, aten):
+    """Expand must retain all corners and return gradients to their original rows."""
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    full = (
+        torch.arange((2 * mesh.size(0) + 1) * 3, device=device).float().reshape(-1, 3)
+    )
+    source, local = _shard(full, mesh, requires_grad=True)
+    corners = source.reshape(-1, 1)
+    if aten:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.expand.default(corners, [-1, 3])
+    else:
+        result = corners.expand(-1, 3)
+    torch.testing.assert_close(_full(result), full.reshape(-1, 1).expand(-1, 3))
+    result.sum().backward()
+    torch.testing.assert_close(local.grad, torch.full_like(local, 3))
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_add_keeps_all_rows(distributed_mesh, inplace):
+    """Scatter must not truncate source rows to DTensor's assumed shard size."""
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    n = 2 * mesh.size(0) + 1
+    indices = torch.arange(n * 3, device=device).reshape(n, 3) % 7
+    values = torch.arange(n * 3, device=device).float().reshape(n, 3) + 1
+    index, _ = _shard(indices, mesh)
+    source, _ = _shard(values, mesh)
+    index, source = index.reshape(-1, 1), source.reshape(-1, 1)
+    target = torch.zeros(7, 1, device=device)
+    fn = target.scatter_add_ if inplace else target.scatter_add
+    result = fn(0, index, source)
+    expected = torch.zeros_like(target).scatter_add_(
+        0, indices.reshape(-1, 1), values.reshape(-1, 1)
+    )
+    torch.testing.assert_close(_full(result), expected)
+    assert _full(result).sum() == values.sum()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_same_shape_fallback_metadata_and_backward(distributed_mesh, empty):
+    """Same-shape outputs need chunk metadata and a reverse redistribution in backward."""
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    rows = (
+        ([2] + [1] * (mesh.size(0) - 2) + [0])
+        if empty
+        else ([1] * (mesh.size(0) - 1) + [3])
+    )
+    full = torch.arange(sum(rows) * 2, device=device).float().reshape(-1, 2) / 10
+    source, local = _shard(full, mesh, rows, requires_grad=True)
+    result = torch.sigmoid(source)
+    torch.testing.assert_close(_full(result), full.sigmoid())
+    assert tuple(result.to_local().shape) == tuple(result._spec.local_shape)
+    result.sum().backward()
+    expected = local.detach().sigmoid()
+    torch.testing.assert_close(local.grad, expected * (1 - expected))
+
+
+@pytest.mark.parametrize("api", ["method", "function", "aten"])
+def test_flatten_uneven_cells(distributed_mesh, api):
+    """All flatten entry points use the uneven reshape implementation."""
+    mesh = distributed_mesh
+    full = torch.arange(
+        (2 * mesh.size(0) + 1) * 6, device=DistributedManager().device
+    ).reshape(-1, 2, 3)
+    source, _ = _shard(full, mesh)
+    if api == "method":
+        result = source.flatten(0, -2)
+    elif api == "function":
+        result = torch.flatten(source, start_dim=0, end_dim=1)
+    else:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.flatten.using_ints(source, 0, 1)
+    torch.testing.assert_close(_full(result), full.flatten(0, 1))
+
+
+def test_chunk_fallback_needs_no_redistribution(distributed_mesh):
+    """Normal chunk layouts keep the communication-free fallback conversion."""
+    mesh = distributed_mesh
+    full = torch.ones(2 * mesh.size(0) + 1, 3, device=DistributedManager().device)
+    source, _ = _shard(full, mesh)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        result = torch.sigmoid(source)
+    assert not any("Redistributing non-chunk" in str(item.message) for item in seen)
+    torch.testing.assert_close(_full(result), full.sigmoid())
+
+
+@pytest.mark.parametrize("api", ["method", "operator", "out", "aten", "setitem"])
+def test_nonchunk_inplace_write_fails_before_mutation(distributed_mesh, api):
+    """Writing to a temporary must raise rather than leave the destination unchanged."""
+    mesh = distributed_mesh
+    rows = [1] * (mesh.size(0) - 1) + [3]
+    full = torch.ones(sum(rows), 2, device=DistributedManager().device)
+    source, local = _shard(full, mesh, rows)
+    with pytest.raises(NotImplementedError, match="cannot write"):
+        if api == "method":
+            source.add_(1)
+        elif api == "operator":
+            source += 1
+        elif api == "out":
+            torch.add(source, 1, out=source)
+        elif api == "aten":
+            with torch._C.DisableTorchFunctionSubclass():
+                torch.ops.aten.add_.Tensor(source, torch.ones_like(local))
+        else:
+            source[0] = 2
+    torch.testing.assert_close(local, torch.ones_like(local))
+
+
+@pytest.mark.parametrize("weighting", ["area", "unweighted", "angle", "angle_area"])
+def test_point_normals_match_unsharded(distributed_mesh, weighting):
+    """Curved-surface normals must agree after uneven corner expansion/scatter."""
+    from physicsnemo.mesh import Mesh
+    from physicsnemo.mesh.primitives.surfaces import plane
+
+    mesh = distributed_mesh
+    device = DistributedManager().device
+    source = plane.load(subdivisions=14)
+    points = source.points.to(device)
+    points[:, 2] = points[:, 0] * points[:, 1] + points[:, 0].square()
+    cells = source.cells[:331].to(device)
+    expected = Mesh(points=points, cells=cells).compute_point_normals(weighting)
+    sharded_points, _ = _shard(points, mesh)
+    sharded_cells, _ = _shard(cells, mesh)
+    result = Mesh(points=sharded_points, cells=sharded_cells).compute_point_normals(
+        weighting
+    )
+    torch.testing.assert_close(_full(result), expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_metadata_and_detach_stay_local(distributed_mesh, aten):
+    """Rank-local inspections and detach must not start rechunk collectives."""
+    mesh = distributed_mesh
+    rows = [1] * (mesh.size(0) - 1) + [3]
+    full = torch.ones(sum(rows), 2, device=DistributedManager().device)
+    source, local = _shard(full, mesh, rows, requires_grad=True)
+    with patch.object(
+        ShardTensor, "redistribute", side_effect=AssertionError("metadata communicated")
+    ):
+        assert source.shape == full.shape
+        assert source.size(0) == len(full)
+        assert source.stride() == full.stride()
+        assert source.dtype == full.dtype
+        assert source.device == full.device
+        assert source.numel() == full.numel()
+        assert source.ndim == full.ndim
+        assert len(source) == len(full)
+        assert source.is_contiguous()
+        detached = torch.ops.aten.detach.default(source) if aten else source.detach()
+    assert not detached.requires_grad
+    assert detached._spec.sharding_shapes() == source._spec.sharding_shapes()
+    assert detached.to_local().data_ptr() == local.data_ptr()
+    torch.testing.assert_close(_full(detached), full)
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_fallback_rechunks_to_empty_shards(distributed_mesh, aten):
+    """Rechunking can create empty ranks and must restore the source's gradients."""
+    mesh = distributed_mesh
+    rows = [0] * (mesh.size(0) - 1) + [1]
+    full = torch.tensor([[0.2, 0.5]], device=DistributedManager().device)
+    source, local = _shard(full, mesh, rows, requires_grad=True)
+    if aten:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.sigmoid.default(source)
+    else:
+        result = torch.sigmoid(source)
+    torch.testing.assert_close(_full(result), full.sigmoid())
+    result.sum().backward()
+    expected = local.detach().sigmoid()
+    torch.testing.assert_close(local.grad, expected * (1 - expected))
+
+
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_compiled_fallback_backward(distributed_mesh, backend):
+    """Compiled reshape/fallback/backward agrees with the unsharded reference."""
+    mesh = distributed_mesh
+    full = (
+        torch.arange((2 * mesh.size(0) + 1) * 3, device=DistributedManager().device)
+        .float()
+        .reshape(-1, 3)
+        / 10
+    )
+    source, local = _shard(full, mesh, requires_grad=True)
+
+    def loss(x):
+        return x.reshape(-1, 1).sigmoid().expand(-1, 2).sum()
+
+    torch.compiler.reset()
+    result = torch.compile(loss, backend=backend)(source)
+    torch.testing.assert_close(_full(result), loss(full))
+    result.backward()
+    sigmoid = local.detach().sigmoid()
+    torch.testing.assert_close(local.grad, 2 * sigmoid * (1 - sigmoid))
+
+
+@pytest.mark.parametrize("aten", [False, True])
+def test_fallback_with_different_2d_group_boundaries(distributed_mesh_2d, aten):
+    """Only groups needing a given-axis rechunk participate in that collective."""
+    mesh = distributed_mesh_2d
+    nrows, ncols = 2 * mesh.size(0) + 1, 2 * mesh.size(1) + 3
+    row_rank, col_rank = mesh.get_coordinate()
+    chunk_size = (nrows + mesh.size(0) - 1) // mesh.size(0)
+
+    def rows_for_column(column):
+        if column == 0 and mesh.size(1) > 1:
+            return [
+                min(chunk_size, max(0, nrows - r * chunk_size))
+                for r in range(mesh.size(0))
+            ]
+        return [1] * (mesh.size(0) - 1) + [nrows - mesh.size(0) + 1]
+
+    rows = rows_for_column(col_rank)
+    cols = [1] * (mesh.size(1) - 1) + [ncols - mesh.size(1) + 1]
+    full = (
+        torch.arange(nrows * ncols, device=DistributedManager().device)
+        .float()
+        .reshape(nrows, ncols)
+        / 10
+    )
+    row_start, col_start = sum(rows[:row_rank]), sum(cols[:col_rank])
+    local = (
+        full[
+            row_start : row_start + rows[row_rank],
+            col_start : col_start + cols[col_rank],
+        ]
+        .clone()
+        .requires_grad_()
+    )
+    shapes = {
+        0: [(size, cols[col_rank]) for size in rows],
+        1: [(rows_for_column(c)[row_rank], size) for c, size in enumerate(cols)],
+    }
+    source = ShardTensor.from_local(local, mesh, (Shard(0), Shard(1)), shapes)
+    if aten:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.sigmoid.default(source)
+    else:
+        result = torch.sigmoid(source)
+    torch.testing.assert_close(_full(result), full.sigmoid())
+    result.sum().backward()
+    sigmoid = local.detach().sigmoid()
+    torch.testing.assert_close(local.grad, sigmoid * (1 - sigmoid))

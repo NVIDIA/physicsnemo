@@ -173,6 +173,13 @@ def _select_slice_from_replicate(
     if sizes is None:
         # Use chunk, not split, when dividing without a plan
         chunks = torch.chunk(local_tensor, mesh_size, dim=tensor_dim)
+        # torch.chunk may return fewer chunks than ranks, even when the
+        # extent exceeds mesh_size (e.g. six rows on four ranks). Those
+        # remaining ranks own an empty shard under DTensor chunk semantics.
+        if mesh_coord >= len(chunks):
+            return local_tensor.narrow(
+                tensor_dim, local_tensor.size(tensor_dim), 0
+            ), sizes
     else:
         # Convert sizes to cumulative sum using basic Python
         chunk_starts = []

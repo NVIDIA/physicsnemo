@@ -182,6 +182,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ShardTensor's DTensor fallback redistributes non-chunk shards before executing
+  operations, preserving rows and restoring original gradient boundaries.
+  Flatten uses the uneven-shard reshape implementation. Metadata reads and
+  detach stay local; unsupported writes to non-chunk destinations fail before
+  mutation instead of writing to a temporary.
+
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.

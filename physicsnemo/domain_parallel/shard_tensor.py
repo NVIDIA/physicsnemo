@@ -44,6 +44,7 @@ from torch.distributed.tensor.placement_types import (
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.domain_parallel._shard_redistribute import (
     ShardRedistribute,
+    get_tensor_sharding_shapes_by_dim,
     redistribute_local_shard_tensor,
 )
 from physicsnemo.domain_parallel._shard_tensor_spec import (
@@ -51,7 +52,6 @@ from physicsnemo.domain_parallel._shard_tensor_spec import (
     _infer_shard_tensor_spec_from_local_chunks,
     _stride_from_contiguous_shape_C_style,
     compute_sharding_shapes_from_chunking_global_shape,
-    validate_aligned_sharding,
 )
 
 aten = torch.ops.aten
@@ -214,6 +214,7 @@ def _resolve_spec_for_dtensor(
     for arg in input_args:
         if (
             isinstance(arg, ShardTensor)
+            and _has_chunk_sharding(arg)
             and dtensor._spec.tensor_meta == arg._spec.tensor_meta
             and dtensor._spec.placements == arg._spec.placements
         ):
@@ -368,43 +369,168 @@ def _promote_plain_handler_args(
         }
 
 
-def _collect_shard_tensor_specs(obj: object, out: list) -> None:
-    r"""Recursively collect the specs of every ShardTensor in ``obj``.
+def _has_chunk_sharding(tensor: "ShardTensor", mesh_dim: int | None = None) -> bool:
+    r"""Whether DTensor's chunk-based placement rules describe every local shard.
 
-    Walks the same container types as :func:`_convert_args_to_dtensor`
-    (``Mapping``/``tuple``/``list``).
+    Compare every rank's size, rather than only this rank's local shape, so
+    every participant makes the same decision about collective communication.
     """
-    if isinstance(obj, ShardTensor):
-        out.append(obj._spec)
-    elif isinstance(obj, DTensor):
-        # DTensor is iterable; exit early deliberately (its shard boundaries
-        # are implicitly even and it carries no ShardTensor spec to compare).
-        return
-    elif isinstance(obj, (tuple, list)):
-        for item in obj:
-            _collect_shard_tensor_specs(item, out)
-    elif isinstance(obj, Mapping):
-        for item in obj.values():
-            _collect_shard_tensor_specs(item, out)
+    spec = tensor._spec
+    expected = compute_sharding_shapes_from_chunking_global_shape(
+        spec.mesh, spec.placements, tuple(spec.shape)
+    )
+    actual = spec.sharding_shapes()
+    return all(
+        tuple(s[p.dim] for s in actual[m]) == tuple(s[p.dim] for s in expected[m])
+        for m, p in enumerate(spec.placements)
+        if isinstance(p, Shard) and (mesh_dim is None or m == mesh_dim)
+    )
 
 
-def _validate_aligned_shard_boundaries(
-    func: object, args: tuple[object, ...], kwargs: dict[str, object] | None
-) -> None:
-    r"""Fallback-path front end for :func:`validate_aligned_sharding`.
+def _spec_with_axis_sizes(spec, mesh_dim, placement, sizes=None):
+    r"""Change one mesh axis while keeping the other axes' actual cross-sections."""
+    old = spec.placements[mesh_dim]
+    dim = old.dim if isinstance(old, Shard) else placement.dim
+    extent = (
+        spec.shape[dim] if sizes is None else sizes[spec.mesh.get_local_rank(mesh_dim)]
+    )
 
-    Collects the specs of every ShardTensor operand in ``args``/``kwargs``
-    and runs the unified alignment check (issue #1943) before the DTensor
-    fallback pairs local tensors.
+    def replace_extent(shape, value):
+        return tuple(value if i == dim else size for i, size in enumerate(shape))
+
+    shapes = {
+        axis: tuple(replace_extent(shape, extent) for shape in rank_shapes)
+        for axis, rank_shapes in spec.sharding_shapes().items()
+        if axis != mesh_dim
+    }
+    if isinstance(placement, Shard):
+        shapes[mesh_dim] = tuple(
+            replace_extent(spec.local_shape, size) for size in sizes
+        )
+    placements = list(spec.placements)
+    placements[mesh_dim] = placement
+    return ShardTensorSpec(
+        mesh=spec.mesh,
+        placements=tuple(placements),
+        tensor_meta=spec.tensor_meta,
+        _local_shape=replace_extent(spec.local_shape, extent),
+        _sharding_shapes=shapes,
+    )
+
+
+def _restore_gradient_sharding(
+    gradient: "ShardTensor", target: ShardTensorSpec
+) -> "ShardTensor":
+    r"""Return a cotangent to the forward shard boundaries, even if placements agree.
+
+    A fallback may rechunk data without changing its placement tuple. Native
+    ATen backward then returns chunk-sized gradients; a local reshape or a
+    plain-tensor leaf instead needs the exact original boundaries.
     """
-    specs: list = []
-    _collect_shard_tensor_specs(args, specs)
-    if kwargs:
-        _collect_shard_tensor_specs(kwargs, specs)
-    if len(specs) < 2:
-        return
-    name = getattr(func, "__name__", None) or str(func)
-    validate_aligned_sharding(specs, name)
+    current = gradient._spec
+    if (
+        current.placements == target.placements
+        and current.sharding_shapes() == target.sharding_shapes()
+    ):
+        return gradient
+    # Reverse the forward axis order. Rechunking one axis must not force
+    # collectives on another axis whose groups made a different decision.
+    for mesh_dim in reversed(range(current.mesh.ndim)):
+        current = gradient._spec
+        placement = current.placements[mesh_dim]
+        wanted = target.placements[mesh_dim]
+        if not isinstance(placement, Shard) or placement != wanted:
+            continue
+        sizes = tuple(s[placement.dim] for s in target.sharding_shapes()[mesh_dim])
+        if sizes == tuple(
+            s[placement.dim] for s in current.sharding_shapes()[mesh_dim]
+        ):
+            continue
+        replicated = _spec_with_axis_sizes(current, mesh_dim, Replicate())
+        local = redistribute_local_shard_tensor(
+            gradient._local_tensor, current, replicated
+        )
+        restored = _spec_with_axis_sizes(replicated, mesh_dim, placement, sizes)
+        local = redistribute_local_shard_tensor(
+            local,
+            replicated,
+            restored,
+            target_sharding_shapes={placement.dim: list(sizes)},
+        )
+        gradient = ShardTensor(local, restored, requires_grad=local.requires_grad)
+    current = gradient._spec
+    local = redistribute_local_shard_tensor(
+        gradient._local_tensor,
+        current,
+        target,
+        target_sharding_shapes=get_tensor_sharding_shapes_by_dim(
+            target, target.placements
+        ),
+    )
+    spec = dataclasses.replace(
+        target,
+        _local_shape=local.shape,
+        tensor_meta=TensorMeta(
+            target.tensor_meta.shape, target.tensor_meta.stride, local.dtype
+        ),
+    )
+    return ShardTensor(local, spec, requires_grad=local.requires_grad)
+
+
+def _check_fallback_mutation(func, args, kwargs) -> None:
+    r"""Reject writes that would mutate a redistributed temporary instead of its input."""
+    schema = getattr(func, "_schema", None)
+    targets = []
+    if schema is not None:
+        for i, argument in enumerate(schema.arguments):
+            if argument.alias_info is not None and argument.alias_info.is_write:
+                targets.append(
+                    args[i] if i < len(args) else (kwargs or {}).get(argument.name)
+                )
+    else:
+        name = getattr(func, "__name__", "")
+        inplace_dunders = {
+            "__setitem__",
+            "__iadd__",
+            "__isub__",
+            "__imul__",
+            "__itruediv__",
+            "__ifloordiv__",
+            "__imod__",
+            "__ipow__",
+            "__ilshift__",
+            "__irshift__",
+            "__iand__",
+            "__ior__",
+            "__ixor__",
+            "__imatmul__",
+        }
+        if args and (
+            (name.endswith("_") and not name.endswith("__")) or name in inplace_dunders
+        ):
+            targets.append(args[0])
+        targets.append((kwargs or {}).get("out"))
+    for target in torch.utils._pytree.tree_leaves(targets):
+        if isinstance(target, ShardTensor) and not _has_chunk_sharding(target):
+            raise NotImplementedError(
+                f"{func} cannot write through the DTensor fallback to non-chunk "
+                "shards. Use an out-of-place operation or redistribute the "
+                "destination to chunk sharding first."
+            )
+
+
+def _warn_fallback_rechunk(func, args, kwargs) -> None:
+    r"""Identify operations whose fallback needs collective redistribution."""
+    if any(
+        isinstance(tensor, ShardTensor) and not _has_chunk_sharding(tensor)
+        for tensor in torch.utils._pytree.tree_leaves((args, kwargs))
+    ):
+        warnings.warn(
+            f"Redistributing non-chunk ShardTensor shards for {func} through "
+            "the DTensor fallback. A shard-aware handler can avoid this communication.",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _dispatch_fallback_via_dtensor(
@@ -417,7 +543,8 @@ def _dispatch_fallback_via_dtensor(
     Native Autograd wraps this hook, so we must NOT build an internal graph
     using .apply(). We just do the math and let PyTorch track the outer graph.
     """
-    _validate_aligned_shard_boundaries(func, args, kwargs)
+    _check_fallback_mutation(func, args, kwargs)
+    _warn_fallback_rechunk(func, args, kwargs)
     ref_mesh = _find_mesh_in_args(args, kwargs)
     with _conversion_scope():
         converted_args = tuple(
@@ -445,7 +572,8 @@ def _torch_function_fallback_via_dtensor(
     Because this executes at the Python API level (above Autograd), we MUST
     use autograd functions (.apply) to bridge the tracking manually.
     """
-    _validate_aligned_shard_boundaries(func, args, kwargs)
+    _check_fallback_mutation(func, args, kwargs)
+    _warn_fallback_rechunk(func, args, kwargs)
     ref_mesh = _find_mesh_in_args(args, kwargs)
     with _conversion_scope():
         converted_args = tuple(
@@ -485,6 +613,19 @@ def _convert_args_to_dtensor(
     """
     match arg:
         case ShardTensor():
+            for mesh_dim, placement in enumerate(arg.placements):
+                if isinstance(placement, Shard) and not _has_chunk_sharding(
+                    arg, mesh_dim
+                ):
+                    # Rechunk one axis at a time: the decision is uniform in
+                    # that axis's group, even if other groups have different
+                    # uneven boundaries. Preserve all other shard dimensions.
+                    original = arg.placements
+                    replicated = list(original)
+                    replicated[mesh_dim] = Replicate()
+                    arg = arg.redistribute(placements=replicated).redistribute(
+                        placements=original
+                    )
             if use_autograd and arg.requires_grad and torch.is_grad_enabled():
                 return _ShardTensorToDTensor.apply(arg)
             return _shard_tensor_to_dtensor(arg)
@@ -749,6 +890,7 @@ class _FromTorchTensor(torch.autograd.Function):
         _local_input, device_mesh, placements, _sharding_shapes, _global_shape = inputs
         ctx.previous_placement = placements
         ctx.previous_mesh = device_mesh
+        ctx.previous_spec = output._spec
 
     @staticmethod
     def backward(
@@ -786,8 +928,9 @@ class _FromTorchTensor(torch.autograd.Function):
         # always a valid (non-Partial) placement; reaching it from a Partial
         # grad performs the necessary all-reduce / reduce-scatter eagerly.
         target = tuple(Replicate() if p.is_partial() else p for p in previous_placement)
-        if grad_output.placements != target:
-            grad_output = grad_output.redistribute(grad_output._spec.mesh, target)
+        grad_output = _restore_gradient_sharding(
+            grad_output, dataclasses.replace(ctx.previous_spec, placements=target)
+        )
 
         return grad_output.to_local(), None, None, None, None
 
@@ -925,12 +1068,32 @@ class ShardTensor(torch.Tensor):
             getattr(torch.Tensor, "register_post_accumulate_grad_hook", None),
             getattr(torch.Tensor, "retain_grad", None),
             torch.autograd.grad,
+            torch.Tensor.detach,
+            torch.detach,
+            torch.ops.aten.detach.default,
             # In-place: the fallback would detach a converted copy, not self.
             torch.Tensor.detach_,
             torch.ops.aten.detach_,
             torch.ops.aten.detach_.default,
         )
         if fn is not None
+    )
+
+    # Reading wrapper metadata must remain local: even a rank-zero shape
+    # inspection must not initiate the fallback's rechunking collectives.
+    _metadata_passthrough_functions = frozenset(
+        (
+            torch.Tensor.size,
+            torch.Tensor.stride,
+            torch.Tensor.dim,
+            torch.Tensor.ndimension,
+            torch.Tensor.numel,
+            torch.Tensor.nelement,
+            torch.Tensor.element_size,
+            torch.Tensor.is_contiguous,
+            torch.Tensor.__len__,
+            torch.numel,
+        )
     )
 
     # Upon construction of any ShardTensor objects, this will be set to true.
@@ -1655,7 +1818,11 @@ class ShardTensor(torch.Tensor):
             # we just run the function without ShardTensor dispatch.
             with torch._C.DisableTorchFunctionSubclass():
                 return func(*args, **kwargs)
-        if func in cls._autograd_passthrough_functions:
+        if (
+            func in cls._autograd_passthrough_functions
+            or func in cls._metadata_passthrough_functions
+            or getattr(func, "__name__", None) == "__get__"
+        ):
             # Run directly on the ShardTensor so the hook/flag binds to the real
             # autograd node rather than a throwaway DTensor (see
             # _autograd_passthrough_functions for why this matters for FSDP2).

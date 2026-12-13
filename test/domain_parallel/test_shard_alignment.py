@@ -14,15 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Misaligned uneven shard boundaries are rejected, not silently computed.
+r"""Misaligned uneven boundaries are never paired as local rows.
 
-Regression tests for issue #1943: two ShardTensors can share a global shape
-and a placement tuple while assigning different global rows to each rank.
-The DTensor fallback would pair unrelated local rows (zero-size shards even
-defeat the local shape check via 0/1 broadcasting), so the fallback paths
-now raise a deterministic error instead. All assertions here are pure
-metadata checks raised identically on every rank -- no collective can be
-left half-posted.
+Fallback operations redistribute to chunk boundaries before executing.
+Custom handlers still reject misalignment before pairing local tensors.
 """
 
 import pytest
@@ -66,19 +61,15 @@ def _uneven_pair(mesh, device, cols=3, seed=7):
     return build(a_full, a_rows), build(b_full, b_rows), a_full, b_full
 
 
-def test_misaligned_add_raises(distributed_mesh):
-    r"""The issue's reproducer shape: add must raise, not pair wrong rows."""
-    a_s, b_s, _, _ = _uneven_pair(distributed_mesh, DistributedManager().device)
-
-    with pytest.raises(RuntimeError, match="misaligned"):
-        torch.add(a_s, b_s)
+def test_misaligned_add_redistributes(distributed_mesh):
+    r"""Fallback add aligns rows before computing their sums."""
+    a_s, b_s, a, b = _uneven_pair(distributed_mesh, DistributedManager().device)
+    torch.testing.assert_close(torch.add(a_s, b_s).full_tensor(), a + b)
 
 
-def test_misaligned_mul_raises(distributed_mesh):
-    a_s, b_s, _, _ = _uneven_pair(distributed_mesh, DistributedManager().device)
-
-    with pytest.raises(RuntimeError, match="misaligned"):
-        torch.mul(a_s, b_s)
+def test_misaligned_mul_redistributes(distributed_mesh):
+    a_s, b_s, a, b = _uneven_pair(distributed_mesh, DistributedManager().device)
+    torch.testing.assert_close(torch.mul(a_s, b_s).full_tensor(), a * b)
 
 
 def test_aligned_uneven_add_passes(distributed_mesh):
@@ -106,15 +97,12 @@ def test_aligned_uneven_add_passes(distributed_mesh):
     torch.testing.assert_close(result.full_tensor(), a_full + b_full)
 
 
-def test_broadcast_columns_misaligned_raises(distributed_mesh):
-    r"""Different global shapes but the SAME sharded extent still align-check:
-    (n, 3) + (n, 1) pair rows directly, so misaligned rows must raise."""
+def test_broadcast_columns_misaligned_redistributes(distributed_mesh):
+    r"""Column broadcasting still pairs globally corresponding rows."""
     dm = DistributedManager()
-    a_s, _, _, _ = _uneven_pair(distributed_mesh, dm.device)
-    _, b1_s, _, _ = _uneven_pair(distributed_mesh, dm.device, cols=1, seed=8)
-
-    with pytest.raises(RuntimeError, match="misaligned"):
-        torch.add(a_s, b1_s)
+    a_s, _, a, _ = _uneven_pair(distributed_mesh, dm.device)
+    _, b_s, _, b = _uneven_pair(distributed_mesh, dm.device, cols=1, seed=8)
+    torch.testing.assert_close(torch.add(a_s, b_s).full_tensor(), a + b)
 
 
 def test_different_extents_not_flagged_as_misaligned(distributed_mesh):
@@ -251,12 +239,8 @@ def test_natten_misaligned_qkv_raises(distributed_mesh):
         na2d(q_s, k_s, v_s, kernel_size=3)
 
 
-def test_scatter_add_misaligned_raises(distributed_mesh):
-    r"""scatter_add with genuinely sharded, misaligned index/src raises.
-
-    Without halo routing metadata the handler falls back to the DTensor
-    fallback, whose alignment check covers the same pairing.
-    """
+def test_scatter_add_misaligned_redistributes(distributed_mesh):
+    r"""Fallback scatter aligns differently partitioned index and source tensors."""
     dm = DistributedManager()
     ws = distributed_mesh.size(0)
     n = ws + 1
@@ -279,7 +263,8 @@ def test_scatter_add_misaligned_raises(distributed_mesh):
         )
 
     index = build(torch.zeros(n, 3, dtype=torch.int64, device=dm.device), rows_a)
-    src = build(torch.randn(n, 3, device=dm.device), rows_b)
-
-    with pytest.raises(RuntimeError, match="misaligned"):
-        acc_s.scatter_add(0, index, src)
+    full_src = torch.randn(n, 3, device=dm.device)
+    src = build(full_src, rows_b)
+    expected = torch.zeros_like(acc)
+    expected[0] = full_src.sum(0)
+    torch.testing.assert_close(acc_s.scatter_add(0, index, src).full_tensor(), expected)

@@ -860,6 +860,11 @@ def _cross_dispatch(
     return _cross_dispatch_impl(input_tensor, other_tensor, dim, "cross")
 
 
+def _detach_dispatch(tensor: ShardTensor) -> ShardTensor:
+    r"""Detach locally while retaining uneven boundaries and the storage alias."""
+    return ShardTensor(tensor._local_tensor.detach(), tensor._spec, requires_grad=False)
+
+
 def _detach__dispatch(tensor: ShardTensor) -> ShardTensor:
     r"""Dispatch handler for ``aten.detach_.default``.
 
@@ -883,3 +888,4 @@ ShardTensor.register_dispatch_handler(aten.unbind.int, _unbind_dispatch)
 ShardTensor.register_dispatch_handler(aten.linalg_cross.default, _linalg_cross_dispatch)
 ShardTensor.register_dispatch_handler(aten.cross.default, _cross_dispatch)
 ShardTensor.register_dispatch_handler(aten.detach_.default, _detach__dispatch)
+ShardTensor.register_dispatch_handler(aten.detach.default, _detach_dispatch)
