@@ -248,22 +248,25 @@ def test_compiled_fallback_backward(distributed_mesh, backend):
     torch.testing.assert_close(local.grad, 2 * sigmoid * (1 - sigmoid))
 
 
-def _asymmetric_2d_shards(mesh):
+def _asymmetric_2d_shards(mesh, *, reverse_axes=False, transpose=False):
     """Build column groups with different outer-axis shard boundaries."""
-    nrows, ncols = 2 * mesh.size(0) + 1, 2 * mesh.size(1) + 3
-    row_rank, col_rank = mesh.get_coordinate()
-    chunk_size = (nrows + mesh.size(0) - 1) // mesh.size(0)
+    row_axis, col_axis = (1, 0) if reverse_axes else (0, 1)
+    nrow_ranks, ncol_ranks = mesh.size(row_axis), mesh.size(col_axis)
+    nrows, ncols = 2 * nrow_ranks + 1, 2 * ncol_ranks + 3
+    coordinate = mesh.get_coordinate()
+    row_rank, col_rank = coordinate[row_axis], coordinate[col_axis]
+    chunk_size = (nrows + nrow_ranks - 1) // nrow_ranks
 
     def rows_for_column(column):
-        if column == 0 and mesh.size(1) > 1:
+        if column == 0 and ncol_ranks > 1:
             return [
                 min(chunk_size, max(0, nrows - r * chunk_size))
-                for r in range(mesh.size(0))
+                for r in range(nrow_ranks)
             ]
-        return [1] * (mesh.size(0) - 1) + [nrows - mesh.size(0) + 1]
+        return [1] * (nrow_ranks - 1) + [nrows - nrow_ranks + 1]
 
     rows = rows_for_column(col_rank)
-    cols = [1] * (mesh.size(1) - 1) + [ncols - mesh.size(1) + 1]
+    cols = [1] * (ncol_ranks - 1) + [ncols - ncol_ranks + 1]
     full = (
         torch.arange(nrows * ncols, device=DistributedManager().device)
         .float()
@@ -271,19 +274,24 @@ def _asymmetric_2d_shards(mesh):
         / 10
     )
     row_start, col_start = sum(rows[:row_rank]), sum(cols[:col_rank])
-    local = (
-        full[
-            row_start : row_start + rows[row_rank],
-            col_start : col_start + cols[col_rank],
-        ]
-        .clone()
-        .requires_grad_()
-    )
+    local = full[
+        row_start : row_start + rows[row_rank],
+        col_start : col_start + cols[col_rank],
+    ].clone()
     shapes = {
-        0: [(size, cols[col_rank]) for size in rows],
-        1: [(rows_for_column(c)[row_rank], size) for c, size in enumerate(cols)],
+        row_axis: [(size, cols[col_rank]) for size in rows],
+        col_axis: [(rows_for_column(c)[row_rank], size) for c, size in enumerate(cols)],
     }
-    source = ShardTensor.from_local(local, mesh, (Shard(0), Shard(1)), shapes)
+    placements = [None, None]
+    placements[row_axis], placements[col_axis] = Shard(0), Shard(1)
+    if transpose:
+        local, full = local.T.contiguous(), full.T.contiguous()
+        shapes = {
+            axis: [shape[::-1] for shape in group] for axis, group in shapes.items()
+        }
+        placements = [Shard(1 - p.dim) for p in placements]
+    local.requires_grad_()
+    source = ShardTensor.from_local(local, mesh, tuple(placements), shapes)
     return source, local, full
 
 
@@ -417,6 +425,29 @@ def test_review_fallback_after_partial_reduction(distributed_mesh, aten):
 def test_review_flatten_asymmetric_2d_order(distributed_mesh_2d, api):
     """Flatten preserves global order when 2D groups have different row extents."""
     source, local, full = _asymmetric_2d_shards(distributed_mesh_2d)
+    if api == "method":
+        result = source.flatten()
+    elif api == "function":
+        result = torch.flatten(source)
+    else:
+        with torch._C.DisableTorchFunctionSubclass():
+            result = torch.ops.aten.flatten.using_ints(source)
+    torch.testing.assert_close(_full(result), full.flatten())
+    result.square().sum().backward()
+    torch.testing.assert_close(local.grad, 2 * local.detach())
+
+
+@pytest.mark.parametrize("api", ["method", "function", "aten"])
+@pytest.mark.parametrize(
+    "reverse_axes,transpose", [(True, False), (False, True), (True, True)]
+)
+def test_review_flatten_permuted_2d_order(
+    distributed_mesh_2d, api, reverse_axes, transpose
+):
+    """Gather order follows shape dependencies rather than mesh or tensor axis order."""
+    source, local, full = _asymmetric_2d_shards(
+        distributed_mesh_2d, reverse_axes=reverse_axes, transpose=transpose
+    )
     if api == "method":
         result = source.flatten()
     elif api == "function":

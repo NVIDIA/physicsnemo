@@ -35,7 +35,8 @@ the dimension-group matching to compute:
 2. The **new placements** (shard dim index may change after merge/split).
 3. The **new sharding shapes** (per-rank local shapes in the new layout).
 
-All of the above are computed locally — no collective communication is required.
+These are computed locally unless a merge interleaves shards, in which case
+the input is gathered first to preserve global element order.
 
 Handlers are registered at both the ``__torch_function__`` level (for
 ``torch.Tensor.view``, ``torch.Tensor.reshape``, ``torch.reshape``, and
@@ -50,6 +51,7 @@ from collections.abc import Sequence
 from typing import Any, Callable
 
 import torch
+import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor.placement_types import Placement, Replicate, Shard
@@ -439,6 +441,56 @@ def _compute_view_sharding_shapes(
 # ---------------------------------------------------------------------------
 
 
+def _view_gather_order(tensor):
+    r"""Choose the same compatible gather order on every mesh rank.
+
+    Uneven boundaries on one axis can depend on another mesh coordinate.
+    Gathering that other axis first would concatenate incompatible shapes.
+    Merge the shape dependencies across the mesh before moving tensor data.
+    """
+    shards = {
+        axis: placement.dim
+        for axis, placement in enumerate(tensor.placements)
+        if isinstance(placement, Shard)
+    }
+    if len(shards) < 2:
+        return list(shards)
+    ndim = tensor.device_mesh.ndim
+    shapes = tensor._spec.sharding_shapes()
+    dependencies = [[0] * ndim for _ in range(ndim)]
+    for axis, dim in shards.items():
+        for other_axis, other_dim in shards.items():
+            if axis == other_axis:
+                continue
+            if dim == other_dim:
+                # Nested shards of one tensor dimension are undone inside out.
+                dependencies[axis][other_axis] = int(other_axis > axis)
+            elif len({shape[other_dim] for shape in shapes[axis]}) > 1:
+                dependencies[axis][other_axis] = 1
+    # Dependencies may only be visible in some cross-sections. Propagate their
+    # union along every mesh axis so all ranks take the same collective path.
+    flags = torch.tensor(
+        dependencies, dtype=torch.int32, device=tensor._local_tensor.device
+    )
+    for axis in range(ndim):
+        dist.all_reduce(
+            flags, op=dist.ReduceOp.MAX, group=tensor.device_mesh.get_group(axis)
+        )
+    dependencies = flags.tolist()
+    remaining = list(shards)
+    order = []
+    while remaining:
+        axis = next(
+            (a for a in remaining if not any(dependencies[a][b] for b in remaining)),
+            None,
+        )
+        if axis is None:
+            raise ValueError("Cannot gather mutually dependent uneven shard boundaries")
+        order.append(axis)
+        remaining.remove(axis)
+    return order
+
+
 def _view_input(tensor, target_shape, *, native=False):
     r"""Gather shards interleaved by merging dimensions before their shard axis.
 
@@ -463,20 +515,18 @@ def _view_input(tensor, target_shape, *, native=False):
         return tensor
     if native:
         _protect_native_gradient_boundary(tensor)
-    # Gather axes in order. On an asymmetric 2D mesh, gathering an inner
-    # shard first could combine different local extents of the outer axis.
-    # A replicated input gives the merge the global element order.
+    # A replicated input gives the merge the global element order. Select
+    # compatible axes from their shapes rather than their mesh-axis indices.
     if any(p.is_partial() for p in tensor.placements):
         tensor = tensor.redistribute(
             placements=tuple(
                 Replicate() if p.is_partial() else p for p in tensor.placements
             )
         )
-    for axis, placement in enumerate(tensor.placements):
-        if isinstance(placement, Shard):
-            placements = list(tensor.placements)
-            placements[axis] = Replicate()
-            tensor = tensor.redistribute(placements=placements)
+    for axis in _view_gather_order(tensor):
+        placements = list(tensor.placements)
+        placements[axis] = Replicate()
+        tensor = tensor.redistribute(placements=placements)
     return tensor
 
 
