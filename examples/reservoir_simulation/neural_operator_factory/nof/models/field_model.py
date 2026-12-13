@@ -21,6 +21,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import torch
+from jaxtyping import Float
 from torch import Tensor
 
 from physicsnemo.experimental.models.xdeeponet import SpatialBranch
@@ -31,7 +33,34 @@ from .unet_operator import FieldOperator, RecipeSpatialBranch, RecipeUNetOperato
 
 
 class TrunkMLP(FullyConnected):
-    r"""Fully connected query trunk with an optional activation on its last layer."""
+    r"""Encode forecast coordinates with a configurable final activation.
+
+    Parameters
+    ----------
+    in_features : int
+        Number of coordinates per query.
+    layer_size : int
+        Width of each hidden layer.
+    out_features : int
+        Number of latent features produced per query.
+    num_layers : int
+        Number of hidden layers.
+    activation_fn : str
+        Activation for the hidden layers.
+    output_activation : bool or str
+        False selects a linear output. True uses the hidden activation. A string
+        selects the output activation by name.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Query coordinates with final dimension :math:`D_{in}`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Trunk features with the same leading axes and final dimension :math:`D_{out}`.
+    """
 
     def __init__(
         self,
@@ -160,12 +189,49 @@ def _build_branch(
 
 
 class SpatialFNO3D(FieldOperator):
-    """Forecast the next report from known forcing and the previous field values.
+    r"""Predict one report with Fourier layers on the three spatial grid axes.
 
-    Input is channel-last on a 3D grid, with a single report immediately before
-    the channel axis. The last channels are the previous state in target order.
-    Fourier layers act on the three grid axes. The output retains its report
-    and field axes even for a scalar forecast.
+    Parameters
+    ----------
+    branch1 : SpatialBranch
+        Fourier branch with the same latent width as the decoder.
+    trunk : None, optional, default=None
+        Set to ``None`` for a trunkless operator.
+    dimension : int, optional, default=2
+        The recipe sets this inherited option to three for a reservoir volume.
+    width : int, optional, default=64
+        Latent width of the branch and decoder.
+    out_channels : int, optional, default=1
+        Number of predicted reservoir fields. See
+        :class:`~physicsnemo.experimental.models.xdeeponet.DeepONet` for the
+        inherited padding and decoder options.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Channel-last tensor of shape :math:`(B,I,J,K,1,C_f+C_s)`. Known
+        forcing channels precede previous-state channels in forecast order.
+    target_times : torch.Tensor, optional, default=None
+        Single scheduled time of shape :math:`(1,)` or :math:`(1,1)`.
+    x_branch2, query_coordinates : torch.Tensor, optional, default=None
+        Must be ``None``. The spatial operator takes one packed input and uses
+        the grid as its query domain.
+
+    Outputs
+    -------
+    torch.Tensor
+        Forecast of shape :math:`(B,I,J,K,1,C_s)`. Scalar forecasts retain
+        the report and channel axes.
+
+    Examples
+    --------
+    >>> model = build_field_model({
+    ...     "kind": "fno3d", "dimension": 3, "width": 4,
+    ...     "padding": 0, "out_channels": 1,
+    ...     "branch1": {"layers": {"num_fourier_layers": 1, "modes": [1, 1, 1]}},
+    ... })
+    >>> model(torch.ones(1, 3, 4, 2, 1, 2)).shape
+    torch.Size([1, 3, 4, 2, 1, 1])
     """
 
     previous_state_in_primary = True
@@ -173,19 +239,29 @@ class SpatialFNO3D(FieldOperator):
 
     def forward(
         self,
-        x: Tensor,
+        x: Float[Tensor, "batch i j k 1 channels"],
         *,
-        target_times: Tensor | None = None,
-        x_branch2: Tensor | None = None,
-        query_coordinates: Tensor | None = None,
-    ) -> Tensor:
-        """Evaluate one scheduled lead using the packed spatial core."""
-        if x_branch2 is not None or query_coordinates is not None:
-            raise ValueError("FNO3D takes one packed input on its spatial grid")
-        if x.ndim != 6 or x.shape[-2] != 1 or x.shape[-1] <= self.out_channels:
-            raise ValueError("FNO3D expects (B, I, J, K, 1, forcing + state) input")
-        if target_times is not None and target_times.shape not in ((1,), (1, 1)):
-            raise ValueError("FNO3D predicts one scheduled report per call")
+        target_times: Float[Tensor, "1"] | Float[Tensor, "1 1"] | None = None,
+        x_branch2: Float[Tensor, "..."] | None = None,
+        query_coordinates: Float[Tensor, "..."] | None = None,
+    ) -> Float[Tensor, "batch i j k 1 fields"]:
+        r"""Evaluate one scheduled lead using the packed spatial core."""
+        if not torch.compiler.is_compiling():
+            if x_branch2 is not None or query_coordinates is not None:
+                raise ValueError("FNO3D takes one packed input on its spatial grid")
+            if x.ndim != 6 or x.shape[-2] != 1 or x.shape[-1] <= self.out_channels:
+                raise ValueError(
+                    "x: Expected tensor of shape (B, I, J, K, 1, forcing + state) "
+                    f"but got tensor of shape {tuple(x.shape)}. "
+                    "FNO3D needs at least one forcing channel followed by "
+                    f"{self.out_channels} previous-state channels."
+                )
+            if target_times is not None and target_times.shape not in ((1,), (1, 1)):
+                raise ValueError(
+                    "target_times: Expected tensor of shape (1,) or (1, 1) "
+                    f"but got tensor of shape {tuple(target_times.shape)}. "
+                    "FNO3D predicts one scheduled report per call."
+                )
         return super().forward(x.squeeze(-2)).unsqueeze(-2)
 
 
