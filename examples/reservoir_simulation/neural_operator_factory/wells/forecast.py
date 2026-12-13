@@ -17,16 +17,20 @@
 """Map causal completion histories to shared per-well forecasts in physical units."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
+from jaxtyping import Float
 from nof.data.well_scalers import (
     build_well_features,
     well_feature_schema,
     well_response_eligibility,
 )
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional as F
+
+from physicsnemo import Module
 
 
 @dataclass
@@ -104,14 +108,80 @@ def measure_well_responses(frame: WellForecast, step: dict) -> WellResponseSums:
     )
 
 
-class TemporalWellModel(nn.Module):
-    """Report each well's response from its causal history of predicted completions.
+class TemporalWellModel(Module):
+    r"""Forecast well responses from the causal history at their completions.
 
-    Initialize from the bundle returned by `load_well_scalers`. Pass a fresh
-    history dictionary for each realization and rollout. Only current features
-    retain their gradient. The temporal Fourier axis is ordered report time.
-    The pressure output is a learned report; field feedback is a separate choice.
+    Parameters
+    ----------
+    scaler_bundle : dict
+        Training-only feature schema and scales from ``load_well_scalers``.
+    history : int, optional
+        Number of consecutive report slots supplied to the temporal FNO.
+    width : int, optional
+        Latent channel count.
+    num_fourier_layers : int, optional
+        Number of spectral layers along report time.
+    modes : int, optional
+        Number of retained temporal Fourier modes.
+    decoder_width : int, optional
+        Hidden channel count in the FNO decoder.
+    arm : str, optional
+        Well-head architecture name, ``history_pressure_residual``.
+    control_semantics : str, optional
+        Schedule policy name, ``declared_controls_empirical_v1``.
+
+    Forward
+    -------
+    step : dict
+        Current report time and case-local wells with scheduled controls.
+    physical_fields : Mapping[str, torch.Tensor]
+        Predicted pressure in bar and saturations, each of shape :math:`(N,)`
+        for :math:`N` native active cells.
+    delta_time_days : float
+        Days elapsed since the previous report (zero at the origin).
+    history : dict
+        Mutable report history owned by one realization. Start with an empty
+        dictionary; the module detaches stored features between reports.
+
+    Outputs
+    -------
+    WellForecast
+        Contains physical predictions of shape :math:`(W, R)` and a presence
+        mask of shape :math:`(W,)`, for :math:`W` case-local wells and
+        :math:`R` pressure and surface production-rate channels. Predictions
+        follow prepared well order and include the declared controls.
     """
+
+    def __new__(cls, scaler_bundle=None, **options):
+        r"""Allocate the head and record the inputs needed to reconstruct it.
+
+        Parameters
+        ----------
+        scaler_bundle : dict, optional
+            Prepared training scalers. Deep copy and unpickling omit the bundle
+            during allocation and restore the module state afterward.
+        **options
+            Temporal model settings documented in the class constructor.
+
+        Returns
+        -------
+        TemporalWellModel
+            An uninitialized head with JSON-serializable constructor arguments.
+        """
+        if scaler_bundle is None:
+            return super().__new__(cls, **options)
+
+        # Module records constructor inputs for its native checkpoint. Only the
+        # three model scales, their version and schema belong in those inputs.
+        stored = scaler_bundle
+        if isinstance(stored, dict) and isinstance(stored.get("scaling"), dict):
+            scales = {}
+            for key in ("center", "scale", "response_scale"):
+                value = stored["scaling"].get(key)
+                scales[key] = value.tolist() if isinstance(value, Tensor) else value
+            stored = {k: stored.get(k) for k in ("version", "schema")}
+            stored["scaling"] = scales
+        return super().__new__(cls, stored, **options)
 
     def __init__(
         self,
@@ -159,6 +229,8 @@ class TemporalWellModel(nn.Module):
         self.history = history
         for key in ("center", "scale", "response_scale"):
             value = scaler_bundle["scaling"][key]
+            if isinstance(value, list) and all(type(v) is float for v in value):
+                value = torch.tensor(value, dtype=torch.float32)
             length = (
                 len(self.target_names)
                 if key == "response_scale"
@@ -189,9 +261,14 @@ class TemporalWellModel(nn.Module):
         )
 
     def forward(
-        self, step, physical_fields, *, delta_time_days, history
+        self,
+        step: dict,
+        physical_fields: Mapping[str, Float[Tensor, "active_cells"]],  # noqa: F821 -- symbolic tensor axis
+        *,
+        delta_time_days: float,
+        history: dict,
     ) -> WellForecast:
-        """Advance one report using only field predictions and the declared schedule."""
+        r"""Advance one report using only field predictions and the declared schedule."""
         time = step["time_days"]
         if "time" in history:
             interval = time - history["time"]
@@ -250,10 +327,24 @@ class TemporalWellModel(nn.Module):
         )
 
     def _decode(self, raw, pressure, present, wells):
-        """Apply the physical pressure anchor and independently declared surface controls.
+        r"""Apply the scheduled production-rate or bottomhole pressure constraints.
 
-        RESV supplies empirical schedule features. The response head does not
-        calculate a reservoir-volume conversion or predict a binding-limit switch.
+        Parameters
+        ----------
+        raw : torch.Tensor
+            Unconstrained values of shape :math:`(W, R)`.
+        pressure : torch.Tensor
+            Completion pressure anchors in bar of shape :math:`(W,)`.
+        present : torch.Tensor
+            Boolean completion-presence mask of shape :math:`(W,)`.
+        wells : list of dict
+            Current report metadata in the same well order.
+
+        Returns
+        -------
+        torch.Tensor
+            Physical response matrix of shape :math:`(W, R)`. Reservoir-volume
+            controls supply empirical input features without a limit-switch solve.
         """
         if bool((present & (pressure <= 0)).any()):
             raise ValueError(

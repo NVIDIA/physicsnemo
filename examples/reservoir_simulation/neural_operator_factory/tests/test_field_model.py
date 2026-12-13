@@ -235,6 +235,38 @@ def test_native_numeric_padding_parity_and_single_field():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("prepacked", [False, True], ids=["history", "prepacked"])
+def test_compiled_secondary_grid(prepacked):
+    """Both secondary layouts keep their batch and grid through compilation."""
+    config = architecture(2, 1, ("physicsnemo", "physicsnemo"))
+    config.padding = 8
+    for branch in (config.branch1, config.branch2):
+        branch.layers.num_unet_layers = 0
+
+    model = build_field_model(config).eval()
+    compiled = torch.compile(model, backend="eager", fullgraph=True)
+    inputs = torch.randn(2, 5, 7, 1, 3)
+    history = torch.randn(2, 5, 7, 2, 1)
+    times = torch.tensor([0.75])
+    state = history.flatten(-2) if prepacked else history
+
+    with torch.no_grad():
+        expected = model(inputs, x_branch2=history, target_times=times)
+        actual = compiled(inputs, x_branch2=state, target_times=times)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        invalid_shapes = [
+            (state[:1], "must match the primary grid"),
+            (state[:, :1], "must match the primary grid"),
+        ]
+        if not prepacked:
+            invalid_shapes.append((state[..., :0, :], "must be nonempty"))
+        for invalid, reason in invalid_shapes:
+            with pytest.raises(ValueError, match="Expected tensor of shape.*but got"):
+                model(inputs, x_branch2=invalid, target_times=times)
+            with pytest.raises((AssertionError, RuntimeError), match=reason):
+                compiled(inputs, x_branch2=invalid, target_times=times)
+
+
 def test_one_branch_and_explicit_coordinates():
     """Query a single branch with distinct time coordinates at each grid cell."""
     config = architecture(2, 2, ("custom_unet", "physicsnemo"))
