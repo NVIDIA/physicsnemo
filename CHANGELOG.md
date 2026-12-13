@@ -182,10 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `physicsnemo.nn.functional.radius_search` (Warp backend) now casts
-  reduced-precision (`bfloat16`/`float16`) output gradients to `float32` inside
-  `apply_grad_to_points` instead of raising a Warp `vec3f` type error on
-  `.backward()`.
+- `physicsnemo.nn.functional.radius_search` now supports backward passes through
+  the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
+  raise a `RuntimeError`.
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
