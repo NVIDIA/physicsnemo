@@ -17,8 +17,10 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import line_integral_convolution
-from physicsnemo.nn.functional.rendering import LineIntegralConvolution
+from physicsnemo.mesh.functional import (
+    LineIntegralConvolution,
+    line_integral_convolution,
+)
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

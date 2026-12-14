@@ -17,8 +17,7 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import wireframe_render
-from physicsnemo.nn.functional.rendering import WireframeRender
+from physicsnemo.mesh.functional import WireframeRender, wireframe_render
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

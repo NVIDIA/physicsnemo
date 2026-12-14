@@ -17,8 +17,7 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import scalar_field_to_rgba
-from physicsnemo.nn.functional.rendering import ScalarFieldToRGBA
+from physicsnemo.mesh.functional import ScalarFieldToRGBA, scalar_field_to_rgba
 from physicsnemo.testing.pytest_plugin import requires_module
 
 

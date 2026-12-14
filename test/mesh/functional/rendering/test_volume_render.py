@@ -17,8 +17,7 @@
 import pytest
 import torch
 
-from physicsnemo.nn.functional import volume_render
-from physicsnemo.nn.functional.rendering import VolumeRender
+from physicsnemo.mesh.functional import VolumeRender, volume_render
 from physicsnemo.testing.pytest_plugin import requires_module
 
 
