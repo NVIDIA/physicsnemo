@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+defaults:
+  - field
+  - well: temporal
+  - _self_
+
+device: auto
+training:
+  seed: 42
+  epochs: 300
+  resume: false
+  stop_after_epoch: null  # Optional absolute epoch for this invocation.
+  learning_rate: 0.001
+  field_weight_decay: 1.0e-4  # Coupled Adam decay outside branch1 and branch2.
+  well_weight_decay: 0.0
+  min_learning_rate: 1.0e-6  # End of the full cosine schedule.
+  grad_clip_norm: 1.0
+  field_weights: {PRESSURE: 1.25, SWAT: 1.0, SGAS: 1.0}
+  field_losses: {PRESSURE: relative_l2, SWAT: relative_l2, SGAS: l1}
+  # Use 1e-3 for a fresh run with this loss map, or the checkpoint floor on resume.
+  relative_l2_min_norm: null
