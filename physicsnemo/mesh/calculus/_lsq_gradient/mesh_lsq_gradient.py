@@ -68,8 +68,14 @@ class MeshLSQGradient(FunctionSpec):
         inverse-distance weighting. When ``None``, a dtype-derived default
         is used by each backend.
     implementation : {"warp", "torch"} or None
-        Explicit backend selection. When ``None``, dispatch selects by
-        :meth:`_default_implementation`.
+        Explicit backend selection. ``None`` picks Warp when all of these
+        hold, and PyTorch otherwise:
+
+        - Warp is installed, and no ``torch.func`` transform is active.
+        - The points are on CPU or CUDA, with at least one point and at most
+          three spatial dimensions.
+        - No input is ``float64``.
+        - ``weight_power`` is 2, the default.
 
     Returns
     -------

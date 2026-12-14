@@ -1,8 +1,9 @@
 Geometry Functionals
 ====================
 
-Point deformation, deformation energies, and surface remeshing moved into
-:doc:`PhysicsNeMo-Mesh <../../mesh/index>`, as operations on a ``Mesh``.
+Point deformation, deformation energies, surface remeshing, ray intersection,
+voxel fractions, and Poisson-disk sampling moved to
+:doc:`physicsnemo.mesh.functional <../../mesh/functional>`.
 
 Signed Distance Field
 ---------------------

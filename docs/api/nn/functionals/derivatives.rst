@@ -1,7 +1,9 @@
 Derivative Functionals
 ======================
 
-For least-squares gradients on meshes and point clouds, use
+``mesh_lsq_gradient`` and ``mesh_green_gauss_gradient`` moved to
+:doc:`physicsnemo.mesh.functional <../../mesh/functional>`. For least-squares
+gradients on meshes and point clouds, use
 :func:`physicsnemo.mesh.calculus.compute_gradient_points_lsq`.
 
 .. note::

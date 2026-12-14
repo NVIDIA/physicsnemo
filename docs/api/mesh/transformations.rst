@@ -132,7 +132,9 @@ Deformations
 .. currentmodule:: physicsnemo.mesh.transformations.deform
 
 The ``deform`` namespace provides six deformation families. Each one is also
-a :class:`~physicsnemo.mesh.mesh.Mesh` method.
+a :class:`~physicsnemo.mesh.mesh.Mesh` method, and each wraps a tensor
+functional in :doc:`physicsnemo.mesh.functional <functional>`, such as
+:func:`~physicsnemo.mesh.functional.morph_points` for :func:`morph`.
 
 Pick a family by what you control:
 
