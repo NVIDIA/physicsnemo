@@ -170,8 +170,13 @@ def radius_search(
     max_points: int | None = None,
     return_dists: bool = False,
     return_points: bool = False,
+    selection: str = "first",
 ):
     """Torch-backend entry point for radius search with formatted returns."""
+    if selection not in ("first", "closest", "closest_sorted"):
+        raise ValueError(
+            f"selection must be 'first', 'closest', or 'closest_sorted', got {selection!r}"
+        )
     indices, points_out, distances = radius_search_impl(
         points, queries, radius, max_points, return_dists, return_points
     )
