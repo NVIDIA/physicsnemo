@@ -19,8 +19,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
+from jaxtyping import Float
 from torch import Tensor
 
 from physicsnemo.experimental.models.xdeeponet import DeepONet
@@ -28,8 +30,23 @@ from physicsnemo.experimental.models.xdeeponet import DeepONet
 from .field_model import TrunkMLP, _check_keys, _decoder_options, _positive_int
 
 
-def build_vector_operator(arch: Mapping, branch_widths: Sequence[int]) -> DeepONet:
-    """Construct eager MLP branches using the widths resolved from ordered sensors."""
+def build_vector_operator(
+    arch: Mapping[str, Any], branch_widths: Sequence[int]
+) -> DeepONet:
+    r"""Construct native MLP branches with resolved ordered-sensor widths.
+
+    Parameters
+    ----------
+    arch : Mapping[str, Any]
+        DeepONet or MIONet sensor configuration, including query and decoder options.
+    branch_widths : Sequence[int]
+        Sensor count times history length times channel count for each branch.
+
+    Returns
+    -------
+    physicsnemo.experimental.models.xdeeponet.DeepONet
+        Native operator with independent space-time queries and one report per call.
+    """
     _check_keys(
         arch,
         "kind dimension width out_channels input_window output_window branch1 branch2 trunk decoder",
@@ -120,8 +137,23 @@ def build_vector_operator(arch: Mapping, branch_widths: Sequence[int]) -> DeepON
     )
 
 
-def logical_query_lattice(shape: Sequence[int], *, device=None) -> Tensor:
-    """Return all normalized IJK coordinates in row-major tensor order."""
+def logical_query_lattice(
+    shape: Sequence[int], *, device: torch.device | str | None = None
+) -> Float[Tensor, "cells 3"]:
+    r"""Return normalized IJK coordinates in row-major tensor order.
+
+    Parameters
+    ----------
+    shape : Sequence[int]
+        Three positive logical extents. Singleton axes have coordinate zero.
+    device : torch.device or str or None, optional
+        Device on which to create the coordinate lattice.
+
+    Returns
+    -------
+    torch.Tensor
+        Float32 coordinates with shape ``(I * J * K, 3)`` in ``[0, 1]``.
+    """
     if len(shape) != 3 or any(type(n) is not int or n < 1 for n in shape):
         raise ValueError("Sensor queries require three positive integer grid extents")
     axes = [
@@ -133,25 +165,100 @@ def logical_query_lattice(shape: Sequence[int], *, device=None) -> Tensor:
 
 def predict_sensor_field(
     core: DeepONet,
-    primary: Tensor,
-    secondary: Tensor | None,
-    spatial: Tensor,
-    target_times: Tensor,
-) -> Tensor:
-    """Evaluate every spatial query at its batch member's scheduled report time."""
-    if primary.ndim != 2 or primary.shape[0] == 0:
-        raise ValueError("A sensor branch vector must have shape (batch, features)")
+    primary: Float[Tensor, "batch primary_features"],
+    secondary: Float[Tensor, "batch secondary_features"] | None,
+    spatial: Float[Tensor, "cells 3"] | Float[Tensor, "batch cells 3"],
+    target_times: Float[Tensor, "..."],
+) -> Float[Tensor, "batch cells 1 fields"]:
+    r"""Evaluate spatial queries at each realization's scheduled report time.
+
+    Parameters
+    ----------
+    core : physicsnemo.experimental.models.xdeeponet.DeepONet
+        Native vector-input operator created by :func:`build_vector_operator`.
+    primary : torch.Tensor
+        ``(B, W1)`` branch-one values in sensor, history, channel order.
+    secondary : torch.Tensor or None
+        ``(B, W2)`` branch-two values, required exactly for MIONet.
+    spatial : torch.Tensor
+        Normalized logical coordinates, shared ``(N, 3)`` or per-case ``(B, N, 3)``.
+    target_times : torch.Tensor
+        One prepared scheduled time per case, shaped ``(B,)`` or ``(B, 1)``.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(B, N, 1, F)`` predictions, preserving spatial and target-channel order.
+
+    Raises
+    ------
+    ValueError
+        If eager inputs have incompatible vector, coordinate or clock layouts.
+    """
+    if not torch.compiler.is_compiling():
+        if (
+            not isinstance(primary, Tensor)
+            or primary.ndim != 2
+            or primary.shape[0] == 0
+        ):
+            actual = (
+                tuple(primary.shape)
+                if isinstance(primary, Tensor)
+                else type(primary).__name__
+            )
+            raise ValueError(
+                f"primary: Expected tensor of shape (B, features) with B > 0 but got {actual}."
+            )
+        batch = primary.shape[0]
+        if core.has_branch2 != (secondary is not None):
+            raise ValueError(
+                "Supply a second sensor vector exactly when branch2 is configured"
+            )
+        if secondary is not None and (
+            not isinstance(secondary, Tensor)
+            or secondary.ndim != 2
+            or secondary.shape[0] != batch
+        ):
+            actual = (
+                tuple(secondary.shape)
+                if isinstance(secondary, Tensor)
+                else type(secondary).__name__
+            )
+            raise ValueError(
+                f"secondary: Expected tensor of shape ({batch}, features) but got {actual}."
+            )
+        if not isinstance(spatial, Tensor) or not (
+            (spatial.ndim == 2 and spatial.shape[-1] == 3)
+            or (
+                spatial.ndim == 3
+                and spatial.shape[0] == batch
+                and spatial.shape[-1] == 3
+            )
+        ):
+            actual = (
+                tuple(spatial.shape)
+                if isinstance(spatial, Tensor)
+                else type(spatial).__name__
+            )
+            raise ValueError(
+                f"spatial: Expected tensor of shape (cells, 3) or ({batch}, cells, 3) but got {actual}."
+            )
+        if not isinstance(target_times, Tensor) or target_times.shape not in (
+            (batch,),
+            (batch, 1),
+        ):
+            actual = (
+                tuple(target_times.shape)
+                if isinstance(target_times, Tensor)
+                else type(target_times).__name__
+            )
+            raise ValueError(
+                f"target_times: Expected one scheduled target time per realization "
+                f"with shape ({batch},) or ({batch}, 1) but got {actual}."
+            )
     batch = primary.shape[0]
     if spatial.ndim == 2:
         spatial = spatial.unsqueeze(0).expand(batch, -1, -1)
-    if spatial.ndim != 3 or spatial.shape[0] != batch or spatial.shape[-1] != 3:
-        raise ValueError("Supply query locations as (cells, 3) or (batch, cells, 3)")
-    if target_times is None or target_times.shape not in {(batch,), (batch, 1)}:
-        raise ValueError("Supply one scheduled target time per realization")
-    if core.has_branch2 != (secondary is not None):
-        raise ValueError(
-            "Supply a second sensor vector exactly when branch2 is configured"
-        )
     time = (
         target_times.to(primary).reshape(batch, 1, 1).expand(-1, spatial.shape[1], -1)
     )

@@ -301,3 +301,75 @@ def test_known_next_report_time_conditions_the_forecast():
         model(packed)
     with pytest.raises(ValueError, match="scheduled target time"):
         model(packed, target_times=torch.tensor([1.25, 2.25]))
+
+
+def _contract_model():
+    """Use a small valid field composition for the model boundary checks."""
+    arch = _compose(
+        "field",
+        [
+            "model=fno4d",
+            "arch.width=4",
+            "arch.decoder.width=4",
+            "arch.decoder.layers=1",
+            "arch.branch1.layers.num_fourier_layers=1",
+            "arch.branch1.layers.modes=[1,1,1,2]",
+        ],
+    )["arch"]
+    arch["out_channels"] = 1
+    return build_field_model(arch, in_channels=3)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 2, 2, 2, 3), (1, 2, 2, 2, 3, 3), (1, 2, 2, 2, 2, 2)],
+    ids=["rank", "history", "channels"],
+)
+def test_input_shape_errors_identify_expected_and_actual(shape):
+    """Reject wrong rank, report count and packed width at the model boundary."""
+    model = _contract_model()
+    with pytest.raises(ValueError) as error:
+        model(torch.ones(shape), target_times=torch.tensor([1.0]))
+    message = str(error.value)
+    assert "x: Expected tensor of shape" in message
+    assert "2, 3)" in message  # Two history reports and three packed channels.
+    assert f"but got tensor of shape {shape}" in message
+
+
+@pytest.mark.parametrize("shape", [None, (), (2,), (1, 1, 1)])
+def test_target_shape_errors_identify_expected_and_actual(shape):
+    """Identify a missing or malformed scheduled target before native computation."""
+    model = _contract_model()
+    target = None if shape is None else torch.ones(shape)
+    with pytest.raises(ValueError) as error:
+        model(torch.ones(1, 2, 2, 2, 2, 3), target_times=target)
+    message = str(error.value)
+    assert "target_times: Expected tensor of shape (1,) or (1, 1)" in message
+    actual = "None" if shape is None else f"tensor of shape {shape}"
+    assert f"but got {actual}" in message
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_fullgraph_compilation_preserves_forward_and_backward(backend):
+    """Compile a scalar space-time forecast without graph breaks or changed gradients."""
+    import copy
+
+    torch.manual_seed(19)
+    model = _contract_model()
+    eager = copy.deepcopy(model)
+    compiled_model = copy.deepcopy(model)
+    inputs = torch.randn(1, 2, 2, 2, 2, 3)
+    x1, x2 = (inputs.clone().requires_grad_() for _ in range(2))
+    target = torch.tensor([2.0])
+    expected = eager(x1, target_times=target)
+    expected.square().sum().backward()
+    torch.compiler.reset()
+    compiled = torch.compile(compiled_model, backend=backend, fullgraph=True)
+    actual = compiled(x2, target_times=target)
+    actual.square().sum().backward()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(x2.grad, x1.grad, rtol=0, atol=0)
+    for (_, wanted), (_, value) in zip(
+        eager.named_parameters(), compiled_model.named_parameters(), strict=True
+    ):
+        torch.testing.assert_close(value.grad, wanted.grad, rtol=0, atol=0)
