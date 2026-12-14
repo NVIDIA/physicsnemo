@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
+  without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
+  raised or returned wrong results such as a wrong `mean()`.
 - The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
   there are more queries than points. It used to reserve hash grid memory for every
   query.
