@@ -156,11 +156,12 @@ class DeepONet(Module):
     width : int, optional
         Latent width.  Must match the output channel dim of ``branch1``,
         ``branch2`` (if any), and (when present) ``trunk``.
-    out_channels : int, optional
-        Number of output channels.  Default ``1``.  The decoder's final
-        layer maps the latent width to ``out_channels``; the output
-        tensor always carries an explicit trailing channel dim of size
-        ``out_channels``.
+    out_channels : int, optional, default=1
+        Number of output channels. The decoder maps the latent width to this
+        size along the trailing axis.
+    squeeze_unit_channel : bool, optional, default=False
+        Omit the trailing channel axis when predicting a single field. Batch,
+        spatial and query axes retain their dimensions.
     decoder_type : Literal["mlp", "conv", "temporal_projection"], optional
         Decoder choice: ``"mlp"`` queries the trunk at each target
         timestep and applies an MLP decoder; ``"conv"`` uses a
@@ -204,38 +205,42 @@ class DeepONet(Module):
     time_modes : int, optional
         Enables xFNO-style time-axis autoregressive bundling.  Only
         meaningful in **trunkless packed-input mode** (``trunk=None``
-        and ``auto_pad=True``).  When set and ``target_times`` of length
-        :math:`K` is supplied at forward time, the last spatial axis is
-        treated as the time axis and replicate-padded to
+        and ``auto_pad=True``). When ``target_times`` has length
+        :math:`K \ne T_{in}`, the last spatial axis is treated as the time
+        axis and replicate-padded to
         :math:`\max(T_{in} + K, 2 \cdot \texttt{time\_modes})` before the
         branch runs, then cropped to the K future steps.  Must equal
         the Fourier-modes count along the time axis of the branch.
+
     Forward
     -------
-    Six valid call conventions, dispatched by :attr:`auto_pad` and
-    whether :attr:`trunk` is ``None``.  The output tensor's trailing
-    dim is always :attr:`out_channels` (no implicit squeeze).
+    *args : torch.Tensor
+        With a trunk, call ``model(x_branch1, x_time)`` for separate inputs.
+        In packed mode (``auto_pad=True``), call ``model(x)`` with shape
+        :math:`(B, S_1, \ldots, S_d, T, C)` with a trunk or
+        :math:`(B, S_1, \ldots, S_d, C)` without one. In trunkless core
+        mode (``auto_pad=False``), ``model(x)`` accepts a spatial field or a
+        feature vector of shape :math:`(B, D)`.
+    x_branch2 : torch.Tensor, optional
+        Input for a configured second branch. Supply it by keyword or as the
+        final positional argument when a trunk is present.
+    target_times : torch.Tensor, optional
+        Available only in packed mode. With a trunk, supplies query times.
+        Without a trunk, requires ``time_modes``. Only its length :math:`K`
+        is used. When :math:`K = T_{in}`, the output covers the original time
+        axis. Otherwise it covers the next :math:`K` steps.
 
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``auto_pad``| ``trunk``      | branch | call style               | output shape                    |
-    +============+=================+========+==========================+=================================+
-    | ``False``  | module          | spatial| ``model(x_b, x_t)``      | ``(B, *spatial, T, oc)``        |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``False``  | module          | mlp    | ``model(x_b, x_t)``      | ``(B, T, oc)``                  |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | module          | spatial| ``model(x)`` packed      | ``(B, *spatial, T, oc)``        |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | module + ``output_window=K``  | ``model(x)``  | ``(B, *spatial, K, oc)`` (temporal_projection) |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``False``  | ``None``        | spatial| ``model(x)``             | ``(B, *spatial, oc)``           |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-    | ``True``   | ``None``        | spatial| ``model(x)`` (+ optional ``target_times`` w/ time_modes set) | ``(B, *spatial', oc)`` |
-    +------------+-----------------+--------+--------------------------+---------------------------------+
-
-    In trunkless packed mode with ``time_modes`` set and ``target_times``
-    of length K, the last spatial axis is sliced to the K future steps
-    (:math:`[T_{in} : T_{in}+K]`); otherwise the spatial axes are
-    cropped back to the original input shape.
+    Outputs
+    -------
+    torch.Tensor
+        With a trunk, a spatial branch returns a tensor of shape
+        :math:`(B, S_1, \ldots, S_d, T, C_{out})` and a vector branch returns
+        :math:`(B, T, C_{out})`. For spatial temporal projection, :math:`T` is
+        the configured output window. Without a trunk, a spatial branch returns
+        :math:`(B, S_1, \ldots, S_d, C_{out})` and a core MLP branch returns
+        :math:`(B, C_{out})`. In packed time-extension mode the last spatial
+        axis holds the requested steps. With ``squeeze_unit_channel=True`` and
+        :math:`C_{out}=1`, the result omits only the final channel axis.
 
     Notes
     -----
@@ -297,6 +302,7 @@ class DeepONet(Module):
         dimension: Literal[2, 3] = 2,
         width: int = 64,
         out_channels: int = 1,
+        squeeze_unit_channel: bool = False,
         decoder_type: _DecoderTypeStr = "mlp",
         decoder_width: int = 128,
         decoder_layers: int = 2,
@@ -319,6 +325,7 @@ class DeepONet(Module):
         if out_channels < 1:
             raise ValueError(f"out_channels must be >= 1, got {out_channels}.")
         self.out_channels = out_channels
+        self.squeeze_unit_channel = squeeze_unit_channel
 
         decoder_type_lc = decoder_type.lower()
         if decoder_type_lc not in _VALID_DECODER_TYPES:
@@ -516,11 +523,17 @@ class DeepONet(Module):
         return self._temporal_projection
 
     def set_output_window(self, K: int):
-        """Create the temporal-projection head for K output timesteps.
+        r"""Create the temporal-projection head for the forecast window.
 
-        The head projects to ``K * out_channels`` so the trailing
-        out-channels dim is preserved in the output.  Only effective
-        when ``decoder_type="temporal_projection"``.
+        Parameters
+        ----------
+        K : int
+            Number of forecast steps produced by a temporal projection.
+
+        Returns
+        -------
+        None
+            For a temporal-projection decoder, sets the output head in place.
         """
         if self._temporal_projection:
             device = next(self.parameters()).device
@@ -568,33 +581,39 @@ class DeepONet(Module):
         x_branch2: Float[Tensor, "..."] | None = None,
         target_times: Float[Tensor, "..."] | None = None,
     ) -> Float[Tensor, "..."]:
-        """Forward pass.
+        r"""Evaluate the operator using the layouts documented on :class:`DeepONet`."""
+        output = self._dispatch_forward(
+            *args, x_branch2=x_branch2, target_times=target_times
+        )
+        if self.squeeze_unit_channel and self.out_channels == 1:
+            return output.squeeze(-1)
+        return output
 
-        Dispatched by the :attr:`auto_pad` constructor flag:
+    def _dispatch_forward(
+        self,
+        *args: Float[Tensor, "..."],
+        x_branch2: Float[Tensor, "..."] | None,
+        target_times: Float[Tensor, "..."] | None,
+    ) -> Float[Tensor, "..."]:
+        r"""Evaluate one input convention before applying the output layout.
 
-        - **Packed mode** (``auto_pad=True``): ``model(x)`` (or
-          ``model(x, x_branch2)`` for MIONet-style dual-branch variants).
-          ``x`` has shape :math:`(B, *spatial, T, C)` with the time axis
-          and trunk / grid coordinates encoded in the channel dimension.
-          The model extracts the spatial branch input and trunk
-          coordinates itself (using :attr:`trunk_input`), right-pads the
-          spatial dims when :attr:`padding` is positive, runs the core
-          operator, and crops the output back to the original spatial
-          extent.  ``target_times`` (keyword) selects an explicit set of
-          trunk query coordinates.
+        Parameters
+        ----------
+        *args : torch.Tensor
+            Positional tensors for the packed or separate inputs described
+            in the class's Forward section.
+        x_branch2 : torch.Tensor or None
+            Secondary branch input when supplied by keyword.
+        target_times : torch.Tensor or None
+            Query times for a packed input with a trunk. In packed trunkless
+            mode, the length selects the number of steps when ``time_modes`` is set.
 
-        - **Core mode** (``auto_pad=False``, the default):
-          ``model(x_branch1, x_time)`` (or
-          ``model(x_branch1, x_time, x_branch2)``).  Required for the
-          MLP-branch code path (where there is no spatial axis to
-          extract from) and for power users who assemble the trunk
-          coordinates themselves.  ``target_times`` must be ``None``
-          in this mode.
-
-        ``x_branch2`` may be passed positionally (second arg in packed
-        mode, third arg in core mode) or by keyword.
+        Returns
+        -------
+        torch.Tensor
+            Prediction in the applicable shape from the class's Outputs
+            section, including the final :math:`C_{out}` axis.
         """
-        # Branch on the four (auto_pad, trunk-is-None) combinations.
         if self.auto_pad:
             if self.trunk is None:
                 # Trunkless packed mode: ``model(x)`` only.
@@ -930,8 +949,7 @@ class DeepONet(Module):
                 )
             if self.has_branch2 and x_branch2 is None:
                 raise ValueError(
-                    "branch2 is configured but x_branch2 was not provided "
-                    "to forward()."
+                    "branch2 is configured but x_branch2 was not provided to forward()."
                 )
 
         b1_out = self.branch1(x_branch1)
