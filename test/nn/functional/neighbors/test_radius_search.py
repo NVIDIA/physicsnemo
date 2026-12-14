@@ -992,7 +992,6 @@ def test_radius_search_warp_forward_leaves_grad_unset(device: str, dim: int):
     assert not [w for w in caught if ".grad attribute" in str(w.message)]
 
 
-
 @requires_module("warp")
 @pytest.mark.parametrize("selection", ["closest", "closest_sorted"])
 @pytest.mark.parametrize("return_dists", [True, False])
@@ -1076,9 +1075,7 @@ def test_radius_search_warp_closest_no_octant_bias(
 
 @requires_module("warp")
 @pytest.mark.parametrize("dim", [1, 2, 3])
-def test_radius_search_warp_closest_sorted_permutation_invariant(
-    device: str, dim: int
-):
+def test_radius_search_warp_closest_sorted_permutation_invariant(device: str, dim: int):
     torch.manual_seed(321)
     pts = torch.randn(512, dim, device=device, dtype=torch.float32) * 0.25
     qrs = pts[:16].clone()
@@ -1157,5 +1154,10 @@ def test_radius_search_invalid_selection_raises(device: str, implementation: str
     qrs = torch.randn(4, 3, device=device)
     with pytest.raises(ValueError, match="selection"):
         radius_search(
-            pts, qrs, radius=0.5, max_points=4, selection="invalid", implementation=implementation
+            pts,
+            qrs,
+            radius=0.5,
+            max_points=4,
+            selection="invalid",
+            implementation=implementation,
         )

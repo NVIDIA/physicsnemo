@@ -236,7 +236,6 @@ def radius_search_limited_select_batched(
     num_neighbors[b, tid] = neighbors_found
 
 
-
 @wp.kernel
 def radius_search_limited_closest_batched(
     hash_grids: wp.array(dtype=wp.uint64),
