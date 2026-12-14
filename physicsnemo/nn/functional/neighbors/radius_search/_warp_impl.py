@@ -636,6 +636,11 @@ def _distance_grads(
     B, N, _ = pts.shape
     M = qrs.shape[1]
 
+    if N == 0:
+        # No points means no neighbor pairs, and the unused slots of the
+        # max_points output hold index 0, which is out of bounds here.
+        return torch.zeros_like(points), torch.zeros_like(queries)
+
     if max_points is None:
         # indexes is (2, total) unbatched or (3, total) batched.
         if was_unbatched:

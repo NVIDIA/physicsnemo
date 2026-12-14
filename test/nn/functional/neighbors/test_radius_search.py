@@ -1058,3 +1058,28 @@ def test_radius_search_warp_forward_leaves_grad_unset(device: str, dim: int):
     # With 1 or 2 coordinates, Warp gets padded copies, which are not leaf
     # tensors, so reading their .grad would warn.
     assert not [w for w in caught if ".grad attribute" in str(w.message)]
+
+
+# With no points there are no neighbor pairs, so the distance gradients are zero.
+@requires_module("warp")
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("max_points", [8, None])
+def test_radius_search_warp_dists_backward_empty_points(
+    device: str, max_points: int | None, batched: bool
+):
+    batch = (2,) if batched else ()
+    pts = torch.zeros(*batch, 0, 3, device=device, requires_grad=True)
+    qrs = torch.randn(*batch, 5, 3, device=device, requires_grad=True)
+    _, dists = radius_search(
+        pts,
+        qrs,
+        radius=0.5,
+        max_points=max_points,
+        return_dists=True,
+        implementation="warp",
+    )
+    dists.sum().backward()
+    assert pts.grad is not None and pts.grad.shape == pts.shape
+    assert qrs.grad is not None and qrs.grad.shape == qrs.shape
+    assert torch.all(pts.grad == 0)
+    assert torch.all(qrs.grad == 0)
