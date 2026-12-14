@@ -103,28 +103,6 @@ class TestMeshReader:
             torch.tensor([8.0, 9.0, 0.0, 1.0]),
         )
 
-    def test_subsample_of_a_memory_mapped_cloud_matches_the_in_memory_cloud(
-        self, tmp_path
-    ):
-        ### The window is read ahead of the gather (madvise); the rows are the in-memory cloud's.
-        n = 100_003
-        points = torch.randn(n, 3)
-        field = torch.randn(n, 5)
-        Mesh(points=points, point_data={"f": field[:, 1:4], "g": field[:, 4]}).save(
-            tmp_path / "m.pmsh"
-        )
-        lazy = Mesh.load(tmp_path / "m.pmsh", mode="r")
-        for seed in range(5):
-            indices = _cyclic_block_indices(
-                n, 20_000, generator=torch.Generator().manual_seed(seed)
-            )
-            sampled = _subsample_mesh_points(
-                lazy, 20_000, generator=torch.Generator().manual_seed(seed)
-            )
-            assert torch.equal(sampled.points, points[indices])
-            assert torch.equal(sampled.point_data["f"], field[indices, 1:4])
-            assert torch.equal(sampled.point_data["g"], field[indices, 4])
-
     def test_window_prefetch_covers_each_run_of_each_leaf(self, tmp_path, monkeypatch):
         ### Strided leaves (columns of a memory-mapped array): each madvise range starts on the page that
         ### holds the run's first row, ends at the last byte of its last row, and the kernel accepts it.

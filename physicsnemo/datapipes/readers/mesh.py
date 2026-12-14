@@ -292,11 +292,12 @@ def _madvise() -> Callable[[int, int, int], int] | None:
 def _prefetch_rows(t: torch.Tensor, runs: list[tuple[int, int]]) -> None:
     """Start reading rows ``[a, b)`` of each run of a CPU tensor, one ``madvise`` per run.
 
-    On a memory-mapped file the kernel then starts reading each run ahead in
-    large requests (``MADV_WILLNEED``, up to the file's read-ahead limit per
-    call), so the gather that follows does not fault its pages in from
-    storage one at a time. It is a hint: the gather reads the same bytes
-    either way, and an error leaves the gather to fault them in.
+    Without it, a gather from a memory-mapped file waits at each page fault
+    for a small read from storage. ``MADV_WILLNEED`` asks the kernel to start
+    reading the run at once, up to its read-ahead limit per call. The gather
+    faults in what is left, as before. It is a hint: the rows are the same
+    either way, and an error, or a filesystem that ignores the hint, leaves
+    the gather to read them.
     """
     madvise = _madvise()
     if madvise is None or t.numel() == 0:
