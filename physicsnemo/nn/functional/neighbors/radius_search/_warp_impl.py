@@ -251,7 +251,6 @@ def radius_search_impl(
             wp_pts_b = wp.from_torch(pts_b, dtype=wp.vec3)
             wp_qrs_b = wp.from_torch(qrs_b, dtype=wp.vec3, return_ctype=True)
             grid = wp.HashGrid(*_GRID_DIMS[num_coords], device=wp_pts_b.device)
-            grid.reserve(N_queries)
             grid.build(points=wp_pts_b, radius=0.5 * radius)
             grids.append(grid)
             wp_points_per_b.append(wp_pts_b)

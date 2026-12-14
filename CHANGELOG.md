@@ -182,6 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
+  there are more queries than points. It used to reserve hash grid memory for every
+  query.
 - `physicsnemo.nn.functional.radius_search` now supports backward passes through
   the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
   raise a `RuntimeError`.
