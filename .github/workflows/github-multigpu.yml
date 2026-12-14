@@ -6,7 +6,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-# http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,22 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Multi-GPU CI: the nightly schedule runs both marker streams in full and
-# publishes their coverage shards, which the canonical coverage report
-# (nightly and PR Coverage jobs) merges in.  On PR mirror branches the
-# streams are opt-in: apply the `ci:multi-gpu` label before the next
-# mirror push, or use the manual dispatch for an immediate run on any ref.
-
+# Multi-GPU CI: the multigpu_static and multigpu_dynamic test streams. Runs
+# nightly; on pull requests only with the `ci:multi-gpu` label, or by manual
+# dispatch. The jobs are in NVIDIA/physicsnemo-testing; settings are in
+# .github/physicsnemo-ci.toml.
 name: Multi-GPU GitHub CI
 
 on:
   schedule:
-    # Run ahead of the 02:00 UTC canonical nightly (static has a 90-minute
-    # ceiling) so tonight's coverage shards are published before the
-    # canonical coverage job merges them -- one coherent nightly view
-    # instead of an off-by-one-night report.  The shared uv/JIT caches
-    # restored here are fail-open, so consuming the previous nightly's
-    # slots only costs wheel downloads on the rare day uv.lock changed.
+    # 23:47 UTC, ahead of github-nightly-uv.yml so it folds in tonight's coverage shards.
     - cron: "47 23 * * *"
   workflow_dispatch:
     inputs:
@@ -48,312 +41,25 @@ on:
         default: false
         required: false
   push:
-    # copy-pr-bot mirrors ready PRs into these trusted repository branches.
+    # copy-pr-bot mirrors pull requests into these trusted branches.
     branches:
       - "pull-request/[0-9]+"
-
-permissions:
-  contents: read
 
 concurrency:
   group: multigpu-ci-${{ github.ref }}
   # Cancel obsolete PR revisions, but never interrupt nightly cache publishers.
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
-defaults:
-  run:
-    shell: bash
-
-# Python, uv, container, extras, runner, nproc, label, timeouts and cache-key
-# prefixes come from .github/physicsnemo-ci.toml ([multigpu] and friends). The
-# MULTIGPU_* repository variables still override the runner and nproc, e.g. to
-# exercise the four-rank cases when that pool is available.
-env:
-  JIT_CACHE_DIR: "/root/.cache/jit"
-  UV_FROZEN: "1"
-  UV_NO_SYNC: "1"
-  PYVISTA_OFF_SCREEN: "true"
+permissions:
+  contents: read
+  actions: write
+  checks: write
+  pull-requests: read
 
 jobs:
-  config:
-    name: Read CI config
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      python: ${{ steps.config.outputs.python }}
-      uv: ${{ steps.config.outputs.uv }}
-      container: ${{ steps.config.outputs.container }}
-      container-options: ${{ steps.config.outputs.container-options }}
-      extras: ${{ steps.config.outputs.extras }}
-      runner-build: ${{ steps.config.outputs.runner-build }}
-      runner-gpu: ${{ steps.config.outputs.runner-gpu }}
-      runner-multigpu: ${{ steps.config.outputs.runner-multigpu }}
-      uv-cache-key-prefix: ${{ steps.config.outputs.uv-cache-key-prefix }}
-      testmon-cache-key-prefix: ${{ steps.config.outputs.testmon-cache-key-prefix }}
-      coverage-cache-key-prefix: ${{ steps.config.outputs.coverage-cache-key-prefix }}
-      jit-cache-key-prefix: ${{ steps.config.outputs.jit-cache-key-prefix }}
-      pytest-args: ${{ steps.config.outputs.pytest-args }}
-      doctest-args: ${{ steps.config.outputs.doctest-args }}
-      ci-data: ${{ steps.config.outputs.ci-data }}
-      coverage-omit-args: ${{ steps.config.outputs.coverage-omit-args }}
-      coverage-fail-under: ${{ steps.config.outputs.coverage-fail-under }}
-      multigpu: ${{ steps.config.outputs.multigpu }}
-      multigpu-label: ${{ steps.config.outputs.multigpu-label }}
-      multigpu-nproc: ${{ steps.config.outputs.multigpu-nproc }}
-      timeout-build: ${{ steps.config.outputs.timeout-build }}
-      timeout-testmon: ${{ steps.config.outputs.timeout-testmon }}
-      timeout-coverage: ${{ steps.config.outputs.timeout-coverage }}
-      timeout-reports: ${{ steps.config.outputs.timeout-reports }}
-      timeout-multigpu-dynamic: ${{ steps.config.outputs.timeout-multigpu-dynamic }}
-      timeout-multigpu-static: ${{ steps.config.outputs.timeout-multigpu-static }}
-      test-seconds: ${{ steps.config.outputs.test-seconds }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          sparse-checkout: .github
-      - id: config
-        uses: NVIDIA/physicsnemo-testing/.github/actions/read-ci-config@v0.1.1
-
-  select:
-    name: multi-GPU selection
-    needs: config
-    if: ${{ github.event_name == 'push' && needs.config.outputs.multigpu == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      run: ${{ steps.gate.outputs.run }}
-
-    steps:
-      - name: Check multi-GPU opt-in label
-        id: gate
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF_NAME: ${{ github.ref_name }}
-          REPOSITORY: ${{ github.repository }}
-          LABEL: ${{ needs.config.outputs.multigpu-label }}
-        run: |
-          set -euo pipefail
-          if [[ "$REF_NAME" =~ ^pull-request/([1-9][0-9]*)$ ]]; then
-            pr_number="${BASH_REMATCH[1]}"
-          else
-            echo "::error::Unexpected PR mirror ref: $REF_NAME"
-            exit 2
-          fi
-          labels=$(gh api "repos/${REPOSITORY}/pulls/${pr_number}" \
-            --jq '[.labels[].name] | join("\n")')
-          run=false
-          if grep -qxF "$LABEL" <<<"$labels"; then
-            run=true
-          fi
-          echo "run=${run}" >> "$GITHUB_OUTPUT"
-          {
-            echo "## Multi-GPU PR selection"
-            echo
-            echo "PR #${pr_number}: multi-GPU=${run}"
-            echo
-            echo "Opt in with the \`${LABEL}\` label before the next"
-            echo "mirror push, or use the manual workflow dispatch."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  multigpu_dynamic:
-    name: multigpu-dynamic
-    needs: [config, select]
-    if: >-
-      ${{ !cancelled() && needs.config.outputs.multigpu == 'true' &&
-          (github.event_name == 'schedule' ||
-           (github.event_name == 'workflow_dispatch' &&
-            (inputs.stream == 'both' || inputs.stream == 'dynamic')) ||
-           needs.select.outputs.run == 'true') }}
-    runs-on: ${{ vars.MULTIGPU_DYNAMIC_RUNNER || needs.config.outputs.runner-multigpu }}
-    timeout-minutes: ${{ fromJSON(needs.config.outputs.timeout-multigpu-dynamic) }}
-    permissions:
-      actions: read
-      contents: read
-    container:
-      image: ${{ needs.config.outputs.container }}
-      options: ${{ needs.config.outputs.container-options }}
-
-    steps:
-      - uses: actions/checkout@v5
-      - name: Run dynamic multi-GPU stream
-        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
-        with:
-          stream: dynamic
-          nproc: ${{ vars.MULTIGPU_DYNAMIC_NPROC || needs.config.outputs.multigpu-nproc }}
-          collect-coverage: >-
-            ${{ github.event_name == 'schedule' ||
-                (github.event_name == 'workflow_dispatch' &&
-                 inputs['publish-coverage'] && github.ref_type == 'branch' &&
-                 github.ref_name == github.event.repository.default_branch) }}
-          python-version: ${{ needs.config.outputs.python }}
-          uv-version: ${{ needs.config.outputs.uv }}
-          extras: ${{ needs.config.outputs.extras }}
-          uv-cache-key-prefix: ${{ needs.config.outputs.uv-cache-key-prefix }}
-          jit-cache-key: ${{ needs.config.outputs.jit-cache-key-prefix }}-latest
-          jit-cache-dir: ${{ env.JIT_CACHE_DIR }}
-          hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
-
-  multigpu_static:
-    name: multigpu-static
-    needs: [config, select]
-    if: >-
-      ${{ !cancelled() && needs.config.outputs.multigpu == 'true' &&
-          (github.event_name == 'schedule' ||
-           (github.event_name == 'workflow_dispatch' &&
-            (inputs.stream == 'both' || inputs.stream == 'static')) ||
-           needs.select.outputs.run == 'true') }}
-    runs-on: ${{ vars.MULTIGPU_STATIC_RUNNER || needs.config.outputs.runner-multigpu }}
-    timeout-minutes: ${{ fromJSON(needs.config.outputs.timeout-multigpu-static) }}
-    permissions:
-      actions: read
-      contents: read
-    container:
-      image: ${{ needs.config.outputs.container }}
-      options: ${{ needs.config.outputs.container-options }}
-
-    steps:
-      - uses: actions/checkout@v5
-      - name: Run static multi-GPU stream
-        uses: NVIDIA/physicsnemo-testing/.github/actions/run-multigpu-tests@v0.1.0
-        with:
-          stream: static
-          nproc: ${{ vars.MULTIGPU_STATIC_NPROC || needs.config.outputs.multigpu-nproc }}
-          collect-coverage: >-
-            ${{ github.event_name == 'schedule' ||
-                (github.event_name == 'workflow_dispatch' &&
-                 inputs['publish-coverage'] && github.ref_type == 'branch' &&
-                 github.ref_name == github.event.repository.default_branch) }}
-          python-version: ${{ needs.config.outputs.python }}
-          uv-version: ${{ needs.config.outputs.uv }}
-          extras: ${{ needs.config.outputs.extras }}
-          uv-cache-key-prefix: ${{ needs.config.outputs.uv-cache-key-prefix }}
-          jit-cache-key: ${{ needs.config.outputs.jit-cache-key-prefix }}-latest
-          jit-cache-dir: ${{ env.JIT_CACHE_DIR }}
-          hf-token: ${{ secrets.HF_CI_DATA_TOKEN }}
-
-  report_multigpu:
-    name: report multi-GPU results
-    needs: [multigpu_dynamic, multigpu_static]
-    if: >-
-      ${{ always() && !cancelled() &&
-          (needs.multigpu_dynamic.result != 'skipped' ||
-           needs.multigpu_static.result != 'skipped') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      actions: read
-      checks: write
-      contents: read
-
-    steps:
-      - name: Check out repository for report annotations
-        id: checkout
-        continue-on-error: true
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Download dynamic JUnit artifact
-        id: download_dynamic
-        if: ${{ needs.multigpu_dynamic.result != 'skipped' }}
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: junit-multigpu-dynamic
-          path: ${{ runner.temp }}/multigpu-junit/dynamic
-
-      - name: Publish dynamic test report
-        if: >-
-          ${{ always() && steps.checkout.outcome == 'success' &&
-              steps.download_dynamic.outcome == 'success' }}
-        continue-on-error: true
-        uses: dorny/test-reporter@v3
-        with:
-          name: Multi-GPU dynamic Results
-          path: ${{ runner.temp }}/multigpu-junit/dynamic/*.xml
-          reporter: java-junit
-          fail-on-error: "false"
-          fail-on-empty: "false"
-
-      - name: Download static JUnit artifact
-        id: download_static
-        if: ${{ needs.multigpu_static.result != 'skipped' }}
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: junit-multigpu-static
-          path: ${{ runner.temp }}/multigpu-junit/static
-
-      - name: Publish static test report
-        if: >-
-          ${{ always() && steps.checkout.outcome == 'success' &&
-              steps.download_static.outcome == 'success' }}
-        continue-on-error: true
-        uses: dorny/test-reporter@v3
-        with:
-          name: Multi-GPU static Results
-          path: ${{ runner.temp }}/multigpu-junit/static/*.xml
-          reporter: java-junit
-          fail-on-error: "false"
-          fail-on-empty: "false"
-
-  publish_dynamic_coverage:
-    name: publish dynamic coverage
-    needs: multigpu_dynamic
-    if: >-
-      ${{ !cancelled() && needs.multigpu_dynamic.result == 'success' &&
-          (github.event_name == 'schedule' ||
-           (github.event_name == 'workflow_dispatch' && inputs['publish-coverage'] &&
-            github.ref_type == 'branch' &&
-            github.ref_name == github.event.repository.default_branch)) }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-
-    steps:
-      - uses: actions/checkout@v5
-      - name: Download dynamic coverage shards
-        uses: actions/download-artifact@v4
-        with:
-          name: coverage-multigpu-dynamic
-          path: .
-      - name: Replace dynamic coverage cache
-        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
-        with:
-          path: .coverage.pytest.multigpu-dynamic*
-          key: coverage-multigpu-dynamic-latest
-          description: dynamic multi-GPU coverage shards
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-  publish_static_coverage:
-    name: publish static coverage
-    needs: multigpu_static
-    if: >-
-      ${{ !cancelled() && needs.multigpu_static.result == 'success' &&
-          (github.event_name == 'schedule' ||
-           (github.event_name == 'workflow_dispatch' && inputs['publish-coverage'] &&
-            github.ref_type == 'branch' &&
-            github.ref_name == github.event.repository.default_branch)) }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-
-    steps:
-      - uses: actions/checkout@v5
-      - name: Download static coverage shards
-        uses: actions/download-artifact@v4
-        with:
-          name: coverage-multigpu-static
-          path: .
-      - name: Replace static coverage cache
-        uses: NVIDIA/physicsnemo-testing/.github/actions/replace-cache@v0.1.0
-        with:
-          path: .coverage.pytest.multigpu-static*
-          key: coverage-multigpu-static-latest
-          description: static multi-GPU coverage shards
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+  multigpu:
+    uses: NVIDIA/physicsnemo-testing/.github/workflows/multigpu.yml@v0.1.3
+    with:
+      stream: ${{ inputs.stream || 'both' }}
+      publish-coverage: ${{ inputs.publish-coverage || false }}
+    secrets: inherit

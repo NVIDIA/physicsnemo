@@ -26,7 +26,7 @@
 # CI/CD Configuration
 .gitlab/ @ktangsali @coreyjadams @nickgeneva
 .github/ @ktangsali @coreyjadams @nickgeneva
-.github/workflows/merge-queue-blossom-passthrough.yml @coreyjadams
+.github/workflows/merge-queue-status-passthrough.yml @coreyjadams
 .pre-commit-config.yaml @ktangsali @coreyjadams @nickgeneva
 
 # Core release/build files
@@ -72,7 +72,7 @@ docs/api/datapipes/physicsnemo.datapipes.transforms.rst @megnvidia @coreyjadams
 docs/api/mesh/ @megnvidia @peterdsharpe
 
 # Metrics documentation
-docs/api/physicsnemo.metrics.rst @megnvidia @dallasfoster @nickgeneva
+docs/api/physicsnemo.metrics.rst @megnvidia @dallasfoster @nickgeneva @mnabian @peterdsharpe
 
 # Diffusion documentation
 docs/api/diffusion/ @megnvidia @CharlelieLrt

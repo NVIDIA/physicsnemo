@@ -16,6 +16,7 @@
 
 """Focused safety tests for linear generic VTK cell conversion."""
 
+import functools
 import inspect
 import subprocess
 import sys
@@ -826,8 +827,29 @@ def test_mixed_selection_force_copy_detaches_all_data():
 
 
 def test_supported_parent_provenance_rejects_vanished_parent(monkeypatch):
-    """A supported linear parent cannot disappear during triangulation."""
-    grid = _make_two_quad_grid()
+    """A supported linear parent cannot disappear during triangulation.
+
+    Polygons and quads are exempt, since ``from_pyvista`` fans those itself, so
+    the parents here are two hexahedra.
+    """
+    cube = np.array(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ],
+        dtype=float,
+    )
+    grid = pv.UnstructuredGrid(
+        np.array([8, *range(8), 8, *range(8, 16)]),
+        np.array([pv.CellType.HEXAHEDRON] * 2),
+        np.concatenate([cube, cube + [2, 0, 0]]),
+    )
     grid.cell_data["__physicsnemo_parent_cell_id"] = np.array([100, 200])
     grid.cell_data["__physicsnemo_parent_cell_id_1"] = np.array([300, 400])
     original_collision_field = grid.cell_data["__physicsnemo_parent_cell_id"].copy()
@@ -843,7 +865,7 @@ def test_supported_parent_provenance_rejects_vanished_parent(monkeypatch):
 
     monkeypatch.setattr(pv.UnstructuredGrid, "triangulate", drop_second_parent)
 
-    with pytest.raises(ValueError, match=r"parent 1.*QUAD"):
+    with pytest.raises(ValueError, match=r"parent 1.*HEXAHEDRON"):
         from_pyvista(grid)
     np.testing.assert_array_equal(
         grid.cell_data["__physicsnemo_parent_cell_id"],
@@ -1096,6 +1118,53 @@ def test_closed_polygon_surface_with_failed_split_stays_closed():
     assert (_edge_counts(mesh.cells) == 2).all()
 
 
+@pytest.mark.parametrize("unstructured", [False, True])
+def test_polygon_vtk_drops_is_fanned_and_the_surface_stays_closed(unstructured):
+    """A polygon that VTK splits into no triangle at all is fanned, not refused.
+
+    Each cap of this prism is a pentagon whose 4th vertex sits on its 1st (two
+    triangles that touch at a corner), and VTK's ear cutting gives it no
+    triangle. Each cap becomes the 5 triangles of its fan around a new center.
+    """
+    cap = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 0, 0], [0.0, 1, 0]])
+    points = np.concatenate([cap, cap - [0, 0, 1]])
+    caps = [[0, 1, 2, 3, 4], [9, 8, 7, 6, 5]]
+    sides = [[i, i + 5, (i + 1) % 5 + 5, (i + 1) % 5] for i in range(5)]
+    faces = np.concatenate([[len(f), *f] for f in caps + sides])
+    polydata = pv.PolyData(points, faces=faces)
+    assert pv.PolyData(points, faces=[5, *caps[0]]).triangulate().n_cells == 0
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    mesh = from_pyvista(source)
+
+    assert mesh.n_points == 10 + 2
+    assert mesh.n_cells == 2 * 5 + 5 * 2
+    assert mesh.cells[:5].tolist() == _fan(caps[0], 10)
+    assert sorted(map(sorted, mesh.cells[5:10].tolist())) == sorted(
+        map(sorted, _fan(caps[1], 11))
+    )
+    assert (_edge_counts(mesh.cells) == 2).all()
+
+
+@pytest.mark.parametrize("unstructured", [False, True])
+@pytest.mark.parametrize("with_triangle", [False, True])
+def test_lone_polygon_vtk_drops_is_fanned(unstructured, with_triangle):
+    """A mesh whose only polygon VTK splits into no triangle is fanned too."""
+    cap = np.array([[0.0, 0, 0], [1.0, 0, 0], [1.0, 1, 0], [0.0, 0, 0], [0.0, 1, 0]])
+    triangle = np.array([[5.0, 0, 0], [6.0, 0, 0], [5.0, 1, 0]])
+    faces = [5, 0, 1, 2, 3, 4] + ([3, 5, 6, 7] if with_triangle else [])
+    polydata = pv.PolyData(np.concatenate([cap, triangle]), faces=faces)
+    polydata.point_data["p"] = np.arange(8.0)
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    mesh = from_pyvista(source)
+
+    expected = _fan([0, 1, 2, 3, 4], 8) + ([[5, 6, 7]] if with_triangle else [])
+    assert mesh.cells.tolist() == expected
+    assert mesh.points[8].tolist() == pytest.approx([0.4, 0.4, 0.0])
+    assert mesh.point_data["p"][8].item() == pytest.approx(2.0)
+
+
 def test_colliding_vtk_diagonals_are_fanned():
     """Two real faces whose VTK diagonals coincide are fanned, so no edge is non-manifold."""
     ### A quad and a pentagon of an OpenFOAM boundary that share two
@@ -1117,6 +1186,50 @@ def test_colliding_vtk_diagonals_are_fanned():
 
     assert mesh.cells.tolist() == _fan([0, 2, 3, 5], 6) + _fan([0, 1, 4, 3, 2], 7)
     assert _edge_counts(mesh.cells).max() == 2
+
+
+@pytest.mark.parametrize("unstructured", [False, True])
+def test_polygon_split_check_does_not_depend_on_chunks(monkeypatch, unstructured):
+    """Checking one polygon at a time gives the same mesh as checking all at once."""
+    ### The closed prism of hanging-node faces, the two faces whose VTK
+    ### diagonals coincide, and a heptagon that VTK splits correctly.
+    prism_points = np.concatenate([_HANGING_NODE_FACE, _HANGING_NODE_FACE - [0, 0, 1]])
+    prism = [[7, *range(7)], [7, *range(13, 6, -1)]]
+    prism += [[4, i, i + 7, (i + 1) % 7 + 7, (i + 1) % 7] for i in range(7)]
+    collision_points = np.array(
+        [
+            [0.80509055, 1.3701948, 1.224843],
+            [0.8024448, 1.3575118, 1.211203],
+            [0.79767466, 1.3812817, 1.2344762],
+            [0.82015, 1.3832408, 1.2359446],
+            [0.8126095, 1.3582656, 1.2087677],
+            [0.81547546, 1.3717744, 1.2234923],
+        ]
+    )
+    collision = [[4, 14, 16, 17, 19], [5, 14, 15, 18, 17, 16]]
+    angles = np.linspace(0.0, 2.0 * np.pi, 7, endpoint=False)
+    heptagon_points = np.stack([np.cos(angles), np.sin(angles), 0 * angles], axis=1)
+    points = np.concatenate(
+        [prism_points, collision_points + [5, 0, 0], heptagon_points + [10, 0, 0]]
+    )
+    faces = np.concatenate(prism + collision + [[7, *range(20, 27)]])
+    polydata = pv.PolyData(points, faces=faces)
+    polydata.cell_data["face"] = np.arange(polydata.n_cells)
+    source = polydata.cast_to_unstructured_grid() if unstructured else polydata
+
+    expected = from_pyvista(source)
+    monkeypatch.setattr(
+        io_pyvista,
+        "_refan_failed_polygons",
+        functools.partial(io_pyvista._refan_failed_polygons, chunk_size=1),
+    )
+    mesh = from_pyvista(source)
+
+    ### Both prism caps and both colliding faces get a center point.
+    assert expected.n_points == len(points) + 4
+    assert torch.equal(mesh.points, expected.points)
+    assert torch.equal(mesh.cells, expected.cells)
+    assert torch.equal(mesh.cell_data["face"], expected.cell_data["face"])
 
 
 def test_repeated_vtk_child_is_fanned(monkeypatch):

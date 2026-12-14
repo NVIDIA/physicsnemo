@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
+  a neighbor graph to use instead of the mesh's own, such as a
+  k-nearest-neighbor graph on a point cloud. It and
+  `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
@@ -83,9 +87,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
+  integrates surface pressure and skin-friction coefficients into drag, lift,
+  side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
+  The unified external aero recipe now computes its force coefficients with it.
 
 ### Changed
 
+- Mesh LSQ point gradients, and the derivative, divergence, and curl functions
+  built on them, run on Warp by default for volumes and planar meshes that are
+  not `float64`, where it is faster and gives the same answer.
+  `physicsnemo.mesh.functional.mesh_lsq_gradient` (and its deprecated
+  `physicsnemo.nn.functional` alias) follows the same rule, so
+  `float64` inputs and `weight_power` other than 2 now run on PyTorch.
+- `index_select` and integer-tensor indexing along a `ShardTensor`'s sharded
+  dimension no longer block the host to copy the shard boundaries to the GPU.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
   `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
   `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
@@ -156,10 +172,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- Unified external aero recipe: a NaN in any surface cell now gives that
+  sample NaN force coefficients, where it used to skip the cell. The force
+  summary leaves such samples out, as the field metrics do, and counts them.
 - On Linux, `MeshReader` and `DomainMeshReader` ask the kernel to start
   reading a memory-mapped point cloud's subsampled rows before gathering them.
 
 ### Deprecated
+
+- Mesh functionals moved from `physicsnemo.nn.functional` to
+  `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
+  `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
+  so that `physicsnemo.mesh` can become its own library. Their old names in
+  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
+  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
+  `physicsnemo.nn.functional.geometry.deform`, no longer import.
+- `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
+  favor of
+  `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+  which also gives moments and runs on a `physicsnemo.mesh` surface on any
+  device. It still works and warns.
 
 ### Removed
 
@@ -169,6 +201,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Warp backend of the mesh least-squares gradient now works with
+  `torch.compile` through its backward pass, and gives second derivatives that
+  agree with its first derivatives.
+- `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
+  without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
+  raised or returned wrong results such as a wrong `mean()`.
+- The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
+  there are more queries than points. It used to reserve hash grid memory for every
+  query.
+- `physicsnemo.nn.functional.radius_search` now supports backward passes through
+  the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
+  raise a `RuntimeError`.
+- `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
+  triangle at all, as it already fans the polygons VTK splits wrongly. It used
+  to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
+- `from_pyvista` needs much less time and memory to check VTK's polygon splits on
+  surfaces of millions of polygons, with the same output. The check now runs a few
+  thousand polygons at a time.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
@@ -271,7 +321,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation with interacting surface/volume anchors, reusable query
   contexts, input scaling and chunked forward decoding, and a finite-difference
   vorticity helper that undoes coordinate and velocity scaling.
-
 - `physicsnemo.mesh.sampling.sample_cells_systematic` draws a fixed number of
   a mesh's cells with probability proportional to their measure, with
   Horvitz-Thompson weights for unbiased sums. The sample is spread over the
