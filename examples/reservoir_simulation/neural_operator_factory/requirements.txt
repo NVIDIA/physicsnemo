@@ -1,0 +1,4 @@
+hydra-core>=1.3,<2
+numpy
+tensordict
+torch
