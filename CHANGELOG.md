@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `physicsnemo.nn.functional.radius_search` now accepts an optional
+  `selection` argument (`"first"`, `"closest"`, or `"closest_sorted"`) so
+  Warp callers can opt into exact closest-`max_points` and
+  vertex-permutation-invariant neighbor selection.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16

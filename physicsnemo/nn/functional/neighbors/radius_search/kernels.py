@@ -35,6 +35,19 @@ def check_distance(
     return wp.dot(point - neighbor, point - neighbor) <= radius_squared
 
 
+@wp.func
+def _vec3_gt(a: wp.vec3, b: wp.vec3) -> wp.bool:
+    """Deterministic coordinate tie-breaker independent of vertex index order."""
+    res = wp.bool(False)
+    if a[0] != b[0]:
+        res = a[0] > b[0]
+    elif a[1] != b[1]:
+        res = a[1] > b[1]
+    else:
+        res = a[2] > b[2]
+    return res
+
+
 @wp.kernel
 def radius_search_count(
     hashgrid: wp.uint64,
@@ -221,6 +234,168 @@ def radius_search_limited_select_batched(
             break
 
     num_neighbors[b, tid] = neighbors_found
+
+
+@wp.kernel
+def radius_search_limited_closest_batched(
+    hash_grids: wp.array(dtype=wp.uint64),
+    points: wp.array2d(dtype=wp.vec3),
+    queries: wp.array2d(dtype=wp.vec3),
+    max_points: wp.int32,
+    radius: wp.float32,
+    mapping: wp.array3d(dtype=wp.int32),
+    num_neighbors: wp.array2d(dtype=wp.int32),
+    return_dists: wp.bool,
+    distances: wp.array3d(dtype=wp.float32),
+    return_points: wp.bool,
+    result_points: wp.array3d(dtype=wp.vec3),
+    sort_results: wp.bool,
+):
+    """
+    Batched ball query: finds up to max_points closest neighbors per query within radius.
+
+    Maintains an in-place binary max-heap in ``distances[b, tid, :max_points]`` and
+    ``mapping[b, tid, :max_points]``, caching the heap root threshold in thread-local
+    registers to reject farther candidates without global-memory reads. When
+    ``sort_results`` is True, sorts valid slots in-place into ascending
+    ``(dist_sq, x, y, z)`` order for vertex-permutation invariance.
+    """
+    b, tid = wp.tid()
+    if max_points <= wp.int32(0):
+        num_neighbors[b, tid] = wp.int32(0)
+        return
+
+    grid_id = hash_grids[b]
+    pos = queries[b, tid]
+    neighbors = wp.hash_grid_query(id=grid_id, point=pos, max_dist=radius)
+
+    neighbors_found = wp.int32(0)
+    radius_squared = radius * radius
+    cur_max_dist_sq = radius_squared + wp.float32(1.0)
+    cur_max_pos = wp.vec3(0.0, 0.0, 0.0)
+
+    for index in neighbors:
+        pos2 = points[b, index]
+        diff = pos - pos2
+        dist_sq = wp.dot(diff, diff)
+        if dist_sq > radius_squared:
+            continue
+
+        if neighbors_found < max_points:
+            c = neighbors_found
+            mapping[b, tid, c] = index
+            distances[b, tid, c] = dist_sq
+            neighbors_found += wp.int32(1)
+            while c > wp.int32(0):
+                parent = (c - wp.int32(1)) // wp.int32(2)
+                p_dist = distances[b, tid, parent]
+                swap_up = dist_sq > p_dist
+                if sort_results and dist_sq == p_dist:
+                    swap_up = _vec3_gt(pos2, points[b, mapping[b, tid, parent]])
+                if swap_up:
+                    distances[b, tid, c] = p_dist
+                    mapping[b, tid, c] = mapping[b, tid, parent]
+                    distances[b, tid, parent] = dist_sq
+                    mapping[b, tid, parent] = index
+                    c = parent
+                else:
+                    break
+            if neighbors_found == max_points:
+                cur_max_dist_sq = distances[b, tid, 0]
+                if sort_results:
+                    cur_max_pos = points[b, mapping[b, tid, 0]]
+        else:
+            take = dist_sq < cur_max_dist_sq
+            if sort_results and dist_sq == cur_max_dist_sq:
+                take = _vec3_gt(cur_max_pos, pos2)
+            if take:
+                mapping[b, tid, 0] = index
+                distances[b, tid, 0] = dist_sq
+                p = wp.int32(0)
+                while p < max_points:
+                    left = wp.int32(2) * p + wp.int32(1)
+                    if left >= max_points:
+                        break
+                    largest = left
+                    largest_dist = distances[b, tid, left]
+                    right = left + wp.int32(1)
+                    if right < max_points:
+                        right_dist = distances[b, tid, right]
+                        swap_lr = right_dist > largest_dist
+                        if sort_results and right_dist == largest_dist:
+                            swap_lr = _vec3_gt(
+                                points[b, mapping[b, tid, right]],
+                                points[b, mapping[b, tid, largest]],
+                            )
+                        if swap_lr:
+                            largest = right
+                            largest_dist = right_dist
+                    swap_p = largest_dist > dist_sq
+                    if sort_results and largest_dist == dist_sq:
+                        swap_p = _vec3_gt(points[b, mapping[b, tid, largest]], pos2)
+                    if swap_p:
+                        distances[b, tid, p] = largest_dist
+                        mapping[b, tid, p] = mapping[b, tid, largest]
+                        distances[b, tid, largest] = dist_sq
+                        mapping[b, tid, largest] = index
+                        p = largest
+                    else:
+                        break
+                cur_max_dist_sq = distances[b, tid, 0]
+                if sort_results:
+                    cur_max_pos = points[b, mapping[b, tid, 0]]
+
+    if sort_results:
+        end = neighbors_found - wp.int32(1)
+        while end > wp.int32(0):
+            last_idx = mapping[b, tid, end]
+            last_dist = distances[b, tid, end]
+            last_pos = points[b, last_idx]
+            mapping[b, tid, end] = mapping[b, tid, 0]
+            distances[b, tid, end] = distances[b, tid, 0]
+            mapping[b, tid, 0] = last_idx
+            distances[b, tid, 0] = last_dist
+
+            p = wp.int32(0)
+            while p < end:
+                left = wp.int32(2) * p + wp.int32(1)
+                if left >= end:
+                    break
+                largest = left
+                largest_dist = distances[b, tid, left]
+                right = left + wp.int32(1)
+                if right < end:
+                    right_dist = distances[b, tid, right]
+                    swap_lr = right_dist > largest_dist
+                    if right_dist == largest_dist:
+                        swap_lr = _vec3_gt(
+                            points[b, mapping[b, tid, right]],
+                            points[b, mapping[b, tid, largest]],
+                        )
+                    if swap_lr:
+                        largest = right
+                        largest_dist = right_dist
+                swap_p = largest_dist > last_dist
+                if largest_dist == last_dist:
+                    swap_p = _vec3_gt(points[b, mapping[b, tid, largest]], last_pos)
+                if swap_p:
+                    distances[b, tid, p] = largest_dist
+                    mapping[b, tid, p] = mapping[b, tid, largest]
+                    distances[b, tid, largest] = last_dist
+                    mapping[b, tid, largest] = last_idx
+                    p = largest
+                else:
+                    break
+            end -= wp.int32(1)
+
+    num_neighbors[b, tid] = neighbors_found
+
+    if return_points or return_dists:
+        for j in range(neighbors_found):
+            if return_points:
+                result_points[b, tid, j] = points[b, mapping[b, tid, j]]
+            if return_dists:
+                distances[b, tid, j] = wp.sqrt(distances[b, tid, j])
 
 
 @wp.kernel

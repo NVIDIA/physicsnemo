@@ -32,6 +32,7 @@ from physicsnemo.core.function_spec import FunctionSpec
 
 from .kernels import (
     radius_search_count,
+    radius_search_limited_closest_batched,
     radius_search_limited_select_batched,
     radius_search_unlimited_select,
     scatter_add_batched,
@@ -198,6 +199,7 @@ def radius_search_impl(
     return_dists: bool = False,
     return_points: bool = False,
     num_coords: int = 3,
+    selection: str = "first",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Find and return the nearest neighbors in `points` using locations from `queries`.
@@ -389,18 +391,6 @@ def radius_search_impl(
                 dtype=torch.int32,
                 device=points.device,
             )
-            if return_dists:
-                dists_out = torch.zeros(
-                    (B, N_queries, max_points),
-                    dtype=torch.float32,
-                    device=points.device,
-                )
-            else:
-                dists_out = torch.empty(
-                    0,
-                    dtype=torch.float32,
-                    device=points.device,
-                )
             if return_points:
                 pts_out = torch.zeros(
                     (B, N_queries, max_points, 3),
@@ -414,27 +404,80 @@ def radius_search_impl(
                     device=points.device,
                 )
 
-            wp.launch(
-                kernel=radius_search_limited_select_batched,
-                dim=(B, N_queries),
-                inputs=[
-                    wp_grid_ids,
-                    wp_points_2d,
-                    wp_queries_2d,
-                    max_points,
-                    radius,
-                    wp.from_torch(indices, return_ctype=True),
-                    wp.from_torch(num_neighbors, return_ctype=True),
-                    return_dists,
-                    wp.from_torch(dists_out, return_ctype=True),
-                    return_points,
-                    wp.from_torch(pts_out, return_ctype=True)
-                    if return_points
-                    else None,
-                ],
-                stream=wp_launch_stream,
-                device=wp_launch_device,
-            )
+            if selection == "first":
+                if return_dists:
+                    dists_out = torch.zeros(
+                        (B, N_queries, max_points),
+                        dtype=torch.float32,
+                        device=points.device,
+                    )
+                else:
+                    dists_out = torch.empty(
+                        0,
+                        dtype=torch.float32,
+                        device=points.device,
+                    )
+                wp.launch(
+                    kernel=radius_search_limited_select_batched,
+                    dim=(B, N_queries),
+                    inputs=[
+                        wp_grid_ids,
+                        wp_points_2d,
+                        wp_queries_2d,
+                        max_points,
+                        radius,
+                        wp.from_torch(indices, return_ctype=True),
+                        wp.from_torch(num_neighbors, return_ctype=True),
+                        return_dists,
+                        wp.from_torch(dists_out, return_ctype=True),
+                        return_points,
+                        wp.from_torch(pts_out, return_ctype=True)
+                        if return_points
+                        else None,
+                    ],
+                    stream=wp_launch_stream,
+                    device=wp_launch_device,
+                )
+            else:
+                if return_dists:
+                    work_dists = torch.zeros(
+                        (B, N_queries, max_points),
+                        dtype=torch.float32,
+                        device=points.device,
+                    )
+                else:
+                    work_dists = torch.empty(
+                        (B, N_queries, max_points),
+                        dtype=torch.float32,
+                        device=points.device,
+                    )
+                wp.launch(
+                    kernel=radius_search_limited_closest_batched,
+                    dim=(B, N_queries),
+                    inputs=[
+                        wp_grid_ids,
+                        wp_points_2d,
+                        wp_queries_2d,
+                        max_points,
+                        radius,
+                        wp.from_torch(indices, return_ctype=True),
+                        wp.from_torch(num_neighbors, return_ctype=True),
+                        return_dists,
+                        wp.from_torch(work_dists, return_ctype=True),
+                        return_points,
+                        wp.from_torch(pts_out, return_ctype=True)
+                        if return_points
+                        else None,
+                        selection == "closest_sorted",
+                    ],
+                    stream=wp_launch_stream,
+                    device=wp_launch_device,
+                )
+                dists_out = (
+                    work_dists
+                    if return_dists
+                    else torch.empty(0, dtype=torch.float32, device=points.device)
+                )
 
             if was_unbatched:
                 indices = indices.squeeze(0)
@@ -460,6 +503,7 @@ def radius_search_impl_fake(
     return_dists: bool = False,
     return_points: bool = False,
     num_coords: int = 3,
+    selection: str = "first",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Fake implementation for torch.compile/fake tensor support.
@@ -525,7 +569,7 @@ def setup_radius_search_context(
         inputs (tuple): The input arguments to the forward function.
         output (tuple): The output tensors from the forward function.
     """
-    points, queries, radius, max_points, return_dists, return_points, _ = inputs
+    points, queries, radius, max_points, return_dists, return_points, _, _ = inputs
 
     indexes, ret_points, distances, num_neighbors = output
 
@@ -575,7 +619,7 @@ def backward_radius_search(
     else:
         point_grads = None
 
-    return point_grads, None, None, None, None, None, None
+    return point_grads, None, None, None, None, None, None, None
 
 
 @torch.library.custom_op(
@@ -746,6 +790,7 @@ def radius_search(
     max_points: int | None = None,
     return_dists: bool = False,
     return_points: bool = False,
+    selection: str = "first",
 ):
     """
     Perform a radius search between points and queries.
@@ -770,6 +815,10 @@ def radius_search(
         ``return_dists`` and ``return_points``.
     """
     # Validate before padding, which would hide unsupported shapes.
+    if selection not in ("first", "closest", "closest_sorted"):
+        raise ValueError(
+            f"selection must be 'first', 'closest', or 'closest_sorted', got {selection!r}"
+        )
     validate_inputs(points, queries)
     dim = points.shape[-1]
     if dim > 3:
@@ -783,7 +832,7 @@ def radius_search(
         queries = torch.nn.functional.pad(queries, (0, 3 - dim))
 
     indices, points_out, distances, _ = radius_search_impl(
-        points, queries, radius, max_points, return_dists, return_points, dim
+        points, queries, radius, max_points, return_dists, return_points, dim, selection
     )
     if dim < 3:
         points_out = points_out[..., :dim].contiguous()

@@ -46,20 +46,27 @@ class RadiusSearch(FunctionSpec):
     have shape ``(3, N)`` where the 0th row is the batch index, the 1st row is the query index, and
     the 2nd row is the point index.
 
-    If max_points is not None, the function will find the max_points closest points within the radius
+    If max_points is not None, the function will find up to max_points neighbors within the radius
     and return a statically sized array of indices, (optionally) distances, and (optionally) points.
     For unbatched inputs the indices will have shape ``(Q, max_points)``. For batched inputs the
-    indices will have shape ``(B, Q, max_points)``. Unused slots are filled with 0.
+    indices will have shape ``(B, Q, max_points)``. Unused slots are filled with 0. Which neighbors
+    are kept when a query has more than max_points neighbors in the Warp backend is controlled by
+    ``selection`` (default ``"first"`` returns the first hash-grid hits; ``"closest"`` and
+    ``"closest_sorted"`` return the max_points nearest neighbors).
 
     Because the shape when max_points=None is dynamic, this function is incompatible with torch.compile
     in that case.  When max_points is set, this function is compatible with torch.compile regardless of
     backend.
 
     The different backends are not necessarily certain to provide identical output, for two reasons:
-    first, if max_points is lower than the number of neighbors found, the selected points may be
-    stochastic.  Second, when max_points is None or max_points is greater than the number of neighbors,
-    the outputs may be ordered differently by the two backends.  Do not rely on the exact order of
-    the neighbors in the outputs.
+    first, with ``selection="first"`` (default), when max_points is lower than the number of
+    neighbors found, the Warp backend stops after the first max_points hash-grid hits (which
+    traverse cells in fixed lexicographic order), whereas the torch backend returns the closest
+    max_points neighbors. Use ``selection="closest"`` for nearest-neighbor parity with the torch
+    backend, or ``selection="closest_sorted"`` on the Warp backend for deterministic ascending
+    ``(distance, x, y, z)`` slot ordering and vertex-permutation invariance. Second, the outputs
+    may still differ in ordering between backends (including equal-distance ties, which the torch
+    backend breaks by input index order via ``torch.topk`` rather than coordinates).
 
     Note:
         With the Warp backend, there will be an automatic casting of inputs to float32 from reduced precision,
@@ -76,6 +83,14 @@ class RadiusSearch(FunctionSpec):
             Defaults to False.
         return_points (bool, optional): If True, returns the actual neighbor points in addition to
             their indices. Defaults to False.
+        selection (Literal["first", "closest", "closest_sorted"], optional): Neighbor selection mode
+            when ``max_points`` is not None. On the Warp backend, ``"first"`` (default) stops after
+            the first ``max_points`` hash-grid hits (fastest, zero extra scratch memory); ``"closest"``
+            returns the ``max_points`` nearest neighbors via an in-kernel max-heap; and
+            ``"closest_sorted"`` additionally sorts valid slots by ascending ``(distance, x, y, z)``
+            for vertex-permutation invariance. On the torch backend, all three modes return the
+            ``max_points`` nearest neighbors sorted by distance via ``torch.topk`` (equal-distance
+            ties remain index-order dependent).
         implementation (str, optional): Explicit implementation name ("warp" or "torch").
             Defaults to None, which selects by rank.
 
@@ -116,10 +131,11 @@ class RadiusSearch(FunctionSpec):
         max_points: int | None = None,
         return_dists: bool = False,
         return_points: bool = False,
+        selection: Literal["first", "closest", "closest_sorted"] = "first",
     ) -> tuple[torch.Tensor, ...]:
         """Warp-accelerated radius search using spatial hash grids."""
         return radius_search_warp(
-            points, queries, radius, max_points, return_dists, return_points
+            points, queries, radius, max_points, return_dists, return_points, selection
         )
 
     @FunctionSpec.register(name="torch", rank=1, baseline=True)
@@ -130,10 +146,11 @@ class RadiusSearch(FunctionSpec):
         max_points: int | None = None,
         return_dists: bool = False,
         return_points: bool = False,
+        selection: Literal["first", "closest", "closest_sorted"] = "first",
     ) -> tuple[torch.Tensor, ...]:
         """Pure-PyTorch brute-force radius search via cdist."""
         return radius_search_torch(
-            points, queries, radius, max_points, return_dists, return_points
+            points, queries, radius, max_points, return_dists, return_points, selection
         )
 
     @classmethod
@@ -145,6 +162,7 @@ class RadiusSearch(FunctionSpec):
         max_points: int | None = None,
         return_dists: bool = False,
         return_points: bool = False,
+        selection: Literal["first", "closest", "closest_sorted"] = "first",
         *,
         implementation: Literal["warp", "torch"] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
@@ -162,6 +180,7 @@ class RadiusSearch(FunctionSpec):
             max_points,
             return_dists,
             return_points,
+            selection,
             implementation=implementation,
         )
 
