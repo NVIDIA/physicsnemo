@@ -17,11 +17,15 @@
 """Verify the causal response head on case-local reports in physical units."""
 
 import copy
+import json
+from zipfile import ZipFile
 
 import pytest
 import torch
 from nof.data.well_scalers import well_response_eligibility
 from wells.forecast import TemporalWellModel, WellForecast, measure_well_responses
+
+from physicsnemo import Module
 
 from .test_well_scalers import _fit, _well
 
@@ -194,3 +198,64 @@ def test_well_metrics_preserve_double_precision_restart_targets():
     assert measured.absolute_sum.tolist() == [0, 0, 1 / 64]
     assert measured.squared_sum.tolist() == [0, 0, (1 / 64) ** 2]
     assert measured.loss_sum.dtype == prediction.dtype
+
+
+@pytest.mark.parametrize("phase", ["oil_water_v1", "three_phase_v1"])
+def test_temporal_well_native_checkpoint(tmp_path, phase):
+    """Round-trip an independently usable head without saving case identities."""
+    head = _model(phase)
+    assert isinstance(head, Module)
+    assert "device_buffer" not in head.state_dict()
+    path = tmp_path / "response.mdlus"
+    head.save(path)
+    with ZipFile(path) as archive:
+        arguments = json.loads(archive.read("args.json"))["__args__"]["scaler_bundle"]
+    assert set(arguments) == {"version", "schema", "scaling"}
+    restored = TemporalWellModel.from_checkpoint(path)
+    assert tuple(head.state_dict()) == tuple(restored.state_dict())
+    for name, value in head.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], value, atol=0, rtol=0)
+    report = _step(phase, 1, _well())
+    inputs = _fields(phase)
+    expected = head(report, inputs, delta_time_days=1.0, history={})
+    actual = restored(report, inputs, delta_time_days=1.0, history={})
+    torch.testing.assert_close(actual.predictions, expected.predictions, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("phase", ["oil_water_v1", "three_phase_v1"])
+def test_temporal_well_deepcopy_is_independent_and_checkpointable(tmp_path, phase):
+    """Clone a configured head and preserve native saving and causal predictions."""
+    head = _model(phase)
+    clone = copy.deepcopy(head)
+    original = head.state_dict()
+    for name, value in clone.state_dict().items():
+        torch.testing.assert_close(value, original[name], atol=0, rtol=0)
+        if value.numel():
+            assert value.data_ptr() != original[name].data_ptr()
+    report = _step(phase, 1, _well())
+    fields = _fields(phase)
+    expected = head(report, fields, delta_time_days=1.0, history={}).predictions
+    cloned = clone(report, fields, delta_time_days=1.0, history={}).predictions
+    torch.testing.assert_close(cloned, expected, atol=0, rtol=0)
+    path = tmp_path / "copy.mdlus"
+    clone.save(path)
+    restored = TemporalWellModel.from_checkpoint(path)
+    actual = restored(report, fields, delta_time_days=1.0, history={}).predictions
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("bad", "explanation"),
+    [
+        (torch.ones(2, 1), r"Expected tensor of shape \(N,\).*\(2, 1\)"),
+        (torch.ones(3), r"Expected tensor of shape \(2,\).*\(3,\)"),
+    ],
+)
+def test_temporal_well_rejects_mismatched_native_fields(bad, explanation):
+    """Report the expected and observed active-cell shape at the model boundary."""
+    phase = "oil_water_v1"
+    head = _model(phase)
+    fields = _fields(phase)
+    fields["swat"] = bad
+    with pytest.raises(ValueError, match=explanation):
+        head(_step(phase, 1, _well()), fields, delta_time_days=1.0, history={})
