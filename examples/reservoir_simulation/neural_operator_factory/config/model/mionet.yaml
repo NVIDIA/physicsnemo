@@ -1,0 +1,35 @@
+# @package _global_
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+arch:
+  kind: mionet
+  dimension: 3
+  width: 32
+  padding: auto
+  output_window: 1
+  branch1:
+    # Select fields by their prepared names. Each list preserves the declared order.
+    inputs: ['forcing:*']
+    encoder: {type: linear, activation_fn: gelu}
+    layers: {num_fourier_layers: 2, modes: [6, 6, 4], activation_fn: gelu}
+  branch2:
+    inputs: ['state:*']
+    encoder: {type: linear, activation_fn: gelu}
+    layers: {num_fourier_layers: 2, modes: [6, 6, 4], activation_fn: gelu}
+  trunk: {input_type: time, hidden_width: 32, num_layers: 2, activation_fn: tanh, output_activation: false}
+  decoder: {type: mlp, width: 32, layers: 2, activation_fn: relu}
