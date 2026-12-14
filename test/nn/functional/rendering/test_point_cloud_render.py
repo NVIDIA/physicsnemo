@@ -17,7 +17,8 @@
 import pytest
 import torch
 
-from physicsnemo.mesh.functional import PointCloudRender, point_cloud_render
+from physicsnemo.nn.functional import point_cloud_render
+from physicsnemo.nn.functional.rendering import PointCloudRender
 from physicsnemo.testing.pytest_plugin import requires_module
 
 
