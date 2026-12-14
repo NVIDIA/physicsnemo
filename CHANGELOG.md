@@ -262,6 +262,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- The Warp backend of `radius_search` backpropagates through the returned
+  distances to the points and the queries, as the torch backend does. Before,
+  it dropped the distance gradient without an error, so with
+  `return_dists=True` the points and queries got no gradient, or only the one
+  from the returned points.
 
 ### Security
 

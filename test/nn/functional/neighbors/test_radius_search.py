@@ -353,6 +353,91 @@ def test_radius_search_backend_backward_parity(device: str, max_points: int | No
     assert qrs_grad_torch is None or torch.all(qrs_grad_torch == 0)
 
 
+# Compare warp and torch backward gradients through the returned distances.
+@requires_module("warp")
+@pytest.mark.parametrize("return_points", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("max_points", [8, None])
+def test_radius_search_backend_dists_backward_parity(
+    device: str, max_points: int | None, batched: bool, return_points: bool
+):
+    torch.manual_seed(42)
+    batch = (2,) if batched else ()
+    points = torch.randn(*batch, 88, 3, device=device)
+    queries = torch.randn(*batch, 57, 3, device=device)
+    # A query on a point has distance 0, where the gradient is zero.
+    queries[..., 0, :] = points[..., 0, :]
+
+    grads = {}
+    for implementation in ("warp", "torch"):
+        pts = points.clone().requires_grad_(True)
+        qrs = queries.clone().requires_grad_(True)
+        results = radius_search(
+            pts,
+            qrs,
+            radius=0.5,
+            max_points=max_points,
+            return_dists=True,
+            return_points=return_points,
+            implementation=implementation,
+        )
+        dists = results[-1]
+        # The backends order neighbors differently, so the loss must not depend
+        # on the order. Its gradient still differs from pair to pair.
+        loss = (dists + dists**2).sum()
+        if return_points:
+            loss = loss + results[1].sum()
+        loss.backward()
+        grads[implementation] = (pts.grad, qrs.grad)
+
+    for warp_grad, torch_grad in zip(grads["warp"], grads["torch"]):
+        assert warp_grad is not None
+        assert torch_grad is not None
+        assert torch.isfinite(warp_grad).all()
+        assert warp_grad.abs().sum() > 0
+        RadiusSearch.compare_backward(warp_grad, torch_grad)
+
+
+# Validate the warp distance gradient in reduced precision against float32.
+@requires_module("warp")
+@pytest.mark.parametrize("precision", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("max_points", [8, None])
+def test_radius_search_warp_dists_backward_dtype(
+    device: str, precision: torch.dtype, max_points: int | None
+):
+    torch.manual_seed(42)
+    points = torch.randn(88, 3, device=device).to(precision)
+    queries = torch.randn(57, 3, device=device).to(precision)
+
+    pts = points.clone().requires_grad_(True)
+    qrs = queries.clone().requires_grad_(True)
+    _, dists = radius_search(
+        pts,
+        qrs,
+        radius=0.5,
+        max_points=max_points,
+        return_dists=True,
+        implementation="warp",
+    )
+    dists.sum().backward()
+    assert pts.grad.dtype == precision
+    assert qrs.grad.dtype == precision
+
+    ref_pts = points.float().requires_grad_(True)
+    ref_qrs = queries.float().requires_grad_(True)
+    _, ref_dists = radius_search(
+        ref_pts,
+        ref_qrs,
+        radius=0.5,
+        max_points=max_points,
+        return_dists=True,
+        implementation="warp",
+    )
+    ref_dists.sum().backward()
+    torch.testing.assert_close(pts.grad, ref_pts.grad.to(precision))
+    torch.testing.assert_close(qrs.grad, ref_qrs.grad.to(precision))
+
+
 # Validate reduced-precision support for the warp backend.
 @requires_module("warp")
 @pytest.mark.parametrize("precision", [torch.bfloat16, torch.float16, torch.float32])

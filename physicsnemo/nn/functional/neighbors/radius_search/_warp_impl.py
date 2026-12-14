@@ -534,13 +534,18 @@ def setup_radius_search_context(
     # per index _if_ max points isn't none
 
     ctx.return_points = return_points
+    ctx.return_dists = return_dists
     ctx.max_points = max_points
 
-    # save the indexes if we return points:
-    if return_points:
+    # save the indexes if we return points or distances. The distance
+    # gradient also needs the input coordinates.
+    if return_points or return_dists:
         ctx.grad_points_shape = points.shape
         ctx.points_dtype = points.dtype
-        ctx.save_for_backward(indexes, num_neighbors)
+        if return_dists:
+            ctx.save_for_backward(indexes, num_neighbors, points, queries)
+        else:
+            ctx.save_for_backward(indexes, num_neighbors)
 
 
 def backward_radius_search(
@@ -564,8 +569,13 @@ def backward_radius_search(
         tuple: Gradients of the inputs.
     """
 
+    point_grads = None
+    query_grads = None
+
+    if ctx.return_points or ctx.return_dists:
+        indexes, num_neighbors = ctx.saved_tensors[:2]
+
     if ctx.return_points:
-        (indexes, num_neighbors) = ctx.saved_tensors
         point_grads = apply_grad_to_points(
             indexes,
             num_neighbors,
@@ -573,10 +583,104 @@ def backward_radius_search(
             ctx.grad_points_shape,
             ctx.max_points,
         )
-    else:
-        point_grads = None
 
-    return point_grads, None, None, None, None, None, None
+    if ctx.return_dists and grad_dists is not None:
+        points, queries = ctx.saved_tensors[2:]
+        dist_point_grads, query_grads = _distance_grads(
+            indexes, num_neighbors, points, queries, grad_dists, ctx.max_points
+        )
+        if point_grads is None:
+            point_grads = dist_point_grads
+        else:
+            point_grads = point_grads + dist_point_grads
+
+    return point_grads, query_grads, None, None, None, None, None
+
+
+def _distance_grads(
+    indexes: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    points: torch.Tensor,
+    queries: torch.Tensor,
+    grad_dists: torch.Tensor,
+    max_points: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Gradients of the returned distances with respect to the points and queries.
+
+    For each neighbor pair with ``d = |p - q|``, the pair adds
+    ``grad_d * (p - q) / d`` to the gradient of ``p`` and the negative of that
+    to the gradient of ``q``. A pair with ``d = 0`` adds nothing, as with
+    ``torch.cdist`` in the torch backend. Unused slots of the ``max_points``
+    output add nothing either.
+
+    Args:
+        indexes (torch.Tensor): The indices returned by the forward pass.
+        num_neighbors (torch.Tensor): Per-query neighbor counts (max_points path).
+        points (torch.Tensor): The input points, (N, 3) or (B, N, 3).
+        queries (torch.Tensor): The input queries, (M, 3) or (B, M, 3).
+        grad_dists (torch.Tensor): The gradient of the returned distances.
+        max_points (int | None): Max neighbors per query, or None for unlimited.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Gradients of the points and queries.
+    """
+    was_unbatched = points.ndim == 2
+    # The forward pass measures distances in float32, so do the same here.
+    pts = points.detach().to(torch.float32)
+    qrs = queries.detach().to(torch.float32)
+    grad_d = grad_dists.to(torch.float32)
+    if was_unbatched:
+        pts = pts.unsqueeze(0)
+        qrs = qrs.unsqueeze(0)
+    B, N, _ = pts.shape
+    M = qrs.shape[1]
+
+    if max_points is None:
+        # indexes is (2, total) unbatched or (3, total) batched.
+        if was_unbatched:
+            q_idx, p_idx = indexes[0].long(), indexes[1].long()
+            b_idx = torch.zeros_like(q_idx)
+        else:
+            b_idx, q_idx, p_idx = (row.long() for row in indexes)
+        pair_q = qrs[b_idx, q_idx]
+        pair_p = pts[b_idx, p_idx]
+    else:
+        # indexes is (M, K) unbatched or (B, M, K) batched. Use the whole grid
+        # of slots and mask the unused ones, which keeps the shapes static.
+        if was_unbatched:
+            indexes = indexes.unsqueeze(0)
+            num_neighbors = num_neighbors.unsqueeze(0)
+            grad_d = grad_d.unsqueeze(0)
+        K = indexes.shape[-1]
+        used = torch.arange(K, device=indexes.device) < num_neighbors.unsqueeze(-1)
+        b_idx = torch.arange(B, device=indexes.device).view(B, 1, 1).expand(B, M, K)
+        q_idx = torch.arange(M, device=indexes.device).view(1, M, 1).expand(B, M, K)
+        p_idx = indexes.long()
+        pair_q = qrs[b_idx, q_idx]
+        pair_p = pts[b_idx, p_idx]
+        grad_d = torch.where(used, grad_d, 0.0)
+        b_idx, q_idx, p_idx = b_idx.reshape(-1), q_idx.reshape(-1), p_idx.reshape(-1)
+        pair_q, pair_p = pair_q.reshape(-1, 3), pair_p.reshape(-1, 3)
+        grad_d = grad_d.reshape(-1)
+
+    diff = pair_p - pair_q
+    dist = torch.linalg.vector_norm(diff, dim=-1)
+    nonzero = dist > 0
+    scale = torch.where(nonzero, grad_d / torch.where(nonzero, dist, 1.0), 0.0)
+    pair_grad = diff * scale.unsqueeze(-1)
+
+    point_grads = torch.zeros(B * N, 3, dtype=torch.float32, device=pts.device)
+    point_grads.index_add_(0, b_idx * N + p_idx, pair_grad)
+    query_grads = torch.zeros(B * M, 3, dtype=torch.float32, device=qrs.device)
+    query_grads.index_add_(0, b_idx * M + q_idx, -pair_grad)
+
+    point_grads = point_grads.view(B, N, 3)
+    query_grads = query_grads.view(B, M, 3)
+    if was_unbatched:
+        point_grads = point_grads.squeeze(0)
+        query_grads = query_grads.squeeze(0)
+    return point_grads.to(points.dtype), query_grads.to(queries.dtype)
 
 
 @torch.library.custom_op(
