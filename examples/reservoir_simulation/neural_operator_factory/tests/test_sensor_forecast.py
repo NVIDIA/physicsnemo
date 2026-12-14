@@ -355,3 +355,86 @@ def test_logical_sensor_ids_survive_point_row_permutation():
     wanted = torch.zeros_like(samples)
     wanted[:, [0, 3]] = 1
     torch.testing.assert_close(samples.grad, wanted, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("argument", ["history", "target_times"])
+def test_bound_sensor_shape_errors_identify_expected_and_actual(tmp_path, argument):
+    """Reject wrong report/channel layouts and clocks at the adapter boundary."""
+    corpus = _prepare(tmp_path, ("pressure", "swat"))
+    cfg = _cfg(corpus, tmp_path / "run", MODELS[0])
+    data = open_field_dataset(corpus, "dense", split="test")
+    model = build_field_operator(cfg["arch"], data, **cfg["mapping"])
+    history = torch.zeros(1, *model.input_shape, 2, model.core.input_width)
+    times = torch.tensor([0.5])
+    if argument == "history":
+        history = history[..., :1, :]
+    else:
+        times = torch.zeros(1, 2)
+    with pytest.raises(ValueError, match=rf"{argument}: Expected.*got"):
+        model(history, target_times=times)
+
+
+@pytest.mark.parametrize(
+    "argument", ["primary", "secondary", "spatial", "target_times"]
+)
+def test_sensor_vector_shape_errors_identify_expected_and_actual(argument):
+    """Report malformed public vector inputs before entering the native operator."""
+    arch = _compose("field", ["model=mionet_sensors"])["arch"]
+    model = build_vector_operator(arch, (4, 3))
+    arguments = dict(
+        primary=torch.zeros(2, 4),
+        secondary=torch.zeros(2, 3),
+        spatial=torch.zeros(3, 3),
+        target_times=torch.zeros(2),
+    )
+    arguments[argument] = {
+        "primary": torch.zeros(4),
+        "secondary": torch.zeros(1, 3),
+        "spatial": torch.zeros(2, 3, 2),
+        "target_times": torch.zeros(2, 2),
+    }[argument]
+    with pytest.raises(ValueError, match=rf"{argument}: Expected.*got"):
+        predict_sensor_field(model, **arguments)
+
+
+def test_sensor_channel_order_and_weighted_derivatives():
+    """Keep the explicit channel order inside each oldest-first sensor history."""
+    from nof.models.ordered_sensors import gather_sensor_vector
+
+    history = torch.arange(24, dtype=torch.float).reshape(1, 3, 2, 4)
+    history.requires_grad_()
+    result = gather_sensor_vector(history, torch.tensor([2, 0]), torch.tensor([3, 1]))
+    torch.testing.assert_close(
+        result, torch.tensor([[19, 17, 23, 21, 3, 1, 7, 5.0]]), rtol=0, atol=0
+    )
+    (result * torch.arange(1, 9)).sum().backward()
+    expected = torch.tensor(
+        [
+            [
+                [[0, 6, 0, 5], [0, 8, 0, 7]],
+                [[0, 0, 0, 0], [0, 0, 0, 0]],
+                [[0, 2, 0, 1], [0, 4, 0, 3]],
+            ]
+        ],
+        dtype=torch.float,
+    )
+    torch.testing.assert_close(history.grad, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["dense", "fixed_native"])
+def test_bound_sensor_fullgraph_compilation(tmp_path, mode):
+    """Compile supported dense/native gathers without changing their derivatives."""
+    corpus = _prepare(tmp_path, ("pressure", "swat"))
+    cfg = _cfg(corpus, tmp_path / "run", MODELS[0], mode)
+    data = open_field_dataset(corpus, mode, split="test")
+    model = build_field_operator(cfg["arch"], data, **cfg["mapping"])
+    history = torch.randn(2, *model.input_shape, 2, model.core.input_width)
+    history.requires_grad_()
+    times = torch.tensor([0.5, 1.5])
+    eager = model(history, target_times=times)
+    compiled = torch.compile(model, backend="eager", fullgraph=True)
+    actual = compiled(history, target_times=times)
+    torch.testing.assert_close(actual, eager, rtol=0, atol=0)
+    expected_grad = torch.autograd.grad(eager.sum(), history)[0]
+    actual_grad = torch.autograd.grad(actual.sum(), history)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)

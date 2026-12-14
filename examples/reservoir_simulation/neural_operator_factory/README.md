@@ -363,6 +363,16 @@ optional analytic BHP available at that report. Only the initial field comes
 from observations. The Fourier time axis follows report order. The model also
 receives the known next report time on the same scale as its input clock, so
 it can distinguish different reporting intervals for the same field history.
+The local `SpaceTimeFNO4D` interface takes channel-last input
+`(batch, I, J, K, history, forcing + state)`, with reports ordered from oldest
+to newest, known forcing channels first, and previous-state fields in the
+declared target order. Pass exactly one scheduled next time through
+`target_times`, shaped `(1,)` or `(1, 1)`. It is broadcast as a conditioning
+channel across the history, using the history clock's units. The output always
+has shape `(batch, I, J, K, 1, fields)`, including scalar fields. Shape checks
+run eagerly and are skipped under `torch.compile`; the compiled caller must
+supply the same valid input contract. Numeric and automatic spatial padding
+both crop forecasts back to the original grid.
 
 ```bash
 python train.py model=fno4d case.run_root=./space_time_run
@@ -434,6 +444,15 @@ the history at startup; later reports use the model's own predictions and any
 enabled BHP feedback. Resume and evaluation check the ordered locations,
 channel order and prepared geometry against the checkpoint.
 
+Sensor forecasts use the NoF `latest.pt`/`best.pt` checkpoint contract. Restore
+the recipe configuration and prepared dataset, validate their recorded identity,
+then rebuild the geometry binding before loading the adapter state. The query
+coordinates and ordered sensor selectors are nonpersistent buffers rebuilt from
+that geometry. A native core weight reload restores the vector operator's
+parameters only; it does not restore sensor order, channel names, geometry,
+normalization, causal history, optimizer state or training progress. The bound
+recipe adapters do not provide a self-contained native `.mdlus` export.
+
 #### Query additional forecast locations
 
 With either vector-input model, branch sensors determine what the operator
@@ -467,6 +486,19 @@ and order to keep the validation history comparable. Evaluation uses the
 saved list by default; supplying a different list evaluates the same weights
 on those sites. Existing prepared data and vector checkpoints can be used
 without repeating preparation or training.
+
+The bound sensor model also accepts optional `query_points` in Python. Supply
+a floating tensor shaped `(Q, 3)` for shared locations or `(B, Q, 3)` for
+per-case locations, with at least one query. These are normalized logical IJK
+coordinates in the bound training envelope: each nonsingleton axis spans
+`[0, 1]`, and a singleton axis is zero. Eager calls reject nonfinite,
+out-of-envelope and malformed queries. With `query_points=None`, the model
+returns the original full-field tensor. With queries, it returns
+`(field, readouts)`, where `field` keeps its original geometry and `readouts`
+has shape `(B, Q, 1, F)` in supplied query and prepared field-channel order.
+Additional readouts preserve the full-field prediction used for wells and
+feedback. In-envelope fractional, inactive or outside-current-case locations
+remain prediction-only when no exact active simulator row is available.
 
 Each completed epoch writes training and validation metrics to `epochs.jsonl`.
 The lowest validation field loss selects `best.pt` for evaluation. Training also
@@ -541,7 +573,8 @@ The supplied-state approximation uses that initial composition as its
 undersaturated reference. The gas calculation uses the saturated PVTG curve.
 These assumptions should match the intended reservoir model.
 
-The seed report supplies observed BHP for connected wells. When the preceding
+If any wells are connected at the forecast origin, at least one of them must
+have a finite, positive observed BHP to seed the feedback. When the preceding
 restart report is available, its elapsed time sets the first interval for the
 temporal head. Without that report the interval defaults to zero. On later reports,
 the solver uses predicted completion fields, connection factors, depth and
@@ -551,7 +584,9 @@ present well. Missing pressures occupy zero in normalized input space.
 For a rate-controlled well, the solver checks the unconstrained pressure before
 applying the scheduled BHP limit. Very small mobility or an unconstrained
 pressure magnitude of 10,000 bar or more can therefore trigger a held gauge.
-The two role-specific scalers use training cases only. The evaluation report
+The two role-specific scalers use training cases only. If a normalized gauge
+exceeds the field input dtype's range, check the training gauge scales or
+select a wider input dtype. The evaluation report
 records accepted, held and unavailable pressures alongside learned well errors.
 `reported_bhp_source` identifies the learned head when it is active.
 `bhp_feedback_source` identifies the pressure input used for the next field step.
@@ -664,6 +699,69 @@ Water cut and gas–oil ratio are supplemental measures derived from the
 predicted phase rates. Water cut divides water rate by total liquid rate.
 Gas–oil ratio divides gas rate by oil rate. The scored counts reflect the
 usable observations for each ratio. In the table, sm³ denotes a standard cubic metre.
+
+## Working with active-cell fields
+
+Export `NEW_CORPUS` in your shell so Python can open the corpus created above.
+Select the first training realization.
+This example works for either prepared layout. The field tensor passed to
+the mapping has axes for batch, active cell, report time and channel.
+
+```python
+import os
+from pathlib import Path
+
+import torch
+
+from nof.data.prepared_artifact import load_prepared_manifest
+from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.geometry import build_field_map
+
+root = Path(os.environ["NEW_CORPUS"])
+manifest = load_prepared_manifest(root / "manifest.json")
+dataset = PreparedReservoirDataset(root, manifest, split="train", normalize=False)
+inputs, _ = dataset[0]
+active_values = dataset.project_to_active_cells(inputs, batched=False).unsqueeze(0)
+mapping = build_field_map("fixed_native", dataset.grid)
+grid = mapping.encode(active_values)
+active_again = mapping.decode(grid)
+torch.testing.assert_close(active_again, active_values, rtol=0, atol=0)
+```
+
+The native mapping preserves each active value in a round trip. For fixed
+trilinear interpolation, select `fixed_geometric` and provide a regular
+`latent_shape`. This mapping uses logical IJK positions and cell measure.
+
+### Restoring a fixed-map field operator
+
+The composed operator's PyTorch state dictionary contains the core weights
+and the mapping buffers. To restore it, keep the core architecture settings,
+mapping mode, latent shape and prepared geometry fingerprint with your run.
+Build a fresh core from the same settings. Use the verified geometry from
+the prepared corpus (the `grid` attribute of a `PreparedReservoirDataset` instance).
+
+For example, after saving `torch.save(operator.state_dict(), path)`, restore
+the operator with the following function.
+
+```python
+import torch
+
+from nof.geometry import build_field_map, compose_field_mapping
+
+
+def restore_operator(core, geometry, path, *, mode, latent_shape, fingerprint):
+    if geometry.fingerprint != fingerprint:
+        raise ValueError("The prepared geometry differs from the training run")
+    mapping = build_field_map(mode, geometry, latent_shape=latent_shape)
+    operator = compose_field_mapping(core, mapping)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    operator.load_state_dict(state, strict=True)
+    return operator.eval()
+```
+
+Use `fixed_native` or `fixed_geometric` with its original latent shape.
+The strict load checks the core and projection keys; the mapping also checks
+the rebuilt geometry buffers against the saved values.
 
 ## Geometry and verification
 
