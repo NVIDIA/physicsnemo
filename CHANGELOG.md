@@ -185,6 +185,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
   without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
   raised or returned wrong results such as a wrong `mean()`.
+- The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
+  there are more queries than points. It used to reserve hash grid memory for every
+  query.
+- `physicsnemo.nn.functional.radius_search` now supports backward passes through
+  the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
+  raise a `RuntimeError`.
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
