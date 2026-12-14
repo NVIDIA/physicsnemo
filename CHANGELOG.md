@@ -165,6 +165,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: a NaN in any surface cell now gives that
   sample NaN force coefficients, where it used to skip the cell. The force
   summary leaves such samples out, as the field metrics do, and counts them.
+- If a PyTorch release moves one of the private PyTorch APIs that ShardTensor
+  uses, `physicsnemo.domain_parallel` now warns and turns itself off instead
+  of failing to import, so `physicsnemo.datapipes` and the diffusion samplers
+  still import.
 
 ### Deprecated
 
