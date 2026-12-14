@@ -602,8 +602,11 @@ def apply_grad_to_points(
     Returns:
         torch.Tensor: The gradient with respect to the input points.
     """
+    # Warp supports only fp32, so we have to cast:
+    grad_dtype = grad_points_out.dtype
+    grad_points_out = grad_points_out.to(torch.float32)
     point_grads = torch.zeros(
-        points_shape, dtype=grad_points_out.dtype, device=grad_points_out.device
+        points_shape, dtype=torch.float32, device=grad_points_out.device
     )
 
     wp_launch_device, wp_launch_stream = FunctionSpec.warp_launch_context(
@@ -700,7 +703,7 @@ def apply_grad_to_points(
             if point_grads.shape[0] == 1 and len(points_shape) == 2:
                 point_grads = point_grads.squeeze(0)
 
-    return point_grads
+    return point_grads.to(grad_dtype)
 
 
 @apply_grad_to_points.register_fake
