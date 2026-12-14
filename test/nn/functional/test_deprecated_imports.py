@@ -76,7 +76,9 @@ def test_moved_to_mesh_name_warns_and_returns_mesh_object(module, name):
         (
             "mesh_lsq_gradient",
             "physicsnemo.mesh.functional.mesh_lsq_gradient"
-            " (or physicsnemo.mesh.calculus.compute_gradient_points_lsq on a Mesh",
+            " (or physicsnemo.mesh.calculus.compute_gradient_points_lsq on a Mesh,"
+            " with adjacency= for your own neighbor graph and implementation='warp'"
+            " for the same backend)",
         ),
         (
             "morph_points",
@@ -96,7 +98,9 @@ def test_moved_to_mesh_name_warns_and_returns_mesh_object(module, name):
 )
 def test_moved_to_mesh_warning_names_the_replacement(name, use_instead):
     """Moved names point to physicsnemo.mesh.functional (and any Mesh wrapper)."""
-    with pytest.warns(LegacyFeatureWarning, match=re.escape(f"Use {use_instead}")):
+    with pytest.warns(
+        LegacyFeatureWarning, match=re.escape(f"Use {use_instead} instead.")
+    ):
         getattr(functional, name)
 
 

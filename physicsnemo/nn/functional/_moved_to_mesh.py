@@ -37,13 +37,13 @@ _ENERGIES = (
     "total_measure_energy",
 )
 
-# Each moved function -> its public replacement, or None if it has none.
+# Each moved function -> the Mesh operation that wraps it, or None if none does.
 _USE_INSTEAD = {
     "mesh_green_gauss_gradient": None,
     "mesh_lsq_gradient": (
         "physicsnemo.mesh.calculus.compute_gradient_points_lsq on a Mesh, with"
         " adjacency= for your own neighbor graph and implementation='warp' for"
-        " the same backend,"
+        " the same backend"
     ),
     "displace_points": f"{_DEFORM}.displace on a Mesh",
     "free_form_deform_points": f"{_DEFORM}.free_form_deform on a Mesh",
