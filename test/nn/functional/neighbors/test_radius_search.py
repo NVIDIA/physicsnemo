@@ -1161,3 +1161,100 @@ def test_radius_search_invalid_selection_raises(device: str, implementation: str
             selection="invalid",
             implementation=implementation,
         )
+
+
+@requires_module("warp")
+def test_radius_search_warp_closest_sorted_equal_distance_ties(device: str):
+    # Six exact axis-aligned points at identical distance 0.25 from the origin,
+    # crossing the max_points=4 cutoff to exercise _vec3_gt tie-breaking.
+    base_pts = torch.tensor(
+        [
+            [0.25, 0.0, 0.0],
+            [-0.25, 0.0, 0.0],
+            [0.0, 0.25, 0.0],
+            [0.0, -0.25, 0.0],
+            [0.0, 0.0, 0.25],
+            [0.0, 0.0, -0.25],
+        ],
+        device=device,
+        dtype=torch.float32,
+    )
+    expected = torch.tensor(
+        [
+            [
+                [-0.25, 0.0, 0.0],
+                [0.0, -0.25, 0.0],
+                [0.0, 0.0, -0.25],
+                [0.0, 0.0, 0.25],
+            ]
+        ],
+        device=device,
+        dtype=torch.float32,
+    )
+    queries = torch.zeros(1, 3, device=device, dtype=torch.float32)
+
+    for perm in (
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [2, 5, 0, 4, 1, 3],
+    ):
+        _, out_pts, out_dists = radius_search(
+            base_pts[perm],
+            queries,
+            radius=0.5,
+            max_points=4,
+            return_dists=True,
+            return_points=True,
+            selection="closest_sorted",
+            implementation="warp",
+        )
+        torch.testing.assert_close(out_pts, expected, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            out_dists,
+            torch.full((1, 4), 0.25, device=device, dtype=torch.float32),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+
+@requires_module("warp")
+@pytest.mark.parametrize("selection", ["closest", "closest_sorted"])
+@pytest.mark.parametrize("precision", [torch.float32, torch.bfloat16])
+def test_radius_search_warp_closest_torch_compile(
+    device: str, selection: str, precision: torch.dtype
+):
+    if "cuda" in device:
+        pytest.skip("Skipping radius search torch.compile on CUDA")
+    if not hasattr(torch, "compile"):
+        pytest.skip("torch.compile not available in this version of PyTorch")
+
+    torch.manual_seed(17)
+    pts_base = torch.randn(2, 64, 3, device=device).to(precision)
+    qrs = torch.randn(2, 16, 3, device=device).to(precision)
+
+    def search_fn(points: torch.Tensor, queries: torch.Tensor):
+        _, out_points = radius_search(
+            points,
+            queries,
+            radius=0.65,
+            max_points=16,
+            return_dists=False,
+            return_points=True,
+            selection=selection,
+            implementation="warp",
+        )
+        return out_points
+
+    pts_eager = pts_base.detach().clone().requires_grad_(True)
+    out_eager = search_fn(pts_eager, qrs)
+    grad_out = torch.randn_like(out_eager)
+    out_eager.backward(grad_out)
+
+    pts_compiled = pts_base.detach().clone().requires_grad_(True)
+    compiled_fn = torch.compile(search_fn, fullgraph=True)
+    out_compiled = compiled_fn(pts_compiled, qrs)
+    out_compiled.backward(grad_out)
+
+    torch.testing.assert_close(out_compiled, out_eager, atol=0.0, rtol=0.0)
+    assert pts_eager.grad is not None and pts_compiled.grad is not None
+    torch.testing.assert_close(pts_compiled.grad, pts_eager.grad)

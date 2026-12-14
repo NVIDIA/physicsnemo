@@ -62,10 +62,11 @@ class RadiusSearch(FunctionSpec):
     first, with ``selection="first"`` (default), when max_points is lower than the number of
     neighbors found, the Warp backend stops after the first max_points hash-grid hits (which
     traverse cells in fixed lexicographic order), whereas the torch backend returns the closest
-    max_points neighbors. Use ``selection="closest"`` for exact nearest-neighbor parity, or
-    ``selection="closest_sorted"`` for deterministic ascending ``(distance, x, y, z)`` slot
-    ordering. Second, when max_points is None or ``selection != "closest_sorted"``, the outputs
-    may be ordered differently by the two backends.
+    max_points neighbors. Use ``selection="closest"`` for nearest-neighbor parity with the torch
+    backend, or ``selection="closest_sorted"`` on the Warp backend for deterministic ascending
+    ``(distance, x, y, z)`` slot ordering and vertex-permutation invariance. Second, the outputs
+    may still differ in ordering between backends (including equal-distance ties, which the torch
+    backend breaks by input index order via ``torch.topk`` rather than coordinates).
 
     Note:
         With the Warp backend, there will be an automatic casting of inputs to float32 from reduced precision,
@@ -83,11 +84,13 @@ class RadiusSearch(FunctionSpec):
         return_points (bool, optional): If True, returns the actual neighbor points in addition to
             their indices. Defaults to False.
         selection (Literal["first", "closest", "closest_sorted"], optional): Neighbor selection mode
-            when ``max_points`` is not None. ``"first"`` (default) stops after the first
-            ``max_points`` hash-grid hits (fastest, zero extra scratch memory); ``"closest"``
-            returns the ``max_points`` nearest neighbors via an in-kernel max-heap;
-            ``"closest_sorted"`` additionally sorts valid slots by ascending
-            ``(distance, x, y, z)`` for vertex-permutation invariance.
+            when ``max_points`` is not None. On the Warp backend, ``"first"`` (default) stops after
+            the first ``max_points`` hash-grid hits (fastest, zero extra scratch memory); ``"closest"``
+            returns the ``max_points`` nearest neighbors via an in-kernel max-heap; and
+            ``"closest_sorted"`` additionally sorts valid slots by ascending ``(distance, x, y, z)``
+            for vertex-permutation invariance. On the torch backend, all three modes return the
+            ``max_points`` nearest neighbors sorted by distance via ``torch.topk`` (equal-distance
+            ties remain index-order dependent).
         implementation (str, optional): Explicit implementation name ("warp" or "torch").
             Defaults to None, which selects by rank.
 
