@@ -47,7 +47,7 @@ _MAX_REFINED_FACES = 2**22
 # which a remesh of the refined source is kept
 _SHAPE_TOLERANCE = 0.05
 # Warp's errors when no face survives the clustering (keep in sync with
-# nn/functional/geometry/remeshing/_warp_impl/launch_forward.py and op.py)
+# _kernels/_warp_impl/launch_forward.py and op.py)
 _COLLAPSE_ERRORS = (
     "collapsed every input face",
     "only zero-area faces",
