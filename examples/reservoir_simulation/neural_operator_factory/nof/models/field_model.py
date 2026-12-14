@@ -23,6 +23,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from jaxtyping import Float
 from torch import Tensor
 
 from physicsnemo.experimental.models.xdeeponet import FNO4DWrapper, SpatialBranch
@@ -33,7 +34,34 @@ from .unet_operator import FieldOperator, RecipeSpatialBranch, RecipeUNetOperato
 
 
 class TrunkMLP(FullyConnected):
-    r"""Fully connected query trunk with an optional activation on its last layer."""
+    r"""Encode forecast coordinates with a configurable final activation.
+
+    Parameters
+    ----------
+    in_features : int
+        Number of coordinates per query.
+    layer_size : int
+        Width of each hidden layer.
+    out_features : int
+        Number of latent features produced per query.
+    num_layers : int
+        Number of hidden layers.
+    activation_fn : str
+        Activation for the hidden layers.
+    output_activation : bool or str
+        False selects a linear output. True uses the hidden activation. A string
+        selects the output activation by name.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Query coordinates with final dimension :math:`D_{in}`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Trunk features with the same leading axes and final dimension :math:`D_{out}`.
+    """
 
     def __init__(
         self,
@@ -162,12 +190,49 @@ def _build_branch(
 
 
 class SpatialFNO3D(FieldOperator):
-    """Forecast the next report from known forcing and the previous field values.
+    r"""Predict one report with Fourier layers on the three spatial grid axes.
 
-    Input is channel-last on a 3D grid, with a single report immediately before
-    the channel axis. The last channels are the previous state in target order.
-    Fourier layers act on the three grid axes. The output retains its report
-    and field axes even for a scalar forecast.
+    Parameters
+    ----------
+    branch1 : SpatialBranch
+        Fourier branch with the same latent width as the decoder.
+    trunk : None, optional, default=None
+        Set to ``None`` for a trunkless operator.
+    dimension : int, optional, default=2
+        The recipe sets this inherited option to three for a reservoir volume.
+    width : int, optional, default=64
+        Latent width of the branch and decoder.
+    out_channels : int, optional, default=1
+        Number of predicted reservoir fields. See
+        :class:`~physicsnemo.experimental.models.xdeeponet.DeepONet` for the
+        inherited padding and decoder options.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Channel-last tensor of shape :math:`(B,I,J,K,1,C_f+C_s)`. Known
+        forcing channels precede previous-state channels in forecast order.
+    target_times : torch.Tensor, optional, default=None
+        Single scheduled time of shape :math:`(1,)` or :math:`(1,1)`.
+    x_branch2, query_coordinates : torch.Tensor, optional, default=None
+        Must be ``None``. The spatial operator takes one packed input and uses
+        the grid as its query domain.
+
+    Outputs
+    -------
+    torch.Tensor
+        Forecast of shape :math:`(B,I,J,K,1,C_s)`. Scalar forecasts retain
+        the report and channel axes.
+
+    Examples
+    --------
+    >>> model = build_field_model({
+    ...     "kind": "fno3d", "dimension": 3, "width": 4,
+    ...     "padding": 0, "out_channels": 1,
+    ...     "branch1": {"layers": {"num_fourier_layers": 1, "modes": [1, 1, 1]}},
+    ... })
+    >>> model(torch.ones(1, 3, 4, 2, 1, 2)).shape
+    torch.Size([1, 3, 4, 2, 1, 1])
     """
 
     previous_state_in_primary = True
@@ -175,19 +240,29 @@ class SpatialFNO3D(FieldOperator):
 
     def forward(
         self,
-        x: Tensor,
+        x: Float[Tensor, "batch i j k 1 channels"],
         *,
-        target_times: Tensor | None = None,
-        x_branch2: Tensor | None = None,
-        query_coordinates: Tensor | None = None,
-    ) -> Tensor:
-        """Evaluate one scheduled lead using the packed spatial core."""
-        if x_branch2 is not None or query_coordinates is not None:
-            raise ValueError("FNO3D takes one packed input on its spatial grid")
-        if x.ndim != 6 or x.shape[-2] != 1 or x.shape[-1] <= self.out_channels:
-            raise ValueError("FNO3D expects (B, I, J, K, 1, forcing + state) input")
-        if target_times is not None and target_times.shape not in ((1,), (1, 1)):
-            raise ValueError("FNO3D predicts one scheduled report per call")
+        target_times: Float[Tensor, "1"] | Float[Tensor, "1 1"] | None = None,
+        x_branch2: Float[Tensor, "..."] | None = None,
+        query_coordinates: Float[Tensor, "..."] | None = None,
+    ) -> Float[Tensor, "batch i j k 1 fields"]:
+        r"""Evaluate one scheduled lead using the packed spatial core."""
+        if not torch.compiler.is_compiling():
+            if x_branch2 is not None or query_coordinates is not None:
+                raise ValueError("FNO3D takes one packed input on its spatial grid")
+            if x.ndim != 6 or x.shape[-2] != 1 or x.shape[-1] <= self.out_channels:
+                raise ValueError(
+                    "x: Expected tensor of shape (B, I, J, K, 1, forcing + state) "
+                    f"but got tensor of shape {tuple(x.shape)}. "
+                    "FNO3D needs at least one forcing channel followed by "
+                    f"{self.out_channels} previous-state channels."
+                )
+            if target_times is not None and target_times.shape not in ((1,), (1, 1)):
+                raise ValueError(
+                    "target_times: Expected tensor of shape (1,) or (1, 1) "
+                    f"but got tensor of shape {tuple(target_times.shape)}. "
+                    "FNO3D predicts one scheduled report per call."
+                )
         return super().forward(x.squeeze(-2)).unsqueeze(-2)
 
 
@@ -230,7 +305,81 @@ def _build_fno3d(arch: Mapping[str, Any]) -> SpatialFNO3D:
 
 
 class SpaceTimeFNO4D(FNO4DWrapper):
-    """Forecast one report with Fourier layers on I, J, K and causal report history."""
+    r"""Forecast one report with Fourier layers on three spatial axes and history.
+
+    Parameters
+    ----------
+    input_window : int
+        Number of causal report slices, at least two.
+    spatial_padding : int or str
+        Right padding for the native FNO. ``"auto"`` pads each spatial axis to
+        at least twice its mode count before the native time extension.
+    num_fno_modes : list[int]
+        Fourier mode counts in I, J, K and report-history order.
+    out_channels : int
+        Number of predicted reservoir fields, :math:`C_s`.
+    in_channels : int
+        Native input width, :math:`C_f+C_s+1`, including the scheduled-time
+        channel added by this adapter. Packed forward inputs omit that channel.
+    latent_channels : int, optional, default=32
+        Width of the native four-dimensional Fourier layers.
+    num_fno_layers : int, optional, default=4
+        Number of Fourier layers.
+    padding_type : str, optional, default="constant"
+        Native FNO domain-padding mode for numeric ``spatial_padding``.
+    activation_fn : str, optional, default="gelu"
+        Activation between Fourier layers.
+    decoder_layers : int, optional, default=1
+        Number of native pointwise decoder layers.
+    decoder_layer_size : int, optional, default=32
+        Hidden width of the decoder.
+    decoder_activation_fn : str, optional, default="silu"
+        Decoder activation.
+    coord_features : bool, optional, default=True
+        Append normalized grid coordinates inside the native FNO.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Channel-last tensor of shape :math:`(B,I,J,K,H,C_f+C_s)`, with
+        :math:`H=\mathrm{input\_window}`. Reports run from oldest to newest.
+        Each slice packs known forcing in forecast order, then previous-state
+        fields in target order. The caller supplies causal history, repeating
+        the initial report where earlier reports are unavailable.
+    target_times : torch.Tensor, optional, default=None
+        Required scheduled next-report time of shape :math:`(1,)` or
+        :math:`(1,1)`, in the same units as the history clock. Its value is
+        broadcast as an extra channel over every history slice; it conditions
+        the forecast even when the complete history is held fixed.
+    x_branch2, query_coordinates : torch.Tensor, optional, default=None
+        Must be ``None``. This operator takes one packed input on its grid.
+
+    Outputs
+    -------
+    torch.Tensor
+        One forecast of shape :math:`(B,I,J,K,1,C_s)`. Both the report axis
+        and the field axis remain present for a scalar forecast.
+
+    Notes
+    -----
+    The Fourier axes are I, J, K and ordered report history. The inherited
+    :class:`~physicsnemo.experimental.models.xdeeponet.FNO4DWrapper` repeats
+    the last input slice to extend history to at least
+    :math:`\max(H+1,2m_t)` and crops the first future report. Spatial padding
+    is cropped back to the original grid. No future field values are inputs.
+
+    Examples
+    --------
+    >>> model = build_field_model({
+    ...     "kind": "fno4d", "dimension": 3, "width": 4,
+    ...     "padding": "auto", "out_channels": 1, "input_window": 2,
+    ...     "branch1": {"layers": {
+    ...         "num_fourier_layers": 1, "modes": [1, 1, 1, 2]}},
+    ...     "decoder": {"width": 4, "layers": 1},
+    ... }, in_channels=3)
+    >>> model(torch.ones(1, 2, 2, 2, 2, 3), target_times=torch.tensor([2.])).shape
+    torch.Size([1, 2, 2, 2, 1, 1])
+    """
 
     previous_state_in_primary = True
     consumes_previous_state = True
@@ -242,13 +391,30 @@ class SpaceTimeFNO4D(FNO4DWrapper):
         spatial_padding: int | str,
         num_fno_modes: list[int],
         out_channels: int,
-        **kwargs,
-    ):
+        in_channels: int,
+        latent_channels: int = 32,
+        num_fno_layers: int = 4,
+        padding_type: str = "constant",
+        activation_fn: str = "gelu",
+        decoder_layers: int = 1,
+        decoder_layer_size: int = 32,
+        decoder_activation_fn: str = "silu",
+        coord_features: bool = True,
+    ) -> None:
+        r"""Initialize the native Fourier operator and its causal-history metadata."""
         super().__init__(
             num_fno_modes=num_fno_modes,
             out_channels=out_channels,
             padding=0 if spatial_padding == "auto" else spatial_padding,
-            **kwargs,
+            in_channels=in_channels,
+            latent_channels=latent_channels,
+            num_fno_layers=num_fno_layers,
+            padding_type=padding_type,
+            activation_fn=activation_fn,
+            decoder_layers=decoder_layers,
+            decoder_layer_size=decoder_layer_size,
+            decoder_activation_fn=decoder_activation_fn,
+            coord_features=coord_features,
         )
         self.input_window = input_window
         self.out_channels = out_channels
@@ -257,23 +423,48 @@ class SpaceTimeFNO4D(FNO4DWrapper):
 
     def forward(
         self,
-        x: Tensor,
+        x: Float[Tensor, "batch i j k history channels"],
         *,
-        target_times: Tensor | None = None,
-        x_branch2: Tensor | None = None,
-        query_coordinates: Tensor | None = None,
-    ) -> Tensor:
-        """Extend the history by one lead and retain the report and field axes."""
-        if x_branch2 is not None or query_coordinates is not None:
-            raise ValueError("FNO4D takes one packed input on its spatial grid")
-        if x.ndim != 6 or x.shape[-2] != self.input_window:
-            raise ValueError(
-                "FNO4D expects (B, I, J, K, input_window, forcing + state) input"
-            )
-        if target_times is None or target_times.shape not in ((1,), (1, 1)):
-            raise ValueError(
-                "FNO4D requires one explicit scheduled target time per call"
-            )
+        target_times: Float[Tensor, "1"] | Float[Tensor, "1 1"] | None = None,
+        x_branch2: Float[Tensor, "..."] | None = None,
+        query_coordinates: Float[Tensor, "..."] | None = None,
+    ) -> Float[Tensor, "batch i j k 1 fields"]:
+        r"""Condition on the next scheduled time and retain report and field axes."""
+        if not torch.compiler.is_compiling():
+            if x_branch2 is not None or query_coordinates is not None:
+                raise ValueError("FNO4D takes one packed input on its spatial grid")
+            if (
+                x.ndim != 6
+                or x.shape[-2] != self.input_window
+                or x.shape[-1] != self.fno.in_channels - 1
+            ):
+                raise ValueError(
+                    "x: Expected tensor of shape "
+                    f"(B, I, J, K, {self.input_window}, {self.fno.in_channels - 1}) "
+                    f"but got tensor of shape {tuple(x.shape)}. "
+                    "FNO4D packs forcing followed by previous-state channels."
+                )
+            if target_times is None or target_times.shape not in ((1,), (1, 1)):
+                actual = (
+                    "None"
+                    if target_times is None
+                    else f"tensor of shape {tuple(target_times.shape)}"
+                )
+                raise ValueError(
+                    "target_times: Expected tensor of shape (1,) or (1, 1) "
+                    f"but got {actual}. "
+                    "FNO4D requires one explicit scheduled target time per call."
+                )
+            if self.spatial_padding != "auto" and any(
+                size + self.spatial_padding < 2 * mode
+                for size, mode in zip(x.shape[1:4], self.spatial_modes, strict=True)
+            ):
+                raise ValueError(
+                    "x: Expected tensor of shape (B, I, J, K, H, C) with "
+                    "at least twice the spatial mode count per padded axis "
+                    f"but got tensor of shape {tuple(x.shape)} "
+                    f"with padding {self.spatial_padding} and modes {self.spatial_modes}."
+                )
         # Condition on the next report in the same clock units as the history.
         # The clock is constant on the unpadded grid. FFT padding appends zeros.
         clock = target_times.to(x).reshape(()).expand_as(x[..., :1])
@@ -288,13 +479,6 @@ class SpaceTimeFNO4D(FNO4DWrapper):
             )
             if di or dj or dk:
                 x = F.pad(x, (0, 0, 0, 0, 0, dk, 0, dj, 0, di))
-        elif any(
-            size + self.spatial_padding < 2 * mode
-            for size, mode in zip((ni, nj, nk), self.spatial_modes, strict=True)
-        ):
-            raise ValueError(
-                "FNO4D needs at least twice the spatial mode count per padded axis"
-            )
         prediction = super().forward(x, target_times)[:, :ni, :nj, :nk]
         return prediction.unsqueeze(-1) if self.out_channels == 1 else prediction
 
@@ -371,7 +555,7 @@ def _padding(arch: Mapping) -> int | str:
 
 def build_field_model(
     arch: Mapping[str, Any], *, in_channels: int | None = None
-) -> FieldOperator | SpaceTimeFNO4D:
+) -> FieldOperator | SpatialFNO3D | SpaceTimeFNO4D:
     """Configure an FNO, spatial DeepONet or temporal two-branch operator.
 
     Parameters
@@ -389,7 +573,7 @@ def build_field_model(
 
     Returns
     -------
-    FieldOperator or SpaceTimeFNO4D
+    FieldOperator or SpatialFNO3D or SpaceTimeFNO4D
         An operator taking primary inputs of shape ``(B, *grid, T, C)``.
         The spatial branch uses the first primary slice. Pass the complete
         secondary history via ``x_branch2`` for a two-branch operator. FNO3D and

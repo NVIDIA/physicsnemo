@@ -218,6 +218,16 @@ class _CaseQueryReadout:
 
     def observe(self, case_data, values, truth, report_id, days):
         """Record direct predictions in physical units and pool errors on matching rows."""
+        expected = (1, self.points.shape[0], 1, self.sums.shape[-1])
+        if not isinstance(values, torch.Tensor) or values.shape != expected:
+            actual = (
+                tuple(values.shape)
+                if isinstance(values, torch.Tensor)
+                else type(values).__name__
+            )
+            raise ValueError(
+                f"query readout: Expected tensor of shape {expected} but got {actual}."
+            )
         physical = case_data.restore_target_units(values[0, :, 0, :])
         if not torch.isfinite(physical).all():
             raise ValueError("Nonfinite external query prediction")

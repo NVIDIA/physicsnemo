@@ -166,10 +166,12 @@ def apply_summary_responses(deck, steps, *, gas, source_root=None):
 
     Report times use DOUBHEAD elapsed days, including fractional days. A report
     with wells must match exactly one summary row within 0.001 day. Missing
-    requested channels remain null. Returns the source files and join counts.
+    requested channels remain null. Empty reports need no match, but their times
+    count when checking for ambiguous labels. Returns source files and join counts.
     """
     needed = {}
-    focus = [step for step in steps if step["wells"]]
+    steps = tuple(steps)
+    focus = {i: step for i, step in enumerate(steps) if step["wells"]}
     info = {
         "source": "summary",
         "matched_reports": 0,
@@ -178,12 +180,12 @@ def apply_summary_responses(deck, steps, *, gas, source_root=None):
     }
     if not focus:
         return (), info
-    times = [float(step["time_days"]) for step in focus]
+    times = [float(step["time_days"]) for step in steps]
     if any(not math.isfinite(t) or t < 0 for t in times) or any(
         b <= a for a, b in zip(times, times[1:])
     ):
         raise ValueError("Well report times must be finite, increasing elapsed days")
-    for step in focus:
+    for step in focus.values():
         for well in step["wells"]:
             needed.setdefault(well["name"], set()).update(_channels(well, gas))
     files = _files(deck, source_root)
@@ -197,7 +199,7 @@ def apply_summary_responses(deck, steps, *, gas, source_root=None):
         last = day
         begin = bisect_left(times, day - _TIME_TOLERANCE_DAYS)
         end = bisect_right(times, day + _TIME_TOLERANCE_DAYS)
-        if end == begin:
+        if not any(i in focus for i in range(begin, end)):
             continue
         if end != begin + 1 or begin in matches:
             raise ValueError("Ambiguous well report to SUMMARY time join")
@@ -210,16 +212,16 @@ def apply_summary_responses(deck, steps, *, gas, source_root=None):
         ]
         matches[begin] = (day, values)
     if len(matches) != len(focus):
-        missing = [
-            step["report_step"] for i, step in enumerate(focus) if i not in matches
-        ]
+        missing = [step["report_step"] for i, step in focus.items() if i not in matches]
         raise ValueError(f"No matching SUMMARY time for well reports {missing}")
-    for i, step in enumerate(focus):
+    for i, step in focus.items():
         day, values = matches[i]
         step["summary_time_days"] = day
         step["summary_time_residual_days"] = abs(times[i] - day)
         for well, observations in zip(step["wells"], values):
             well["responses"] = observations
     info["matched_reports"] = len(focus)
-    info["maximum_residual_days"] = max(s["summary_time_residual_days"] for s in focus)
+    info["maximum_residual_days"] = max(
+        s["summary_time_residual_days"] for s in focus.values()
+    )
     return files, info
