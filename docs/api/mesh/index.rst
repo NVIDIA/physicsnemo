@@ -454,7 +454,6 @@ in order:
 
    validation
    visualization
-   rendering
 
 .. toctree::
    :maxdepth: 1

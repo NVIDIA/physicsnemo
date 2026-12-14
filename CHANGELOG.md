@@ -178,14 +178,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
-- Mesh and rendering functionals moved from `physicsnemo.nn.functional` to
+- Mesh functionals moved from `physicsnemo.nn.functional` to
   `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
   `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
   so that `physicsnemo.mesh` can become its own library. Their old names in
-  `physicsnemo.nn.functional` and its `derivatives`, `geometry`, and
-  `rendering` subpackages still work but emit `LegacyFeatureWarning`. Deeper
-  module paths, such as `physicsnemo.nn.functional.geometry.deform`, no longer
-  import.
+  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
+  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
+  `physicsnemo.nn.functional.geometry.deform`, no longer import.
 - `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
   favor of
   `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
