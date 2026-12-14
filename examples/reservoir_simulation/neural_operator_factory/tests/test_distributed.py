@@ -1,0 +1,268 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Compare two-rank reservoir training and held-out scoring with serial references."""
+
+import json
+import os
+from copy import copy
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from nof import experiment
+from nof.data.prepared_dataset import PreparedReservoirDataset
+from nof.field import open_field_dataset
+from nof.forecast import run_forecast_epoch
+
+from .distributed_fixture import prepare_training
+from .test_resume import assert_exact
+
+
+def _worker(rank, cfg, root):
+    """Record cases actually visited, files published and each replica's final state."""
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=(root / "rendezvous").as_uri(),
+        timeout=timedelta(seconds=60),
+    )
+    visits = {"train": [], "val": [], "test": []}
+    writes = []
+    models = []
+    load_case = PreparedReservoirDataset.load_forecast_case
+    build = experiment._models
+    replace = os.replace
+
+    def read(data, index):
+        visits[data.mode].append(data.case_names[index])
+        return load_case(data, index)
+
+    def capture(*args, **kwargs):
+        built = build(*args, **kwargs)
+        models.append(built[:2])
+        return built
+
+    def publish(source, destination, **kwargs):
+        path = Path(destination)
+        if path.parent == root / "run":
+            writes.append(path.name)
+        return replace(source, destination, **kwargs)
+
+    try:
+        with (
+            patch.object(PreparedReservoirDataset, "load_forecast_case", read),
+            patch.object(experiment, "_models", capture),
+            patch.object(os, "replace", publish),
+        ):
+            result = experiment.train(cfg)
+            field, head = models[0]
+            evaluation = experiment.evaluate(
+                {"case": cfg["case"], "device": "cpu", "split": "test"}
+            )
+        cfg["training"]["seed"] += rank
+        with pytest.raises(
+            ValueError, match="Distributed workers disagree on training configuration"
+        ):
+            experiment.train(cfg)
+        torch.save(
+            {
+                "result": result,
+                "evaluation": evaluation,
+                "visits": visits,
+                "writes": writes,
+                "field": field.state_dict(),
+                "head": head.state_dict(),
+            },
+            root / f"rank-{rank}.pt",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def _reference(cfg):
+    """Compute each case gradient independently, then form two matched Adam updates."""
+    opts = cfg["training"]
+    torch.manual_seed(opts["seed"])
+    data = open_field_dataset(cfg["case"]["corpus_root"], cfg["mapping"]["mode"])
+    spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
+    field, head, read_wells, feedback, _ = experiment._models(
+        cfg["case"], spec, data, torch.device("cpu")
+    )
+    parameters = [*field.parameters(), *head.parameters()]
+    # Identify protected branches by module ownership, independently of the trainer.
+    protected = {
+        p
+        for name, module in field.named_modules()
+        if name.split(".")[-1] in {"branch1", "branch2"}
+        for p in module.parameters()
+    }
+    groups = [
+        {
+            "params": [
+                p for p in field.parameters() if p.requires_grad and p not in protected
+            ],
+            "weight_decay": opts["field_weight_decay"],
+        },
+        {
+            "params": [
+                p for p in field.parameters() if p.requires_grad and p in protected
+            ],
+            "weight_decay": 0.0,
+        },
+        {"params": list(head.parameters()), "weight_decay": opts["well_weight_decay"]},
+    ]
+    adam = torch.optim.Adam(groups, lr=opts["learning_rate"])
+    # With no learning rate or momentum, SGD exposes a case's gradient without
+    # changing either the input weights of the next case or any Adam state.
+    probe = torch.optim.SGD(parameters, lr=0.0)
+    order = torch.randperm(
+        len(data), generator=torch.Generator().manual_seed(opts["seed"])
+    ).tolist()
+    cases = [data.case_names[i] for i in order]
+    assert cases[0] == "case1" and set(cases[1:]) == {"case4", "case6"}
+    for start in range(0, len(cases), 2):
+        group = cases[start : start + 2]
+        sums = [None] * len(parameters)
+        for case in group:
+            case_view = copy(data)
+            case_view.records = (data.records[data.case_names.index(case)],)
+            case_view.case_names = (case,)
+            case_view.num_samples = 1
+            run_forecast_epoch(
+                field,
+                case_view,
+                device="cpu",
+                optimizer=probe,
+                well_model=head,
+                well_cases=read_wells,
+                feedback=feedback,
+                well_loss_weight=cfg["well"]["loss_weight"],
+                field_weights=experiment._field_weights(opts, data),
+                field_loss_types=[
+                    opts["field_losses"][s.keyword.upper()]
+                    for s in data.target_channel_specs
+                ],
+                min_reference_norm=1e-3,
+            )
+            for i, parameter in enumerate(parameters):
+                if parameter.grad is not None:
+                    if sums[i] is None:
+                        sums[i] = parameter.grad.clone()
+                    else:
+                        sums[i].add_(parameter.grad)
+        for parameter, total in zip(parameters, sums, strict=True):
+            parameter.grad = None if total is None else total.div_(len(group))
+        torch.nn.utils.clip_grad_norm_(
+            parameters, opts["grad_clip_norm"], error_if_nonfinite=True
+        )
+        adam.step()
+    return cases, field, head, adam
+
+
+def _compare(actual, expected):
+    """Check identities/counts exactly and allow floating-point reduction roundoff."""
+    if isinstance(expected, torch.Tensor):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for k, v in expected.items():
+            _compare(actual[k], v)
+    elif isinstance(expected, list):
+        for a, e in zip(actual, expected, strict=True):
+            _compare(a, e)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, abs=1e-9, rel=1e-10)
+    else:
+        assert actual == expected
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo"
+)
+@pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
+def test_two_rank_field_and_well_forecasts(tmp_path, gas):
+    """Match field/head updates and score exactly the eligible observations on uneven shards."""
+    cfg = prepare_training(tmp_path, gas)
+    torch.multiprocessing.spawn(_worker, (cfg, tmp_path), nprocs=2)
+    workers = [
+        torch.load(tmp_path / f"rank-{r}.pt", weights_only=True) for r in range(2)
+    ]
+    run = tmp_path / "run"
+    state = torch.load(run / "latest.pt", weights_only=True)
+    assert state["kind"] == "distributed_training" and state["world_size"] == 2
+    cases, field, head, adam = _reference(cfg)
+    _compare(state["field_state"], field.state_dict())
+    _compare(state["well_state"], head.state_dict())
+    # The saved scheduler has advanced one epoch; Adam moment tensors describe
+    # the two completed updates and can be compared independently of the new LR.
+    _compare(state["optimizer_state"]["state"], adam.state_dict()["state"])
+    assert any(
+        adam.state[p]["step"] == 2 for p in field.parameters() if p in adam.state
+    )
+    assert {
+        int(adam.state[p]["step"]) for p in head.parameters() if p in adam.state
+    } == {1}
+    for rank in workers:
+        assert_exact(rank["field"], state["field_state"])
+        assert_exact(rank["head"], state["well_state"])
+    _compare(workers[0]["result"], workers[1]["result"])
+    _compare(workers[0]["evaluation"], workers[1]["evaluation"])
+    assert {"best.pt", "latest.pt", "test_metrics.json"} <= set(workers[0]["writes"])
+    assert workers[1]["writes"] == []
+    epoch = json.loads((run / "epochs.jsonl").read_text())
+    assert (
+        epoch["train"]["optimizer_updates"] == 2 and epoch["train"]["case_ids"] == cases
+    )
+    for i, rank in enumerate(workers):
+        assert rank["visits"]["train"] == cases[i::2]
+        assert rank["visits"]["val"] == ["case0"][i::2]
+        assert rank["visits"]["test"] == ["case2", "case3", "case5"][i::2]
+    assert epoch["validation"]["case_ids"] == ["case0"]
+    test = workers[0]["evaluation"]
+    assert test["case_ids"] == ["case2", "case3", "case5"]
+    assert test["by_case_well"]["case5"] == {}
+    assert test["wells"]["BHP"]["count"] and test["wells"]["WWPR"]["count"]
+    assert (
+        test["reported_bhp_source"] == "learned"
+        and test["bhp_feedback"]["accepted"] > 0
+    )
+    for split, report, count in (("val", epoch["validation"], 28), ("test", test, 84)):
+        serial = experiment.evaluate(
+            {"case": cfg["case"], "split": split, "device": "cpu"}
+        )
+        for key in (
+            "field",
+            "wells",
+            "case_ids",
+            "by_report",
+            "by_case_well",
+            "well_coverage",
+            "bhp_feedback",
+            "field_loss",
+            "well_loss",
+        ):
+            _compare(report[key], serial[key])
+        assert all(m["count"] == count for m in report["field"].values())
+    cfg["training"]["resume"] = True
+    with pytest.raises(ValueError, match="(?i)distributed|training checkpoint"):
+        experiment.train(cfg)
