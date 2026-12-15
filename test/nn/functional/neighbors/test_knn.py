@@ -20,7 +20,7 @@ import torch
 from physicsnemo.core.version_check import check_version_spec
 from physicsnemo.nn.functional import knn
 from physicsnemo.nn.functional.neighbors import KNN
-from physicsnemo.nn.functional.neighbors.knn._cuml_impl import knn_impl as knn_cuml
+from physicsnemo.nn.functional.neighbors.knn._ops_impl import knn_impl as knn_ops
 from physicsnemo.nn.functional.neighbors.knn._scipy_impl import knn_impl as knn_scipy
 
 
@@ -70,31 +70,21 @@ def test_knn_torch(device: str, k: int, dtype: torch.dtype):
     _assert_knn_outputs(points, queries, indices, distances, k)
 
 
-# Validate the cuML implementation when available on CUDA.
+# Validate the physicsnemo_ops implementation on CPU and CUDA.
 @pytest.mark.parametrize("k", [1, 5])
-def test_knn_cuml(device: str, k: int):
-    if "cuda" not in device:
-        pytest.skip("cuml backend is CUDA-only")
-    if not check_version_spec("cuml", "26.2.0", hard_fail=False):
-        pytest.skip("cuml not available")
-
+def test_knn_ops(device: str, k: int):
     points, queries = _build_problem(device, torch.float32)
-    indices, distances = knn(points, queries, k=k, implementation="cuml")
+    indices, distances = knn(points, queries, k=k, implementation="ops")
     _assert_knn_outputs(points, queries, indices, distances, k)
 
 
 # An empty query set gives empty outputs, like the torch backend.
 @pytest.mark.parametrize("k", [1, 5])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_knn_cuml_empty_queries(device: str, k: int, dtype: torch.dtype):
-    if "cuda" not in device:
-        pytest.skip("cuml backend is CUDA-only")
-    if not check_version_spec("cuml", "26.2.0", hard_fail=False):
-        pytest.skip("cuml not available")
-
+def test_knn_ops_empty_queries(device: str, k: int, dtype: torch.dtype):
     points, _ = _build_problem(device, dtype)
     queries = torch.empty(0, 3, device=device, dtype=dtype)
-    indices, distances = knn(points, queries, k=k, implementation="cuml")
+    indices, distances = knn(points, queries, k=k, implementation="ops")
     ref_indices, ref_distances = knn(points, queries, k=k, implementation="torch")
     for actual, expected in ((indices, ref_indices), (distances, ref_distances)):
         assert actual.shape == expected.shape == (0, k)
@@ -102,35 +92,28 @@ def test_knn_cuml_empty_queries(device: str, k: int, dtype: torch.dtype):
         assert actual.device == expected.device
 
 
-# Verify cuML kNN respects non-default CUDA stream synchronization.
-def test_knn_cuml_non_default_cuda_stream(device: str):
+# Verify physicsnemo_ops kNN respects non-default CUDA stream synchronization.
+def test_knn_ops_non_default_cuda_stream(device: str):
     if "cuda" not in device:
-        pytest.skip("cuml backend is CUDA-only")
-    if not check_version_spec("cuml", "24.0.0", hard_fail=False):
-        pytest.skip("cuml not available")
+        pytest.skip("CUDA stream test requires CUDA")
 
     k = 5
     cuda_device = torch.device(device)
     caller_stream = torch.cuda.current_stream(cuda_device)
     knn_stream = torch.cuda.Stream(device=cuda_device)
 
-    # Baseline: run cuML on the default stream so we have a reference from
+    # Baseline: run on the default stream so we have a reference from
     # the same backend (any drift in the stream run is a real signal).
     points_baseline, queries_baseline = _build_problem(device, torch.float32)
     indices_baseline, distances_baseline = knn(
-        points_baseline, queries_baseline, k=k, implementation="cuml"
+        points_baseline, queries_baseline, k=k, implementation="ops"
     )
     torch.cuda.synchronize(cuda_device)
 
-    # Stall knn_stream BEFORE creating the inputs so the input kernels are
-    # still pending when cuML is enqueued. If cuML/cuPy do not honor DLPack
-    # stream synchronization, cuML will read uninitialized memory and produce
-    # visibly wrong output. ``torch.cuda._sleep`` only blocks the current
-    # stream, so the CPU continues to enqueue normally.
     with torch.cuda.stream(knn_stream):
         torch.cuda._sleep(int(1e8))  # ~100 ms hazard window on knn_stream
         points, queries = _build_problem(device, torch.float32)
-        indices, distances = knn(points, queries, k=k, implementation="cuml")
+        indices, distances = knn(points, queries, k=k, implementation="ops")
         stream_indices = indices.clone()
         stream_distances = distances.clone()
 
@@ -175,9 +158,7 @@ def test_knn_backend_forward_parity(device: str):
     k = 5
 
     if "cuda" in device:
-        if not check_version_spec("cuml", "26.2.0", hard_fail=False):
-            pytest.skip("cuml not available")
-        output_a = knn(points, queries, k, implementation="cuml")
+        output_a = knn(points, queries, k, implementation="ops")
     else:
         if not check_version_spec("scipy", "1.7.0", hard_fail=False):
             pytest.skip("scipy not available")
@@ -207,12 +188,8 @@ def test_knn_torch_compile_no_graph_break(device: str):
     queries = torch.randn(13, 3, device=device)
     k = 5
 
-    implementation = (
-        None if check_version_spec("cuml", "26.2.0", hard_fail=False) else "torch"
-    )
-
     def search_fn(points: torch.Tensor, queries: torch.Tensor):
-        return knn(points, queries, k=k, implementation=implementation)
+        return knn(points, queries, k=k, implementation=None)
 
     eager = search_fn(points, queries)
     compiled = torch.compile(search_fn, fullgraph=True)(points, queries)
@@ -227,9 +204,7 @@ def test_knn_opcheck(device: str):
     k = 5
 
     if "cuda" in device:
-        if not check_version_spec("cuml", "26.2.0", hard_fail=False):
-            pytest.skip("cuml not available")
-        op = knn_cuml
+        op = knn_ops
     else:
         if not check_version_spec("scipy", "1.7.0", hard_fail=False):
             pytest.skip("scipy not available")
@@ -252,9 +227,6 @@ def test_knn_error_handling(device: str):
         )
 
     # Accelerated implementation/device mismatch checks.
-    if "cpu" in device and check_version_spec("cuml", "26.2.0", hard_fail=False):
-        with pytest.raises(ValueError, match="does not support CPU"):
-            knn(points, queries, k=3, implementation="cuml")
     if "cuda" in device and check_version_spec("scipy", "1.7.0", hard_fail=False):
         with pytest.raises(ValueError, match="does not support CUDA"):
             knn(points, queries, k=3, implementation="scipy")

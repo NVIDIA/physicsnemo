@@ -21,15 +21,15 @@ from jaxtyping import Float, Int
 
 from physicsnemo.core.function_spec import FunctionSpec
 
-from ._cuml_impl import knn_impl as knn_cuml
+from ._ops_impl import knn_impl as knn_ops
 from ._scipy_impl import knn_impl as knn_scipy
 from ._torch_impl import knn_impl as knn_torch
 
 
 class KNN(FunctionSpec):
     """
-    Perform a k-nearest neighbor search on torch tensors.  Can be done with
-    torch directly, or leverage RAPIDS cuML algorithm.
+    Perform a k-nearest neighbor search on torch tensors using
+    ``physicsnemo_ops``, SciPy, or PyTorch directly.
 
     Auto-dispatch selects the optimal version for the input tensor device.
 
@@ -41,7 +41,7 @@ class KNN(FunctionSpec):
         Tensor of shape (M, D) containing the points to search for.
     k : int
         Number of nearest neighbors to return for each query point.
-    implementation : {"cuml", "torch", "scipy"} or None
+    implementation : {"ops", "torch", "scipy"} or None
         Implementation to use for the search. When ``None``, the preferred
         implementation for the input device is selected and falls back to
         torch when unavailable.
@@ -62,17 +62,16 @@ class KNN(FunctionSpec):
         ("large-p8192-q2048-k32", 8192, 2048, 32),
     )
 
-    @FunctionSpec.register(
-        name="cuml", required_imports=("cuml>=26.2.0", "cupy>=13.6.0"), rank=0
-    )
-    def cuml_forward(
+    @FunctionSpec.register(name="ops", rank=0)
+    def ops_forward(
         points: Float[torch.Tensor, "num_points dim"],
         queries: Float[torch.Tensor, "num_queries dim"],
         k: int,
     ) -> tuple[
         Int[torch.Tensor, "num_queries k"], Float[torch.Tensor, "num_queries k"]
     ]:
-        return knn_cuml(points, queries, k)
+        """Run the ``physicsnemo_ops`` kNN implementation."""
+        return knn_ops(points, queries, k)
 
     @FunctionSpec.register(name="scipy", required_imports=("scipy>=1.7.0",), rank=1)
     def scipy_forward(
@@ -128,7 +127,7 @@ class KNN(FunctionSpec):
         points: Float[torch.Tensor, "num_points dim"],
         queries: Float[torch.Tensor, "num_queries dim"],
         k: int,
-        implementation: Literal["cuml", "torch", "scipy"] | None = None,
+        implementation: Literal["ops", "torch", "scipy"] | None = None,
     ) -> tuple[
         Int[torch.Tensor, "num_queries k"], Float[torch.Tensor, "num_queries k"]
     ]:
@@ -153,8 +152,8 @@ class KNN(FunctionSpec):
             return impl.func(points, queries, k)
 
         # Otherwise, auto-select an implementation based on device and availability.
-        # Prefer cuML on CUDA and SciPy on CPU when auto-selecting.
-        preferred_name = "cuml" if points.is_cuda else "scipy"
+        # Prefer physicsnemo_ops on CUDA and SciPy on CPU when auto-selecting.
+        preferred_name = "ops" if points.is_cuda else "scipy"
 
         # Fetch the preferred implementation (if registered).
         preferred = impls.get(preferred_name)

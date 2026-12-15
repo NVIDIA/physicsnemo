@@ -30,7 +30,7 @@ from physicsnemo.domain_parallel.shard_utils.ring import (
     RingPassingConfig,
     perform_ring_iteration_funcol,
 )
-from physicsnemo.nn.functional.neighbors.knn._cuml_impl import knn_impl
+from physicsnemo.nn.functional.neighbors.knn._ops_impl import knn_impl
 
 
 def ring_knn(
@@ -282,5 +282,5 @@ def knn_sharded_wrapper(
 
 
 ShardTensor.register_named_function_handler(
-    "physicsnemo.knn_cuml.default", knn_sharded_wrapper
+    "physicsnemo.knn_ops.default", knn_sharded_wrapper
 )
