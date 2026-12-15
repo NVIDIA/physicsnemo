@@ -21,6 +21,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 import torch.distributed as dist
+from physicsnemo_ops.torch import knn as _ops_knn
 
 from physicsnemo.domain_parallel import ShardTensor
 from physicsnemo.domain_parallel.shard_utils.patch_core import (
@@ -30,7 +31,6 @@ from physicsnemo.domain_parallel.shard_utils.ring import (
     RingPassingConfig,
     perform_ring_iteration_funcol,
 )
-from physicsnemo.nn.functional.neighbors.knn._ops_impl import knn_impl
 
 
 def ring_knn(
@@ -135,7 +135,7 @@ def ring_knn(
             )
 
         # Compute the knn on the local tensors:
-        local_idx, local_distances = knn_impl(local_points, local_queries, k)
+        local_idx, local_distances = _ops_knn(local_points, local_queries, k)
 
         # The local_idx indexes into the _local_ tensor, but for
         # Correctness we need it to index into the _global_ tensor.
@@ -250,7 +250,7 @@ def knn_sharded_wrapper(
         # No ring is needed.  Get the local tensors and compute directly:
         local_points = points.to_local()  # This is replicated, getting all of it
         local_queries = queries.to_local()  # This sharding doesn't matter!
-        idx, distances = knn_impl(local_points, local_queries, k)
+        idx, distances = _ops_knn(local_points, local_queries, k)
 
     # The outputs only depend on the local queries shape
     input_queries_spec = queries._spec
@@ -282,5 +282,5 @@ def knn_sharded_wrapper(
 
 
 ShardTensor.register_named_function_handler(
-    "physicsnemo.knn_ops.default", knn_sharded_wrapper
+    "physicsnemo_ops.knn.default", knn_sharded_wrapper
 )

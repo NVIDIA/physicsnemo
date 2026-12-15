@@ -21,7 +21,6 @@ from physicsnemo_ops.torch import knn as _ops_knn
 from ._torch_impl import knn_impl as _knn_torch
 
 
-@torch.library.custom_op("physicsnemo::knn_ops", mutates_args=())
 def knn_impl(
     points: torch.Tensor, queries: torch.Tensor, k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -53,13 +52,3 @@ def knn_impl(
 
     indices, dists_sq = _ops_knn(pts, qry, k)
     return indices.to(torch.int64), dists_sq.clamp_min(0.0).sqrt().to(points.dtype)
-
-
-@knn_impl.register_fake
-def _(
-    points: torch.Tensor, queries: torch.Tensor, k: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        torch.empty((queries.shape[0], k), dtype=torch.int64, device=queries.device),
-        torch.empty((queries.shape[0], k), dtype=points.dtype, device=queries.device),
-    )

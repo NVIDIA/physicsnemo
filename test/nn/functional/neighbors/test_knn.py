@@ -20,7 +20,6 @@ import torch
 from physicsnemo.core.version_check import check_version_spec
 from physicsnemo.nn.functional import knn
 from physicsnemo.nn.functional.neighbors import KNN
-from physicsnemo.nn.functional.neighbors.knn._ops_impl import knn_impl as knn_ops
 from physicsnemo.nn.functional.neighbors.knn._scipy_impl import knn_impl as knn_scipy
 
 
@@ -204,7 +203,7 @@ def test_knn_opcheck(device: str):
     k = 5
 
     if "cuda" in device:
-        op = knn_ops
+        op = torch.ops.physicsnemo_ops.knn.default
     else:
         if not check_version_spec("scipy", "1.7.0", hard_fail=False):
             pytest.skip("scipy not available")
