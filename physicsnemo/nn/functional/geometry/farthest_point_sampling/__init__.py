@@ -14,6 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .farthest_point_sampling import FarthestPointSampling, farthest_point_sampling
+from .farthest_point_sampling import farthest_point_sampling
 
-__all__ = ["FarthestPointSampling", "farthest_point_sampling"]
+__all__ = ["farthest_point_sampling"]
