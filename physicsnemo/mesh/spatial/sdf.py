@@ -321,84 +321,158 @@ def signed_distance_field(
     )
 
     sign = "winding_number" if use_sign_winding_number else "pseudo_normal"
-    sdf, hit_points, hit_faces = _ops_signed_distance_field(
-        points,
-        cells,
-        query_points,
-        max_dist=max_dist_eff,
-        sign=sign,
-    )
-
-    if points.requires_grad and torch.is_grad_enabled():
-        sdf = _attach_vertex_gradient(
-            sdf, hit_points, hit_faces, points, cells, query_points
-        )
-
-    return sdf, hit_points, hit_faces
+    return _SignedDistanceField.apply(points, cells, query_points, max_dist_eff, sign)
 
 
-def _attach_vertex_gradient(
-    sdf: torch.Tensor,
-    hit_points: torch.Tensor,
-    hit_faces: torch.Tensor,
-    points: torch.Tensor,
-    cells: torch.Tensor,
-    query_points: torch.Tensor,
-) -> torch.Tensor:
-    """Attach exact envelope-theorem ``d(sdf)/d(points)`` without host syncs.
+def _closest_point_weights(
+    query: Float[torch.Tensor, "n_queries 3"],
+    tri: Float[torch.Tensor, "n_queries 3 3"],
+) -> Float[torch.Tensor, "n_queries 3"]:
+    """Barycentric weights of the point of each triangle closest to its query.
 
-    ``physicsnemo_ops.torch.signed_distance_field`` differentiates w.r.t.
-    ``query_points`` only (its build step detaches ``points``). By the envelope
-    theorem, holding the hit face and barycentric weights fixed gives
-    ``d(sdf)/d(p_k) = -lambda_k * d(sdf)/d(q)`` with zero forward-value change.
+    Follows Ericson, *Real-Time Collision Detection* (2005), Sec. 5.1.5: the
+    Voronoi region of the query (a corner, an edge, or the face) sets which
+    weights are zero, so a query nearest a corner or an edge gets exact
+    zeros. The face-region weights are ratios of Gram determinants, which
+    cancel on thin faces, so call this in float64.
     """
-    valid = hit_faces >= 0
-    safe_faces = hit_faces.clamp_min(0)
-    tri = points[cells[safe_faces]]  # (..., 3, 3)
+    a, b, c = tri.unbind(dim=1)
+    ab = b - a
+    ac = c - a
+    d1 = (ab * (query - a)).sum(-1)
+    d2 = (ac * (query - a)).sum(-1)
+    d3 = (ab * (query - b)).sum(-1)
+    d4 = (ac * (query - b)).sum(-1)
+    d5 = (ab * (query - c)).sum(-1)
+    d6 = (ac * (query - c)).sum(-1)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    tiny = torch.finfo(query.dtype).tiny
+    zero = torch.zeros_like(d1)
+    one = torch.ones_like(d1)
 
-    with torch.no_grad():
-        tri64 = tri.to(torch.float64)
-        v0, v1, v2 = tri64[..., 0, :], tri64[..., 1, :], tri64[..., 2, :]
-        e1 = v1 - v0
-        e2 = v2 - v0
-        c64 = hit_points.to(torch.float64)
-        w = c64 - v0
+    # Every denominator is a squared length or area, so it is >= 0.
+    denom = (va + vb + vc).clamp(min=tiny)
+    t_bc = (d4 - d3) / ((d4 - d3) + (d5 - d6)).clamp(min=tiny)
+    t_ac = d2 / (d2 - d6).clamp(min=tiny)
+    t_ab = d1 / (d1 - d3).clamp(min=tiny)
 
-        d00 = (e1 * e1).sum(dim=-1)
-        d01 = (e1 * e2).sum(dim=-1)
-        d11 = (e2 * e2).sum(dim=-1)
-        d20 = (w * e1).sum(dim=-1)
-        d21 = (w * e2).sum(dim=-1)
-        denom = d00 * d11 - d01 * d01
-        tiny = torch.finfo(torch.float64).tiny
-        safe_denom = torch.where(denom.abs() > tiny, denom, torch.ones_like(denom))
-        l1 = torch.where(denom.abs() > tiny, (d11 * d20 - d01 * d21) / safe_denom, 0.0)
-        l2 = torch.where(denom.abs() > tiny, (d00 * d21 - d01 * d20) / safe_denom, 0.0)
-        l0 = 1.0 - l1 - l2
-        bary = torch.stack([l0, l1, l2], dim=-1)
-
-        q64 = query_points.to(torch.float64)
-        diff = q64 - c64
-        dist = diff.norm(dim=-1, keepdim=True)
-        face_normal = safe_normalize(torch.linalg.cross(e1, e2, dim=-1), dim=-1)
-        sgn = torch.where(sdf.unsqueeze(-1) < 0, -1.0, 1.0).to(torch.float64)
-        # Fall back to the face normal when q is within float32 ulps of c.
-        scale = torch.maximum(
-            q64.abs().amax(dim=-1, keepdim=True), torch.ones_like(dist)
-        )
-        on_surface = dist <= 1e-5 * scale
-        grad_q = torch.where(
-            on_surface,
-            face_normal,
-            sgn * diff / dist.clamp_min(tiny),
-        )
-        grad_q = torch.where(valid.unsqueeze(-1), grad_q, torch.zeros_like(grad_q))
-
-    c_diff = (bary.to(points.dtype).unsqueeze(-1) * tri).sum(dim=-2)
-    vertex_term = ((c_diff - c_diff.detach()) * (-grad_q.to(points.dtype))).sum(dim=-1)
-    return sdf + torch.where(valid, vertex_term, torch.zeros_like(vertex_term)).to(
-        sdf.dtype
+    # The face interior is the default. Ericson tests corner A, corner B,
+    # edge AB, corner C, edge AC, then edge BC, and returns at the first
+    # match, so the regions are applied here in reverse and the first test
+    # wins.
+    weights = torch.stack([va / denom, vb / denom, vc / denom], dim=-1)
+    regions = (
+        ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), (zero, 1.0 - t_bc, t_bc)),
+        ((vb <= 0) & (d2 >= 0) & (d6 <= 0), (1.0 - t_ac, zero, t_ac)),
+        ((d6 >= 0) & (d5 <= d6), (zero, zero, one)),
+        ((vc <= 0) & (d1 >= 0) & (d3 <= 0), (1.0 - t_ab, t_ab, zero)),
+        ((d3 >= 0) & (d4 <= d3), (zero, one, zero)),
+        ((d1 <= 0) & (d2 <= 0), (one, zero, zero)),
     )
+    for in_region, region_weights in regions:
+        weights = torch.where(
+            in_region.unsqueeze(-1), torch.stack(region_weights, dim=-1), weights
+        )
+    return weights
+
+
+class _SignedDistanceField(torch.autograd.Function):
+    r"""The ops signed distance, differentiable in the vertices and the queries.
+
+    Let :math:`c = \sum_k \lambda_k p_k` be the closest point to a query
+    :math:`q` on its nearest face, with vertices :math:`p_k` and barycentric
+    weights :math:`\lambda_k`, and let :math:`s = \pm 1` be the sign. The
+    closest point minimizes the distance, so by the envelope theorem it can
+    be held fixed when differentiating:
+
+    .. math::
+
+        \frac{\partial\,\mathrm{sdf}}{\partial q} = s\,\frac{q - c}{\lVert q - c \rVert},
+        \qquad
+        \frac{\partial\,\mathrm{sdf}}{\partial p_k}
+            = -\lambda_k\,\frac{\partial\,\mathrm{sdf}}{\partial q}.
+
+    The closest point and its weights are recomputed in float64 on the hit
+    face, from the query and the vertices: ``hit_points`` is rounded to the
+    query dtype, and for float16 queries that rounding alone can turn
+    :math:`q - c` by 45 degrees. The sign is computed in float32, so it is
+    unreliable for a query within a few float32 ulps of the surface; such a
+    query uses the unit normal of its face, oriented by the face's winding.
+    Queries beyond ``max_dist`` contribute no gradient. The backward pass is
+    a fixed-shape tensor pass, free of host syncs, and differentiable again.
+    """
+
+    @staticmethod
+    def forward(points, cells, query_points, max_dist, sign):
+        """Run the ops signed distance field."""
+        return _ops_signed_distance_field(
+            points, cells, query_points, max_dist=max_dist, sign=sign
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        """Save what the backward pass needs; only the distance is differentiable."""
+        points, cells, query_points, _max_dist, _sign = inputs
+        sdf, hit_points, hit_faces = output
+        ctx.mark_non_differentiable(hit_points, hit_faces)
+        ctx.save_for_backward(points, cells, query_points, sdf, hit_faces)
+
+    @staticmethod
+    def backward(ctx, grad_sdf, _grad_hit_points, _grad_hit_faces):
+        """Gradients with respect to the vertices and the queries."""
+        points, cells, query_points, sdf, hit_faces = ctx.saved_tensors
+        need_points, _, need_query = ctx.needs_input_grad[:3]
+
+        dtype = torch.float64
+        tiny = torch.finfo(dtype).tiny
+
+        query = query_points.reshape(-1, 3).to(dtype)
+        face = hit_faces.reshape(-1)
+        hit = face >= 0
+        # A miss carries a NaN distance, so its upstream gradient is zeroed.
+        grad = torch.where(hit, grad_sdf.reshape(-1).to(dtype), 0.0)
+
+        corners = cells[face.clamp(min=0)]
+        tri = points.to(dtype)[corners]  # (n_queries, 3, 3)
+        weights = _closest_point_weights(query, tri)
+        closest = (weights.unsqueeze(-1) * tri).sum(dim=1)
+
+        # The face's winding normal.
+        normal = torch.linalg.cross(
+            tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1
+        )
+        normal = normal / normal.norm(dim=-1, keepdim=True).clamp(min=tiny)
+
+        offset = query - closest
+        distance = offset.norm(dim=-1)
+        scale = torch.maximum(query.abs().amax(dim=-1), closest.abs().amax(dim=-1))
+        near_surface = distance <= 8.0 * torch.finfo(torch.float32).eps * scale
+        sign = torch.where(torch.signbit(sdf.reshape(-1)), -1.0, 1.0).to(dtype)
+        direction = torch.where(
+            near_surface.unsqueeze(-1),
+            normal,
+            (sign / distance.clamp(min=tiny)).unsqueeze(-1) * offset,
+        )
+        grad_query = torch.where(hit.unsqueeze(-1), grad.unsqueeze(-1) * direction, 0.0)
+
+        grad_points = None
+        if need_points:
+            contributions = -weights.unsqueeze(-1) * grad_query.unsqueeze(1)
+            # A miss's weights come from an arbitrary face; zero its contribution.
+            contributions = torch.where(hit.view(-1, 1, 1), contributions, 0.0)
+            grad_points = torch.zeros(points.shape, dtype=dtype, device=points.device)
+            grad_points.index_add_(0, corners.reshape(-1), contributions.reshape(-1, 3))
+            grad_points = grad_points.to(points.dtype)
+
+        grad_query_points = None
+        if need_query:
+            grad_query_points = grad_query.reshape(query_points.shape).to(
+                query_points.dtype
+            )
+
+        return grad_points, None, grad_query_points, None, None
 
 
 def sdf_normals(
