@@ -51,20 +51,21 @@ def knn(
     distances : torch.Tensor
         Tensor of shape ``(M, k)`` with Euclidean (L2) distances in ``points.dtype``.
     """
-    warnings.warn(
-        "`physicsnemo.nn.functional.knn` is deprecated and will be removed in a "
-        "future release. Use `physicsnemo_ops.torch.knn` instead (note: it "
-        "returns int32 indices and squared distances).",
-        LegacyFeatureWarning,
-        stacklevel=2,
-    )
-    if implementation is not None:
+    if not torch.compiler.is_compiling():
         warnings.warn(
-            "The `implementation` argument to `physicsnemo.nn.functional.knn` is "
-            "deprecated and ignored; backend dispatch is handled by `physicsnemo_ops`.",
+            "`physicsnemo.nn.functional.knn` is deprecated and will be removed in a "
+            "future release. Use `physicsnemo_ops.torch.knn` instead (note: it "
+            "returns int32 indices and squared distances).",
             LegacyFeatureWarning,
             stacklevel=2,
         )
+        if implementation is not None:
+            warnings.warn(
+                "The `implementation` argument to `physicsnemo.nn.functional.knn` is "
+                "deprecated and ignored; backend dispatch is handled by `physicsnemo_ops`.",
+                LegacyFeatureWarning,
+                stacklevel=2,
+            )
 
     if points.dtype != queries.dtype:
         raise ValueError(
