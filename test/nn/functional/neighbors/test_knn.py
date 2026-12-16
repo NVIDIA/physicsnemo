@@ -153,6 +153,13 @@ def test_knn_opcheck(device: str):
     )
 
 
+def test_knn_deprecated_warns(device: str):
+    points, queries = _build_problem(device, torch.float32)
+    with pytest.warns(LegacyFeatureWarning, match="physicsnemo_ops.torch.knn"):
+        indices, distances = knn(points, queries, k=3)
+    _assert_knn_outputs(points, queries, indices, distances, 3)
+
+
 def test_knn_deprecated_implementation_warns(device: str):
     points, queries = _build_problem(device, torch.float32)
     with pytest.warns(LegacyFeatureWarning, match="deprecated and ignored"):
