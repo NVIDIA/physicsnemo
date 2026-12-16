@@ -473,13 +473,44 @@ class DoMINODataPipe(Dataset):
         # Perform a kNN on the surface to find the neighbor information
         ########################################################################
         if self.config.num_surface_neighbors > 1:
-            # Perform the kNN via physicsnemo_ops (returns int32 indices):
-            neighbor_indices, _ = _ops_knn(
-                full_surface_coordinates.to(torch.float32),
-                surface_coordinates.to(torch.float32),
-                self.config.num_surface_neighbors,
-            )
-            neighbor_indices = neighbor_indices.to(torch.long)
+            # Perform the kNN (preserve float64 precision; use physicsnemo_ops otherwise):
+            if (
+                full_surface_coordinates.dtype == torch.float64
+                or surface_coordinates.dtype == torch.float64
+            ):
+                p64 = full_surface_coordinates.to(torch.float64)
+                q64 = surface_coordinates.to(torch.float64)
+                idx_chunks = []
+                for start in range(0, q64.shape[0], 4096):
+                    d = torch.cdist(
+                        q64[start : start + 4096],
+                        p64,
+                        compute_mode="donot_use_mm_for_euclid_dist",
+                    )
+                    _, idxs = torch.topk(
+                        d,
+                        k=self.config.num_surface_neighbors,
+                        dim=-1,
+                        largest=False,
+                        sorted=True,
+                    )
+                    idx_chunks.append(idxs)
+                neighbor_indices = (
+                    torch.cat(idx_chunks, dim=0)
+                    if idx_chunks
+                    else torch.empty(
+                        (0, self.config.num_surface_neighbors),
+                        dtype=torch.long,
+                        device=surface_coordinates.device,
+                    )
+                )
+            else:
+                neighbor_indices, _ = _ops_knn(
+                    full_surface_coordinates.to(torch.float32),
+                    surface_coordinates.to(torch.float32),
+                    self.config.num_surface_neighbors,
+                )
+                neighbor_indices = neighbor_indices.to(torch.long)
             # print(f"Full surface coordinates shape: {full_surface_coordinates.shape}")
             # Pull out the neighbor elements.
             # Note that `neighbor_indices` is the index into the original,
