@@ -16,14 +16,10 @@
 
 """Signed distance field over a triangle surface mesh.
 
-This is a :class:`~physicsnemo.mesh.Mesh`-typed wrapper around the Warp-backed
-:func:`physicsnemo.nn.functional.signed_distance_field` custom op, which runs
-NVIDIA Warp mesh queries (``wp.mesh_query_point_sign_normal`` /
-``wp.mesh_query_point_sign_winding_number``) on CPU and CUDA. Warp launches are
-made stream- and allocator-safe by
-:meth:`physicsnemo.core.function_spec.FunctionSpec.warp_launch_context`, so the
-op composes with torch streams (e.g. datapipe prefetch) without host
-synchronization.
+This is a :class:`~physicsnemo.mesh.Mesh`-typed wrapper around
+:func:`physicsnemo_ops.torch.signed_distance_field`, which runs on CPU and
+CUDA. Neither it nor its backward pass synchronizes with the host, so it
+composes with torch streams (e.g. datapipe prefetch).
 
 :func:`signed_distance_field` returns the signed distance, the closest surface
 point, and the nearest face index for each query. :func:`sdf_normals` turns the
@@ -172,7 +168,7 @@ def _splice_repaired_faces(
     Applies :func:`_repair_degenerate_faces` and rewires only the faces it
     changed: each face's (single) moved vertex is appended as a new private
     vertex and that face's cell slot is remapped to it. Valid faces keep their
-    original, shared vertices bit-identical, so Warp's angle-weighted
+    original, shared vertices bit-identical, so the angle-weighted
     pseudo-normal sign (which consumes the welded topology) is unaffected away
     from the repaired faces. Appended vertices of untouched faces are simply
     never referenced.
@@ -213,9 +209,9 @@ def signed_distance_field(
     r"""Compute the signed distance to a triangle surface mesh.
 
     Returns the signed distance, the closest surface point, and the nearest
-    face index for each query. Delegates to the Warp-backed
-    :func:`physicsnemo.nn.functional.signed_distance_field` op, which runs on
-    CPU and CUDA.
+    face index for each query. Delegates to
+    :func:`physicsnemo_ops.torch.signed_distance_field`, which runs on CPU and
+    CUDA.
 
     Parameters
     ----------
@@ -231,13 +227,12 @@ def signed_distance_field(
         reports queries farther than it as ``NaN`` (both ``sdf`` and
         ``hit_points``) with a hit face of ``-1``.
     use_sign_winding_number : bool, optional
-        If ``True``, sign via the generalized winding number
-        (``wp.mesh_query_point_sign_winding_number``), robust for
+        If ``True``, sign via the generalized winding number, robust for
         non-watertight meshes. If ``False`` (default), sign via the
-        angle-weighted pseudo-normal of the closest mesh feature
-        (``wp.mesh_query_point_sign_normal``), which stays correct at
-        sharp/non-convex edges where a single face normal would flip the sign.
-        The mesh should be watertight for reliable signs in the ``False`` case.
+        angle-weighted pseudo-normal of the closest mesh feature, which stays
+        correct at sharp/non-convex edges where a single face normal would flip
+        the sign. The mesh should be watertight for reliable signs in the
+        ``False`` case.
 
     Returns
     -------
@@ -271,22 +266,22 @@ def signed_distance_field(
 
     ``sdf`` is differentiable with respect to ``mesh.points`` and
     ``query_points``, including through the degenerate-face repair below;
-    ``hit_points`` and ``hit_faces`` carry no gradients. See
-    :func:`physicsnemo.nn.functional.signed_distance_field`.
+    ``hit_points`` and ``hit_faces`` carry no gradients. The gradient holds
+    the closest point fixed (envelope theorem), and queries beyond a finite
+    ``max_dist`` contribute none.
 
-    (Near-)degenerate faces -- repeated vertices or collinear points, which
-    Warp's mesh query would otherwise skip -- are repaired into equivalent
-    thin-but-valid triangles over the same longest edge before the query, so a
-    query nearest to such a face reports the distance to its segment (to
-    within the repair offset) rather than the distance to some farther valid
-    face. See :func:`_repair_degenerate_faces`.
+    (Near-)degenerate faces -- repeated vertices or collinear points -- are
+    repaired into equivalent thin-but-valid triangles over the same longest
+    edge before the query, so a query nearest to such a face reports the
+    distance to its segment to within the repair offset. See
+    :func:`_repair_degenerate_faces`.
     """
     if query_points.shape[-1] != 3:
         raise ValueError("query_points must have last dimension of size 3")
 
-    # A triangle surface in 3D is required: the Warp mesh queries assume
-    # 3-vertex cells with 3D coordinates. Validate here so a mis-typed mesh
-    # fails loudly rather than deep inside the Warp op.
+    # A triangle surface in 3D is required: the SDF assumes 3-vertex cells
+    # with 3D coordinates. Validate here so a mis-typed mesh fails loudly
+    # rather than deep inside the op.
     if mesh.n_spatial_dims != 3:
         raise ValueError(
             "signed_distance_field requires a 3D mesh "
@@ -312,10 +307,10 @@ def signed_distance_field(
     # None -> unbounded exact search; a finite value is a narrow band.
     max_dist_eff = float("inf") if max_dist is None else float(max_dist)
 
-    # Warp's mesh query skips (near-)zero-area triangles, so repair them into
-    # equivalent thin-but-valid faces first (welded topology preserved; see
-    # :func:`_splice_repaired_faces`). float32 up front: the Warp op computes
-    # in float32 anyway, and the repair thresholds are float32-calibrated.
+    # Repair (near-)zero-area triangles into equivalent thin-but-valid faces
+    # first (welded topology preserved; see :func:`_splice_repaired_faces`).
+    # float32 up front: the SDF is computed in float32 anyway, and the repair
+    # thresholds are float32-calibrated.
     points, cells = _splice_repaired_faces(
         mesh.points.to(torch.float32), mesh.cells.to(torch.long)
     )

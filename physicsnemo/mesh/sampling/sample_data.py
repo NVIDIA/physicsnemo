@@ -546,9 +546,6 @@ def find_nearest_cells(
 ]:
     """Find the nearest cell for each query point (by centroid distance).
 
-    Uses :func:`~physicsnemo.nn.functional.neighbors.knn` which auto-dispatches
-    to the optimal backend (cuML on GPU, scipy KDTree on CPU).
-
     Parameters
     ----------
     mesh : Mesh
