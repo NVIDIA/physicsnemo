@@ -16,11 +16,10 @@
 
 from .._moved_to_mesh import MOVED_TO_MESH, moved_to_mesh
 from .farthest_point_sampling import FarthestPointSampling, farthest_point_sampling
-from .sdf import SignedDistanceField, signed_distance_field
+from .sdf import signed_distance_field
 
 __all__ = [
     "FarthestPointSampling",
-    "SignedDistanceField",
     "farthest_point_sampling",
     "signed_distance_field",
 ]

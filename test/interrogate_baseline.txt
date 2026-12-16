@@ -600,8 +600,6 @@ physicsnemo/nn/functional/fourier_spectral/fft.py:Real.torch_forward
 physicsnemo/nn/functional/fourier_spectral/fft.py:ViewAsComplex.make_inputs_backward
 physicsnemo/nn/functional/fourier_spectral/fft.py:ViewAsComplex.make_inputs_forward
 physicsnemo/nn/functional/fourier_spectral/fft.py:ViewAsComplex.torch_forward
-physicsnemo/nn/functional/geometry/sdf.py:SignedDistanceField.make_inputs_forward
-physicsnemo/nn/functional/geometry/sdf.py:SignedDistanceField.warp_forward
 physicsnemo/nn/functional/geometry/sdf.py:signed_distance_field_impl_fake
 physicsnemo/nn/functional/interpolation/_warp_impl.py:interpolation_impl
 physicsnemo/nn/functional/interpolation/_warp_impl.py:interpolation_warp

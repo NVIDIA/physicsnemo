@@ -16,8 +16,8 @@
 import pytest
 import torch
 
+from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.nn.functional import signed_distance_field
-from physicsnemo.nn.functional.geometry import SignedDistanceField
 from physicsnemo.testing.pytest_plugin import requires_module
 
 
@@ -176,49 +176,19 @@ def test_signed_distance_field_strided_inputs(device: str):
         torch.testing.assert_close(actual, expected)
 
 
-# Validate benchmark input generation contract for SDF.
-@requires_module("warp")
-def test_signed_distance_field_make_inputs_forward(device: str):
-    label, args, kwargs = next(
-        iter(SignedDistanceField.make_inputs_forward(device=device))
-    )
-    assert isinstance(label, str)
-    assert isinstance(args, tuple)
-    assert isinstance(kwargs, dict)
-
-    sdf_out, hit_points, hit_faces = SignedDistanceField.dispatch(
-        *args,
-        implementation="warp",
-        **kwargs,
-    )
-    assert sdf_out.ndim == 1
-    assert hit_points.ndim == 2
-    assert hit_points.shape[1] == 3
-    assert hit_faces.ndim == 1
-    assert hit_faces.dtype == torch.int64
-
-
-# Validate backward benchmark input generation contract for SDF.
-@requires_module("warp")
-def test_signed_distance_field_make_inputs_backward(device: str):
-    label, args, kwargs = next(
-        iter(SignedDistanceField.make_inputs_backward(device=device))
-    )
-    assert isinstance(label, str)
-    assert isinstance(args, tuple)
-    assert isinstance(kwargs, dict)
-    mesh_vertices, _, input_points = args
-    assert mesh_vertices.requires_grad
-    assert input_points.requires_grad
-
-    sdf_out, _, _ = SignedDistanceField.dispatch(
-        *args,
-        implementation="warp",
-        **kwargs,
-    )
-    sdf_out.square().mean().backward()
-    assert torch.isfinite(mesh_vertices.grad).all()
-    assert torch.isfinite(input_points.grad).all()
+def test_signed_distance_field_deprecated_warns(device: str):
+    mesh_vertices = _tetrahedron_vertices().to(device)
+    mesh_indices = torch.arange(12, dtype=torch.int32, device=device)
+    input_points = torch.tensor([[0.1, 0.1, 0.1]], device=device)
+    with pytest.warns(
+        LegacyFeatureWarning, match="physicsnemo_ops.torch.signed_distance_field"
+    ):
+        sdf_out, hit_points, hit_faces = signed_distance_field(
+            mesh_vertices, mesh_indices, input_points
+        )
+    assert sdf_out.shape == (1,)
+    assert hit_points.shape == (1, 3)
+    assert hit_faces.shape == (1,)
 
 
 # On one triangle, the gradient has a closed form: a query gets the unit
@@ -505,13 +475,13 @@ def test_signed_distance_field_index_range_validation_cpu():
     mesh_vertices = _tetrahedron_vertices().to(dtype=torch.float32)
     query_points = torch.tensor([[0.1, 0.2, 0.3]], dtype=torch.float32)
 
-    with pytest.raises(ValueError, match="index existing vertices"):
+    with pytest.raises(ValueError, match="out of range"):
         signed_distance_field(
             mesh_vertices,
             torch.tensor([0, 1, 12], dtype=torch.int32),
             query_points,
         )
-    with pytest.raises(ValueError, match="index existing vertices"):
+    with pytest.raises(ValueError, match="out of range"):
         signed_distance_field(
             mesh_vertices,
             torch.tensor([-1, 1, 2], dtype=torch.int32),
