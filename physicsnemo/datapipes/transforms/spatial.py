@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+from physicsnemo_ops.torch import knn as _ops_knn
 from tensordict import TensorDict
 
 from physicsnemo.datapipes.keys import (
@@ -36,7 +37,6 @@ from physicsnemo.datapipes.keys import (
 )
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.base import Transform
-from physicsnemo.nn.functional import knn
 
 
 def _apply_mask(
@@ -408,12 +408,14 @@ class KNearestNeighbors(Transform):
         points = get_leaf(data, self.points_key, what="Points key")
         queries = get_leaf(data, self.queries_key, what="Queries key")
 
-        # Compute k-NN
-        neighbor_indices, neighbor_distances = knn(
-            points=points,
-            queries=queries,
-            k=self.k,
+        # Compute k-NN via physicsnemo_ops (returns int32 indices and squared distances).
+        neighbor_indices, neighbor_dists_sq = _ops_knn(
+            points.to(torch.float32),
+            queries.to(torch.float32),
+            self.k,
         )
+        neighbor_indices = neighbor_indices.to(torch.long)
+        neighbor_distances = neighbor_dists_sq.clamp_min(0.0).sqrt().to(points.dtype)
 
         updates = {}
 
