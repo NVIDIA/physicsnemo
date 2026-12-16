@@ -390,7 +390,7 @@ def validate_sample_structure(sample, model_type, gpu_output):
 
 
 # Core test - smaller matrix focusing on essential device/model combinations
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("data_dir", ["zarr_dataset", "npz_dataset", "npy_dataset"])
 @pytest.mark.parametrize("gpu_preprocessing", [True, False])
 @pytest.mark.parametrize("gpu_output", [True, False])
@@ -417,7 +417,7 @@ def test_domino_datapipe_core(
 
 
 # Feature-specific tests
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("model_type", ["combined"])
 @pytest.mark.parametrize("normalize_coordinates", [True, False])
 @pytest.mark.parametrize("sample_in_bbox", [True, False])
@@ -735,7 +735,7 @@ def test_domino_datapipe_volume_normalization(
     assert torch.all(pos_volume_center_of_mass_norm > sdf_nodes)
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("model_type", ["combined"])
 @pytest.mark.parametrize("sampling", [True, False])
 def test_domino_datapipe_sampling(zarr_dataset, model_type, sampling, pytestconfig):
@@ -791,7 +791,7 @@ def test_domino_datapipe_sampling(zarr_dataset, model_type, sampling, pytestconf
                 assert sample[key].shape[2] == dataset.config.num_surface_neighbors - 1
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("model_type", ["volume", "surface", "combined"])
 @pytest.mark.parametrize("scaling_type", [None, "min_max_scaling", "mean_std_scaling"])
 def test_domino_datapipe_scaling(zarr_dataset, model_type, scaling_type, pytestconfig):
@@ -832,7 +832,7 @@ def test_domino_datapipe_scaling(zarr_dataset, model_type, scaling_type, pytestc
 
 
 # Caching tests
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("model_type", ["volume"])
 def test_domino_datapipe_caching_config(zarr_dataset, model_type, pytestconfig):
     """Test DoMINODataPipe with caching=True configuration."""
@@ -850,7 +850,7 @@ def test_domino_datapipe_caching_config(zarr_dataset, model_type, pytestconfig):
     validate_sample_structure(sample, model_type, gpu_output=use_cuda)
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 def test_cached_domino_dataset(zarr_dataset, tmp_path, pytestconfig):
     """Test CachedDoMINODataset functionality."""
 
@@ -889,7 +889,7 @@ def test_cached_domino_dataset(zarr_dataset, tmp_path, pytestconfig):
 
 
 # Configuration validation tests
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 def test_domino_datapipe_invalid_caching_config(zarr_dataset, pytestconfig):
     """Test that invalid caching configurations raise appropriate errors."""
 
@@ -906,7 +906,7 @@ def test_domino_datapipe_invalid_caching_config(zarr_dataset, pytestconfig):
         )
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 def test_domino_datapipe_invalid_phase(pytestconfig):
     """Test that invalid phase values raise appropriate errors."""
 
@@ -914,7 +914,7 @@ def test_domino_datapipe_invalid_phase(pytestconfig):
         DoMINODataConfig(data_path=tempfile.mkdtemp(), phase="invalid_phase")
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 def test_domino_datapipe_invalid_scaling_type(pytestconfig):
     """Test that invalid scaling_type values raise appropriate errors."""
 
@@ -924,7 +924,7 @@ def test_domino_datapipe_invalid_scaling_type(pytestconfig):
         )
 
 
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 def test_domino_datapipe_file_format_support(zarr_dataset, pytestconfig):
     """Test support for different file formats (.zarr, .npz, .npy)."""
     # This test assumes the data directory has files in these formats
@@ -941,7 +941,7 @@ def test_domino_datapipe_file_format_support(zarr_dataset, pytestconfig):
 
 
 # Surface-specific tests (when GPU preprocessing issues are resolved)
-@requires_module(["warp", "cupy"])
+@requires_module(["warp", "cupy", "cuml"])
 @pytest.mark.parametrize("surface_sampling_algorithm", ["area_weighted", "random"])
 def test_domino_datapipe_surface_sampling(
     zarr_dataset, surface_sampling_algorithm, pytestconfig
