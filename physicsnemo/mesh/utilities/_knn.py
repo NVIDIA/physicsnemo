@@ -21,8 +21,8 @@ from __future__ import annotations
 import torch
 from physicsnemo_ops.torch import knn as _ops_knn
 
-# Query chunk size for the float64 torch.cdist fallback (keeps peak memory bounded).
-_FALLBACK_CHUNK = 4096
+# Distances per chunk of the float64 torch.cdist fallback (keeps peak memory bounded).
+_FALLBACK_ELEMENTS = 1 << 24
 
 
 def knn(
@@ -52,10 +52,16 @@ def knn(
             torch.empty((0, k), dtype=torch.long, device=queries.device),
             torch.empty((0, k), dtype=out_dtype, device=queries.device),
         )
+    chunk = max(1, _FALLBACK_ELEMENTS // max(1, points.shape[0]))
     idx_chunks = []
     dist_chunks = []
-    for start in range(0, n_queries, _FALLBACK_CHUNK):
-        d = torch.cdist(queries[start : start + _FALLBACK_CHUNK], points)
+    for start in range(0, n_queries, chunk):
+        # The matrix-multiply form cancels for nearby points far from the origin.
+        d = torch.cdist(
+            queries[start : start + chunk],
+            points,
+            compute_mode="donot_use_mm_for_euclid_dist",
+        )
         dists, idxs = torch.topk(d, k=k, dim=-1, largest=False, sorted=True)
         idx_chunks.append(idxs)
         dist_chunks.append(dists)
