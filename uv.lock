@@ -6357,7 +6357,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'datapipes-extras'", specifier = ">=2.3.3" },
     { name = "pandas", marker = "extra == 'gnns'", specifier = ">=2.3.3" },
     { name = "pandas", marker = "extra == 'model-extras'", specifier = ">=2.3.3" },
-    { name = "physicsnemo-ops", git = "https://github.com/NVIDIA/physicsnemo-ops?rev=937d4878ef6afeb11b2b7913533d7d3c2217fdad" },
+    { name = "physicsnemo-ops", git = "https://github.com/NVIDIA/physicsnemo-ops?rev=0744fdded77485924fb3e13e809cd3ffbedacdc6" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pylibraft-cu12", marker = "extra == 'cu12'", specifier = ">=26.8.0", index = "https://pypi.nvidia.com/" },
     { name = "pylibraft-cu13", marker = "extra == 'cu13'", specifier = ">=26.8.0", index = "https://pypi.nvidia.com/" },
@@ -6915,8 +6915,8 @@ wheels = [
 
 [[package]]
 name = "physicsnemo-ops"
-version = "0.0.1.dev23+g937d4878e"
-source = { git = "https://github.com/NVIDIA/physicsnemo-ops?rev=937d4878ef6afeb11b2b7913533d7d3c2217fdad#937d4878ef6afeb11b2b7913533d7d3c2217fdad" }
+version = "0.0.1.dev26+g0744fdded"
+source = { git = "https://github.com/NVIDIA/physicsnemo-ops?rev=0744fdded77485924fb3e13e809cd3ffbedacdc6#0744fdded77485924fb3e13e809cd3ffbedacdc6" }
 dependencies = [
     { name = "jaxtyping" },
 ]
