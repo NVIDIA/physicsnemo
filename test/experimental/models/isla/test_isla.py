@@ -357,8 +357,9 @@ def _run_on(device, m, mesh, drv, q):
 
 #: The float32 contracts' bound, relative to the largest output: float32 roundoff
 #: (eps 1.2e-7) of the moved inputs, amplified through the network and its kernels
-#: (measured at most 3e-6 on x86, 9e-6 on Grace and 2.4e-6 on a GB300 with the fused
-#: kernels; the translation by about 13 units is the larger).
+#: (measured at most 3e-6 on x86, 9e-6 on an Arm (aarch64) CPU and 2.4e-6 on a
+#: Blackwell GPU (compute capability 10.x) with the fused kernels; the translation by
+#: about 13 units is the larger).
 F32_BOUND = 1e-4
 
 
@@ -441,17 +442,14 @@ def test_frame_is_sampling_consistent():
 def test_the_class_defaults():
     """The class defaults: a surface task (no prediction points, no boundary read) and
     the automatic geometry kernel. An interior model adds the prediction-point
-    embedding over the built-in distance pair and the boundary read, with no routing
-    mass."""
+    embedding over the built-in distance pair and the boundary read."""
     m = _isla(hidden=32, n_layers=2, n_slices=8)
     assert m.interior is False and m.qt is None
     assert m.kernel_basis is None and m.kernel_reads is None
     assert m._geo_kernel == "auto"
     mi = _isla(hidden=32, n_layers=2, n_slices=8, interior=True)
     assert mi.qt.seed.in_features == 1 + 2  # n.g and the built-in distance pair
-    assert not hasattr(mi.qt, "logw")  # no routing mass
     assert mi.kernel_basis is not None and len(mi.kernel_reads) == 2
-    assert not any(n.startswith("qt.logw") for n, _ in mi.named_parameters())
     assert any(n.startswith("kernel_reads.") for n, _ in mi.named_parameters())
 
 
@@ -470,8 +468,8 @@ def test_the_docs_page_quick_start_runs():
 
 def test_constructor_and_forward_are_keyword_only():
     """Every constructor argument and every forward input is keyword-only
-    (inputs read as the recipe's forward_kwargs mapping and models can be
-    hot-swapped without positional bookkeeping)."""
+    (inputs passed as one mapping of keyword arguments, and models hot-swapped
+    without positional bookkeeping)."""
     pts, nrm, w, drv = cloud(16, dtype=torch.float32)
     mesh = soup(pts, nrm, w)
     with pytest.raises(TypeError):
@@ -691,6 +689,33 @@ def test_non_finite_fields_and_globals_are_refused():
                 )
 
 
+@pytest.mark.parametrize("low", [torch.float16, torch.bfloat16])
+def test_a_model_cast_to_half_precision_is_refused_with_the_way_to_run_one(low):
+    """A model cast to float16 or bfloat16 (not run under autocast) is refused in
+    both tasks before it computes anything, with autocast named; and a float32 model
+    given meshes of that dtype is told to cast the input, not the model."""
+    pts, nrm, w, drv = cloud(20, dtype=torch.float32)
+    good = soup(pts, nrm, w)
+    for interior, where in (
+        (False, {"prediction_boundaries": ["wall"]}),
+        (True, {"prediction_points": pts[:3] * 2}),
+    ):
+        model = _isla(hidden=32, n_layers=1, n_slices=8, interior=interior)
+        with pytest.raises(ValueError) as refused:
+            model(
+                boundary_meshes={"wall": good.to(low)}, global_data={"g": drv}, **where
+            )
+        assert str(refused.value).endswith("cast the input (.to(torch.float32))")
+        half = model.to(low)
+        kw = {k: v.to(low) if torch.is_tensor(v) else v for k, v in where.items()}
+        with pytest.raises(ValueError, match=f"parameters are {low}.*torch.autocast"):
+            half(
+                boundary_meshes={"wall": good.to(low)},
+                global_data={"g": drv.to(low)},
+                **kw,
+            )
+
+
 def test_inputs_of_another_dtype_than_the_parameters_are_refused():
     """A boundary mesh whose floating dtype is not the parameters', in either
     direction, and prediction points wider than the parameters are refused in eager
@@ -799,23 +824,29 @@ def test_the_execution_attributes_are_validated():
 
 
 def test_reference_kernels_sets_every_execution_choice():
-    """``reference_kernels`` is ``False`` on a new model, every region at ``"auto"``;
-    ``True`` puts every region on its reference path and ``False`` puts them back at
-    ``"auto"``; a region forced off its reference path reads as ``False``; a non-bool
-    is refused."""
-    m = _isla(hidden=32, n_layers=1, n_slices=8, interior=True)
+    """``reference_kernels`` is ``False`` on a new model, every region at ``"auto"`` and
+    every slice block's GELU product fused; ``True`` puts every region on its reference
+    path and the products on the MLPs' modules, and ``False`` puts them back; a region
+    or a block forced off its reference path reads as ``False``; a non-bool is
+    refused."""
+    m = _isla(hidden=32, n_layers=2, n_slices=8, interior=True)
 
     def kernels():
-        return m._geo_kernel, m._geometry_kernel, m._tree_read_kernel
+        fused = tuple(block.fuse_gelu for block in m.blocks)
+        return m._geo_kernel, m._geometry_kernel, m._tree_read_kernel, fused
 
-    assert m.reference_kernels is False and kernels() == ("auto",) * 3
+    default = ("auto",) * 3 + ((True, True),)
+    assert m.reference_kernels is False and kernels() == default
     m.reference_kernels = True
     assert m.reference_kernels is True
-    assert kernels() == ("eager", "reference", "reference")
+    assert kernels() == ("eager", "reference", "reference", (False, False))
     m.reference_kernels = False
-    assert m.reference_kernels is False and kernels() == ("auto",) * 3
+    assert m.reference_kernels is False and kernels() == default
     m.reference_kernels = True
     m._geo_kernel = "fused"
+    assert m.reference_kernels is False
+    m.reference_kernels = True
+    m.blocks[1].fuse_gelu = True
     assert m.reference_kernels is False
     for bad in ("no", 1, None):
         with pytest.raises(TypeError, match="reference_kernels must be True or False"):

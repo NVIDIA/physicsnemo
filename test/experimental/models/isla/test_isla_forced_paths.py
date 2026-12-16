@@ -36,13 +36,13 @@ import torch
 ### patch-then-compare tests' patches); nothing else in this file names a module.
 from physicsnemo.experimental.models.isla import _geometry as geometry
 from physicsnemo.experimental.models.isla import _geometry_fast as geometry_fast
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from test.experimental.models.isla._forced import ran, reaches
 from test.experimental.models.isla._geometry_cases import (
     _capped_cube,
     _circle,
     _near_wall,
     _sphere,
+    exact_boundary_geometry,
 )
 
 D = torch.float64

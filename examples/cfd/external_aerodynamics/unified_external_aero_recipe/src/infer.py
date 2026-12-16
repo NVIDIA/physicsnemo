@@ -52,9 +52,10 @@ Caveats:
   numbers logged during training.  Physical, actionable quantities come
   from the re-dimensionalized fields written to disk and the integrated
   force / moment coefficients (CD/CL/...), not from the metric tables.
-- ``CenterMesh``'s per-sample translation offset is not stored, so the
-  written geometry is physical-*scale* (when ``rescale_geometry=true``)
-  but remains centered at the origin.  Field values are unaffected.
+- ``rescale_geometry=true`` restores physical scale and position: it
+  multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
+  center stored in ``global_data.center``. A dataset that does not store
+  the center stays centered at the origin.  Field values are unaffected.
 - Inference runs at whatever ``sampling_resolution`` allows (default:
   effectively the full mesh).  Very large volume meshes may need a
   smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
@@ -145,15 +146,18 @@ def load_weights(
     ckpt_path: str,
     ema_decay: float | None,
     device: torch.device | str,
+    *,
+    ema_relative_std: float | None = None,
 ) -> int:
     """``load_checkpoint`` into ``model``, and return the loaded epoch.
 
-    With ``ema_decay`` set, as in training, the checkpoint's EMA of the weights
-    is loaded too and copied into the model, which then holds the averages.
+    With ``ema_decay`` or ``ema_relative_std`` set, as in training, the
+    checkpoint's EMA of the weights is loaded too and copied into the model,
+    which then holds the averages.
     """
-    if ema_decay is None:
+    if ema_decay is None and ema_relative_std is None:
         return load_checkpoint(path=ckpt_path, models=model, device=device)
-    ema = ExponentialMovingAverage(model, ema_decay)
+    ema = ExponentialMovingAverage(model, ema_decay, relative_std=ema_relative_std)
     epoch = load_checkpoint(path=ckpt_path, models=[model, ema], device=device)
     ema.copy_to()
     return epoch
@@ -327,17 +331,22 @@ def attach_and_save(
     can still be integrated in physical coordinates. The result is saved with
     :meth:`DomainMesh.save` as a native ``.pdmsh`` tree.
 
-    When *rescale_geometry* is set and ``L_ref`` is available, every mesh
-    in the domain is scaled by ``L_ref`` to recover physical-scale
-    coordinates. ``Mesh.scale`` leaves ordinary ``point_data`` untouched;
-    effective measures scale with their represented dimension.
+    When *rescale_geometry* is set, every mesh in the domain is first
+    scaled by ``L_ref`` when available and then translated by the
+    physical-coordinate center in ``global_data.center`` when available.
+    This inverts the dataset pipelines' center-then-scale order:
+    ``x* = (x - center) / L_ref``. Geometry transforms leave
+    ordinary ``point_data`` untouched; effective measures follow the geometry.
 
     With *target_sources*, each target's ``pred_`` / ``true_`` fields go onto
     its source mesh instead, in place of the source field.
     """
-    if rescale_geometry and "L_ref" in domain.global_data:
-        L_ref = domain.global_data["L_ref"]
-        domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+    if rescale_geometry:
+        if "L_ref" in domain.global_data:
+            L_ref = domain.global_data["L_ref"]
+            domain = domain.apply_to_meshes(lambda m: m.scale(L_ref))
+        if "center" in domain.global_data:
+            domain = domain.translate(domain.global_data["center"])
 
     if target_sources is not None:
         ### Clone only the data containers; points / topology are not modified.
@@ -393,27 +402,30 @@ def attach_and_save(
 
 
 def _allreduce_sums(
-    totals: dict[str, float], count: int, device: torch.device | str
-) -> tuple[dict[str, float], int]:
-    """All-reduce a ``{key: running_sum}`` dict and the sample count.
+    totals: dict[str, float], counts: tuple[int, ...], device: torch.device | str
+) -> tuple[dict[str, float], tuple[int, ...]]:
+    """All-reduce a ``{key: running_sum}`` dict and integer counts.
 
     Sums the per-key running sums across ranks via
     :func:`physicsnemo.distributed.fused_all_reduce` (a detached no-op when not
-    distributed). The integer sample count is reduced in its own ``int64``
-    collective so it stays exact for any magnitude -- no ``int -> float -> int``
-    round-trip. Returns the reduced sums and global count for the caller to
-    divide; ``train._reduce_and_average`` is the analogous reducer that returns
-    means directly.
+    distributed). The integer counts are reduced together in their own ``int64``
+    collective, skipped when there are none, so they stay exact for any
+    magnitude -- no ``int -> float -> int`` round-trip. Returns the reduced sums
+    and global counts for the caller to divide; ``train._reduce_and_average`` is
+    the analogous reducer that returns means directly.
     """
     reduced_sums = fused_all_reduce(
         {key: torch.tensor(value) for key, value in totals.items()}, device=device
     )
-    reduced_count = fused_all_reduce(
-        torch.tensor(count, dtype=torch.int64), device=device
-    )
+    reduced_counts = ()
+    if counts:
+        reduced = fused_all_reduce(
+            torch.tensor(counts, dtype=torch.int64), device=device
+        )
+        reduced_counts = tuple(reduced.tolist())
     return (
         {key: tensor.item() for key, tensor in reduced_sums.items()},
-        int(reduced_count.item()),
+        reduced_counts,
     )
 
 
@@ -535,10 +547,13 @@ def main(cfg: DictConfig) -> None:
     num_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model: {model.__class__.__name__} ({num_params:,} params)")
 
-    ### A run trained with `training.ema_decay` is scored on the EMA of its
-    ### weights with `training.ema_decay` set here.
+    ### A run trained with `training.ema_decay` or `training.ema_relative_std`
+    ### is scored on the EMA of its weights with the same key set here.
     ema_decay = cfg.training.get("ema_decay", None)
-    loaded_epoch = load_weights(model, ckpt_path, ema_decay, device)
+    ema_relative_std = cfg.training.get("ema_relative_std", None)
+    loaded_epoch = load_weights(
+        model, ckpt_path, ema_decay, device, ema_relative_std=ema_relative_std
+    )
     ### The trainer always saves with epoch >= 1, so 0 here means nothing
     ### was restored (`load_checkpoint` only logs in that case) -- e.g.
     ### `checkpoint_path` pointing at the run directory instead of its
@@ -793,10 +808,10 @@ def main(cfg: DictConfig) -> None:
             logger.info(f"  [{i + 1}/{n_samples}] {sample_id}  {metrics_str}")
 
     # -- Aggregate (all-reduce when distributed) --------------------------------
-    totals, count = _allreduce_sums(totals, count, device)
-    valid, _ = _allreduce_sums(valid, 0, device)
-    force_acc.totals, force_acc.count = _allreduce_sums(
-        force_acc.totals, force_acc.count, device
+    totals, (count,) = _allreduce_sums(totals, (count,), device)
+    valid, _ = _allreduce_sums(valid, (), device)
+    force_acc.totals, (force_acc.count, force_acc.skipped) = _allreduce_sums(
+        force_acc.totals, (force_acc.count, force_acc.skipped), device
     )
 
     averages = {
@@ -831,15 +846,22 @@ def main(cfg: DictConfig) -> None:
                 tablefmt="pretty",
             )
             logger.info(
-                f"\nForce / moment coefficients over {force_acc.count} samples:\n"
+                f"\nForce / moment coefficients over {force_acc.count} samples, "
+                f"skipping {force_acc.skipped} with non-finite coefficients:\n"
                 f"{ftable}\n"
             )
             log_jsonl(
                 {
                     "phase": "infer_forces_summary",
                     "num_samples": force_acc.count,
+                    "num_skipped": force_acc.skipped,
                     "coefficients": coeff_summary,
                 }
+            )
+        elif force_acc.skipped:
+            logger.warning(
+                f"All {force_acc.skipped} surface samples have non-finite force "
+                "coefficients, so they have no force summary."
             )
 
     logger.info(f"Inference complete! Predictions written to {pred_dir}")

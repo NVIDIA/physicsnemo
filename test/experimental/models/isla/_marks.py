@@ -34,5 +34,26 @@ requires_cuda = pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA")
 requires_cuda_triton = pytest.mark.skipif(
     not (HAS_CUDA and HAS_TRITON), reason="needs CUDA and Triton"
 )
+
+
+def _gluon_runs() -> bool:
+    if not (HAS_CUDA and HAS_TRITON) or torch.version.hip is not None:
+        return False
+    import triton
+
+    from physicsnemo.experimental.models.isla import _fused_basis
+
+    return (
+        torch.cuda.get_device_capability() in _fused_basis.GLUON_CAPABILITIES
+        and triton.__version__ in _fused_basis.GLUON_TRITON_VERSIONS
+    )
+
+
+#: A GPU and a Triton on which the fused basis runs on its Gluon kernels (a 16-bit MLP's
+#: forward and backward, a float32 MLP's forward).
+requires_gluon = pytest.mark.skipif(
+    not _gluon_runs(),
+    reason="needs a GPU and a Triton the Gluon basis kernels are tested on",
+)
 #: The ``device`` parameter of a test that runs on CPU and, where present, on CUDA.
 DEVICES = ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]

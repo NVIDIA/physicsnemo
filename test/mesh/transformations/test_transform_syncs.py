@@ -383,6 +383,7 @@ def test_planar_rotation_and_domain_transforms_are_sync_free():
 
 @requires_cuda
 def test_random_augmentations_are_sync_free():
+    pytest.importorskip("physicsnemo.datapipes")
     from physicsnemo.datapipes.transforms.mesh.augmentations import (
         RandomRotateMesh,
         RandomScaleMesh,

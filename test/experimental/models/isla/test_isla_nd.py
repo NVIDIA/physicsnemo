@@ -23,8 +23,8 @@ import pytest
 import torch
 
 from physicsnemo.experimental.models.isla import ISLA
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.experimental.models.isla._heads import _levi_civita, _pseudovectors
+from test.experimental.models.isla._geometry_cases import exact_boundary_geometry
 from test.experimental.models.isla._meshes import (
     cloud,
     law,
@@ -144,8 +144,11 @@ def test_two_dimensional_contracts_rotation_translation_magnitude_and_reflection
     torch.testing.assert_close(rot["t"], law(base["t"], q, 2), **tol)
     torch.testing.assert_close(rot["a"], law(base["a"], q, 2), **tol)
     for k in base:
-        ### a shift of 7 length units moves the float32 positions' roundoff by ~1e-5
-        shift_tol = tol if f64 else dict(rtol=1e-4, atol=1e-4)
+        ### a shift of 7 length units moves the float32 positions' roundoff by ~1e-5, and
+        ### the outputs' share of it scales with each field (``t`` is of order 6) and with
+        ### the host's CPU kernels, which round differently (AVX-512 against AVX2)
+        scale = base[k].abs().max().item()
+        shift_tol = tol if f64 else dict(rtol=1e-4, atol=1e-4 * scale)
         torch.testing.assert_close(shifted[k], base[k], **shift_tol)
         torch.testing.assert_close(mag[k], base[k], **tol)
     ### det(r) = -1: even fields transform as tensors, odd fields flip in addition.
@@ -262,14 +265,16 @@ def test_dimension_mismatch_is_refused_and_two_d_is_not_embedded_three_d():
     ### 41362 backbone-and-head parameters (the wall's input layer 2 x 32 over the
     ### constant and n.g, the shared embedding layer 32 x 32 + 32, ...) plus 2 x 32^2
     ### + 1 = 2049 for each of its three prototype synthesizers (two blocks and the
-    ### head frame: the key and value maps and the gain); the interior model
+    ### head frame: the key and value maps and the gain) and 2 x 32 for the output
+    ### gain (one row per output field); the interior model
     ### adds 128 for the prediction-point side (qt.seed 3 x 32 + 32 over n.g and the
-    ### built-in distance pair) and 18688 for the boundary read: the kernel basis
+    ### built-in distance pair), 18688 for the boundary read: the kernel basis
     ### 8 x 64 + 64, 64 x 64 + 64, 64 x 16 = 5760 over the 6 + 2K = 8 pair
     ### invariants, and per block 6464 (two LayerNorms 2 x 64, the value map 32 x 64
     ### + 64, the key and query maps 2 x 32 x 32, the kernel 16 x 8, the output map
-    ### 64 x 32).
-    n_surface = 41362 + 3 * (2 * 32**2 + 1)
+    ### 64 x 32), and 16 x 32 for the carried vectors' coefficients (the one vector
+    ### output's 8 heads x (offset, mean normal)).
+    n_surface = 41362 + 3 * (2 * 32**2 + 1) + 2 * 32
     m3 = _model(3, {"p": {"rank": 0}, "v": {"rank": 1}})
     assert sum(p.numel() for p in m3.parameters()) == n_surface
     assert (
@@ -288,5 +293,5 @@ def test_dimension_mismatch_is_refused_and_two_d_is_not_embedded_three_d():
                 interior=True,
             ).parameters()
         )
-        == n_surface + 128 + 5760 + 2 * 6464
+        == n_surface + 128 + 5760 + 2 * 6464 + 16 * 32
     )

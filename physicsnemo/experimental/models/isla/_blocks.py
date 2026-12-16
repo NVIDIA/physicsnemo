@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's backbone: the slice block and the pieces it is made of.
+r"""ISLA's backbone: the slice block and the pieces it is made of.
 
 :class:`_SliceBlock` is one pre-LN layer of measure-weighted soft-slice attention and
 MLP. :class:`_RoutingLogits` produces its point-to-slice logits, and :class:`_QueryTokens`
@@ -32,6 +32,33 @@ import torch.nn.functional as F
 from jaxtyping import Float
 from torch.utils.checkpoint import checkpoint
 
+from . import _fallback
+from ._inductor_choices import split_reduction_options
+
+_FUSED_GELU = "fused GELU product"
+
+
+@torch.library.custom_op("physicsnemo::isla_gelu_product", mutates_args=())
+def _gelu_product(bias: torch.Tensor, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    r"""``gelu(x @ weight.T + bias)``, GELU's tanh approximation, as one cuBLASLt kernel
+    that applies it to the product's float32 accumulator in its epilogue
+    (``torch._addmm_activation``, a private torch API), or as the product and the GELU
+    once it falls back: where this torch lacks the API or its call raises anything but
+    out of memory or a CUDA error (:func:`._fallback.run`). A custom operator's
+    implementation runs at run time even inside a compiled graph."""
+    return _fallback.run(
+        _FUSED_GELU,
+        lambda: torch._addmm_activation(bias, x, weight.t(), use_gelu=True),
+        lambda: F.gelu(F.linear(x, weight, bias), approximate="tanh"),
+        private=True,
+    )
+
+
+@_gelu_product.register_fake
+def _(bias, x, weight):
+    return x.new_empty(x.shape[0], weight.shape[0])
+
+
 GeoKernel = Literal["eager", "fused"]
 """Geometry-region backend: the PyTorch reference region or the exact fused Triton kernel."""
 
@@ -44,9 +71,24 @@ ROUTING_TEMPERATURE = 10.0
 #: ``mlp_ratio``).
 MLP_RATIO = 4
 
+### Inductor options of the compiled slice blocks (compile_blocks) and of the whole
+### model (ISLA.compile). Mix-order reduction must stay off until the installed torch
+### contains the fix for pytorch/pytorch#195845 (fixed on PyTorch main after 2.13).
+### With it on, blocks in the eager geometry region add the padded rows of the last
+### token tile to the per-slice sums whenever the token count is not a multiple of the
+### tile height, and so compute a different function from the eager model. Remove
+### these options and ISLA.compile once the minimum torch has the fix. On compute
+### capability 10 and above, torch 2.13's Inductor runs a reduction over the points (the softmax
+### over points and its backward, 128 or 1 outputs over 200,000 tokens) as one program
+### per output; split_reduction_options give the compile torch 2.14's split threshold
+### instead (._inductor_choices; empty from torch 2.14 on), built at the first compile.
+def _block_compile_options() -> dict:
+    r"""The Inductor options of ISLA's compiled regions (the comment above)."""
+    return {"triton.mix_order_reduction": False, **split_reduction_options()}
+
 
 def _softmax_over_points(x: Float[torch.Tensor, "batch tokens slices"]):
-    """Softmax over the point dimension (dim 1) of a (B, N, S) tensor.
+    r"""Softmax over the point dimension (dim 1) of a (B, N, S) tensor.
 
     A transpose makes the softmax reduce over a contiguous last dimension, which
     PyTorch serves with its row-parallel kernel. A softmax over a *middle* dimension
@@ -68,15 +110,19 @@ def _relational_invariants(
     eps: float,
     vecs: Float[torch.Tensor, "batch tokens extra dim"] | None = None,
     tens: Float[torch.Tensor, "batch tokens tensors dim dim"] | None = None,
+    spread: Float[torch.Tensor, "batch slices"] | None = None,
 ) -> Float[torch.Tensor, "batch tokens slices geo"]:
-    """The point-anchor invariants: distance and its log, the unit relative
+    r"""The point-anchor invariants: distance and its log, the unit relative
     vector dotted with each global direction (K terms), with the point normal
     and with the anchor normal, the point normal dotted with the anchor normal,
     then the unit relative vector dotted with each of the token's extra vectors
     (its rank-1 inputs and the vectors derived from its rank-2 inputs) and the
     quadratic form of each rank-2 input in the unit relative vector. Width
     ``5 + K + P' + Q`` (:func:`_geo_width`). Every term depends only on the anchors'
-    positions relative to the point, so no frame origin enters."""
+    positions relative to the point, so no frame origin enters. With ``spread``
+    (the prediction points' in ISLA), each slice's rms spread about its anchor, the
+    log is of ``sqrt(distance^2 + spread^2)``; the distance itself and the unit
+    relative vector are unchanged."""
     z = z_pos[:, None, :, :]
     m = m_s[:, None, :, :]
     rel = r[:, :, None, :] - z  # (B, N, S, d)
@@ -85,7 +131,7 @@ def _relational_invariants(
     n_exp = n_hat[:, :, None, :]
     feats = [
         dist,
-        torch.log(dist),
+        torch.log(dist if spread is None else torch.sqrt(dist.square() + spread[:, None, :, None].square())),
         ### Broadcast multiply-and-sum, not einsum: einsum is autocast to bf16 and
         ### the geometry must stay in the input precision.
         (rel_hat[..., None, :] * g_hat[:, :, None, :, :]).sum(-1),  # (B, N, S, K)
@@ -118,20 +164,21 @@ def _geo_region(
     eps: float,
     vecs=None,
     tens=None,
+    spread=None,
 ):
-    """One recompute region per layer: the per-slice routing bias from the
+    r"""One recompute region per layer: the per-slice routing bias from the
     invariants and the invariants pooled over slices by the resulting
     point->slice mix. Returns (bias (B,N,S), mix (B,N,S), pooled (B,N,geo)); the
     (B,N,S,geo) invariants and their (B,N,S,d) intermediates never leave the
     region, so under checkpointing they are rebuilt in backward, not stored."""
-    geo = _relational_invariants(r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens)
+    geo = _relational_invariants(r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens, spread)
     bias = lin(geo).squeeze(-1)
     mix = torch.softmax(logits_pre + bias, dim=-1)  # normalized over slices
     return bias, mix, torch.einsum("bns,bnsg->bng", mix, geo)
 
 
 def _fused_vectors(g_hat, vecs):
-    """The fused kernel's per-point vector set: the K global directions followed by
+    r"""The fused kernel's per-point vector set: the K global directions followed by
     the token's rank-1 vectors (if any), (B, N, K + P', d)."""
     if vecs is None or vecs.shape[2] == 0:
         return g_hat
@@ -139,7 +186,7 @@ def _fused_vectors(g_hat, vecs):
 
 
 def _fused_geo_region():
-    """The Triton-fused dense geometry region (geo_kernel="fused"); imported lazily so
+    r"""The Triton-fused dense geometry region (geo_kernel="fused"); imported lazily so
     that the module loads without triton and the eager path never touches it."""
     from physicsnemo.experimental.models.isla._geo_kernel import fused_geo_region
 
@@ -147,13 +194,33 @@ def _fused_geo_region():
 
 
 def _geo_width(n_global_vectors: int, n_vecs: int = 0, n_tens: int = 0) -> int:
-    """Width of _relational_invariants: dist, log dist, K rel.g_k, rel.n, rel.m,
+    r"""Width of _relational_invariants: dist, log dist, K rel.g_k, rel.n, rel.m,
     n.m (5 + K), then P' rel.v and Q rho^T T rho."""
     return 5 + int(n_global_vectors) + int(n_vecs) + int(n_tens)
 
 
+def _cosine_logits(x: torch.Tensor, protos: torch.Tensor, temperature: float) -> torch.Tensor:
+    r"""Bounded cosine logits (B, N, S) of token states ``x`` (B, N, H) against
+    prototypes ``protos`` (B, S, H), times ``temperature``
+    (:meth:`_RoutingLogits.logits`)."""
+
+    def unit(t):
+        ### float16 cannot hold F.normalize's eps (1e-12 underflows to 0, so a padding
+        ### token's zero state gives 0/0). Normalize in float32, as CUDA autocast does,
+        ### and return float16 rows to the einsum.
+        if t.dtype == torch.float16:
+            return F.normalize(t.float(), dim=-1).to(t.dtype)
+        return F.normalize(t, dim=-1)
+
+    ### Upcast the cosine to at least float32 before the product with T, so the
+    ### logits, their bias sum and their gradient accumulation are float32, as on
+    ### the compiled path.
+    cos = torch.einsum("bnh,bsh->bns", unit(x), unit(protos))
+    return temperature * cos.to(torch.promote_types(cos.dtype, torch.float32))
+
+
 class _RoutingLogits(nn.Module):
-    """Point-to-slice routing logits, ``(B, N, hidden) -> (B, N, S)``.
+    r"""Point-to-slice routing logits, ``(B, N, hidden) -> (B, N, S)``.
 
     Each logit is ``temperature`` ``T`` (default :data:`ROUTING_TEMPERATURE`) times
     the cosine between the token state and a per-slice prototype. Every logit thus
@@ -166,18 +233,19 @@ class _RoutingLogits(nn.Module):
     the summary is a quadrature of the tokens and invariant to a uniform rescale of
     the weights. The attended value term is centered across the slices and bounded
     in scale before it is added to the seeds:
-    ``P = seeds + Delta_c * b / (rms(Delta_c) + b)``, with ``b = g rms(seeds)``,
+    ``P = seeds + Delta_c * b / (rms(Delta_c) + b)``, with ``b = |g| rms(seeds)``,
     ``Delta_c = Delta - mean_S(Delta)``, ``rms`` over all entries (per sample for
     ``Delta_c``) and ``g`` one learned scalar (init 0.1).
 
     The seed-independent component of the value term is common to every prototype.
     It carries no routing information under cosine logits and, when it dominates,
-    collapses the prototypes onto one direction; centering removes it exactly. For
-    ``g > 0`` the bound saturates smoothly. A small centered term (near-uniform
-    attention, roundoff) passes through unchanged, and a large one is held to an rms
-    of at most ``g rms(seeds)``. The sample-dependent part thus never exceeds a
-    fraction ``g`` of the seeds' spread, and is never amplified to it. The gain is
-    not constrained: a negative one has a pole where ``rms(Delta_c) = -g rms(seeds)``.
+    collapses the prototypes onto one direction; centering removes it exactly. The
+    bound saturates smoothly. A small centered term (near-uniform attention,
+    roundoff) passes through unchanged, and a large one is held to an rms of at most
+    ``|g| rms(seeds)``. The sample-dependent part thus never exceeds a fraction
+    ``|g|`` of the seeds' spread, and is never amplified to it. The bound reads the
+    gain's magnitude: with ``g`` itself the quotient has a pole where
+    ``rms(Delta_c) = -g rms(seeds)``, at a different gain for every sample.
 
     Token states are invariant features, so the prototypes are invariant and the
     contracts hold. A token cloud whose attention is the same for every seed leaves
@@ -195,7 +263,7 @@ class _RoutingLogits(nn.Module):
         self.gain = nn.Parameter(torch.tensor(0.1))
 
     def prototypes(self, x: torch.Tensor, log_w: torch.Tensor) -> torch.Tensor:
-        """Per-sample prototypes (B, S, hidden) from the seeds and the token states."""
+        r"""Per-sample prototypes (B, S, hidden) from the seeds and the token states."""
         seeds = self.weight.to(x.dtype)  # (S, H)
         att = torch.einsum("sh,bnh->bsn", seeds, self.k_proj(x))  # (B, S, N)
         ### Scale, measure term and softmax in at least float32: eager then rounds as
@@ -205,38 +273,24 @@ class _RoutingLogits(nn.Module):
         att = torch.softmax(att, dim=-1).to(x.dtype)
         delta = torch.einsum("bsn,bnh->bsh", att, self.v_proj(x))  # (B, S, H)
         delta = delta - delta.mean(dim=1, keepdim=True)
-        bound = self.gain.to(x.dtype) * seeds.square().mean().sqrt()  # g rms(seeds), scalar
-        ### Floor the mean square before the root. When every token state is identical
-        ### (a two-cell planar probe whose only block-0 feature, n.g, is the same for
-        ### both), the centered term is exactly zero and sqrt'(0) is infinite. The floor
+        bound = self.gain.abs().to(x.dtype) * seeds.square().mean().sqrt()  # |g| rms(seeds), scalar
+        ### Floor the mean square before the root. When every token state is identical,
+        ### the centered term is exactly zero and sqrt'(0) is infinite. The floor
         ### makes the gradient there zero instead of NaN, and is 1e-15 below any
         ### float32 value the term takes otherwise.
         rms_delta = delta.square().mean(dim=(1, 2), keepdim=True).clamp_min(1e-30).sqrt()  # (B, 1, 1)
         return seeds[None] + delta * (bound / (rms_delta + bound))
 
     def logits(self, x: torch.Tensor, protos: torch.Tensor) -> torch.Tensor:
-        """Bounded cosine logits (B, N, S) of token states against given prototypes."""
-
-        def unit(t):
-            ### float16 cannot hold F.normalize's eps (1e-12 underflows to 0, so a padding
-            ### token's zero state gives 0/0). Normalize in float32, as CUDA autocast does,
-            ### and return float16 rows to the einsum.
-            if t.dtype == torch.float16:
-                return F.normalize(t.float(), dim=-1).to(t.dtype)
-            return F.normalize(t, dim=-1)
-
-        ### Upcast the cosine to at least float32 before the product with T, so the
-        ### logits, their bias sum and their gradient accumulation are float32, as on
-        ### the compiled path.
-        cos = torch.einsum("bnh,bsh->bns", unit(x), unit(protos))
-        return self.temperature * cos.to(torch.promote_types(cos.dtype, torch.float32))
+        r"""Bounded cosine logits (B, N, S) of token states against given prototypes."""
+        return _cosine_logits(x, protos, self.temperature)
 
     def forward(self, x: torch.Tensor, log_w: torch.Tensor) -> torch.Tensor:
         return self.logits(x, self.prototypes(x, log_w))
 
 
 class _QueryTokens(nn.Module):
-    """The query tokens' own parameters, in the interior task.
+    r"""The query tokens' own parameters, in the interior task.
 
     Their input layer ``seed`` maps their seed to the token width: the K terms
     ``n_q.g_k``, the global scalars, and the built-in signed distance to the
@@ -252,7 +306,7 @@ class _QueryTokens(nn.Module):
 
 
 class _SliceBlock(nn.Module):
-    """One pre-LN layer of measure-weighted soft-slice attention + MLP."""
+    r"""One pre-LN layer of measure-weighted soft-slice attention + MLP."""
 
     def __init__(
         self,
@@ -279,16 +333,18 @@ class _SliceBlock(nn.Module):
         self.slice_mlp = nn.Sequential(
             nn.LayerNorm(hidden),
             nn.Linear(hidden, mlp_ratio * hidden),
-            nn.GELU(),
+            nn.GELU(approximate="tanh"),
             nn.Linear(mlp_ratio * hidden, hidden),
         )
         self.broadcast = nn.Linear(2 * hidden + self.geo_width, hidden)
         self.norm_mlp = nn.LayerNorm(hidden)
         self.mlp = nn.Sequential(
             nn.Linear(hidden, mlp_ratio * hidden),
-            nn.GELU(),
+            nn.GELU(approximate="tanh"),
             nn.Linear(mlp_ratio * hidden, hidden),
         )
+        ### Whether _mlp may fuse (ISLA.reference_kernels sets it): an execution choice, not state.
+        self.fuse_gelu = True
 
     def forward(
         self,
@@ -303,8 +359,9 @@ class _SliceBlock(nn.Module):
         geo_kernel: GeoKernel = "eager",
         slices: bool = False,
     ) -> Float[torch.Tensor, "batch tokens hidden"]:
-        """The block over every token; with ``slices`` also what a passive token reads
-        of it, ``(prototypes, z_pos, m_s, z)``, for :meth:`read`."""
+        r"""The block over every token; with ``slices`` also what a passive token reads
+        of it, ``(prototypes, z_pos, m_s, z, spread)``, for :meth:`read`, ``spread``
+        each slice's rms spread about its anchor ``(B, S)``."""
         ### Soft assignment of points to slices; measure weights enter as a
         ### log-space bias so slice states are quadrature-weighted means.
         h_n = self.norm_assign(h)
@@ -321,6 +378,22 @@ class _SliceBlock(nn.Module):
         with torch.autocast(a.device.type, enabled=False):
             m_s = torch.einsum("bns,bnc->bsc", a, n_hat)
             m_s = m_s / m_s.norm(dim=-1, keepdim=True).clamp_min(1e-3)
+        if slices:
+            ### What the passive tokens' log distance to each anchor reads beside the
+            ### distance: the slice's rms spread about its anchor under the assignment
+            ### that places the anchor, sigma_s^2 = sum_i a_is |r_i - z_s|^2. It takes
+            ### its gradient, so the model's derivative in the boundary's vertices stays
+            ### complete at theta = 0. Formed as the variance of the positions about the
+            ### boundary's centroid (no (B, N, S) distances; the centroid keeps the
+            ### difference from cancelling), with autocast off, as the mean normal is.
+            with torch.autocast(a.device.type, enabled=False):
+                rc = r - torch.einsum("bn,bnc->bc", torch.softmax(log_w[..., 0], dim=1), r)[:, None]
+                mom = torch.einsum("bns,bnc->bsc", a, torch.cat([rc, rc.square().sum(-1, keepdim=True)], dim=-1))
+                var = mom[..., -1] - mom[..., :-1].square().sum(-1)
+                ### sqrt(max(var, 0)), with a zero gradient where the variance is not
+                ### positive (a slice held by coincident tokens): the root's own is infinite there.
+                positive = var > 0
+                spread = torch.where(positive, torch.where(positive, var, 1.0).sqrt(), 0.0)  # (B, S)
         ### Geometry refines the routing and the readback. Pooling the invariants over
         ### slices before the projection equals projecting then pooling (the
         ### projection is affine and point_mix sums to one over slices), and saves a
@@ -334,21 +407,30 @@ class _SliceBlock(nn.Module):
         z = torch.einsum("bns,bnh->bsh", a, h_n)  # slice states
         z = z + self.slice_mlp(z)
         h = self._update(h, h_n, point_mix, pooled, z)
-        return (h, (protos, z_pos, m_s, z)) if slices else h
+        return (h, (protos, z_pos, m_s, z, spread)) if slices else h
 
-    def read(self, h, slices, r, n_hat, g_hat, eps: float, vecs=None, tens=None, geo_kernel: GeoKernel = "eager"):
-        """The block over passive tokens (log weight -inf), given the ``slices`` the
+    def read(
+        self, h, slices, r, n_hat, g_hat, eps: float, vecs=None, tens=None, geo_kernel: GeoKernel = "eager", delta=None
+    ):
+        r"""The block over passive tokens (log weight -inf), given the ``slices`` the
         other tokens formed (``forward(..., slices=True)``). Passive tokens enter a
         block only through their own routing and readback, so this is the arithmetic
-        :meth:`forward` gives them."""
-        protos, z_pos, m_s, z = slices
+        :meth:`forward` gives them, but for the log of their distance to an anchor:
+        it is that of the root of the distance's square plus the slice's spread's,
+        the point's root-mean-square distance to the slice's tokens, which has no
+        pole at the anchor. ``delta``, if given, is a residual update of ``h`` (the
+        previous block's tree read) that the block adds first: compiled, the sum is
+        made inside the block's kernels instead of in a pass of its own."""
+        if delta is not None:
+            h = h + delta
+        protos, z_pos, m_s, z, spread = slices
         h_n = self.norm_assign(h)
         logits = self.assign.logits(h_n, protos)
-        _, point_mix, pooled = self._geo(logits, r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens, geo_kernel)
+        _, point_mix, pooled = self._geo(logits, r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens, geo_kernel, spread)
         return self._update(h, h_n, point_mix, pooled, z)
 
-    def _geo(self, logits, r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens, geo_kernel):
-        """The geometry region, ``(bias, point_mix, pooled)``. ``geo_kernel`` names its
+    def _geo(self, logits, r, n_hat, g_hat, z_pos, m_s, eps, vecs, tens, geo_kernel, spread=None):
+        r"""The geometry region, ``(bias, point_mix, pooled)``. ``geo_kernel`` names its
         implementation. ``"eager"`` checkpoints :func:`_geo_region`. ``"fused"`` does
         the same arithmetic (invariants -> routing bias -> point->slice mix -> pooled
         invariants) in one Triton kernel per direction, with the recompute built in,
@@ -367,6 +449,7 @@ class _SliceBlock(nn.Module):
                 m_s,
                 eps,
                 n_global=g_hat.shape[2],
+                spread=spread,
             )
         else:
             ### Activation recompute: the per-slice geometry tensors (rel (B,N,S,d),
@@ -386,13 +469,61 @@ class _SliceBlock(nn.Module):
                 eps,
                 vecs,
                 tens,
+                spread,
                 use_reentrant=False,
             )
         return bias, point_mix, pooled
 
     def _update(self, h, h_n, point_mix, pooled, z):
-        """Each token's readback of the slice states ``z`` and the MLP sublayer."""
-        back = torch.einsum("bns,bsh->bnh", point_mix, z)
-        geo_pool = self.geo_feat(pooled)
-        h = h + self.broadcast(torch.cat([h_n, back, geo_pool], dim=-1))
-        return h + self.mlp(self.norm_mlp(h))
+        r"""Each token's readback of the slice states ``z`` and the MLP sublayer.
+
+        The broadcast layer is linear in the readback ``point_mix @ z`` and in the
+        pooled invariants' projection ``geo_feat(pooled)``. So, with ``[W_h | W_b | W_g]``
+        its weight and ``(W_f, b_f)`` those of ``geo_feat``, it equals
+        ``[h_n, point_mix] @ [W_h | z W_b^T]^T + pooled @ (W_g W_f)^T + (b + W_g b_f)``:
+        the slice states pass through ``W_b`` once per sample instead of once per token,
+        and each token's product contracts ``hidden + n_slices`` terms instead of
+        ``2 hidden + geo_width + n_slices``. Prediction (no gradient) takes that form, the
+        same function up to rounding; it reads the two layers' parameters, not their
+        modules. With gradients the block keeps the unfolded form, so training's
+        arithmetic is unchanged."""
+        if torch.is_grad_enabled():
+            back = torch.einsum("bns,bsh->bnh", point_mix, z)
+            geo_pool = self.geo_feat(pooled)
+            ### h_n in the products' dtype: under autocast, LayerNorm's float32 output would
+            ### promote the concatenation to a float32 copy that the Linear then rounds to its
+            ### input dtype. Rounding h_n first gives the same input, without the copy.
+            h = h + self.broadcast(torch.cat([h_n.to(back.dtype), back, geo_pool], dim=-1))
+        else:
+            hidden = h.shape[-1]
+            w_h, w_b, w_g = self.broadcast.weight.split([hidden, hidden, self.geo_width], dim=1)
+            zw = torch.einsum("bsh,oh->bso", z, w_b)
+            ### Both factors in the product's input dtype (zw's: autocast's, or the parameters'), as
+            ### the gradient branch rounds h_n: the product would round them to it anyway, so the
+            ### concatenations are those inputs without a float32 copy between.
+            w = torch.cat([w_h.T.to(zw.dtype).expand(z.shape[0], -1, -1), zw], dim=1)
+            x = torch.cat([h_n.to(zw.dtype), point_mix.to(zw.dtype)], dim=-1)
+            geo = F.linear(pooled, w_g @ self.geo_feat.weight)
+            h = h + (torch.matmul(x, w) + geo + (self.broadcast.bias + w_g @ self.geo_feat.bias))
+        return h + self._mlp(self.norm_mlp(h))
+
+    def _mlp(self, x):
+        r"""``self.mlp(x)``. In prediction under autocast on CUDA, with ``fuse_gelu``, its
+        first product, bias and tanh GELU are one kernel (:func:`_gelu_product`): the
+        same function up to the rounding of the product before the activation. A float64
+        input, which autocast leaves as it is, or a GELU set to another form runs the
+        module."""
+        lin1, act, lin2 = self.mlp
+        dev = x.device.type
+        if (
+            torch.is_grad_enabled()
+            or dev != "cuda"
+            or not self.fuse_gelu
+            or act.approximate != "tanh"
+            or not torch.is_autocast_enabled(dev)
+            or x.dtype == torch.float64
+        ):
+            return self.mlp(x)
+        dt = torch.get_autocast_dtype(dev)
+        y = _gelu_product(lin1.bias.to(dt), x.reshape(-1, x.shape[-1]).to(dt), lin1.weight.to(dt))
+        return lin2(y).view(*x.shape[:-1], lin2.out_features)

@@ -191,7 +191,8 @@ def perform_ring_iteration(
 
     if ring_config.communication_method == "p2p":
         p2p_op_list = []
-        torch.cuda.set_device(tensor.device)
+        if tensor.device.type == "cuda":
+            torch.cuda.set_device(tensor.device)
 
         # Post receive
         p2p_op_list.append(

@@ -176,18 +176,15 @@ def test_combined_found_inf_skips_muon(device):
     opt.step()  # populate momentum state
     before = [p.detach().clone() for p in params]
     _set_grads(params, seed=2)
-    state_before = copy.deepcopy(opt.state_dict()["optimizers"])
+    state_before = copy.deepcopy(opt.state_dict()["state"])
     _step_with(opt, found_inf=torch.ones((), device=device))
     for p, ref in zip(params, before):
         torch.testing.assert_close(p.detach(), ref, rtol=0, atol=0)
-    state_after = opt.state_dict()["optimizers"]
-    for sub_before, sub_after in zip(state_before, state_after):
-        assert sub_before["state"].keys() == sub_after["state"].keys()
-        for k, st in sub_before["state"].items():
-            for name, v in st.items():
-                torch.testing.assert_close(
-                    sub_after["state"][k][name], v, rtol=0, atol=0
-                )
+    state_after = opt.state_dict()["state"]
+    assert state_before.keys() == state_after.keys()
+    for k, st in state_before.items():
+        for name, v in st.items():
+            torch.testing.assert_close(state_after[k][name], v, rtol=0, atol=0)
 
 
 def _build_cuda_mlp(

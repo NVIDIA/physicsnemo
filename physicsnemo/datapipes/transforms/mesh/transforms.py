@@ -21,6 +21,7 @@ Deterministic mesh transforms (Mesh -> Mesh) and terminal conversions.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -683,6 +684,11 @@ class NormalizeMeshFields(MeshTransform):
     Field names may address nested leaves with ``"."``
     (``"solution.pressure"``); the same spelling is used in ``stats_file``
     and in the ``target_config`` passed to :meth:`inverse_tensor`.
+
+    On a :class:`~physicsnemo.mesh.DomainMesh` with
+    ``association="global_data"``, the fields are normalized in the
+    domain-level ``global_data`` as well as in every sub-mesh's
+    ``global_data``.
     """
 
     def __init__(
@@ -753,22 +759,50 @@ class NormalizeMeshFields(MeshTransform):
             s["std"] = s["std"].to(self._device)
         return self
 
-    def __call__(self, mesh: Mesh) -> Mesh:
-        ### Clone and z-score the targeted association's TensorDict in
-        ### place; fields absent from `_stats` (or absent from the mesh)
-        ### are left untouched. ``key in td`` handles nested keys.
-        new_td = getattr(mesh, self._association).clone()
+    def _normalize_td(self, td: TensorDict) -> TensorDict:
+        ### Clone and z-score ``td`` in place; fields absent from `_stats`
+        ### (or absent from ``td``) are left untouched. ``key in td``
+        ### handles nested keys.
+        new_td = td.clone()
         for field_name, stats in self._stats.items():
             if field_name not in new_td:
                 continue
             val = new_td[field_name].float()
             new_td[field_name] = (val - stats["mean"]) / (stats["std"] + self._eps)
+        return new_td
 
+    def __call__(self, mesh: Mesh) -> Mesh:
+        new_td = self._normalize_td(getattr(mesh, self._association))
         return mesh.with_data(
             point_data=new_td if self._association == "point_data" else None,
             cell_data=new_td if self._association == "cell_data" else None,
             global_data=new_td if self._association == "global_data" else None,
         )
+
+    def apply_to_domain(self, domain: DomainMesh) -> DomainMesh:
+        """Normalize the fields of a :class:`DomainMesh`.
+
+        With ``association="global_data"``, also normalizes the
+        domain-level ``global_data``, which the base-class broadcast
+        leaves unchanged.
+
+        Parameters
+        ----------
+        domain : DomainMesh
+            Input domain mesh (interior + boundaries).
+
+        Returns
+        -------
+        DomainMesh
+            Domain mesh with the fields normalized in every sub-mesh and,
+            for ``global_data``, in the domain-level ``global_data``.
+        """
+        domain = super().apply_to_domain(domain)
+        if self._association != "global_data":
+            return domain
+        ### ``replace`` keeps a DomainMesh subclass and its own fields, as the
+        ### base-class broadcast does.
+        return replace(domain, global_data=self._normalize_td(domain.global_data))
 
     def inverse_tensor(
         self,

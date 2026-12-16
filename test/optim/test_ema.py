@@ -149,6 +149,78 @@ def test_rejects_a_decay_outside_0_1(decay):
         ExponentialMovingAverage(_model(), decay)
 
 
+def test_relative_std_is_the_power_function_average():
+    """With ``relative_std``, after ``t`` updates the parameters after update ``s``
+    weigh ``(s**(p + 1) - (s - 1)**(p + 1)) / t**(p + 1)``, the power-function
+    profile of Karras et al. (2024). Viewed as a distribution over the steps,
+    those weights have a standard deviation of ``relative_std * t``."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(3, 2).double()
+    ema = ExponentialMovingAverage(model, relative_std=0.1)
+    assert ema.decay is None and ema.relative_std == 0.1
+    p = ema._power
+    assert abs(((p + 1) / ((p + 2) ** 2 * (p + 3))) ** 0.5 - 0.1) < 1e-12
+    ### Karras et al. (2024), section 3.1: 0.10 and 0.05 are p = 6.94 and 16.97.
+    assert abs(p - 6.94) < 0.005
+    assert (
+        abs(ExponentialMovingAverage(model, relative_std=0.05)._power - 16.97) < 0.005
+    )
+    seen = []
+    for _ in range(200):
+        with torch.no_grad():
+            for q in model.parameters():
+                q.add_(torch.randn_like(q))
+        ema.update()
+        seen.append([q.detach().clone() for q in model.parameters()])
+    t = len(seen)
+    s = torch.arange(1, t + 1, dtype=torch.float64)
+    w = (s ** (p + 1) - (s - 1) ** (p + 1)) / t ** (p + 1)
+    for i, got in enumerate(ema.buffers()):
+        want = sum(ws * x[i] for ws, x in zip(w, seen))
+        torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-9)
+    mean = (w * s).sum()
+    std = (w * (s - mean) ** 2).sum() ** 0.5
+    assert abs(std / t - 0.1) < 1e-3
+
+
+def test_the_widest_relative_std_is_the_uniform_average():
+    """At ``relative_std = 12**-0.5`` the exponent is 0, so the averages are the
+    uniform average of the parameters after every update."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(2, 1).double()
+    ema = ExponentialMovingAverage(model, relative_std=12**-0.5)
+    assert ema._power < 1e-9
+    total = [torch.zeros_like(q) for q in model.parameters()]
+    for _ in range(10):
+        with torch.no_grad():
+            for q in model.parameters():
+                q.add_(torch.randn_like(q))
+        ema.update()
+        total = [a + q.detach() for a, q in zip(total, model.parameters())]
+    for got, want in zip(ema.buffers(), total, strict=True):
+        torch.testing.assert_close(got, want / 10, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({}, "exactly one"),
+        ({"decay": 0.9, "relative_std": 0.1}, "exactly one"),
+        ({"relative_std": 0.0}, "relative_std must be"),
+        ({"relative_std": -0.1}, "relative_std must be"),
+        ({"relative_std": 0.3}, "relative_std must be"),
+        ({"relative_std": float("nan")}, "relative_std must be"),
+        ({"relative_std": True}, "relative_std must be"),
+        ({"relative_std": "0.1"}, "relative_std must be"),
+    ],
+)
+def test_rejects_anything_but_one_valid_decay_or_relative_std(kwargs, message):
+    """Exactly one of ``decay`` and ``relative_std``, and a ``relative_std`` that
+    is a number in ``(0, 12**-0.5]``, else a ValueError."""
+    with pytest.raises(ValueError, match=message):
+        ExponentialMovingAverage(_model(), **kwargs)
+
+
 def _train(model, optimizer, ema, ks):
     """SGD steps on a squared error of ``model`` at ``[k, 1]``, each followed by
     an EMA update."""
@@ -159,24 +231,27 @@ def _train(model, optimizer, ema, ks):
         ema.update()
 
 
-def _setup(seed):
+def _setup(seed, **ema_kwargs):
     torch.manual_seed(seed)
     model = torch.nn.Linear(2, 1)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
-    return model, optimizer, ExponentialMovingAverage(model, 0.9)
+    return model, optimizer, ExponentialMovingAverage(model, **ema_kwargs)
 
 
-def test_save_and_resume_through_the_checkpoint_api_continue_bitwise(tmp_path):
+@pytest.mark.parametrize("ema_kwargs", [{"decay": 0.9}, {"relative_std": 0.1}])
+def test_save_and_resume_through_the_checkpoint_api_continue_bitwise(
+    tmp_path, ema_kwargs
+):
     """Three steps, ``save_checkpoint(models=[model, ema])``, a resume into a fresh
     model and three more steps are six steps straight, bitwise: the weights, the
     averages and the optimizer. The model's file holds the trained weights, and
     the EMA's file the averages."""
     if not DistributedManager.is_initialized():
         DistributedManager.initialize()
-    straight, opt, ema = _setup(0)
+    straight, opt, ema = _setup(0, **ema_kwargs)
     _train(straight, opt, ema, range(6))
 
-    first, opt1, ema1 = _setup(0)
+    first, opt1, ema1 = _setup(0, **ema_kwargs)
     _train(first, opt1, ema1, range(3))
     save_checkpoint(tmp_path, models=[first, ema1], optimizer=opt1, epoch=1)
     saved = torch.load(tmp_path / "Linear.0.1.pt")
@@ -187,7 +262,7 @@ def test_save_and_resume_through_the_checkpoint_api_continue_bitwise(tmp_path):
         torch.equal(saved[f"average_{i}"], a) for i, a in enumerate(ema1.buffers())
     )
 
-    resumed, opt2, ema2 = _setup(1)
+    resumed, opt2, ema2 = _setup(1, **ema_kwargs)
     assert load_checkpoint(tmp_path, models=[resumed, ema2], optimizer=opt2) == 1
     _train(resumed, opt2, ema2, range(3, 6))
     for a, b in zip(straight.parameters(), resumed.parameters(), strict=True):

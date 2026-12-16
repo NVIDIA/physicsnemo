@@ -248,7 +248,12 @@ def test_model_config_adds_the_flipped_tunnel_to_the_surface_samples(tmp_path):
     assert torch.equal(vehicle.cells, stored.cells[:, [0, 2, 1]])
     assert torch.equal(vehicle.cell_data["normals"], -stored.cell_data["normals"])
     assert torch.equal(ours.interior.points, theirs.interior.points)
-    for key, value in stored.global_data.items(include_nested=True, leaves_only=True):
+    ### CenterMesh stores the center on what it centers: the vehicle Mesh in the
+    ### plain sample, the DomainMesh once the tunnel is read. Both samples carry it.
+    torch.testing.assert_close(ours.global_data["center"], theirs.global_data["center"])
+    for key, value in stored.global_data.exclude("center").items(
+        include_nested=True, leaves_only=True
+    ):
         assert torch.equal(vehicle.global_data[key], value)
     ### The tunnel moved with the vehicle: the same rigid motion and scaling, so
     ### every distance between their points shrank by 1 / L_ref.

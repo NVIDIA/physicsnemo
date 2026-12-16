@@ -128,7 +128,10 @@ def check_cuda_graphs(
             inputs = input_fn(inputs)
 
         if i == 0:  # Record
-            with torch.cuda.graph(g):
+            # The datapipe's own threads, such as DALI's, keep making CUDA calls
+            # during the capture. The default "global" mode makes those calls
+            # fail, which invalidates the capture or stops the pipeline.
+            with torch.cuda.graph(g, capture_error_mode="thread_local"):
                 foward(inputs)
         else:  # Replay
             g.replay()
