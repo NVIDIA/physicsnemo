@@ -29,7 +29,7 @@ from tensordict import TensorDict
 
 from physicsnemo.mesh.neighbors._adjacency import Adjacency, build_adjacency_from_pairs
 from physicsnemo.mesh.spatial import BVH
-from physicsnemo.nn.functional.neighbors import knn
+from physicsnemo.mesh.utilities._knn import knn
 from physicsnemo.utils._small_linalg import (
     best_base_first,
     normalized_inverse,

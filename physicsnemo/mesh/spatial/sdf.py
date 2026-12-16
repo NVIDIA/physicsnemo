@@ -34,12 +34,12 @@ from __future__ import annotations
 
 import torch
 from jaxtyping import Float, Int
+from physicsnemo_ops.torch import (
+    signed_distance_field as _ops_signed_distance_field,
+)
 
 from physicsnemo.mesh.mesh import Mesh
 from physicsnemo.mesh.utilities._normalization import safe_normalize
-from physicsnemo.nn.functional.geometry.sdf import (
-    signed_distance_field as _warp_signed_distance_field,
-)
 
 # Relative-height threshold below which a face is treated as degenerate and
 # repaired at call time (see ``_repair_degenerate_faces``): a triangle whose
@@ -320,12 +320,84 @@ def signed_distance_field(
         mesh.points.to(torch.float32), mesh.cells.to(torch.long)
     )
 
-    return _warp_signed_distance_field(
+    sign = "winding_number" if use_sign_winding_number else "pseudo_normal"
+    sdf, hit_points, hit_faces = _ops_signed_distance_field(
         points,
         cells,
         query_points,
         max_dist=max_dist_eff,
-        use_sign_winding_number=use_sign_winding_number,
+        sign=sign,
+    )
+
+    if points.requires_grad and torch.is_grad_enabled():
+        sdf = _attach_vertex_gradient(
+            sdf, hit_points, hit_faces, points, cells, query_points
+        )
+
+    return sdf, hit_points, hit_faces
+
+
+def _attach_vertex_gradient(
+    sdf: torch.Tensor,
+    hit_points: torch.Tensor,
+    hit_faces: torch.Tensor,
+    points: torch.Tensor,
+    cells: torch.Tensor,
+    query_points: torch.Tensor,
+) -> torch.Tensor:
+    """Attach exact envelope-theorem ``d(sdf)/d(points)`` without host syncs.
+
+    ``physicsnemo_ops.torch.signed_distance_field`` differentiates w.r.t.
+    ``query_points`` only (its build step detaches ``points``). By the envelope
+    theorem, holding the hit face and barycentric weights fixed gives
+    ``d(sdf)/d(p_k) = -lambda_k * d(sdf)/d(q)`` with zero forward-value change.
+    """
+    valid = hit_faces >= 0
+    safe_faces = hit_faces.clamp_min(0)
+    tri = points[cells[safe_faces]]  # (..., 3, 3)
+
+    with torch.no_grad():
+        tri64 = tri.to(torch.float64)
+        v0, v1, v2 = tri64[..., 0, :], tri64[..., 1, :], tri64[..., 2, :]
+        e1 = v1 - v0
+        e2 = v2 - v0
+        c64 = hit_points.to(torch.float64)
+        w = c64 - v0
+
+        d00 = (e1 * e1).sum(dim=-1)
+        d01 = (e1 * e2).sum(dim=-1)
+        d11 = (e2 * e2).sum(dim=-1)
+        d20 = (w * e1).sum(dim=-1)
+        d21 = (w * e2).sum(dim=-1)
+        denom = d00 * d11 - d01 * d01
+        tiny = torch.finfo(torch.float64).tiny
+        safe_denom = torch.where(denom.abs() > tiny, denom, torch.ones_like(denom))
+        l1 = torch.where(denom.abs() > tiny, (d11 * d20 - d01 * d21) / safe_denom, 0.0)
+        l2 = torch.where(denom.abs() > tiny, (d00 * d21 - d01 * d20) / safe_denom, 0.0)
+        l0 = 1.0 - l1 - l2
+        bary = torch.stack([l0, l1, l2], dim=-1)
+
+        q64 = query_points.to(torch.float64)
+        diff = q64 - c64
+        dist = diff.norm(dim=-1, keepdim=True)
+        face_normal = safe_normalize(torch.linalg.cross(e1, e2, dim=-1), dim=-1)
+        sgn = torch.where(sdf.unsqueeze(-1) < 0, -1.0, 1.0).to(torch.float64)
+        # Fall back to the face normal when q is within float32 ulps of c.
+        scale = torch.maximum(
+            q64.abs().amax(dim=-1, keepdim=True), torch.ones_like(dist)
+        )
+        on_surface = dist <= 1e-5 * scale
+        grad_q = torch.where(
+            on_surface,
+            face_normal,
+            sgn * diff / dist.clamp_min(tiny),
+        )
+        grad_q = torch.where(valid.unsqueeze(-1), grad_q, torch.zeros_like(grad_q))
+
+    c_diff = (bary.to(points.dtype).unsqueeze(-1) * tri).sum(dim=-2)
+    vertex_term = ((c_diff - c_diff.detach()) * (-grad_q.to(points.dtype))).sum(dim=-1)
+    return sdf + torch.where(valid, vertex_term, torch.zeros_like(vertex_term)).to(
+        sdf.dtype
     )
 
 
