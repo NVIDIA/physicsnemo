@@ -14,6 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .knn import KNN, knn
+from .knn import knn
 
-__all__ = ["KNN", "knn"]
+__all__ = ["knn"]
