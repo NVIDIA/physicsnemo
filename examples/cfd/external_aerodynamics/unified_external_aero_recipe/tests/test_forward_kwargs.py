@@ -110,6 +110,18 @@ class TestWalkPath:
             result, simple_domain.boundaries["vehicle"].cell_data["normals"]
         )
 
+    def test_key_named_like_a_tensordict_method(self, simple_domain):
+        """A boundary or field named like a TensorDict method (``floor``, ``max``)
+        resolves to its value, not the method."""
+        vehicle = simple_domain.boundaries["vehicle"]
+        domain = DomainMesh(
+            interior=simple_domain.interior,
+            boundaries={"vehicle": vehicle, "floor": vehicle},
+            global_data={"max": torch.tensor(2.0)},
+        )
+        assert isinstance(walk_path(domain, "boundaries.floor"), Mesh)
+        assert torch.equal(walk_path(domain, "global_data.max"), torch.tensor(2.0))
+
     def test_global_data_lookup(self, simple_domain):
         """Global data lookup."""
         result = walk_path(simple_domain, "global_data.U_inf")
@@ -225,6 +237,19 @@ class TestResolveSpec:
                 {"source": "global_data.U_inf", "expand_like": "embedding"},
                 simple_domain,
             )
+
+    def test_literal_passes_as_it_is(self, simple_domain):
+        """A ``{literal: value}`` dict gives its value as it is: names, not paths."""
+        assert resolve_spec({"literal": ["vehicle"]}, simple_domain) == ["vehicle"]
+        assert (
+            resolve_spec({"literal": "interior.points"}, simple_domain)
+            == "interior.points"
+        )
+        ### A literal nested in a dict spec, beside resolved paths.
+        out = resolve_spec(
+            {"names": {"literal": ["a", "b"]}, "v": "boundaries.vehicle"}, simple_domain
+        )
+        assert out["names"] == ["a", "b"] and isinstance(out["v"], Mesh)
 
     def test_none_passes_through(self, simple_domain):
         """None passes through."""

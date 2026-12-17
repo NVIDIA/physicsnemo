@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import torch
-from jaxtyping import Int
+from jaxtyping import Bool, Int
 from tensordict import TensorDict
 
 from physicsnemo.core.version_check import (
@@ -1092,10 +1092,9 @@ def _triangulate_with_parent_ids(
             f"output cell: expected {triangulated.n_cells}, got "
             f"{len(output_parent_ids)}."
         )
-    unexpected_parent_ids = np.setdiff1d(
-        np.unique(output_parent_ids),
-        parent_ids,
-        assume_unique=True,
+    # np.isin, not np.unique: a lookup table is much faster on parent IDs.
+    unexpected_parent_ids = np.unique(
+        output_parent_ids[~np.isin(output_parent_ids, parent_ids)]
     )
     if len(unexpected_parent_ids) > 0:
         raise ValueError(
@@ -1103,6 +1102,266 @@ def _triangulate_with_parent_ids(
             f"{unexpected_parent_ids.tolist()}."
         )
     return triangulated, output_parent_ids
+
+
+def _polygon_cycles(
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    rows: Int[np.ndarray, " n_rows"],
+) -> tuple[
+    Int[np.ndarray, " n_polygons"],
+    Int[np.ndarray, " n_vertices"],
+    Int[np.ndarray, " n_vertices"],
+    Int[np.ndarray, " n_polygons_plus_1"],
+]:
+    """Gather polygons without vertices that repeat the next one.
+
+    Returns the rows that keep at least 3 vertices, their vertex IDs, the
+    polygon (index into the returned rows) of each vertex, and the offsets of
+    the polygons' vertices.
+    """
+    vertex_ids, owners, row_offsets = _gather_vtk_rows(offsets, connectivity, rows)
+    following = np.roll(vertex_ids, -1)
+    following[row_offsets[1:] - 1] = vertex_ids[row_offsets[:-1]]
+    counts = np.bincount(owners[vertex_ids != following], minlength=len(rows))
+    is_polygon = counts >= 3
+    keep = (vertex_ids != following) & is_polygon[owners]
+    return (
+        rows[is_polygon],
+        vertex_ids[keep],
+        (np.cumsum(is_polygon) - 1)[owners[keep]],
+        np.r_[0, np.cumsum(counts[is_polygon])],
+    )
+
+
+def _is_refanned(
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    rows: Int[np.ndarray, " n_rows"],
+) -> Bool[np.ndarray, " n_rows"]:
+    """Which polygons :func:`_refan_failed_polygons` splits again if VTK fails.
+
+    These are the polygons of more than 3 vertices that keep at least 3 once a
+    vertex that repeats the next one is ignored.
+    """
+    many = offsets[rows + 1] - offsets[rows] > 3
+    if not many.any():
+        return many
+    return many & np.isin(rows, _polygon_cycles(offsets, connectivity, rows[many])[0])
+
+
+def _nonmanifold_edge_keys(
+    triangles: Int[np.ndarray, "n_triangles 3"],
+    n_points: int,
+) -> Int[np.ndarray, " n_edges"]:
+    """Sorted keys ``min * n_points + max`` of edges not in exactly two triangles."""
+    following = np.roll(triangles, -1, axis=1)
+    keys = np.minimum(triangles, following) * n_points
+    keys += np.maximum(triangles, following)
+    keys = keys.ravel()
+    keys.sort()
+    run_starts = np.flatnonzero(np.diff(keys, prepend=-1))
+    run_lengths = np.diff(np.r_[run_starts, len(keys)])
+    return keys[run_starts[run_lengths != 2]]
+
+
+def _wrong_vtk_splits(
+    triangles: Int[np.ndarray, "n_children 3"],
+    owner: Int[np.ndarray, " n_children"],
+    vertex_ids: Int[np.ndarray, " n_vertices"],
+    owners: Int[np.ndarray, " n_vertices"],
+    vertex_offsets: Int[np.ndarray, " n_polygons_plus_1"],
+    n_points: int,
+    nonmanifold_edges: Int[np.ndarray, " n_edges"],
+) -> Bool[np.ndarray, " n_polygons"]:
+    """Flag the polygons whose VTK children are not a valid split.
+
+    ``vertex_ids``, ``owners`` and ``vertex_offsets`` are the polygons' cycles
+    from :func:`_polygon_cycles`, ``triangles`` their VTK children and
+    ``owner`` the polygon of each child. ``nonmanifold_edges`` comes from
+    :func:`_nonmanifold_edge_keys` over all triangles.
+    """
+    ### Find each child vertex among its polygon's vertices, by (polygon, point).
+    n_vertices = len(vertex_ids)
+    vertex_keys = owners * n_points + vertex_ids
+    vertex_order = np.argsort(vertex_keys, kind="stable")
+    sorted_vertex_keys = vertex_keys[vertex_order]
+    child_keys = owner[:, None] * n_points + triangles
+    found = np.minimum(np.searchsorted(sorted_vertex_keys, child_keys), n_vertices - 1)
+    foreign = (sorted_vertex_keys[found] != child_keys).any(axis=1)
+    vertex = vertex_order[found]  # (n_children, 3) indices into vertex_ids
+    following = np.roll(vertex, -1, axis=1)
+    n = np.diff(vertex_offsets)[owner][:, None]
+    step = (following - vertex) % n
+    on_boundary = ((step == 1) | (step == n - 1)) & ~foreign[:, None]
+    is_diagonal = ~on_boundary & ~foreign[:, None]  # edge (k, k + 1 mod 3)
+
+    ### A polygon needs n - 2 children of its own vertices, each polygon edge
+    ### (from vertex i to vertex i + 1) in one child and each diagonal in two.
+    boundary_counts = np.bincount(
+        np.where(step == 1, vertex, following)[on_boundary], minlength=n_vertices
+    )
+    diagonal_keys = np.sort(
+        (np.minimum(vertex, following) * n_vertices + np.maximum(vertex, following))[
+            is_diagonal
+        ],
+        kind="stable",  # fast here: children come grouped by polygon
+    )
+    run_starts = np.flatnonzero(np.diff(diagonal_keys, prepend=-1))
+    run_lengths = np.diff(np.r_[run_starts, len(diagonal_keys)])
+    is_bad = np.bincount(owner, minlength=len(vertex_offsets) - 1) != (
+        np.diff(vertex_offsets) - 2
+    )
+    is_bad[owner[foreign]] = True
+    is_bad[owners[boundary_counts != 1]] = True
+    is_bad[owners[diagonal_keys[run_starts[run_lengths != 2]] // n_vertices]] = True
+
+    ### A diagonal that is in another cell's triangles too is non-manifold.
+    if len(nonmanifold_edges) > 0:
+        following = np.roll(triangles, -1, axis=1)
+        diagonals = (
+            np.minimum(triangles, following) * n_points
+            + np.maximum(triangles, following)
+        )[is_diagonal]
+        found = np.minimum(
+            np.searchsorted(nonmanifold_edges, diagonals), len(nonmanifold_edges) - 1
+        )
+        shared = nonmanifold_edges[found] == diagonals
+        is_bad[
+            np.broadcast_to(owner[:, None], triangles.shape)[is_diagonal][shared]
+        ] = True
+    return is_bad
+
+
+def _refan_failed_polygons(
+    triangles: Int[np.ndarray, "n_triangles 3"],
+    parent_ids: Int[np.ndarray, " n_triangles"],
+    polygon_ids: Int[np.ndarray, " n_polygons"],
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    n_points: int,
+    chunk_size: int = 1 << 12,
+) -> tuple[
+    Int[np.ndarray, "n_out 3"], Int[np.ndarray, " n_out"], Int[np.ndarray, " n_fans"]
+]:
+    """Replace each wrong VTK polygon split by a fan around a new center point.
+
+    VTK's ear cutting can give up partway (fewer than n - 2 triangles, so
+    polygon edges and vertices are lost), repeat a triangle, write local vertex
+    numbers as point IDs, or pick a diagonal that is also an edge of another
+    cell. Each such polygon is split instead as OpenFOAM does: into n triangles
+    ``(v_i, v_{i+1}, center)``, wound like the polygon, around a new point at
+    its vertex mean. Every other polygon keeps VTK's triangles. A vertex that
+    repeats the next one is ignored, and a polygon left with 3 vertices becomes
+    that triangle; one left with fewer keeps VTK's split.
+
+    Parameters
+    ----------
+    triangles : np.ndarray
+        Shape ``(n_triangles, 3)``, VTK's triangles in source point IDs.
+    parent_ids : np.ndarray
+        Shape ``(n_triangles,)``, the row of ``offsets`` of each triangle's
+        parent cell.
+    polygon_ids : np.ndarray
+        Sorted rows of ``offsets`` that are polygons (vertices in cyclic order)
+        to check.
+    offsets, connectivity : np.ndarray
+        VTK cell array of the parent cells.
+    n_points : int
+        Number of source points; the center of the k-th polygon fanned around
+        a center gets point ID ``n_points + k``.
+    chunk_size : int
+        Number of polygons checked at a time, to bound the temporary memory.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray]
+        The triangles and their parent rows, ordered by parent, and the sorted
+        rows of the polygons fanned around a new center point.
+    """
+    arities = offsets[polygon_ids + 1] - offsets[polygon_ids]
+    polygon_ids, vertex_ids, owners, vertex_offsets = _polygon_cycles(
+        offsets, connectivity, polygon_ids[arities > 3]
+    )
+    if len(polygon_ids) == 0:
+        return triangles, parent_ids, polygon_ids
+
+    ### Group the children (the triangles of the checked polygons) by polygon.
+    position = np.minimum(
+        np.searchsorted(polygon_ids, parent_ids), len(polygon_ids) - 1
+    )
+    children = np.flatnonzero(polygon_ids[position] == parent_ids)
+    children = children[np.argsort(position[children], kind="stable")]
+    owner = position[children]
+
+    ### Check the polygons in chunks; only the non-manifold edges are global.
+    nonmanifold_edges = _nonmanifold_edge_keys(triangles, n_points)
+    starts = np.arange(0, len(polygon_ids), chunk_size)
+    stops = np.minimum(starts + chunk_size, len(polygon_ids))
+    child_starts = np.searchsorted(owner, starts)
+    child_stops = np.searchsorted(owner, stops)
+    is_bad = np.empty(len(polygon_ids), dtype=bool)
+    for start, stop, child_start, child_stop in zip(
+        starts, stops, child_starts, child_stops
+    ):
+        rows = children[child_start:child_stop]
+        first, last = vertex_offsets[start], vertex_offsets[stop]
+        is_bad[start:stop] = _wrong_vtk_splits(
+            triangles[rows],
+            owner[child_start:child_stop] - start,
+            vertex_ids[first:last],
+            owners[first:last] - start,
+            vertex_offsets[start : stop + 1] - first,
+            n_points,
+            nonmanifold_edges,
+        )
+    fanned = polygon_ids[is_bad]
+
+    ### Fan each wrong polygon around its center: (v_i, v_{i+1}, center).
+    ### A polygon with only 3 distinct vertices becomes that triangle instead.
+    if len(fanned) == 0:
+        return triangles, parent_ids, fanned
+    _, vertex_ids, owners, fan_offsets = _polygon_cycles(offsets, connectivity, fanned)
+    has_center = np.diff(fan_offsets) > 3
+    in_fan = has_center[owners]
+    next_vertex = np.arange(1, len(vertex_ids) + 1)
+    next_vertex[fan_offsets[1:] - 1] = fan_offsets[:-1]
+    centers = n_points + np.cumsum(has_center) - 1
+    fans = np.stack([vertex_ids, vertex_ids[next_vertex], centers[owners]], axis=1)
+    keep = ~np.isin(parent_ids, fanned)
+    parent_ids = np.concatenate(
+        [parent_ids[keep], fanned[owners[in_fan]], fanned[~has_center]]
+    )
+    triangles = np.concatenate(
+        [triangles[keep], fans[in_fan], vertex_ids[~in_fan].reshape(-1, 3)]
+    )
+    order = np.argsort(parent_ids, kind="stable")
+    return triangles[order], parent_ids[order], fanned[has_center]
+
+
+def _with_fan_centers(
+    values: torch.Tensor,
+    offsets: Int[np.ndarray, " n_rows_plus_1"],
+    connectivity: Int[np.ndarray, " n_connectivity"],
+    fanned: Int[np.ndarray, " n_fans"],
+) -> torch.Tensor:
+    """Append one value per fan center of :func:`_refan_failed_polygons`.
+
+    The center's value is the mean of the polygon's vertex values for floating
+    dtypes, and the value of its first vertex otherwise.
+    """
+    _, vertex_ids, _, fan_offsets = _polygon_cycles(offsets, connectivity, fanned)
+    if values.is_floating_point():
+        centers = _vertex_means(
+            values.reshape(len(values), -1).numpy(),
+            fan_offsets,
+            vertex_ids,
+            np.arange(len(fanned)),
+        )
+        centers = torch.from_numpy(centers).to(values.dtype)
+    else:
+        centers = values[vertex_ids[fan_offsets[:-1]]]
+    return torch.cat([values, centers.reshape(-1, *values.shape[1:])])
 
 
 def _polydata_surface_triangles(
@@ -1144,9 +1403,10 @@ def _polydata_surface_triangles(
             triangulated_faces, face_output_parent_ids = _triangulate_with_parent_ids(
                 faces, face_parent_ids
             )
-            if not triangulated_faces.is_all_triangles:
+            ### No triangle at all is fine if every face is fanned later.
+            if triangulated_faces.n_cells and not triangulated_faces.is_all_triangles:
                 raise ValueError("VTK triangulation left non-triangle PolyData faces.")
-            triangle_parts.append(triangulated_faces.regular_faces)
+            triangle_parts.append(triangulated_faces.regular_faces.reshape(-1, 3))
             parent_parts.append(face_output_parent_ids)
 
     if n_strips > 0:
@@ -1182,11 +1442,12 @@ def _polydata_surface_triangles(
         first_face_parent + n_faces + n_strips,
         dtype=np.int64,
     )
-    missing_parent_ids = np.setdiff1d(
-        selected_surface_parents,
-        np.unique(output_parent_ids),
-        assume_unique=True,
-    )
+    ### A face that VTK leaves out is fanned later, if it can be; every other
+    ### parent must have a triangle.
+    missing = ~np.isin(selected_surface_parents, output_parent_ids)
+    faces = np.flatnonzero(missing[:n_faces])
+    missing[faces[_is_refanned(face_offsets, face_connectivity, faces)]] = False
+    missing_parent_ids = selected_surface_parents[missing]
     if len(missing_parent_ids) > 0:
         raise ValueError(
             "VTK triangulation dropped selected PolyData surface parents "
@@ -1274,13 +1535,21 @@ def _select_and_linearize_unstructured_grid(
     )
     linearized = cast("pv.UnstructuredGrid", linearized_mesh)
 
-    ### Every selected parent must generate at least one output simplex.
-    produced_parent_ids = np.unique(output_parent_ids)
-    missing_parent_ids = np.setdiff1d(
-        selected_parent_ids,
-        produced_parent_ids,
-        assume_unique=True,
-    )
+    ### Every selected parent must generate at least one output simplex, except
+    ### the polygons that from_pyvista fans later.
+    missing = ~np.isin(selected_parent_ids, output_parent_ids)
+    if target_dim == 2:
+        rows = selected_parent_ids[missing]
+        rows = rows[np.isin(cell_types[rows], [pv.CellType.POLYGON, pv.CellType.QUAD])]
+        refanned = rows[
+            _is_refanned(
+                np.asarray(pyvista_mesh.cell_offsets),
+                np.asarray(pyvista_mesh.cell_connectivity),
+                rows,
+            )
+        ]
+        missing &= ~np.isin(selected_parent_ids, refanned)
+    missing_parent_ids = selected_parent_ids[missing]
     if len(missing_parent_ids) > 0:
         missing_details = ", ".join(
             f"parent {int(parent_id)} "
@@ -1295,11 +1564,8 @@ def _select_and_linearize_unstructured_grid(
     unexpected_types = np.unique(
         linearized.celltypes[linearized.celltypes != simplex_type]
     )
-    if linearized.n_cells == 0 or len(unexpected_types) > 0:
-        output_names = (
-            ", ".join(_vtk_cell_type_name(int(t)) for t in unexpected_types)
-            or "no output cells"
-        )
+    if len(unexpected_types) > 0:
+        output_names = ", ".join(_vtk_cell_type_name(int(t)) for t in unexpected_types)
         raise ValueError(
             f"Could not linearize manifold dimension {target_dim} to "
             f"{simplex_type.name}; VTK returned {output_names}."
@@ -1390,6 +1656,15 @@ def from_pyvista(
     downstream geometric calculations generally remain in ``float64``. To
     normalize the returned mesh and its floating data to ``float32``, use
     ``from_pyvista(...).to(torch.float32)``.
+
+    Polygons are split into triangles by VTK. Where VTK's split of a polygon
+    is wrong (it loses polygon edges, repeats a triangle, uses points outside
+    the polygon, or shares a diagonal with another cell), the polygon is split
+    instead into a fan of triangles around a new point at its vertex mean,
+    appended after the input points. Its point data is the mean of the
+    polygon's vertex values for floating dtypes, and the first vertex's value
+    otherwise. A polygon with only three distinct vertices (a collapsed quad,
+    for example) becomes that triangle instead, without a new point.
 
     Topology conversion is limited to explicitly supported linear VTK cell
     families. Higher-order, control-net, parametric, abstract, and generic
@@ -1684,7 +1959,10 @@ def from_pyvista(
             tri_faces = np.asarray(pyvista_mesh.cell_connectivity).reshape(-1, 3).copy()
         elif isinstance(pyvista_mesh, pv.UnstructuredGrid):
             # cells_dict materializes independent regular connectivity arrays.
-            tri_faces = pyvista_mesh.cells_dict[np.uint8(pv.CellType.TRIANGLE)]
+            # It has no triangles if VTK split every polygon into none.
+            tri_faces = pyvista_mesh.cells_dict.get(
+                np.uint8(pv.CellType.TRIANGLE), np.empty((0, 3), dtype=np.int64)
+            )
         else:
             raise NotImplementedError(
                 f"Only PolyData and UnstructuredGrid are supported for manifold dimension 2, got {type(pyvista_mesh)=}."
@@ -1717,6 +1995,40 @@ def from_pyvista(
     if original_point_ids is not None and cells is not None:
         point_id_map = torch.from_numpy(original_point_ids).long()
         cells = point_id_map[cells]
+
+    ### Fan the polygons that VTK split wrongly around new center points.
+    fanned_polygons = np.empty(0, dtype=np.int64)
+    if manifold_dim == 2 and output_parent_ids is not None:
+        if polydata_topology is not None:
+            polygon_offsets, polygon_connectivity = polydata_topology["faces"]
+            first_polygon = (
+                source_pyvista_mesh.GetNumberOfVerts()
+                + source_pyvista_mesh.GetNumberOfLines()
+            )
+            polygon_ids = np.arange(len(polygon_offsets) - 1)
+        else:
+            polygon_offsets = np.asarray(source_pyvista_mesh.cell_offsets)
+            polygon_connectivity = np.asarray(source_pyvista_mesh.cell_connectivity)
+            first_polygon = 0
+            polygon_ids = np.flatnonzero(
+                np.isin(
+                    source_pyvista_mesh.celltypes,
+                    [pv.CellType.POLYGON, pv.CellType.QUAD],
+                )
+            )
+        triangles, output_parent_ids, fanned_polygons = _refan_failed_polygons(
+            cells.numpy(),
+            output_parent_ids - first_polygon,
+            polygon_ids,
+            polygon_offsets,
+            polygon_connectivity,
+            len(points),
+        )
+        cells = torch.from_numpy(triangles)
+        output_parent_ids = output_parent_ids + first_polygon
+        points = _with_fan_centers(
+            points, polygon_offsets, polygon_connectivity, fanned_polygons
+        )
 
     ### Warn only after target selection and all topology filters succeeded.
     if warn_on_lost_data:
@@ -1754,12 +2066,19 @@ def from_pyvista(
     else:
         output_cell_data = {}
 
+    point_data = _vtk_data_to_tensor_dict(
+        geometry_source.point_data, force_copy, nested_names=nested_names
+    )
+    if len(fanned_polygons) > 0:
+        point_data = point_data.apply(
+            lambda values: _with_fan_centers(
+                values, polygon_offsets, polygon_connectivity, fanned_polygons
+            )
+        )
     return Mesh(
         points=points,
         cells=cells,
-        point_data=_vtk_data_to_tensor_dict(
-            geometry_source.point_data, force_copy, nested_names=nested_names
-        ),
+        point_data=point_data,
         cell_data=output_cell_data,
         global_data=_vtk_data_to_tensor_dict(
             source_pyvista_mesh.field_data, force_copy, nested_names=nested_names

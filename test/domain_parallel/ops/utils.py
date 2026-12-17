@@ -407,6 +407,7 @@ def numerical_shard_tensor_check(
     input_kwargs: dict,
     check_grads: bool = False,
     fwd_comparison_fn: callable = default_tensor_comparison,
+    grad_comparison_fn: callable = default_tensor_comparison,
     loss_fn: callable = default_loss_fn,
     atol: float = 1e-5,
     rtol: float = 1e-5,
@@ -435,6 +436,9 @@ def numerical_shard_tensor_check(
         If ``True``, also verify gradients match between distributed and local.
     fwd_comparison_fn : callable, default=default_tensor_comparison
         Function to compare forward outputs.
+    grad_comparison_fn : callable, default=default_tensor_comparison
+        Function to compare parameter and input gradients (if
+        ``check_grads=True``), with the signature of ``fwd_comparison_fn``.
     loss_fn : callable, default=default_loss_fn
         Function to compute loss for backward pass (if ``check_grads=True``).
     atol : float, default=1e-5
@@ -517,16 +521,14 @@ def numerical_shard_tensor_check(
                     f"plain parameter received a distributed gradient "
                     f"({type(d_param.grad).__name__})"
                 )
-            default_tensor_comparison(
+            grad_comparison_fn(
                 param.grad, d_param.grad, atol=atol, rtol=rtol, group=group
             )
 
         # Check the input grads, if they are required:
         for input_arg, d_input_arg in zip(local_input_args, input_args):
             if isinstance(d_input_arg, torch.Tensor) and d_input_arg.requires_grad:
-                default_tensor_comparison(
-                    input_arg.grad, d_input_arg.grad, atol, rtol, group
-                )
+                grad_comparison_fn(input_arg.grad, d_input_arg.grad, atol, rtol, group)
 
                 # input gradients should have the same sharding and placements.
                 # Check the spec:

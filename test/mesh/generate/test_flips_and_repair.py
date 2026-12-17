@@ -240,6 +240,29 @@ def test_flip_pass_never_duplicates_cells():
     assert int(counts.max()) == 1
 
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        torch.randint(0, 50, (500, 3), generator=torch.Generator().manual_seed(0)),
+        torch.empty(0, 4, dtype=torch.int64),
+        torch.tensor([[3, 1, 2]]),
+        torch.tensor([[7, 0, 4, 1]]).repeat(5, 1),
+        torch.randint(0, 3, (300, 4), generator=torch.Generator().manual_seed(1))
+        + 40_000,  # ids past 2**15, beyond 15 bits for each of four ids
+        torch.randint(0, 3, (300, 4), generator=torch.Generator().manual_seed(2))
+        * (1 << 20),  # too large to pack four of: the row-sort fallback
+        torch.randint(0, 4, (300, 40), generator=torch.Generator().manual_seed(3)),
+    ],
+    ids=["random", "empty", "one", "duplicates", "large-ids", "unpacked", "wide"],
+)
+def test_unique_rows_matches_torch_unique(rows):
+    """Rows, inverse and counts equal ``torch.unique(dim=0)``'s, in its order."""
+    expected = torch.unique(rows, dim=0, return_inverse=True, return_counts=True)
+    for got, want in zip(_unique_rows(rows), expected, strict=True):
+        assert got.dtype == want.dtype
+        assert torch.equal(got, want)
+
+
 # ---------------------------------------------------------------------------
 # Pinch splitting
 # ---------------------------------------------------------------------------
@@ -274,6 +297,24 @@ def test_clean_mesh_is_untouched():
     new_points, new_cells, n_split = split_pinched_vertices(points, cells)
     assert n_split == 0
     assert torch.equal(new_points, points)
+    assert torch.equal(new_cells, cells)
+
+
+@pytest.mark.parametrize("valence", [64, 66, 200])
+def test_high_valence_manifold_vertex_is_not_split(valence):
+    """The apexes of a closed bipyramid are manifold at any valence: the star
+    components must converge however long the ring around a vertex is."""
+    angles = 2 * math.pi * torch.arange(valence, dtype=torch.float64) / valence
+    ring = torch.stack([angles.cos(), angles.sin(), torch.zeros_like(angles)], dim=1)
+    apexes = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=torch.float64)
+    points = torch.cat([ring, apexes])
+    i = torch.arange(valence)
+    j = (i + 1) % valence
+    top = torch.stack([i, j, torch.full_like(i, valence)], dim=1)
+    bottom = torch.stack([j, i, torch.full_like(i, valence + 1)], dim=1)
+    cells = torch.cat([top, bottom])
+    new_points, new_cells, n_split = split_pinched_vertices(points, cells)
+    assert n_split == 0
     assert torch.equal(new_cells, cells)
 
 

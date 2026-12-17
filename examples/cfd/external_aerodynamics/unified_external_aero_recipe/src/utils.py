@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from tensordict import TensorDict
 from torch.amp import autocast
 
@@ -114,6 +114,26 @@ def build_distributed_meshes(
     return domain_parallel_mesh, data_parallel_mesh
 
 
+def _can_fuse(params: list[torch.Tensor]) -> bool | None:
+    """``True`` if fused AdamW applies to *params* (all CUDA floating point).
+
+    Fused AdamW consumes ``torch.amp.GradScaler``'s scale and inf flag on
+    device, so with Muon (which does too) the combined optimizer steps under
+    fp16 without a per-step host sync. ``None`` keeps PyTorch's default.
+    """
+    if params and all(p.is_cuda and torch.is_floating_point(p) for p in params):
+        return True
+    return None
+
+
+def _keep_fused(optimizer: torch.optim.Optimizer, state_dict: dict) -> dict:
+    """Keep AdamW fused when it loads a checkpoint saved by an unfused AdamW."""
+    return {
+        **state_dict,
+        "param_groups": [{**g, "fused": True} for g in state_dict["param_groups"]],
+    }
+
+
 def build_muon_optimizer(
     model: torch.nn.Module, cfg: DictConfig, *, compile_optimizer: bool = False
 ) -> torch.optim.Optimizer:
@@ -125,7 +145,7 @@ def build_muon_optimizer(
     Args:
         model: The model (may be DDP-wrapped).
         cfg: Full Hydra config. Reads ``cfg.training.optimizer.*`` for lr,
-            weight_decay, betas, and eps.
+            weight_decay, betas, eps, and muon_cuda_graph.
         compile_optimizer: If True, compile the optimizer step functions
             with ``torch.compile``.
     """
@@ -138,10 +158,21 @@ def build_muon_optimizer(
     weight_decay = opt_cfg.get("weight_decay", 1e-4)
     betas = tuple(opt_cfg.get("betas", [0.9, 0.999]))
     eps = opt_cfg.get("eps", 1e-8)
+    cuda_graph = opt_cfg.get("muon_cuda_graph", False)
 
     compile_kwargs = {} if compile_optimizer else None
 
     if muon_params and other_params:
+        adamw = torch.optim.AdamW(
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
+        )
+        if adamw.defaults["fused"]:
+            adamw.register_load_state_dict_pre_hook(_keep_fused)
         return CombinedOptimizer(
             [
                 Muon(
@@ -149,14 +180,9 @@ def build_muon_optimizer(
                     lr=lr,
                     weight_decay=weight_decay,
                     adjust_lr_fn="match_rms_adamw",
+                    cuda_graph=cuda_graph,
                 ),
-                torch.optim.AdamW(
-                    other_params,
-                    lr=lr,
-                    weight_decay=weight_decay,
-                    betas=betas,
-                    eps=eps,
-                ),
+                adamw,
             ],
             torch_compile_kwargs=compile_kwargs,
         )
@@ -166,14 +192,22 @@ def build_muon_optimizer(
             lr=lr,
             weight_decay=weight_decay,
             adjust_lr_fn="match_rms_adamw",
+            cuda_graph=cuda_graph,
         )
         if compile_optimizer:
             opt.step = torch.compile(opt.step)
         return opt
     else:
         opt = torch.optim.AdamW(
-            other_params, lr=lr, weight_decay=weight_decay, betas=betas, eps=eps
+            other_params,
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            fused=_can_fuse(other_params),
         )
+        if opt.defaults["fused"]:
+            opt.register_load_state_dict_pre_hook(_keep_fused)
         if compile_optimizer:
             opt.step = torch.compile(opt.step)
         return opt
@@ -182,6 +216,54 @@ def build_muon_optimizer(
 # ---------------------------------------------------------------------------
 # Field type helpers for target configurations
 # ---------------------------------------------------------------------------
+
+
+def resolve_scheduler(cfg: DictConfig, updates_per_epoch: int) -> None:
+    """Set how often ``training.scheduler`` steps, and fill its step count.
+
+    Each schedule in ``conf/scheduler/`` names the ``update_mode`` it is
+    designed for: ``"step"`` after every optimizer update (OneCycleLR) or
+    ``"epoch"`` once per epoch (StepLR). A ``training.scheduler_update_mode``
+    other than null overrides it. The mode in use replaces
+    ``training.scheduler_update_mode``, which the training loop reads, and
+    ``update_mode`` leaves the schedule's constructor arguments. A schedule's
+    ``steps_per_epoch: ???`` becomes ``updates_per_epoch`` under ``"step"``
+    and 1 under ``"epoch"``. A OneCycleLR warmup (``pct_start``) of one step
+    or less becomes none.
+
+    Parameters
+    ----------
+    cfg : DictConfig
+        The composed training config, updated in place.
+    updates_per_epoch : int
+        Optimizer updates per epoch: the train loader's length, since the
+        recipe trains one sample per update.
+
+    Raises
+    ------
+    ValueError
+        If the update mode in use is neither ``"step"`` nor ``"epoch"``.
+    """
+    with open_dict(cfg):
+        own = cfg.training.scheduler.pop("update_mode", "epoch")
+        mode = cfg.training.get("scheduler_update_mode") or own
+        if mode not in ("step", "epoch"):
+            raise ValueError(
+                f"scheduler update mode must be 'step' or 'epoch', got {mode!r}"
+            )
+        cfg.training.scheduler_update_mode = mode
+        if OmegaConf.is_missing(cfg.training.scheduler, "steps_per_epoch"):
+            cfg.training.scheduler.steps_per_epoch = (
+                updates_per_epoch if mode == "step" else 1
+            )
+        sched = cfg.training.scheduler
+        if "pct_start" in sched:
+            ### OneCycleLR divides by its warmup's length minus one step, so a
+            ### one-step warmup raises ZeroDivisionError. A warmup of one step or
+            ### less is no warmup, so start at the peak instead.
+            total = sched.get("total_steps") or sched.epochs * sched.steps_per_epoch
+            if sched.pct_start * total <= 1:
+                sched.pct_start = 0.0
 
 
 def field_dim(field_type: FieldType, n_spatial_dims: int = 3) -> int:
@@ -257,8 +339,8 @@ def align_target_measure(
 def normalize_target_measure(target_measure: torch.Tensor) -> torch.Tensor:
     """Scale per-point measures to mean one over the point axis.
 
-    The relative-error kernels add a fixed ``eps`` to their reduced target
-    norm; mean-one weights keep that ``eps`` independent of the measure's
+    The relative-error kernels guard their reduced target norm with a fixed
+    ``eps``; mean-one weights keep that ``eps`` independent of the measure's
     units, and equal measures reproduce the unweighted result.
     """
     mean_measure = target_measure.mean(dim=-1, keepdim=True)
@@ -340,15 +422,16 @@ def validate_field_coverage(
 
 
 def resolve_dict(cfg: DictConfig, path: str) -> dict[str, Any] | None:
-    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing/empty.
+    """Resolve `cfg.<path>` to a plain dict, or ``None`` if missing, null or empty.
 
-    Wraps the OmegaConf incantation
-    ``OmegaConf.to_container(OmegaConf.select(cfg, path, default=...), resolve=True) or None``
-    that would otherwise repeat at every read site.
+    Wraps ``OmegaConf.select`` and ``OmegaConf.to_container(..., resolve=True)``,
+    which would otherwise repeat at every read site.
     """
-    selected = OmegaConf.select(cfg, path, default=OmegaConf.create({}))
-    container = OmegaConf.to_container(selected, resolve=True)
-    return container or None
+    selected = OmegaConf.select(cfg, path)
+    ### Missing, or null (such as an interpolation that resolves to null).
+    if selected is None:
+        return None
+    return OmegaConf.to_container(selected, resolve=True) or None
 
 
 def resolve_field_weights(cfg: DictConfig) -> dict[str, float] | None:

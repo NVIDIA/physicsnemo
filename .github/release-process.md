@@ -170,7 +170,7 @@ Before merging:
 2. Review the commit history and changelog reconciliation.
 3. Confirm the package version is the requested next development version.
 4. Confirm the original RC branch remains unchanged.
-5. Run and pass the normal GitHub and Blossom CI.
+5. Run and pass GitHub CI.
 6. Mark the draft pull request ready for review.
 7. Obtain the normal approvals.
 8. Select **Rebase and merge**.

@@ -26,11 +26,14 @@ import math
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
 
 from physicsnemo.core.version_check import OptionalImport
+from physicsnemo.utils._chunked_sdpa import (
+    _chunked_decode_sdpa,
+    _chunked_encode_sdpa,
+)
 
 from .physics_attention import _project_input
 
@@ -70,8 +73,8 @@ def _flare_self_attention(
     G = q_global.to(dtype=x_mid.dtype).expand(x_mid.shape[0], -1, -1, -1)
     k = self_k(x_mid)
     v = self_v(x_mid)
-    z = F.scaled_dot_product_attention(G, k, v, scale=scale)
-    return F.scaled_dot_product_attention(k, G, z, scale=scale)
+    z = _chunked_encode_sdpa(G, k, v, scale=scale)
+    return _chunked_decode_sdpa(k, G, z, scale=scale)
 
 
 def _flare_self_attention_te(
@@ -371,13 +374,13 @@ class FLAREPlusPlus(nn.Module):
         )
 
         seeds = self.q_seed.to(dtype=x.dtype).expand(x.shape[0], -1, -1, -1)
-        queries = F.scaled_dot_product_attention(
-            seeds, query_k, query_v, scale=self.scale
-        )
-        routed_values = F.scaled_dot_product_attention(
+        # Two encodes (M queries over N keys/values), then one decode (N
+        # queries over M keys/values), as in :func:`_flare_self_attention`.
+        queries = _chunked_encode_sdpa(seeds, query_k, query_v, scale=self.scale)
+        routed_values = _chunked_encode_sdpa(
             queries, physical_k, physical_v, scale=self.scale
         )
-        output = F.scaled_dot_product_attention(
+        output = _chunked_decode_sdpa(
             physical_k, queries, routed_values, scale=self.scale
         )
         return output, physical_k

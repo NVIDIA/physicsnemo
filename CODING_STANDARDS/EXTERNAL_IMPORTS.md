@@ -170,7 +170,7 @@ because an optional dependency is missing.
   rules when introducing new dependencies or optional backends. Reviewers block
   changes that bypass `pyproject.toml`, break the dependency hierarchy, or ship
   unguarded imports; deviations require explicit justification.
-- **Import-linter enforcement.** `test/ci_tests/prevent_untracked_imports.py`
+- **Import-linter enforcement.** `physicsnemo_ci.prevent_untracked_imports` (from `NVIDIA/physicsnemo-testing`)
   and `.importlinter` translate these rules into automated checks. Import Linter
   fails CI when modules violate declared contracts (for example, high-level
   packages importing from disallowed lower layers or pulling in unapproved

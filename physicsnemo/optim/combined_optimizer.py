@@ -14,10 +14,70 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterator, MutableMapping
 from typing import Any, Callable, Sequence
 
 import torch
+from torch import Tensor
 from torch.optim import Optimizer
+
+
+class _CombinedState(MutableMapping):
+    r"""The per-parameter state of several optimizers, as one mapping.
+
+    ``state[p]`` reads and writes the state of ``p`` in the optimizer that
+    owns it, creating an empty entry there on first access as
+    :attr:`torch.optim.Optimizer.state` does. It looks up each optimizer's
+    ``state`` on every access, so it stays current after
+    :meth:`~torch.optim.Optimizer.load_state_dict` replaces them.
+    """
+
+    def __init__(self, optimizers: Sequence[Optimizer]):
+        self._optimizers = optimizers
+        self._owner = {
+            id(p): opt
+            for opt in optimizers
+            for g in opt.param_groups
+            for p in g["params"]
+        }
+
+    def _state_of(self, param: Tensor) -> dict[Tensor, Any]:
+        try:
+            return self._owner[id(param)].state
+        except KeyError:
+            raise KeyError(
+                "parameter is not in any of the combined optimizers"
+            ) from None
+
+    def __getitem__(self, param: Tensor) -> Any:
+        return self._state_of(param)[param]
+
+    # MutableMapping derives these from __getitem__, which would create an
+    # empty entry in the owner's defaultdict; like a single optimizer's state,
+    # membership and get() must not. (DCP's _init_optim_state checks
+    # bool(state), and dynamo checks `p not in optimizer.state`.)
+    def __contains__(self, param: object) -> bool:
+        opt = self._owner.get(id(param))
+        return opt is not None and param in opt.state
+
+    def get(self, param: Tensor, default: Any = None) -> Any:
+        return self[param] if param in self else default
+
+    def __setitem__(self, param: Tensor, value: Any) -> None:
+        self._state_of(param)[param] = value
+
+    def __delitem__(self, param: Tensor) -> None:
+        del self._state_of(param)[param]
+
+    def __iter__(self) -> Iterator[Tensor]:
+        for opt in self._optimizers:
+            yield from opt.state
+
+    def __len__(self) -> int:
+        return sum(len(opt.state) for opt in self._optimizers)
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
 
 
 class CombinedOptimizer(Optimizer):
@@ -59,9 +119,16 @@ class CombinedOptimizer(Optimizer):
     * **Dynamic Parameter Addition**: The ``add_param_group()`` method is not
       supported. To add parameters dynamically, add them to the individual
       optimizers before creating the CombinedOptimizer, or create a new instance.
-    * **State Access**: The ``state`` attribute inherited from the base class may
-      not accurately reflect the optimizer state. Access state through the
-      individual optimizers in the ``optimizers`` attribute instead.
+    * **State**: ``combined.state[p]`` is the state of ``p`` in the
+      underlying optimizer that owns it, and writes to it reach that
+      optimizer.
+    * **Checkpoints**: :meth:`state_dict` returns the standard
+      ``{"state", "param_groups"}`` format of a single optimizer, so the
+      distributed checkpoint utilities (for example with FSDP2) handle a
+      CombinedOptimizer like any other optimizer, and a checkpoint saved with
+      FSDP2 also loads without distributed training. (The other direction,
+      a checkpoint saved without distributed training loaded under FSDP2, is
+      limited by DCP's handling of integer keys, as for any optimizer.)
     * **Serialization**: The optimizer can be pickled and unpickled. When
       ``torch_compile_kwargs`` is provided, the compiled step functions are
       reconstructed during unpickling.
@@ -125,6 +192,11 @@ class CombinedOptimizer(Optimizer):
                     seen_params.add(param_id)
 
         self.optimizers = optimizers
+        # Join torch.amp.GradScaler's sync-free protocol only when every
+        # sub-optimizer does; ``step`` forwards ``grad_scale``/``found_inf``.
+        self._step_supports_amp_scaling = all(
+            getattr(opt, "_step_supports_amp_scaling", False) for opt in optimizers
+        )
         self._torch_compile_kwargs = torch_compile_kwargs
 
         ### Aggregate parameter groups from all optimizers
@@ -138,6 +210,7 @@ class CombinedOptimizer(Optimizer):
             super().__init__(param_groups, defaults={})
         finally:
             self._initializing = False
+        self.state = _CombinedState(optimizers)
 
         ### Setup step functions (optionally compiled)
         if torch_compile_kwargs is None:
@@ -190,15 +263,33 @@ class CombinedOptimizer(Optimizer):
         which returns ``float | None``. In practice, most closures return a
         ``torch.Tensor`` loss, and PyTorch optimizers that use the closure will
         call ``.item()`` on it internally before returning.
+
+        If every sub-optimizer supports :class:`torch.amp.GradScaler`'s
+        sync-free protocol (``_step_supports_amp_scaling``), so does this
+        wrapper: the ``grad_scale`` and ``found_inf`` attributes that the scaler
+        sets on it are forwarded to each sub-optimizer for the duration of its
+        step.
         """
+        amp_attrs = {
+            name: getattr(self, name)
+            for name in ("grad_scale", "found_inf")
+            if hasattr(self, name)
+        }
         loss = None
-        for step_fn in self.step_fns:
-            if closure is None:
-                step_fn()
-            else:
-                res = step_fn(closure)
-                if res is not None:
-                    loss = res
+        for opt, step_fn in zip(self.optimizers, self.step_fns):
+            for name, value in amp_attrs.items():
+                setattr(opt, name, value)
+            try:
+                if closure is None:
+                    step_fn()
+                else:
+                    res = step_fn(closure)
+                    if res is not None:
+                        loss = res
+            finally:
+                for name in amp_attrs:
+                    if hasattr(opt, name):
+                        delattr(opt, name)
 
         return loss
 
@@ -229,16 +320,23 @@ class CombinedOptimizer(Optimizer):
         )
 
     def state_dict(self) -> dict[str, Any]:
-        r"""Return the state of all optimizers as a dictionary.
+        r"""Return the state of all optimizers as one standard state dict.
 
-        The returned dictionary contains the state dictionaries of all underlying
-        optimizers, allowing the combined optimizer to be checkpointed and restored.
+        The result has the same ``{"state", "param_groups"}`` format as a
+        single :class:`torch.optim.Optimizer`'s, with the parameters numbered
+        in ``param_groups`` order across all optimizers. Each optimizer's own
+        :meth:`~torch.optim.Optimizer.state_dict` is used, so their packing
+        rules and hooks apply. The format is what
+        :func:`torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`
+        expects, so a checkpoint saved with FSDP2 has the same format as one
+        saved without distributed training, and also loads without it.
 
         Returns
         -------
         dict[str, Any]
-            A dictionary with a single key ``"optimizers"`` mapping to a list of
-            state dictionaries, one for each underlying optimizer in order.
+            A dictionary with keys ``"state"`` (per-parameter state, keyed by
+            parameter index) and ``"param_groups"`` (every optimizer's groups,
+            in order).
 
         Examples
         --------
@@ -250,47 +348,81 @@ class CombinedOptimizer(Optimizer):
         >>> opt2 = torch.optim.Adam([param2], lr=0.001)
         >>> combined_opt = CombinedOptimizer([opt1, opt2])
         >>> state = combined_opt.state_dict()
-        >>> list(state.keys())
-        ['optimizers']
-        >>> len(state["optimizers"])
-        2
+        >>> sorted(state.keys())
+        ['param_groups', 'state']
+        >>> [group["params"] for group in state["param_groups"]]
+        [[0], [1]]
         """
-        return {"optimizers": [opt.state_dict() for opt in self.optimizers]}
+        state: dict[Any, Any] = {}
+        param_groups: list[dict[str, Any]] = []
+        offset = 0
+        for opt in self.optimizers:
+            sd = opt.state_dict()
+            # Each optimizer numbers its parameters from 0; renumber them to
+            # follow the previous optimizers' parameters.
+            ids = sorted({i for g in sd["param_groups"] for i in g["params"]})
+            remap = {old: offset + new for new, old in enumerate(ids)}
+            offset += len(ids)
+            state.update({remap[k]: v for k, v in sd["state"].items()})
+            param_groups.extend(
+                {**g, "params": [remap[i] for i in g["params"]]}
+                for g in sd["param_groups"]
+            )
+        return {"state": state, "param_groups": param_groups}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         r"""Load the state of all optimizers from a dictionary.
 
-        This method restores the state of each underlying optimizer from the provided
-        state dictionary. The state dictionary must have been created by
-        ``state_dict()`` from a CombinedOptimizer with the same number of optimizers.
+        Accepts the standard format that :meth:`state_dict` returns, and the
+        ``{"optimizers": [...]}`` format that earlier versions saved. In the
+        standard format, the ``param_groups`` are split among the optimizers by
+        their number of groups, in order, and each optimizer loads its groups
+        and their parameters' state. The parameter keys may be indices or, as
+        :func:`torch.distributed.checkpoint.state_dict.set_optimizer_state_dict`
+        passes them, parameter names: each optimizer matches them to its
+        parameters by position.
 
         Parameters
         ----------
         state_dict : dict[str, Any]
             A dictionary containing optimizer states, as returned by
-            ``state_dict()``. Must contain an ``"optimizers"`` key mapping to
-            a list of state dictionaries.
+            ``state_dict()``.
 
         Raises
         ------
         ValueError
-            If the number of optimizers in ``state_dict`` does not match
-            the number of optimizers in this instance.
+            If the number of optimizers (earlier format) or of parameter groups
+            (standard format) in ``state_dict`` does not match this instance.
         KeyError
-            If ``state_dict`` does not contain the expected structure.
+            If ``state_dict`` has neither format.
 
         Notes
         -----
         After loading state, the ``param_groups`` attribute is refreshed to
-        reflect any changes in the underlying optimizers.
+        reflect the changes in the underlying optimizers.
         """
-        ### Validate state dict structure
-        if "optimizers" not in state_dict:
+        if "optimizers" in state_dict:
+            sub_state_dicts = self._split_legacy_state_dict(state_dict)
+        elif "param_groups" in state_dict:
+            sub_state_dicts = self._split_state_dict(state_dict)
+        else:
             raise KeyError(
-                "Expected state_dict to contain 'optimizers' key, "
-                f"but got keys: {list(state_dict.keys())}"
+                "Expected state_dict to contain 'state' and 'param_groups' keys "
+                f"(or 'optimizers' from an earlier version), but got keys: "
+                f"{list(state_dict.keys())}"
             )
 
+        ### Load state into each underlying optimizer
+        for opt, sd in zip(self.optimizers, sub_state_dicts):
+            opt.load_state_dict(sd)
+
+        ### Refresh param_groups to reflect the new ones
+        self.param_groups = [g for opt in self.optimizers for g in opt.param_groups]
+
+    def _split_legacy_state_dict(
+        self, state_dict: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        r"""Each optimizer's state dict from the earlier ``{"optimizers": [...]}`` format."""
         optimizer_states = state_dict["optimizers"]
         if len(optimizer_states) != len(self.optimizers):
             raise ValueError(
@@ -298,13 +430,51 @@ class CombinedOptimizer(Optimizer):
                 f"but this CombinedOptimizer has {len(self.optimizers)} optimizer(s). "
                 "Cannot load state from a different optimizer configuration."
             )
+        return list(optimizer_states)
 
-        ### Load state into each underlying optimizer
-        for opt, sd in zip(self.optimizers, optimizer_states):
-            opt.load_state_dict(sd)
+    def _split_state_dict(self, state_dict: dict[str, Any]) -> list[dict[str, Any]]:
+        r"""Each optimizer's state dict from the standard format."""
+        saved_groups = state_dict["param_groups"]
+        n_groups = [len(opt.param_groups) for opt in self.optimizers]
+        if len(saved_groups) != sum(n_groups):
+            raise ValueError(
+                f"State dict contains {len(saved_groups)} parameter group(s), "
+                f"but this CombinedOptimizer has {sum(n_groups)} "
+                f"({' + '.join(map(str, n_groups))} across its optimizers). "
+                "Cannot load state from a different optimizer configuration."
+            )
+        saved_state = state_dict.get("state", {})
+        sub_state_dicts = []
+        start = 0
+        for n in n_groups:
+            groups = saved_groups[start : start + n]
+            start += n
+            keys = [k for g in groups for k in g["params"]]
+            sub_state_dicts.append(
+                {
+                    "state": {k: saved_state[k] for k in keys if k in saved_state},
+                    "param_groups": groups,
+                }
+            )
+        return sub_state_dicts
 
-        ### Refresh param_groups to reflect any changes
-        self.param_groups = [g for opt in self.optimizers for g in opt.param_groups]
+    def __reduce__(
+        self,
+    ) -> tuple[type, tuple[Sequence[Optimizer], dict[str, Any] | None]]:
+        r"""Pickle the optimizer as the arguments that construct it.
+
+        :class:`torch.optim.Optimizer` pickles only its ``defaults``,
+        ``state``, and ``param_groups``, which would drop the wrapped
+        optimizers. Unpickling, and :func:`copy.deepcopy`, instead construct
+        a new ``CombinedOptimizer`` from the copied optimizers, which also
+        compiles its step functions again.
+
+        Returns
+        -------
+        tuple
+            The class, and the arguments to construct it with.
+        """
+        return type(self), (self.optimizers, self._torch_compile_kwargs)
 
     def __repr__(self) -> str:
         r"""Return a string representation of the CombinedOptimizer.

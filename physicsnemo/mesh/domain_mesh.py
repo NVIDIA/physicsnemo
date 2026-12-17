@@ -836,7 +836,7 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
             components, point_weights, control_points, "control_points"
         )
 
-        from physicsnemo.nn.functional.geometry.deform import morph_points
+        from physicsnemo.mesh.transformations.deform._kernels import morph_points
 
         def apply_field(
             combined_points: Float[torch.Tensor, "n_points n_spatial_dims"],
@@ -962,11 +962,11 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
                 "a common point_data key/path, not a raw tensor"
             )
 
+        from physicsnemo.mesh.transformations.deform._kernels import (
+            radial_basis_function_deform_points,
+        )
         from physicsnemo.mesh.transformations.deform._utils import (
             _resolve_domain_point_weights,
-        )
-        from physicsnemo.nn.functional.geometry.deform import (
-            radial_basis_function_deform_points,
         )
 
         components: list[tuple[str, Mesh]] = [("interior", self.interior)]
@@ -1108,11 +1108,13 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
                 "point_data key/path, not a raw tensor"
             )
 
+        from physicsnemo.mesh.transformations.deform._kernels import (
+            free_form_deform_points,
+        )
         from physicsnemo.mesh.transformations.deform._utils import (
             _resolve_domain_point_weights,
         )
         from physicsnemo.mesh.transformations.deform.ffd import _default_lattice_box
-        from physicsnemo.nn.functional.geometry.deform import free_form_deform_points
 
         components: list[tuple[str, Mesh]] = [("interior", self.interior)]
         components.extend(
@@ -1425,9 +1427,10 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
         raise_on_error : bool, optional
             Raise ``ValueError`` on first error vs return report.
         check_self_intersection : bool, optional
-            Request self-intersection checks for every component. This option
-            is keyword-only and not yet implemented; passing ``True`` raises
-            ``NotImplementedError``.
+            Check each mesh for pairs of its own triangles that intersect (see
+            :meth:`Mesh.validate`). Meshes that are not triangle meshes in 3D,
+            such as a tetrahedral interior, are skipped. Intersections between
+            two different meshes are not checked. Keyword-only.
 
         Returns
         -------
@@ -1440,12 +1443,6 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
             - ``"boundaries"``: ``dict[str, Mapping[str, ...]]`` of per-boundary
               reports.
             - ``"valid"``: ``bool``, ``True`` only if all meshes pass validation.
-
-        Raises
-        ------
-        NotImplementedError
-            If ``check_self_intersection=True`` because component-level
-            self-intersection checking is not yet implemented.
         """
         kwargs: dict[str, Any] = dict(
             check_degenerate_cells=check_degenerate_cells,

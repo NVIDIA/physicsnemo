@@ -37,9 +37,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 from jaxtyping import Float, Int
 
+from physicsnemo.mesh.utilities._knn import knn
 from physicsnemo.mesh.utilities._normalization import safe_normalize
 from physicsnemo.mesh.utilities._scatter_ops import scatter_aggregate
-from physicsnemo.nn.functional.neighbors import knn
 
 if TYPE_CHECKING:
     from physicsnemo.mesh.mesh import Mesh
@@ -84,10 +84,6 @@ def partition_cells(
     cells discretize the continuous surface, and their nearest-seed assignment
     approximates the Voronoi partition.  The approximation is exact when the
     original mesh is infinitely fine relative to the seed spacing.
-
-    The nearest-neighbor search uses :func:`~physicsnemo.nn.functional.neighbors.knn`
-    which auto-dispatches to the optimal backend (cuML on GPU, scipy KDTree
-    on CPU) for O(M log N) query complexity.
 
     Parameters
     ----------
@@ -163,7 +159,6 @@ def partition_cells(
     has_normals = mesh.codimension == 1
 
     ### Assign each cell to its nearest seed via kNN search (k=1).
-    # Auto-dispatches: cuML on GPU, scipy KDTree on CPU.
     assignments, _ = knn(seeds, cell_centroids, k=1)
     assignments = assignments.squeeze(1)
 
