@@ -22,11 +22,9 @@ import math
 
 import torch
 import warp as wp
+from physicsnemo_ops.torch import farthest_point_sampling
 
 from physicsnemo.core.function_spec import FunctionSpec
-from physicsnemo.nn.functional.geometry.farthest_point_sampling import (
-    farthest_point_sampling,
-)
 from physicsnemo.utils import weighted_multinomial
 from physicsnemo.utils._index_tuple_ops import unique_index_tuples, unique_rows
 
@@ -81,7 +79,6 @@ def _select_fps_centroids(
     selected = farthest_point_sampling(
         candidates,
         n_clusters,
-        random_start=False,
     )
     return candidates[selected].clone()
 
