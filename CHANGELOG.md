@@ -193,6 +193,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The deprecated `physicsnemo.experimental.models.flare` and
+  `physicsnemo.experimental.nn.flare_attention` modules, and the `FLARE` name in
+  `physicsnemo.experimental.nn`. FLARE has been in `physicsnemo.models.flare`
+  and `physicsnemo.nn` since 2.2.0; import it from there. Saved FLARE
+  checkpoints still load.
 - The `transformer_models` external aerodynamics example drops its unused
   `deprecated/` folder and `src/preprocess.py`, which nothing imported.
   `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
