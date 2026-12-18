@@ -193,6 +193,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The deprecated `physicsnemo.experimental.models.geotransolver` package
+  (`GeoTransolver`, the context projector classes and the `GALE` re-exports).
+  GeoTransolver has been in `physicsnemo.models.geotransolver`, and GALE in
+  `physicsnemo.nn`, since 2.2.0; import them from there. Saved GeoTransolver
+  checkpoints still load.
 - The `transformer_models` external aerodynamics example drops its unused
   `deprecated/` folder and `src/preprocess.py`, which nothing imported.
   `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
