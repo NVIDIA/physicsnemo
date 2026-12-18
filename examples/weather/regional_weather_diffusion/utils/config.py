@@ -67,17 +67,55 @@ class PerfConfig:
 
 
 @dataclass(config={"extra": "forbid"})
-class OptimizerConfig:
-    """Optimizer configuration: cfg.training.optimizer"""
+class MuonConfig:
+    """Muon configuration: cfg.training.optimizer.muon (used when name == "muon")"""
 
-    name: Literal["adam", "adamw"] | tuple[str, dict[str, Any]] = (
-        "adam"  # Optimizer type: "adam", "adamw"
+    lr: float | None = Field(
+        default=None, gt=0
+    )  # Muon learning rate, None to use optimizer.lr
+    weight_decay: float | None = Field(
+        default=None, ge=0.0
+    )  # Muon decoupled weight decay, None to use optimizer.weight_decay
+    momentum: float = Field(default=0.95, ge=0.0, lt=1.0)  # Momentum factor
+    nesterov: bool = True  # Use Nesterov momentum
+    ns_steps: int = Field(default=5, ge=1, lt=100)  # Number of Newton-Schulz iterations
+    ns_coefficients: tuple[float, float, float] = (
+        3.4445,
+        -4.775,
+        2.0315,
+    )  # Newton-Schulz quintic coefficients (a, b, c)
+    eps: float = Field(default=1.0e-7, gt=0.0)  # Newton-Schulz normalization floor
+    adjust_lr_fn: Literal["original", "match_rms_adamw"] = (
+        "match_rms_adamw"  # Shape-dependent LR scaling; "match_rms_adamw" allows sharing the AdamW LR
+    )
+    include: list[str] = Field(
+        default=["blocks."]
+    )  # 2-D params whose name contains any of these are optimized by Muon
+    exclude: list[str] = Field(
+        default=[]
+    )  # ... unless their name contains any of these
+    min_dim: int = Field(
+        default=0, ge=0
+    )  # 2-D params whose smaller side is below this are optimized by AdamW
+
+
+@dataclass(config={"extra": "forbid"})
+class OptimizerConfig:
+    """Optimizer configuration: cfg.training.optimizer
+
+    With name "muon", Muon optimizes the 2-D weights selected by ``muon`` and
+    AdamW (with the Adam settings below) optimizes all other parameters.
+    """
+
+    name: Literal["adam", "adamw", "muon"] | tuple[str, dict[str, Any]] = (
+        "adam"  # Optimizer type: "adam", "adamw", "muon"
     )
     lr: float = Field(default=4e-4, gt=0)  # Initial learning rate
     betas: tuple[float, float] = (0.9, 0.999)  # Adam beta parameters
     weight_decay: float = Field(default=0.0, ge=0.0)  # Weight decay (L2 regularization)
     eps: float = Field(default=1.0e-8, gt=0.0)  # Adam epsilon for numerical stability
     fused: bool = True  # Use fused CUDA kernel (faster)
+    muon: MuonConfig = Field(default=MuonConfig())  # Muon settings (name == "muon")
 
 
 @dataclass(config={"extra": "allow"})
