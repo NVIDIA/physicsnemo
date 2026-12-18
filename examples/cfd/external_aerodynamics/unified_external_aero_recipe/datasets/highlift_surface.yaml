@@ -91,8 +91,22 @@ pipeline:
         tau_wall:    {type: scalar, mean: [0.00, 0.00, 0.00], std: 0.003}
     # Terminal: convert the surface Mesh into a DomainMesh per the recipe
     # contract. cell_data_targets are auto-injected from the `targets:` block.
-    - _target_: ${dp:MeshToDomainMesh}
+    # SurfaceMeshToDomainMesh is MeshToDomainMesh on this Mesh, and also keeps
+    # the far field below when a model config adds it.
+    - _target_: ${dp:SurfaceMeshToDomainMesh}
       interior_points: cell_centroids
+
+# The CFD domain is the half space y >= 0 (the wing's side of its symmetry
+# plane) inside a hemisphere about the files' origin, whose far field most case
+# files do not store. Its radius is the extent along x and z of the stored
+# volume meshes, in inches. A model that reads the far field adds it with
+# AddHemisphereBoundaries in dataset_prepend_transforms, in the files' raw
+# coordinates (see conf/model/isla_surface_highlift.yaml). The other models'
+# samples hold the wing alone.
+domain_hemisphere:
+  radius: 24533.41796875
+  theta_resolution: 64   # points around the equator
+  phi_resolution: 32     # points from the equator to the pole
 
 targets:
   pressure: scalar
