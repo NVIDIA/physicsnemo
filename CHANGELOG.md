@@ -175,6 +175,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: a NaN in any surface cell now gives that
   sample NaN force coefficients, where it used to skip the cell. The force
   summary leaves such samples out, as the field metrics do, and counts them.
+- On Linux, `MeshReader` and `DomainMeshReader` now ask the kernel to read
+  ahead the subsampled rows of a memory-mapped point cloud before gathering
+  them. This shortens the wait for rows that are not yet cached on network
+  storage such as NFS.
 
 ### Deprecated
 
