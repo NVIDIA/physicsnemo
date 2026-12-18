@@ -1149,6 +1149,16 @@ dataset indices and handles distributed sampling across ranks.
    for a wing at a positive angle of attack. If it is negative, set
    `inward`. With zero pressure, `CD` must be positive. If it is negative,
    set `fluid`.
+
+   `infer.py` checks `surface_normals_point` against the sign of the
+   vehicle's enclosed volume and raises when that measurement is conclusive
+   and disagrees. An open surface draws a conclusion only when its holes
+   are small next to its enclosed volume. A half model is measured about its
+   `symmetry` boundary, when the sample has one. A vehicle that carries
+   effective cell measures draws no conclusion: any subsample, and any
+   `point_sets` read with `retain_cells_as`, even one that keeps every cell.
+   A subsample can be one patch of the surface, such as a cavity, which can
+   enclose the opposite sign.
 9. Run `python src/train.py model=<some_model> dataset=<your_new_dataset>`.
 
 No Python code changes are needed.
@@ -1196,7 +1206,7 @@ adds no host sync. Off GPU it equals `step_time_s`. Compare speed by
 | `src/loss.py` | `LossCalculator` — TensorDict-based loss for mixed scalar/vector fields. Supports Huber, MSE, relative MSE. Optional `field_weights` per-field multiplicative weights. Normalizes total loss by number of output channels. |
 | `src/metrics.py` | `MetricCalculator` — TensorDict-based metrics (relative L1, relative L2, MAE) with optional distributed all-reduce; reports per-field and per-component (x/y/z) metrics for vector fields. `resolve_metrics(cfg)` reads the recipe-side `cfg.metrics`. |
 | `src/output_normalize.py` | `normalize_output_to_tensordict` (Mesh -> `point_data.select`, tensor -> per-target slicing via `split_concat_by_target`) and `require_output_type(cfg)`. Tensorboard-free so the unit tests can import it directly. |
-| `src/forces.py` | Integrated aerodynamic force/moment coefficients from surface predictions. `force_moment_coefficients` integrates the traction on the body over the vehicle with `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients` (`-Cp*n + Cf`, with the signs set by the dataset YAML's `surface_normals_point` and `wall_shear_acts_on`), projected onto drag/lift/side + roll/pitch/yaw axes; `ForceContext` / `ForceAccumulator` wrap the per-run config + accumulation. |
+| `src/forces.py` | Integrated aerodynamic force/moment coefficients from surface predictions. `force_moment_coefficients` integrates the traction on the body over the vehicle with `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients` (`-Cp*n + Cf`, with the signs set by the dataset YAML's `surface_normals_point` and `wall_shear_acts_on`), projected onto drag/lift/side + roll/pitch/yaw axes; `ForceContext.coefficients` first checks the declared orientation with `enclosed_volume_evidence`; `ForceContext` / `ForceAccumulator` wrap the per-run config + accumulation. |
 | `src/utils.py` | Shared helpers: `build_muon_optimizer` (Muon+AdamW via `CombinedOptimizer`), `field_dim`, `align_scalar_shapes`, `validate_field_coverage`, `set_seed`, plus the cross-cutting runtime helpers `get_autocast_context` (+ `Precision`), `recursive_to_device`, `resolve_dict`, and `make_jsonl_logger`. |
 | `src/train.py` | Training loop with DDP, mixed precision, checkpointing, TensorBoard + JSONL logging, I/O benchmarking (`benchmark_io=true`), and profiling. (Dataloader assembly now lives in `datasets.build_dataloaders`.) |
 | `src/infer.py` | Inference companion: loads a checkpoint, runs a split, writes physical-unit predictions back as native `.pdmsh` `DomainMesh`es, reports training-space metrics, and (surface cases) integrated CD/CL/CM force coefficients. Imports nothing from `train.py`. |
