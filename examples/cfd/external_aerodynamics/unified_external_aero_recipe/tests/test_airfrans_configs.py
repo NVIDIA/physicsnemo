@@ -224,3 +224,67 @@ def test_inference_returns_the_targets_to_physical_units(case_root):
     stored = DomainMesh.load(case_root / CASE / f"{CASE}.pdmsh").interior.point_data
     for name in TARGETS:
         torch.testing.assert_close(out[name], stored[name][_rows(sample)])
+
+
+def test_training_and_inference_report_no_out_of_plane_metrics(case_root, tmp_path):
+    """The velocity has a z component on the plane z = 0, so ``train.py``'s
+    validation and ``infer.py`` report per-axis velocity metrics for x and y
+    only, beside the joint velocity metric."""
+    import json
+    import shutil
+
+    pytest.importorskip("tensorboard")
+    import train
+
+    root = tmp_path / "data"
+    shutil.copytree(case_root, root)
+    (root / "manifest.json").write_text(json.dumps({"full_train": [CASE]}))
+    small = [f"model.{k}={v}" for k, v in (("n_layers", 1), ("n_hidden", 16))]
+    small += ["model.n_head=2", "model.slice_num=4", f"sampling_resolution={K}"]
+    common = [
+        "model=transolver_volume_airfrans",
+        "dataset=airfrans_volume",
+        f"+dataset_overrides.train_datadir={root}",
+        "train_split=full_train",
+        "run_id=run",
+        "precision=float32",
+        "dataloader.pin_memory=false",
+        *small,
+    ]
+    conf = str(_RECIPE_ROOT / "conf")
+    with initialize_config_dir(config_dir=conf, version_base=None):
+        train_cfg = compose(
+            config_name="train",
+            overrides=[
+                *common,
+                "val_split=full_train",
+                "compile=false",
+                "training.num_epochs=1",
+                f"output_dir={tmp_path / 'runs'}",
+            ],
+        )
+        infer_cfg = compose(
+            config_name="infer",
+            overrides=[
+                *common,
+                "infer_split=full_train",
+                f"checkpoint_dir={tmp_path / 'runs'}",
+                f"output_dir={tmp_path / 'inference'}",
+            ],
+        )
+    train.main(train_cfg)
+    infer.main(infer_cfg)
+
+    records = [
+        json.loads(line)
+        for log in sorted(tmp_path.glob("*/run/*.jsonl"))
+        for line in log.read_text().splitlines()
+    ]
+    keys = {
+        key
+        for r in records
+        if r["phase"] in ("val_step", "val_summary", "infer_step", "infer_summary")
+        for key in r.get("metrics", r)
+    }
+    assert {"velocity_x_l2", "velocity_y_l2", "velocity_l2", "pressure_l2"} <= keys
+    assert not any(k.startswith("velocity_z") for k in keys)

@@ -1036,6 +1036,7 @@ def build_dataloaders(
     first_target_sources: dict[str, str] | None = None
     first_targets: dict[str, str] | None = None
     first_metrics: list[str] | None = None
+    first_metric_dims: int | None = None
 
     for ds_name in dataset_names:
         config_path = recipe_root / "datasets" / f"{ds_name}.yaml"
@@ -1089,15 +1090,25 @@ def build_dataloaders(
             ds_sources = {
                 n: ds_sources.get(n, f"interior.point_data.{n}") for n in ds_targets
             }
+        ### A dataset embedded in a lower-dimensional space (AirfRANS: the
+        ### plane z = 0) caps the per-component metrics at its axes.
+        ds_metric_dims = OmegaConf.select(ds_yaml, "metric_spatial_dims", default=3)
         if first_targets is None:
             first_targets, first_metrics = ds_targets, ds_metrics
             first_target_sources = ds_sources
+            first_metric_dims = ds_metric_dims
         else:
             if ds_sources != first_target_sources:
                 raise ValueError(
                     f"Dataset {ds_name!r} declares target_sources={ds_sources!r}, "
                     f"which does not match the first dataset's "
                     f"{first_target_sources!r}."
+                )
+            if ds_metric_dims != first_metric_dims:
+                raise ValueError(
+                    f"Dataset {ds_name!r} declares metric_spatial_dims="
+                    f"{ds_metric_dims}, which does not match the first "
+                    f"dataset's {first_metric_dims}."
                 )
             validate_dataset_consistency(
                 ds_name,
@@ -1294,5 +1305,6 @@ def build_dataloaders(
     dataset_info = {
         "targets": first_targets or {},
         "target_sources": first_target_sources,
+        "metric_spatial_dims": first_metric_dims,
     }
     return train_loader, val_loader, normalizer, dataset_info
