@@ -505,6 +505,26 @@ ${output_dir}/${run_id}/
   `physicsnemo.metrics.cae.surface_forces` for the integration.
 - Inference runs at full mesh resolution by default (a large
   `sampling_resolution` makes the reader's subsample a no-op).
+- **Area-law scoring** (DrivAerML surface): `drivaer_ml_surface_area`
+  feeds the model cells drawn with probability proportional to their area,
+  so its input points sample the surface uniformly whatever the mesher's
+  refinement. `AreaPoissonSubsampleMesh` keeps about `sampling_resolution`
+  cells from a 1,000,000-cell reader pool, which bounds memory, and
+  divides each kept cell's measure by its inclusion probability. The metrics
+  are measure-weighted on both dataset files, so comparing the error with
+  that on `drivaer_ml_surface` at the same `sampling_resolution` shows how
+  much the model depends on the point density it is given. Set
+  `sampling_resolution` below 1,000,000: at infer's default, the draw keeps
+  the pool unchanged. The pool is the reader's contiguous cell block, as in
+  `drivaer_ml_surface`, so it covers the whole surface only on files whose
+  stored cells are spatially mixed, as the DrivAerML files' are.
+
+  ```bash
+  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_area \
+      run_id=<the trained run_id> sampling_resolution=200000
+  ```
+
+  The kept count varies per sample.
 
 ### Benchmark datapipe throughput
 
