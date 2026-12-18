@@ -307,7 +307,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_highlift,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -567,7 +567,7 @@ unified_external_aero_recipe/
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
-      isla_{surface,surface_shift_suv,volume,volume_joint}.yaml
+      isla_{surface,surface_highlift,surface_shift_suv,volume,volume_joint}.yaml
       domino_{surface,volume}.yaml
   datasets/                    # one file per dataset (loaded at runtime
                                #  by load_dataset_config, NOT by Hydra)
@@ -820,6 +820,7 @@ python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume 
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
 python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
+python src/train.py model=isla_surface_highlift dataset=highlift_surface
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
@@ -926,10 +927,32 @@ the dataset files and the other models' samples stay as they are.
   `outlet`, `floor`, `side_walls` and `roof` in the files' raw metres,
   before any augmentation, so every transform moves the box with the
   vehicle.
+- `isla_surface_highlift` predicts HiLift's five wing fields at the wing's
+  cells. Most HiLift case files store the wing alone, while the CFD domain
+  is the half space `y >= 0` inside a hemisphere. The dataset file holds the
+  hemisphere as `domain_hemisphere` constants, and the config's
+  `dataset_prepend_transforms: [AddHemisphereBoundaries]` builds it in the
+  files' raw inches, split into `inlet` and `outlet` by each case's
+  `U_inf`. The config also reads the symmetry plane `y = 0` as `symmetry`
+  (`dataset_reader_overrides: {domain_boundaries: [symmetry]}`), which the
+  case files do not store either. Build it into each case once:
+
+  ```bash
+  python tools/build_symmetry_plane.py <highlift_aero_ml dir> [--jobs N]
+  ```
+
+  For each case the tool reads the whole stored wing and takes the loops
+  where its root meets `y = 0`. It meshes the plane between them and the far
+  field's equator with no point of its own, so the plane shares every edge
+  with both, and writes it beside the wing as `boundaries/symmetry`. It
+  needs wings that are closed except at their root, and refuses any other
+  case by name. After a change to `domain_hemisphere`, rerun it with
+  `--overwrite`. The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
-DrivAerML files wind the vehicle with its normals into the body, so the
-three DrivAerML configs append `FlipBoundaryOrientation` for the vehicle.
+DrivAerML and HiLift files wind the vehicle with its normals into the body,
+so the three DrivAerML configs and the HiLift config append
+`FlipBoundaryOrientation` for the vehicle.
 They then declare `dataset_overrides: {surface_normals_point: outward}`, so
 the force coefficients keep their sign. The SHIFT-SUV files wind the vehicle
 into the fluid already. All ISLA configs use the `warmup_cosine` schedule,
