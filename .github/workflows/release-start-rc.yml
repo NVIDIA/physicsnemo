@@ -100,7 +100,7 @@ jobs:
             git fetch --no-tags origin \
               "refs/heads/$rc_branch:refs/remotes/origin/$rc_branch"
             existing_version="$(
-              git show "origin/$rc_branch:physicsnemo/__init__.py" |
+              git show "origin/$rc_branch:physicsnemo/_framework_version.py" |
                 sed -n 's/^__version__ = "\([^"]*\)"$/\1/p'
             )"
             existing_heading="$(
@@ -130,7 +130,7 @@ jobs:
             --release-version "$RELEASE_VERSION" \
             --release-date "$RELEASE_DATE"
           git diff --check
-          git add CHANGELOG.md physicsnemo/__init__.py
+          git add CHANGELOG.md physicsnemo/_framework_version.py
           git config user.name "github-actions[bot]"
           git config user.email \
             "41898282+github-actions[bot]@users.noreply.github.com"

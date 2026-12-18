@@ -23,7 +23,7 @@
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 import os
 
-from physicsnemo import __version__ as version
+from physicsnemo._framework_version import __version__ as version
 
 project = "NVIDIA PhysicsNeMo"
 copyright = "2023, NVIDIA PhysicsNeMo Team"

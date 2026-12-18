@@ -12,7 +12,7 @@ If you are about to name a class, file, or example, **run at least one search be
 
 ```
 Read <root>/pyproject.toml                  # check name == "nvidia-physicsnemo"
-Glob <root>/physicsnemo/__init__.py         # must exist
+Glob <root>/physicsnemo/models/__init__.py  # must exist
 Glob <root>/examples/README.md              # usually exists
 ```
 

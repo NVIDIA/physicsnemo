@@ -14,19 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Thread-correct check for whether the current code is being traced."""
 
-import torch
+"""Version of the ``nvidia-physicsnemo`` distribution.
 
+``physicsnemo.__version__`` is the version of ``nvidia-physicsnemo-core``, which
+owns ``physicsnemo/__init__.py``. The release tooling reads and writes this file.
+"""
 
-def is_tracing() -> bool:
-    """Return whether the current code is being traced into a graph.
-
-    True while Dynamo traces the current frame or while ``torch.export`` runs,
-    which is what ``torch.compiler.is_compiling()`` meant before torch 2.13.
-    False in eager code, including other threads while one thread compiles:
-    since torch 2.13, ``is_compiling()`` stays True in every thread for a
-    whole compile session, so it must not guard code that data-loading
-    threads run eagerly.
-    """
-    return torch.compiler.is_dynamo_compiling() or torch.compiler.is_exporting()
+__version__ = "2.4.0a0"
