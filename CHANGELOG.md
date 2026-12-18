@@ -300,6 +300,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `MeshReader` loads uncompressed `.vtu` samples through
+  `physicsnemo.mesh.io.from_vtu` when its `pattern` matches them, so cell and
+  point subsampling read only the rows they touch, as for `.pmsh`.
 - Unified external aero recipe: adds AB-UPT surface, volume, and joint
   configurations calling the library model directly, configurable independent
   point-set sampling in `DomainMeshReader`, and grouped tensor outputs for
