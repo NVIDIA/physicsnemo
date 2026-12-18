@@ -148,7 +148,7 @@ jobs:
               git fetch --no-tags origin \
                 "refs/heads/$candidate:refs/remotes/origin/$candidate"
               candidate_version="$(
-                git show "origin/$candidate:physicsnemo/__init__.py" |
+                git show "origin/$candidate:physicsnemo/_framework_version.py" |
                   sed -n 's/^__version__ = "\([^"]*\)"$/\1/p'
               )"
               candidate_heading="$(
@@ -189,7 +189,7 @@ jobs:
           python3 tools/release.py prepare-mergeback \
             --next-dev-version "$NEXT_DEV_VERSION"
           git diff --check
-          git add CHANGELOG.md physicsnemo/__init__.py
+          git add CHANGELOG.md physicsnemo/_framework_version.py
           git config user.name "github-actions[bot]"
           git config user.email \
             "41898282+github-actions[bot]@users.noreply.github.com"
