@@ -303,7 +303,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Allows TensorDict 0.16 (`tensordict[zarr]>=0.15.3,<0.17.0`), and the lock
   file installs 0.16.0. With TensorDict 0.16, `Mesh.load()`,
-  `DomainMesh.load()` and `TensorDict.load_memmap()` raise for a saved
+  `DomainMesh.load()`, and `TensorDict.load_memmap()` raise for a saved
   non-tensor value that JSON cannot store, such as bytes or a NumPy array,
   unless you pass `allow_pickle=True`. They also raise for a tensor file
   shorter than its `meta.json`, as after an interrupted copy, where they
