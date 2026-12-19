@@ -147,7 +147,6 @@ physicsnemo/nn/functional/neighbors/radius_search/ @coreyjadams @peterdsharpe @l
 physicsnemo/nn/functional/equivariant_ops.py @peterdsharpe @loliverhennigh
 physicsnemo/nn/functional/natten.py @pzharrington
 physicsnemo/nn/functional/geometry/sdf.py @peterdsharpe @loliverhennigh
-physicsnemo/nn/functional/geometry/deform/ @mehdiataei @loliverhennigh
 
 # Module layers
 physicsnemo/nn/module/ @loliverhennigh @coreyjadams @mnabian
@@ -224,6 +223,8 @@ physicsnemo/utils/profiling/ @coreyjadams
 # ==============================================================================
 
 physicsnemo/mesh/ @peterdsharpe
+physicsnemo/mesh/deformation/ @mehdiataei @loliverhennigh @peterdsharpe
+physicsnemo/mesh/remeshing/ @mehdiataei @peterdsharpe
 physicsnemo/mesh/transformations/deform/ @mehdiataei @loliverhennigh @peterdsharpe
 
 # ==============================================================================
@@ -514,6 +515,8 @@ test/metrics/
 
 test/active_learning/ @laserkelvin @dallasfoster
 test/mesh/ @peterdsharpe
+test/mesh/deformation/ @mehdiataei @peterdsharpe
+test/mesh/remeshing/ @mehdiataei @peterdsharpe
 test/optim/ @peterdsharpe
 test/diffusion/ @CharlelieLrt
 test/utils/
