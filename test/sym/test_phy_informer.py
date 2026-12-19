@@ -312,6 +312,31 @@ def test_residuals_meshless_fd(general_setup):
         assert error < 0.5, f"Meshless FD gradient error too high for {key}: {error}"
 
 
+@pytest.mark.parametrize("method", ["finite_difference", "spectral"])
+def test_batched_grid_residuals(device, method):
+    """Compare two flows evaluated together and separately"""
+    informer = PhysicsInformer(
+        required_outputs=["continuity", "momentum_x"],
+        equations=NavierStokes(),
+        grad_method=method,
+        fd_dx=1.0,
+        device=device,
+    )
+    u = torch.randn(2, 1, 8, 8, 8, device=device, requires_grad=True)
+    zeros = torch.zeros_like(u)
+    inputs = {"u": u, "v": zeros, "w": zeros, "p": zeros}
+    batch = informer.forward(inputs)
+    for i in range(len(u)):
+        single = informer.forward({k: v[i : i + 1] for k, v in inputs.items()})
+        for key in single:
+            torch.testing.assert_close(batch[key][i : i + 1], single[key])
+
+    # Only the second flow should receive a gradient from its loss
+    batch["continuity"][1].square().mean().backward()
+    assert u.grad[0].count_nonzero() == 0
+    assert u.grad[1].count_nonzero() > 0
+
+
 @pytest.mark.parametrize("general_setup", ["cuda"], indirect=True)
 def test_residuals_finite_difference(general_setup):
     coords, coords_unstructured, residuals_analytical, model = general_setup
