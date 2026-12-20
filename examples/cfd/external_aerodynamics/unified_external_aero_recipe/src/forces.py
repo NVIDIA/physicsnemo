@@ -37,9 +37,9 @@ Conventions and assumptions:
   surface must be wound consistently. :meth:`ForceContext.coefficients`
   checks the declaration against the sign of the vehicle's enclosed volume
   (:func:`enclosed_volume_evidence`) and raises when the measurement is
-  conclusive and disagrees. A half model is measured about its
-  ``symmetry`` boundary, when the sample has one. A vehicle that carries
-  effective cell measures draws no conclusion: any subsample, and any
+  conclusive and disagrees. A half model such as HiLift's wing, open at its
+  symmetry plane, draws no conclusion, so its declaration stands. Nor does a
+  vehicle that carries effective cell measures: any subsample, and any
   ``point_sets`` read with ``retain_cells_as``, even one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
@@ -185,9 +185,7 @@ def force_moment_coefficients(
     return dict(zip(COEFFICIENT_NAMES, values.tolist()))
 
 
-def enclosed_volume_evidence(
-    vehicle: Mesh, symmetry_plane: Mesh | None = None
-) -> Float[torch.Tensor, "2"]:
+def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
     r"""The vehicle's signed enclosed volume and the margin its sign must clear.
 
     Returns :math:`(V, B)` as one float64 tensor on the vehicle's device, without
@@ -204,11 +202,9 @@ def enclosed_volume_evidence(
     to its enclosed volume. Openings that face opposite ways, such as an inlet
     and an outlet, cancel in it, so they are not caught.
 
-    A half model is open at its symmetry plane. Given ``symmetry_plane``,
-    :math:`\mathbf{x}_0` is the box center projected onto the plane, where the
-    missing cap adds nothing to :math:`V`. Moving :math:`\mathbf{x}_0` within the
-    plane changes :math:`V` only through :math:`\mathbf{S}`'s in-plane part, so
-    :math:`B` uses that part. A plane without cells counts as no plane.
+    A half model is open at its symmetry plane. That is one planar hole, so any
+    conclusion it draws is right. HiLift's wing draws none, so its declaration
+    stands.
 
     A subsampled vehicle, one that carries effective cell measures, draws no
     conclusion (:math:`V = 0`, :math:`B = \infty`): a patch of a surface, such as
@@ -236,15 +232,6 @@ def enclosed_volume_evidence(
     net = area_vectors.sum(0)  # (3,)
     lower, upper = torch.aminmax(vehicle.points.to(dtype), dim=0)
     x0 = (lower + upper) / 2
-    if symmetry_plane is not None and symmetry_plane.n_cells > 0:
-        ### Align each cell's normal with the first one's, so the plane's
-        ### winding does not matter.
-        normals = symmetry_plane.cell_normals.to(dtype)
-        normal = (normals * torch.sign(normals @ normals[0]).unsqueeze(-1)).sum(0)
-        normal = normal / normal.norm()
-        on_plane = symmetry_plane.cell_centroids.to(dtype).mean(0)
-        x0 = x0 - ((x0 - on_plane) @ normal) * normal
-        net = net - (net @ normal) * normal
     centroids = vehicle.cell_centroids.to(dtype)
     volume = ((centroids - x0) * area_vectors).sum() / 3
     return torch.stack([volume, (upper - lower).norm() * net.norm() / 3])
@@ -411,8 +398,7 @@ class ForceContext:
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
         A conclusive enclosed volume that contradicts ``surface_normals_point``
-        raises (see :func:`check_surface_normals_point`). A half model is
-        measured about the sample's ``symmetry`` boundary, when it has one.
+        raises (see :func:`check_surface_normals_point`).
         """
         if "vehicle" not in domain.boundary_names:
             return None
@@ -445,12 +431,7 @@ class ForceContext:
         true_coeff = by_source_fields(true_pts.float(), target_sources, unnorm)
 
         gd = domain.global_data
-        symmetry = (
-            domain.boundaries["symmetry"]
-            if "symmetry" in domain.boundary_names
-            else None
-        )
-        evidence = enclosed_volume_evidence(vehicle, symmetry)
+        evidence = enclosed_volume_evidence(vehicle)
         ### One read for the orientation check and the length scale.
         reads = [evidence] + (
             [gd["L_ref"].reshape(1).to(evidence)] if "L_ref" in gd else []

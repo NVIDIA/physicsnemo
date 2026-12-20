@@ -36,7 +36,7 @@ from omegaconf import OmegaConf
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus import set_cell_measures
-from physicsnemo.mesh.primitives.surfaces import hemisphere, plane, sphere_icosahedral
+from physicsnemo.mesh.primitives.surfaces import hemisphere, sphere_icosahedral
 from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
 
 
@@ -286,16 +286,16 @@ def _reversed(mesh: Mesh) -> Mesh:
     return Mesh(points=mesh.points, cells=mesh.cells[:, [0, 2, 1]])
 
 
-def _conclusion(vehicle: Mesh, symmetry_plane: Mesh | None = None) -> str | None:
-    volume, margin = forces.enclosed_volume_evidence(vehicle, symmetry_plane).tolist()
+def _conclusion(vehicle: Mesh) -> str | None:
+    volume, margin = forces.enclosed_volume_evidence(vehicle).tolist()
     if not abs(volume) > margin:
         return None
     return "outward" if volume > 0 else "inward"
 
 
-def _check_both_declarations(vehicle, symmetry_plane, measured):
+def _check_both_declarations(vehicle, measured):
     """The measured declaration passes, and the other raises only when conclusive."""
-    volume, margin = forces.enclosed_volume_evidence(vehicle, symmetry_plane).tolist()
+    volume, margin = forces.enclosed_volume_evidence(vehicle).tolist()
     for declared in ("outward", "inward"):
         if measured is None or declared == measured:
             forces.check_surface_normals_point(volume, margin, declared)
@@ -311,11 +311,10 @@ def _sphere() -> Mesh:
     )
 
 
-def _half_model() -> tuple[Mesh, Mesh]:
-    """A hemisphere wound outward, open at z = 0, and a patch of that plane."""
+def _half_model() -> Mesh:
+    """A hemisphere wound outward, open at z = 0."""
     body = hemisphere.load(radius=2.0, theta_resolution=48, phi_resolution=24)
-    body = body.translate(torch.tensor([5.0, -3.0, 0.0]))
-    return body, plane.load(size=1.0, subdivisions=2)  # winding is irrelevant
+    return body.translate(torch.tensor([5.0, -3.0, 0.0]))
 
 
 def test_a_closed_surface_reads_its_winding():
@@ -323,26 +322,16 @@ def test_a_closed_surface_reads_its_winding():
     sphere = _sphere()
     assert _conclusion(sphere) == "outward"
     assert _conclusion(_reversed(sphere)) == "inward"
-    _check_both_declarations(sphere, None, "outward")
-    _check_both_declarations(_reversed(sphere), None, "inward")
+    _check_both_declarations(sphere, "outward")
+    _check_both_declarations(_reversed(sphere), "inward")
 
 
 def test_an_open_surface_is_inconclusive():
-    """A half model without its plane draws no conclusion, so both declarations pass."""
-    body, _ = _half_model()
+    """A half model, open at its plane, draws no conclusion, so both declarations pass."""
+    body = _half_model()
     for surface in (body, _reversed(body)):
         assert _conclusion(surface) is None
-        _check_both_declarations(surface, None, None)
-
-
-def test_a_half_model_is_measured_about_its_symmetry_plane():
-    """About its plane, whatever the plane's winding, a half model concludes."""
-    body, symmetry = _half_model()
-    for plane_winding in (symmetry, _reversed(symmetry)):
-        assert _conclusion(body, plane_winding) == "outward"
-        assert _conclusion(_reversed(body), plane_winding) == "inward"
-    _check_both_declarations(body, symmetry, "outward")
-    _check_both_declarations(_reversed(body), symmetry, "inward")
+        _check_both_declarations(surface, None)
 
 
 def _subsampled(mesh: Mesh, kept: torch.Tensor) -> Mesh:
@@ -355,18 +344,11 @@ def _subsampled(mesh: Mesh, kept: torch.Tensor) -> Mesh:
 def test_a_subsampled_vehicle_is_inconclusive():
     """A uniform cell subsample draws no conclusion, so neither declaration raises."""
     generator = torch.Generator().manual_seed(0)
-    body, symmetry = _half_model()
-    for mesh, symmetry_plane in (
-        (_sphere(), None),
-        (_reversed(_sphere()), None),
-        (body, None),
-        (body, symmetry),
-        (_reversed(body), symmetry),
-    ):
+    for mesh in (_sphere(), _reversed(_sphere()), _half_model()):
         kept = torch.randperm(mesh.n_cells, generator=generator)[: mesh.n_cells // 4]
         sub = _subsampled(mesh, kept)
-        assert _conclusion(sub, symmetry_plane) is None
-        _check_both_declarations(sub, symmetry_plane, None)
+        assert _conclusion(sub) is None
+        _check_both_declarations(sub, None)
 
 
 def _cavity(radius: float = 1.0, depth: float = 2.0) -> Mesh:
@@ -406,16 +388,6 @@ def test_a_subsampled_cavity_does_not_raise_on_a_correct_declaration():
     forces.check_surface_normals_point(volume, margin, "outward")
 
 
-def test_a_symmetry_boundary_without_cells_counts_as_no_plane():
-    """An empty ``symmetry`` boundary gives the evidence without a plane."""
-    body, _ = _half_model()
-    empty = Mesh(points=torch.zeros(0, 3), cells=torch.zeros(0, 3, dtype=torch.long))
-    assert torch.equal(
-        forces.enclosed_volume_evidence(body, empty),
-        forces.enclosed_volume_evidence(body),
-    )
-
-
 def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
     """The evidence is the same with the vehicle's geometry cached or not, and the
     check adds nothing to the vehicle's cache."""
@@ -432,18 +404,14 @@ def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
 
 def test_force_context_checks_the_samples_orientation():
     """A correct declaration gives the same coefficients as integrating without the
-    check, bit for bit, and a wrong one raises, about the ``symmetry`` boundary too."""
+    check, bit for bit, and a wrong one raises."""
     torch.manual_seed(0)
     ft = {"pressure": "pressure", "wss": "stress"}
-    body, symmetry = _half_model()
-    for vehicle, declared, boundaries in (
-        (_reversed(_sphere()), "inward", {}),
-        (body, "outward", {"symmetry": symmetry}),
-    ):
+    for vehicle, declared in ((_reversed(_sphere()), "inward"), (_sphere(), "outward")):
         domain = make_surface_domain_mesh(n_cells=vehicle.n_cells)
         domain = DomainMesh(
             interior=domain.interior,
-            boundaries={"vehicle": vehicle, **boundaries},
+            boundaries={"vehicle": vehicle},
             global_data=domain.global_data,
         )
         coeff = domain.interior.point_data.select("pressure", "wss")
