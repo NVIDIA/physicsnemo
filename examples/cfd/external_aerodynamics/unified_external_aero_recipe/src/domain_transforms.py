@@ -34,6 +34,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import torch
+from jaxtyping import Float
+from tensordict import TensorDict
 
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
@@ -197,13 +199,17 @@ class AddHemisphereBoundaries(MeshTransform):
     HiLift's is. The far field is the library's hemisphere primitive of
     ``radius``, turned so that its pole is on ``+y`` and its equator on the
     plane ``y = 0``, with every normal toward the origin (into the fluid). Its
-    cells are split by each case's freestream ``global_data["U_inf"]``: a cell
-    whose centroid lies upstream (``dot(centroid, U_inf) <= 0``) is in
-    ``inlet``, the rest in ``outlet``. That is the rule of
-    physicsnemo-curator's ``HemisphereBoundaries``, which wrote the far field
-    that a few HiLift case files store. Both halves keep all of the
-    hemisphere's points, so each holds the points that only the other half's
-    cells use.
+    cells are split by each case's freestream ``global_data["U_inf"]``, which
+    must lie in the plane ``y = 0`` (no sideslip, as in a half-model's CFD).
+    Each cell's image under a half turn about the pole axis is another cell,
+    and the turn changes the sign of ``dot(centroid, U_inf)``. Of each such
+    pair, the cell with the smaller ``dot(centroid, U_inf)`` is in ``inlet``
+    and the other in ``outlet``. That is the rule of physicsnemo-curator's
+    ``HemisphereBoundaries`` (``inlet`` where ``dot(centroid, U_inf) <= 0``),
+    except that a pair whose dot products are both 0 splits one to each half.
+    So each half holds half of the cells, and the split reads nothing on the
+    host. Both halves keep all of the hemisphere's points, so each holds the
+    points that only the other half's cells use.
 
     On a :class:`~physicsnemo.mesh.DomainMesh` the halves join its boundaries,
     and ``U_inf`` is read from its ``global_data``. On a bare
@@ -211,18 +217,17 @@ class AddHemisphereBoundaries(MeshTransform):
     mesh as its interior and the halves as its boundaries. Apply it in the
     files' raw coordinates, before every pose, so that the later transforms
     move the far field with the body (for example first in a model config's
-    ``dataset_prepend_transforms``). The hemisphere is built once, and copied
-    once to each device and dtype that samples use.
-
-    The split costs one host sync per sample, which reads the inlet's cell
-    count and checks that ``U_inf`` has a direction.
+    ``dataset_prepend_transforms``). The hemisphere and its cell pairs are
+    built once, on CPU, and copied once to each device and dtype that samples
+    use.
 
     Parameters
     ----------
     radius : float
         The hemisphere's radius, in the files' units.
     theta_resolution : int, default 64
-        Points around the equator.
+        Points around the equator, an even number so that the half turn maps
+        cells onto cells.
     phi_resolution : int, default 32
         Points from the equator to the pole, the pole included (3,904
         triangles at the defaults).
@@ -231,9 +236,13 @@ class AddHemisphereBoundaries(MeshTransform):
     ------
     ValueError
         If ``radius`` is unset (a dataset file without ``domain_hemisphere``)
-        or not positive, if the sample has no ``U_inf`` of shape ``(3,)``, if
-        ``U_inf`` is zero or not finite, or, on a ``DomainMesh``, if it has a
+        or not positive, if ``theta_resolution`` is odd, if the sample has no
+        ``U_inf`` of shape ``(3,)``, or, on a ``DomainMesh``, if it has a
         boundary named ``inlet`` or ``outlet`` already.
+    RuntimeError
+        If ``U_inf`` is zero, not finite, or has a ``y`` component beyond
+        rounding. The check runs on the sample's device without a host sync,
+        so on CUDA it is a device-side assert.
     """
 
     def __init__(
@@ -252,6 +261,11 @@ class AddHemisphereBoundaries(MeshTransform):
             raise ValueError(
                 f"AddHemisphereBoundaries: radius must be > 0, got {radius!r}"
             )
+        if int(theta_resolution) % 2:
+            raise ValueError(
+                "AddHemisphereBoundaries: theta_resolution must be even, got "
+                f"{theta_resolution!r}"
+            )
         self.radius = float(radius)
         self.theta_resolution = int(theta_resolution)
         self.phi_resolution = int(phi_resolution)
@@ -267,12 +281,29 @@ class AddHemisphereBoundaries(MeshTransform):
         points = mesh.points[:, [0, 2, 1]]
         points[:, 1] = points[:, 1].clamp(min=0.0)
         self._mesh = Mesh(points=points, cells=mesh.cells)
-        ### The hemisphere and its centroids on each device and dtype, copied once.
+        ### The primitive's cells come in rows of theta_resolution with the
+        ### azimuth fastest, so the half turn about the pole maps the first
+        ### half of each row onto its second half.
+        rows = torch.arange(self._mesh.n_cells).view(-1, self.theta_resolution)
+        half = self.theta_resolution // 2
+        first, second = rows[:, :half].reshape(-1), rows[:, half:].reshape(-1)
+        cells, centroids = self._mesh.cells, self._mesh.cell_centroids
+        ### The points, each pair's cells and their centroids, on CPU.
+        self._parts = (
+            points,
+            cells[first],
+            cells[second],
+            centroids[first],
+            centroids[second],
+        )
+        ### The same on each device and dtype that samples use, copied once.
         self._placed: dict[
-            tuple[torch.device, torch.dtype], tuple[Mesh, torch.Tensor]
+            tuple[torch.device, torch.dtype], tuple[torch.Tensor, ...]
         ] = {}
 
-    def _boundaries(self, global_data, like: torch.Tensor) -> dict[str, Mesh]:
+    def _boundaries(
+        self, global_data: TensorDict, like: Float[torch.Tensor, "n_points 3"]
+    ) -> dict[str, Mesh]:
         u_inf = global_data["U_inf"] if "U_inf" in global_data.keys() else None
         if u_inf is None or tuple(u_inf.shape) != (3,):
             raise ValueError(
@@ -281,25 +312,25 @@ class AddHemisphereBoundaries(MeshTransform):
             )
         key = (like.device, like.dtype)
         if key not in self._placed:
-            mesh = self._mesh.to(device=like.device, dtype=like.dtype)
-            self._placed[key] = (mesh, mesh.cell_centroids)
-        mesh, centroids = self._placed[key]
-        u_inf = u_inf.to(like.dtype)
-        direction = u_inf / torch.linalg.vector_norm(u_inf)
-        upstream = centroids @ direction <= 0
-        order = torch.argsort((~upstream).to(torch.uint8), stable=True)
-        ### The one host sync: the inlet's cell count, and whether U_inf has a direction.
-        n_inlet, has_direction = torch.stack(
-            [upstream.sum(), torch.isfinite(direction).all().long()]
-        ).tolist()
-        if not has_direction:
-            raise ValueError(
-                "AddHemisphereBoundaries: U_inf must be finite and nonzero"
+            ### Blocking copies: one host sync per device and dtype, which also
+            ### fills the cache before another prefetch stream reads it.
+            self._placed[key] = tuple(
+                t.to(like.dtype if t.is_floating_point() else t.dtype).to(like.device)
+                for t in self._parts
             )
-        cells = mesh.cells[order]
+        points, cells_a, cells_b, centroids_a, centroids_b = self._placed[key]
+        u_inf = u_inf.to(like.dtype)
+        speed = torch.linalg.vector_norm(u_inf)
+        rounding = 4 * torch.finfo(like.dtype).eps * speed
+        torch._assert_async(
+            torch.isfinite(u_inf).all() & (speed > 0) & (u_inf[1].abs() <= rounding),
+            "AddHemisphereBoundaries: U_inf must be finite, nonzero and in y = 0",
+        )
+        ### Of each cell and its image, the more upstream one is in the inlet.
+        take_a = (centroids_a @ u_inf <= centroids_b @ u_inf)[:, None]
         return {
-            "inlet": Mesh(points=mesh.points, cells=cells[:n_inlet]),
-            "outlet": Mesh(points=mesh.points, cells=cells[n_inlet:]),
+            "inlet": Mesh(points=points, cells=torch.where(take_a, cells_a, cells_b)),
+            "outlet": Mesh(points=points, cells=torch.where(take_a, cells_b, cells_a)),
         }
 
     def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]

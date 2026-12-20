@@ -347,8 +347,8 @@ def test_add_hemisphere_boundaries_builds_the_far_field_into_the_fluid():
 def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():
     """On a DomainMesh the far field joins its boundaries, read from the
     domain's U_inf, on the sample's dtype and built once per dtype. A name it
-    has, an unset or non-positive radius, and a missing, misshapen, zero or
-    non-finite U_inf are refused."""
+    has, an unset or non-positive radius, an odd theta_resolution, and a
+    missing, misshapen, zero, non-finite or sideslipping U_inf are refused."""
     t = AddHemisphereBoundaries(radius=10.0, theta_resolution=8, phi_resolution=4)
     wing = _hl_wing().to(torch.float64)
     domain = DomainMesh(
@@ -370,15 +370,37 @@ def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():
     for radius in (0.0, -1.0, float("nan")):
         with pytest.raises(ValueError, match="must be > 0"):
             AddHemisphereBoundaries(radius=radius)
+    with pytest.raises(ValueError, match="must be even"):
+        AddHemisphereBoundaries(radius=10.0, theta_resolution=9)
     with pytest.raises(ValueError, match="needs global_data"):
         t(Mesh(points=wing.points, cells=wing.cells))
-    for bad, match in (
-        (torch.ones(2), "needs global_data"),
-        (torch.zeros(3), "finite and nonzero"),
-        (torch.tensor([float("nan"), 0.0, 1.0]), "finite and nonzero"),
-    ):
-        with pytest.raises(ValueError, match=match):
-            t(wing.with_data(global_data={"U_inf": bad}))
+    with pytest.raises(ValueError, match="needs global_data"):
+        t(wing.with_data(global_data={"U_inf": torch.ones(2)}))
+    ### Checked on the device without a host sync: on CPU the assert raises.
+    for bad in ([0.0, 0.0, 0.0], [float("nan"), 0.0, 1.0], [1.0, 1e-3, 0.0]):
+        with pytest.raises(RuntimeError, match="finite, nonzero and in y = 0"):
+            t(wing.with_data(global_data={"U_inf": torch.tensor(bad)}))
+
+
+@pytest.mark.parametrize(("theta", "phi"), [(64, 32), (8, 4), (16, 9)])
+def test_add_hemisphere_boundaries_splits_in_halves_upstream(theta, phi):
+    """For every freestream in the plane y = 0, the inlet holds half of the
+    cells, all upstream (dot(centroid, U_inf) <= 0), and the outlet the other
+    half: the split has fixed shapes."""
+    t = AddHemisphereBoundaries(
+        radius=HL_RADIUS, theta_resolution=theta, phi_resolution=phi
+    )
+    wing = _hl_wing()
+    n_cells = theta + 2 * theta * (phi - 2)
+    for k in range(72):
+        angle = 2 * math.pi * k / 72
+        u_inf = torch.tensor([math.cos(angle), 0.0, math.sin(angle)]) * 2680.0
+        out = t(wing.with_data(global_data={"U_inf": u_inf}))
+        inlet, outlet = out.boundaries["inlet"], out.boundaries["outlet"]
+        assert inlet.n_cells == outlet.n_cells == n_cells // 2
+        cells = torch.cat([inlet.cells, outlet.cells]).sort(dim=1).values
+        assert torch.unique(cells, dim=0).shape == (n_cells, 3)
+        assert bool((inlet.cell_centroids @ u_inf <= 0).all()), k
 
 
 def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):

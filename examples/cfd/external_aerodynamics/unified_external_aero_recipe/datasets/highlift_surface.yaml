@@ -97,12 +97,13 @@ pipeline:
       interior_points: cell_centroids
 
 # The CFD domain is the half space y >= 0 (the wing's side of its symmetry
-# plane) inside a hemisphere about the files' origin, whose far field most case
-# files do not store. Its radius is the extent along x and z of the stored
-# volume meshes, in inches. A model that reads the far field adds it with
-# AddHemisphereBoundaries in dataset_prepend_transforms, in the files' raw
-# coordinates (see conf/model/isla_surface_highlift.yaml). The other models'
-# samples hold the wing alone.
+# plane) inside a hemisphere about the files' origin. The case files store the
+# wing alone. The radius is the extent along x and z of the volume meshes of
+# geo_LHC001_AoA_14 and geo_LHC002_AoA_12, the same on both, in inches. A model
+# that reads the far field adds it with AddHemisphereBoundaries in
+# dataset_prepend_transforms, in the files' raw coordinates (see
+# conf/model/isla_surface_highlift.yaml). The other models' samples hold the
+# wing alone.
 domain_hemisphere:
   radius: 24533.41796875
   theta_resolution: 64   # points around the equator

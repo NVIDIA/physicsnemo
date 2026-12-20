@@ -20,7 +20,7 @@
 # Pair with `dataset=highlift_surface`. isla_surface.yaml is the same model on
 # DrivAerML.
 #
-# The model reads the wing and the far field of the flow domain, which most
+# The model reads the wing and the far field of the flow domain, which the
 # case files do not store. The first transform builds the far field from the
 # dataset file's `domain_hemisphere` constants, in the files' raw inches, split
 # into `inlet` and `outlet` by each case's freestream, so the dataset's
