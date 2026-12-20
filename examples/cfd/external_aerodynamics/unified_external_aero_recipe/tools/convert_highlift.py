@@ -19,7 +19,7 @@
 HiLiftAeroML (Ashton et al., 2026) holds 1,800 wall-modeled LES solutions
 around 180 variants of the NASA CRM-HL high-lift aircraft, each at 10 angles
 of attack. Its data is licensed under the Creative Commons Attribution 4.0
-licence (CC BY 4.0). This script reads the user's own download of the
+International license (CC BY 4.0). This script reads the user's own download of the
 Hugging Face dataset ``nvidia/HiLiftAeroML`` and ships no data.
 
 The input is the download's root: one ``geo_LHC<geometry>_AoA_<angle>/``
@@ -60,7 +60,6 @@ import json
 import math
 import shutil
 import tarfile
-import tempfile
 from pathlib import Path
 
 import pyvista as pv
@@ -74,8 +73,13 @@ from physicsnemo.mesh.io import from_pyvista
 ### speed, the dynamic pressure, the angle of attack and the chord.
 P_INF = 176.352  # [slug / (in s^2)]
 T_INF = 518.67  # [R]
-SCALARS = ("PROJ(AVG(P))", "PROJ(AVG(T))", "PROJ(AVG(RHO))")
-SCALARS += ("PROJ(RMS(P))", "PROJ(RMS(T))")
+SCALARS = (
+    "PROJ(AVG(P))",
+    "PROJ(AVG(T))",
+    "PROJ(AVG(RHO))",
+    "PROJ(RMS(P))",
+    "PROJ(RMS(T))",
+)
 VELOCITY, TAU_WALL = "PROJ(AVG(U))", "AVG(TAU_WALL)"
 
 
@@ -85,7 +89,7 @@ def read_vehicle(vtu: Path) -> Mesh:
     pd = surface.point_data
     fields = {name: pd[name] for name in (*SCALARS, VELOCITY)}
     ### The release stores the wall shear stress as three scalar components.
-    fields[TAU_WALL] = torch.stack([pd[f"{TAU_WALL[:-1]}({i}))"] for i in range(3)], 1)
+    fields[TAU_WALL] = torch.stack([pd[f"AVG(TAU_WALL({i}))"] for i in range(3)], 1)
     cell_data = (
         Mesh(points=surface.points, cells=surface.cells, point_data=fields)
         .point_data_to_cell_data()
@@ -114,21 +118,25 @@ def read_global_data(path: Path) -> dict[str, torch.Tensor]:
     return {k: torch.tensor(v, dtype=torch.float32) for k, v in values.items()}
 
 
-def convert_case(case_dir: Path, tmp: Path) -> DomainMesh:
-    """Read one case folder into a ``DomainMesh``, unpacking its VTU into ``tmp``."""
+def convert_case(case_dir: Path, unpack: Path) -> DomainMesh:
+    """Read one case folder into a ``DomainMesh``, unpacking its VTU into ``unpack``."""
     case = case_dir.name
+    ### Read the CSV first, so that a case without one fails before its surface.
+    global_data = read_global_data(case_dir / f"ref_values_{case}.csv")
     vtu = case_dir / f"boundary_{case}.vtu"
     if not vtu.is_file():
-        with tarfile.open(case_dir / f"{vtu.name}.tgz") as tar:
-            src = tar.extractfile(vtu.name)
-            vtu = tmp / vtu.name
+        ### Stream the archive in one pass: a lookup by name would decompress
+        ### it to its end first.
+        with tarfile.open(case_dir / f"{vtu.name}.tgz", "r|gz") as tar:
+            member = next(m for m in tar if m.name == vtu.name)
+            vtu = unpack / vtu.name
             with vtu.open("wb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 24)
+                shutil.copyfileobj(tar.extractfile(member), dst, 1 << 24)
     vehicle = read_vehicle(vtu)
     return DomainMesh(
         interior=Mesh(points=vehicle.points[:0]),
         boundaries={"vehicle": vehicle},
-        global_data=read_global_data(case_dir / f"ref_values_{case}.csv"),
+        global_data=global_data,
     )
 
 
@@ -165,12 +173,16 @@ def main(argv: list[str] | None = None) -> None:
         if dst.exists() and not args.overwrite:
             continue
         dst.parent.mkdir(exist_ok=True)
-        ### Save beside dst, then rename, so that a run stopped mid-save leaves
-        ### no case that a later run would take as finished.
+        ### Unpack and save beside dst, then rename, so that a stopped run
+        ### leaves no case that a later run would take as finished. Both folders
+        ### have fixed names, so the next run clears what a stopped one left.
         partial = dst.with_name(dst.name + ".partial")
-        shutil.rmtree(partial, ignore_errors=True)
-        with tempfile.TemporaryDirectory(dir=args.out) as tmp:
-            convert_case(case_dir, Path(tmp)).save(partial)
+        unpack = dst.with_name("unpack.partial")
+        for folder in (partial, unpack):
+            shutil.rmtree(folder, ignore_errors=True)
+        unpack.mkdir()
+        convert_case(case_dir, unpack).save(partial)
+        shutil.rmtree(unpack)
         shutil.rmtree(dst, ignore_errors=True)
         partial.rename(dst)
         print(f"[{i}/{len(cases)}] {dst}", flush=True)

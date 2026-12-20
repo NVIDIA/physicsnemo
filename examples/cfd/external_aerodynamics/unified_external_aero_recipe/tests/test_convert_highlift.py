@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import signal
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -215,6 +218,49 @@ def test_the_manifest_lists_only_the_converted_cases(converted, download, tmp_pa
     convert_highlift.main([str(download), str(tmp_path), "--limit", "1"])
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest == {"full_train": [next(iter(CASES))], "full_val": []}
+
+
+def test_a_killed_run_leaves_nothing_a_rerun_does_not_clear(download, tmp_path):
+    """A run killed mid-save, as by a time limit or the OOM killer, leaves only
+    the fixed-name ``.partial`` and unpack folders, and the next run clears both."""
+    case = next(c for c, archive in CASES.items() if archive)
+    argv = [str(download), str(tmp_path), "--limit", "1"]
+    killed = (
+        "import os, signal, sys, convert_highlift\n"
+        "def save(self, path):\n"
+        "    os.mkdir(path)\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "convert_highlift.DomainMesh.save = save\n"
+        "convert_highlift.main(sys.argv[1:])\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    run = subprocess.run(  # noqa: S603 - interpreter and snippet are test constants
+        [sys.executable, "-c", killed, *argv], env=env
+    )
+    assert run.returncode == -signal.SIGKILL
+    assert {p.name for p in tmp_path.iterdir()} == {case}
+    unpack = tmp_path / case / "unpack.partial"
+    assert {p.name for p in unpack.parent.iterdir()} == {
+        f"{case}.pdmsh.partial",
+        unpack.name,
+    }
+    assert [p.name for p in unpack.iterdir()] == [f"boundary_{case}.vtu"]
+    convert_highlift.main(argv)
+    assert {p.name for p in tmp_path.iterdir()} == {case, "manifest.json"}
+    assert {p.name for p in unpack.parent.iterdir()} == {f"{case}.pdmsh"}
+
+
+def test_a_missing_csv_fails_before_the_surface(tmp_path, monkeypatch):
+    """A case without its ``ref_values_<case>.csv`` fails before its surface
+    is read."""
+    case = next(iter(CASES))
+    _write_case(tmp_path, case, archive=False)
+    (tmp_path / case / f"ref_values_{case}.csv").unlink()
+    monkeypatch.setattr(
+        convert_highlift, "read_vehicle", lambda vtu: pytest.fail("surface read")
+    )
+    with pytest.raises(FileNotFoundError, match="ref_values"):
+        convert_highlift.convert_case(tmp_path / case, tmp_path)
 
 
 def test_a_missing_manifest_fails_before_any_case(tmp_path):
