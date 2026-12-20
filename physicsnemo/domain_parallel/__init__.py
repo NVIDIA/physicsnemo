@@ -78,9 +78,9 @@ if ST_AVAILABLE:
         )
         from .sync import sync_module_over_mesh
 
-        # Protect the automatic imports by checking cuda is available.
-        if torch.cuda.is_available():
-            register_custom_ops()
+        # Register on every device: without the handlers, ops on uneven shards
+        # fall back to DTensor and assume an even split.
+        register_custom_ops()
     except ImportError as e:
         # ShardTensor builds on private PyTorch APIs. If a torch release moves
         # one, domain parallelism is off, and modules that import this package
