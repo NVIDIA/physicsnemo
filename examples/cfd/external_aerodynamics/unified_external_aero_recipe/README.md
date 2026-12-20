@@ -1151,16 +1151,9 @@ dataset indices and handles distributed sampling across ranks.
    set `fluid`.
 
    `infer.py` checks `surface_normals_point` against the sign of the
-   vehicle's enclosed volume and raises when that measurement is conclusive
-   and disagrees. An open surface draws a conclusion only when the net
-   vector area of its holes is small next to its enclosed volume. Openings
-   that face opposite ways, such as an inlet and an outlet, cancel in it, so
-   they are not caught. A half model is measured about its
-   `symmetry` boundary, when the sample has one. A vehicle that carries
-   effective cell measures draws no conclusion: any subsample, and any
-   `point_sets` read with `retain_cells_as`, even one that keeps every cell.
-   A subsample can be one patch of the surface, such as a cavity, which can
-   enclose the opposite sign.
+   vehicle's enclosed volume, and raises when the measurement is conclusive
+   and disagrees. A subsampled vehicle, or one read through `point_sets`,
+   draws no conclusion. See `src/forces.py`.
 9. Run `python src/train.py model=<some_model> dataset=<your_new_dataset>`.
 
 No Python code changes are needed.
