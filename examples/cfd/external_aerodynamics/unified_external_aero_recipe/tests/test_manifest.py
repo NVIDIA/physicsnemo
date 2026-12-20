@@ -714,6 +714,45 @@ class TestMultiDatasetManifestOffsets:
         ### Validation spans both datasets rather than one rank's slice.
         assert sorted(per_rank_val[0] + per_rank_val[1]) == [0, 5]
 
+    def test_combined_datasets_must_agree_on_metric_spatial_dims(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A planar dataset cannot join a 3-D one, and targets are checked first."""
+        roots = {}
+        for name in ("first", "second"):
+            roots[name] = tmp_path / name
+            roots[name].mkdir()
+            self._make_datadir(roots[name], n_samples=2)
+            (roots[name] / "manifest.json").write_text(
+                json.dumps({"train": ["run_0"], "val": ["run_1"]})
+            )
+        names = ["drivaer_ml_surface", "shift_suv_estate_surface"]
+        cfg = self._loader_cfg(
+            names[0], names[1:], train_split="train", val_split="val"
+        )
+        first = self._augmented_ds_yaml(roots["first"])
+        second = self._augmented_ds_yaml(roots["second"])
+
+        ### A pair that agrees keeps the default of three axes.
+        self._patch_configs(monkeypatch, dict(zip(names, (first, second))))
+        *_, dataset_info = build_dataloaders(cfg)
+        assert dataset_info["metric_spatial_dims"] == 3
+
+        planar = OmegaConf.merge(second, {"metric_spatial_dims": 2})
+        self._patch_configs(monkeypatch, dict(zip(names, (first, planar))))
+        with pytest.raises(ValueError, match="metric_spatial_dims=2"):
+            build_dataloaders(cfg)
+
+        ### Differing targets are the more fundamental error, so they win.
+        planar_other_targets = OmegaConf.merge(
+            planar, {"targets": {"temperature": "scalar"}}
+        )
+        self._patch_configs(
+            monkeypatch, dict(zip(names, (first, planar_other_targets)))
+        )
+        with pytest.raises(ValueError, match="declares targets="):
+            build_dataloaders(cfg)
+
     @pytest.mark.parametrize("manifest_first", [True, False])
     def test_mixed_manifest_and_directory_offsets_are_split_specific(
         self,

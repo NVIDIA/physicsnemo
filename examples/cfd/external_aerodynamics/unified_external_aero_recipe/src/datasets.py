@@ -1104,12 +1104,6 @@ def build_dataloaders(
                     f"which does not match the first dataset's "
                     f"{first_target_sources!r}."
                 )
-            if ds_metric_dims != first_metric_dims:
-                raise ValueError(
-                    f"Dataset {ds_name!r} declares metric_spatial_dims="
-                    f"{ds_metric_dims}, which does not match the first "
-                    f"dataset's {first_metric_dims}."
-                )
             validate_dataset_consistency(
                 ds_name,
                 ds_targets,
@@ -1117,6 +1111,12 @@ def build_dataloaders(
                 first_targets,
                 first_metrics,
             )
+            if ds_metric_dims != first_metric_dims:
+                raise ValueError(
+                    f"Dataset {ds_name!r} declares metric_spatial_dims="
+                    f"{ds_metric_dims}, which does not match the first "
+                    f"dataset's {first_metric_dims}."
+                )
 
         ### resolve_manifest_spec expects a single "block" carrying both
         ### the manifest paths (which live in the dataset YAML when set)
