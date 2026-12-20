@@ -18,9 +18,10 @@
 Mesh transforms of this recipe.
 
 - :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
-  CFD box), built from constants.
-- :class:`AreaPoissonSubsampleMesh`: a draw of a surface's cells that is
-  uniform over its area, whatever the mesher's refinement, for scoring.
+  CFD box), built from constants, for datasets whose case files do not store
+  them.
+- :class:`AreaPoissonSubsampleMesh`: a draw of a surface's cells in proportion
+  to their area, for scoring.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
@@ -202,12 +203,14 @@ class AreaPoissonSubsampleMesh(MeshTransform):
     unbiased (Horvitz-Thompson) estimate of the integral over the surface.
 
     The kept cells sample the surface uniformly by area, whatever the mesher's
-    refinement, where :class:`SubsampleMesh` samples uniformly over cells and
-    so follows the refinement. Scoring a model on this draw shows how much its
-    error depends on the mesh that samples the surface. The kept count varies
-    per sample around ``n_cells_expected``. A mesh with ``n_cells_expected``
-    cells or fewer passes unchanged, and cells of zero or non-finite area are
-    never kept. Points that no kept cell uses are removed.
+    refinement, except in cells larger than the surface's area over
+    ``n_cells_expected``, which are always kept. :class:`SubsampleMesh` samples
+    uniformly over cells instead, and so follows the refinement. Scoring a
+    model on this draw shows how much its error depends on the mesh that
+    samples the surface. The kept count varies per sample around
+    ``n_cells_expected``. A mesh with ``n_cells_expected`` cells or fewer
+    passes unchanged. Otherwise, cells of zero or non-finite area are never
+    kept. Points that no kept cell uses are removed.
 
     Parameters
     ----------

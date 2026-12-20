@@ -14,14 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# DrivAerML surface for area-law scoring: drivaer_ml_surface.yaml with a
-# 1,000,000-cell reader pool and AreaPoissonSubsampleMesh in place of
-# SubsampleMesh. It keeps about `sampling_resolution` cells with probability
+# DrivAerML surface for scoring on cells drawn in proportion to their area:
+# drivaer_ml_surface.yaml with AreaPoissonSubsampleMesh in place of
+# SubsampleMesh. The reader reads each surface whole, as infer.py reads
+# drivaer_ml_surface by default, so this file is for scoring. The draw keeps
+# about `sampling_resolution` cells of the whole surface with probability
 # proportional to their area, so the kept count varies (see the README's
-# "Infer"). The lists are copied, since a merge replaces a list whole. The
-# pool is the reader's contiguous cell block, as in drivaer_ml_surface.yaml, so
-# it covers the whole surface only on files stored in a spatially mixed cell
-# order, as the DrivAerML files are.
+# "Infer"). The lists are copied, since a merge replaces a list whole.
 
 train_datadir: ${dataset_paths.drivaer_ml}
 
@@ -30,7 +29,6 @@ pipeline:
     _target_: ${dp:MeshReaderWithGlobalData}
     path: ${train_datadir}
     pattern: "run_*/*.pdmsh/_tensordict/boundaries/vehicle"
-    subsample_n_cells: 1000000
     merge_global_data_from: "../../global_data"
   augmentations:
     - _target_: ${dp:RandomRotateMesh}

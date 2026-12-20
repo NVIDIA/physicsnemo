@@ -308,7 +308,7 @@ Available models and datasets:
 | Group | Files |
 |---|---|
 | `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
-| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
+| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `drivaer_ml_surface_area`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
 
@@ -505,26 +505,27 @@ ${output_dir}/${run_id}/
   `physicsnemo.metrics.cae.surface_forces` for the integration.
 - Inference runs at full mesh resolution by default (a large
   `sampling_resolution` makes the reader's subsample a no-op).
-- **Area-law scoring** (DrivAerML surface): `drivaer_ml_surface_area`
-  feeds the model cells drawn with probability proportional to their area,
-  so its input points sample the surface uniformly whatever the mesher's
-  refinement. `AreaPoissonSubsampleMesh` keeps about `sampling_resolution`
-  cells from a 1,000,000-cell reader pool, which bounds memory, and
-  divides each kept cell's measure by its inclusion probability. The metrics
-  are measure-weighted on both dataset files, so comparing the error with
-  that on `drivaer_ml_surface` at the same `sampling_resolution` shows how
-  much the model depends on the point density it is given. Set
-  `sampling_resolution` below 1,000,000: at infer's default, the draw keeps
-  the pool unchanged. The pool is the reader's contiguous cell block, as in
-  `drivaer_ml_surface`, so it covers the whole surface only on files whose
-  stored cells are spatially mixed, as the DrivAerML files' are.
+- **Scoring on cells drawn in proportion to their area** (DrivAerML
+  surface): `drivaer_ml_surface_area` feeds the model cells drawn with
+  probability proportional to their area, so its input points spread evenly
+  over the surface, whatever the mesher's refinement, except in cells larger
+  than the surface's area over `sampling_resolution`, which are always kept.
+  Its reader reads each surface whole, as infer's default does, so the file
+  is for scoring.
+  `AreaPoissonSubsampleMesh` keeps about `sampling_resolution` cells of the
+  whole surface and divides each kept cell's measure by its inclusion
+  probability. The metrics are measure-weighted on both dataset files. So
+  comparing the error with that on `drivaer_ml_surface` at the same
+  `sampling_resolution` shows how much the model depends on the point
+  density it is given.
 
   ```bash
   python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_area \
       run_id=<the trained run_id> sampling_resolution=200000
   ```
 
-  The kept count varies per sample.
+  The kept count varies per sample. At infer's default `sampling_resolution`
+  the draw keeps every cell, so the command sets it.
 
 ### Benchmark datapipe throughput
 

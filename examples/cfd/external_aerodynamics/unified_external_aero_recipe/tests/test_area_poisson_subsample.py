@@ -14,11 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``AreaPoissonSubsampleMesh``, the area-law draw of a surface's cells, and
-``drivaer_ml_surface_area.yaml``, which scores a model on it."""
+"""``AreaPoissonSubsampleMesh``, a draw of a surface's cells in proportion to
+their area, and ``drivaer_ml_surface_area.yaml``, which scores a model on it."""
 
 import re
 import shlex
+from math import nan
 from pathlib import Path
 
 import hydra
@@ -158,8 +159,8 @@ def test_a_seeded_generator_on_the_samples_device_reproduces_the_draw(device):
 
 
 def test_all_zero_areas_are_refused_and_small_meshes_pass():
-    """A surface without a cell of positive area has no area law: refused. A
-    mesh at or below the expected count passes unchanged."""
+    """A surface without a cell of positive area cannot be drawn by area:
+    refused. A mesh at or below the expected count passes unchanged."""
     flat = Mesh(
         points=torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]]),
         cells=torch.tensor([[0, 1, 2], [1, 2, 3], [0, 1, 3]]),
@@ -168,6 +169,22 @@ def test_all_zero_areas_are_refused_and_small_meshes_pass():
         _draw(flat, 1, seed=0)
     mesh = _graded_plate(n=4)
     assert _draw(mesh, mesh.n_cells, seed=0) is mesh
+
+
+def test_a_budget_above_the_positive_cells_keeps_each_at_its_area():
+    """When the budget exceeds the cells of positive area, no cell is left to
+    take the deficit: each positive cell is kept with its own area as measure.
+    Cells of zero or NaN area are never kept, and their points are removed."""
+    mesh = Mesh(
+        points=torch.tensor(
+            [[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [2, 0, 0], [nan, 0, 0]]
+        ),
+        cells=torch.tensor([[0, 1, 2], [1, 3, 2], [0, 1, 4], [0, 1, 5]]),
+    )
+    for seed in range(5):
+        sub = _draw(mesh, 3, seed)
+        assert sub.n_cells == 2 and sub.n_points == 4
+        torch.testing.assert_close(cell_measures(sub), torch.full((2,), 0.5))
 
 
 def test_an_empty_draw_is_refused():
@@ -192,14 +209,15 @@ def _readme_overrides() -> list[str]:
 
 
 def test_the_area_dataset_is_drivaer_ml_surface_with_the_area_draw():
-    """The file is drivaer_ml_surface.yaml with a 1,000,000-cell reader pool
-    and the area draw in SubsampleMesh's place, before SurfaceMeshToDomainMesh."""
+    """The file is drivaer_ml_surface.yaml with a reader that reads the whole
+    surface and the area draw in SubsampleMesh's place, before
+    SurfaceMeshToDomainMesh."""
     ours = load_dataset_config(
         _RECIPE_ROOT / "datasets" / "drivaer_ml_surface_area.yaml"
     )
     base = load_dataset_config(_RECIPE_ROOT / "datasets" / "drivaer_ml_surface.yaml")
     ours, base = OmegaConf.to_container(ours), OmegaConf.to_container(base)
-    assert ours["pipeline"]["reader"].pop("subsample_n_cells") == 1_000_000
+    assert "subsample_n_cells" not in ours["pipeline"]["reader"]
     base["pipeline"]["reader"].pop("subsample_n_cells")
     ours_steps, base_steps = (
         ours["pipeline"].pop("transforms"),
