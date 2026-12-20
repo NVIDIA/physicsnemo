@@ -142,10 +142,11 @@ class MeshReaderWithGlobalData(MeshReader):
     Raises
     ------
     ValueError
-        If ``domain_boundaries`` names a boundary twice, or is set with
-        domain parallelism. At load time, if a ``global_data`` key is both
-        on the sample and in the ``merge_global_data_from`` tensordict, or
-        if ``global_data`` already holds the case name.
+        If ``domain_boundaries`` names a boundary twice, or if it or
+        ``store_case_name`` is set with domain parallelism. At load time, if
+        a ``global_data`` key is both on the sample and in the
+        ``merge_global_data_from`` tensordict, or if ``global_data`` already
+        holds the case name.
     FileNotFoundError
         At load time, if the ``merge_global_data_from`` path or a boundary
         of ``domain_boundaries`` is missing.
@@ -173,6 +174,12 @@ class MeshReaderWithGlobalData(MeshReader):
                 "domain parallelism (the reader then returns a sharded sample, not "
                 "a Mesh to put the boundaries beside): set "
                 "domain_parallelism.domain_size=1"
+            )
+        if self._store_case_name and self._domain_parallel is not None:
+            raise ValueError(
+                "MeshReaderWithGlobalData: store_case_name is not supported with "
+                "domain parallelism (the sharded read keeps only tensors, so it "
+                "drops the case name): set domain_parallelism.domain_size=1"
             )
 
     def _load_sample(self, index: int) -> Mesh:
@@ -301,7 +308,21 @@ class CaseNameDomainMeshReader(DomainMeshReader):
 
     The ``store_case_name`` of :class:`MeshReaderWithGlobalData`, for the files
     that ``DomainMeshReader`` reads (see :func:`with_case_name`).
+
+    Raises
+    ------
+    ValueError
+        If set with domain parallelism.
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if self._domain_parallel is not None:
+            raise ValueError(
+                "CaseNameDomainMeshReader is not supported with domain parallelism "
+                "(the sharded read keeps only tensors, so it drops the case name): "
+                "set domain_parallelism.domain_size=1"
+            )
 
     def _load_sample(
         self,

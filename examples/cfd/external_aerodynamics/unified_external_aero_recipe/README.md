@@ -369,6 +369,9 @@ targets, such as the volume interior and a surface point set. The keys:
   chosen dataset's `pipeline.transforms`, for training and validation.
   `dataset_prepend_transforms: [...]` puts them first instead, so they see
   each sample as read, before every augmentation.
+- `dataset_protocol_transforms: [...]` (a run key, set on the command line)
+  runs after the model's prepended steps, for an evaluation protocol such as
+  `FixedRandomPose` (see "Posed evaluation").
 - `extra_task: {transforms, targets, target_sources, field_weights}` (model
   YAML) adds a prediction set to every chosen dataset: its transforms run
   last, and its targets, sources and loss weights join the dataset's. In its
@@ -536,15 +539,18 @@ python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
   none either, take the same flags without `axis`.
 - The rotation is uniform over all 3-D rotations, or about `axis` when it
   is given. `salt: <int>` draws another set of poses.
-- The force coefficients keep `force_coefficients.up_direction`, so a posed
-  case's lift and side axes are not its own. The predicted and reference
-  coefficients still share them.
+- The force coefficients keep `force_coefficients.up_direction`, and the
+  per-component metrics keep x, y and z. So a posed case's lift, side and
+  component axes are not its own. The predicted and reference values still
+  share them.
 - There is no translation. The dataset files that run `CenterMesh` would
   remove it. AirfRANS, `highlift_volume` and the point-set files do not
   center, so a posed translation there would need a `RandomTranslateMesh`
   keyed like the rotation.
-- Domain parallelism (`domain_parallelism.domain_size > 1`) reads no case
-  name, so `FixedRandomPose` refuses those samples.
+- The sharded read of domain parallelism
+  (`domain_parallelism.domain_size > 1`) keeps no case name. So
+  `store_case_name` and `CaseNameDomainMeshReader` refuse it when the reader
+  is built.
 
 ### Benchmark datapipe throughput
 

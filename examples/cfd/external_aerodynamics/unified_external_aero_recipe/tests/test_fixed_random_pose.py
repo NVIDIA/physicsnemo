@@ -19,6 +19,7 @@ rotation keyed by the case's name, which the readers store on request."""
 
 import shlex
 from pathlib import Path
+from types import SimpleNamespace
 
 import hydra
 import pytest
@@ -27,7 +28,11 @@ from collate import build_collate_fn
 from datasets import apply_model_config, build_dataset, load_dataset_config
 from domain_transforms import FixedRandomPose
 from hydra import compose, initialize_config_dir
-from merge_global_data import CASE_NAME
+from merge_global_data import (
+    CASE_NAME,
+    CaseNameDomainMeshReader,
+    MeshReaderWithGlobalData,
+)
 from omegaconf import OmegaConf
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
 from tensordict import TensorDict
@@ -159,6 +164,8 @@ def test_each_case_keeps_its_pose_across_reads_epochs_shuffles_and_ranks(
         )
         by_rank.update(_read(posed, indices=list(sampler), seed=rank, epoch=1))
     plain = _read(_surface_config(drivaer_root))
+    salted = [o.replace("{_target_", "{salt: 1, _target_") for o in _readme_overrides()]
+    resalted = _read(_surface_config(drivaer_root, _compose(salted)))
     rotations = []
     for name in CASES:
         for other in (again[name], by_rank[name]):
@@ -169,6 +176,12 @@ def test_each_case_keeps_its_pose_across_reads_epochs_shuffles_and_ranks(
             )
         rotations.append(
             _fit_rotation(plain[name].interior.points, first[name].interior.points)
+        )
+        ### Another salt draws another pose for every case.
+        assert not torch.allclose(
+            _fit_rotation(plain[name].interior.points, resalted[name].interior.points),
+            rotations[-1],
+            atol=1e-2,
         )
     ### Each case has a pose of its own, and none is the stored one.
     for i, r in enumerate(rotations):
@@ -222,6 +235,19 @@ def test_a_sample_without_its_case_name_is_refused(drivaer_root):
     unnamed = _surface_config(drivaer_root, _compose(overrides))
     with pytest.raises(KeyError, match="holds no 'case_name'"):
         _read(unnamed, indices=[0])
+
+
+def test_the_readers_refuse_the_case_name_with_domain_parallelism(drivaer_root):
+    """A sharded read keeps only tensors, so it would drop the case name: both
+    readers refuse that pairing when they are built, not at the first sample."""
+    sharded = dict(domain_parallel={}, device_mesh=SimpleNamespace(ndim=1))
+    surface = dict(pattern="run_*/*.pdmsh/_tensordict/boundaries/vehicle", **sharded)
+    MeshReaderWithGlobalData(drivaer_root, **surface)  # allowed without the name
+    with pytest.raises(ValueError, match="store_case_name is not supported"):
+        MeshReaderWithGlobalData(drivaer_root, store_case_name=True, **surface)
+    CaseNameDomainMeshReader(drivaer_root)  # allowed without domain parallelism
+    with pytest.raises(ValueError, match="not supported with domain parallelism"):
+        CaseNameDomainMeshReader(drivaer_root, **sharded)
 
 
 def test_the_pose_reads_no_value_off_the_device():

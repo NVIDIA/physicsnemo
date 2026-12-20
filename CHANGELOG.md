@@ -88,9 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
 - Unified external aero recipe: `FixedRandomPose` scores any model on cases
-  turned by a random rotation keyed by each case's name, so every run sees the
-  same poses. It runs through the new run key `dataset_protocol_transforms`,
-  and the README's "Posed evaluation" gives the `infer.py` command.
+  turned to poses it was not trained in, each drawn from the case's name so
+  that every run sees the same poses. The new run key
+  `dataset_protocol_transforms` adds it, and the README's "Posed evaluation"
+  gives the command.
 
 ### Changed
 

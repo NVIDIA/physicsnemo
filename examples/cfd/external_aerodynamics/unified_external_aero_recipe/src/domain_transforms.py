@@ -15,7 +15,7 @@
 # limitations under the License.
 
 """
-Transforms of a whole flow domain.
+Mesh transforms of this recipe.
 
 - :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
   CFD box), built from constants, for datasets whose case files do not store
@@ -254,7 +254,7 @@ class FixedRandomPose(MeshTransform):
             raise KeyError(
                 f"FixedRandomPose: the sample's global_data holds no {CASE_NAME!r}; "
                 f"read it with store_case_name=true (MeshReaderWithGlobalData) "
-                f"or with CaseNameDomainMeshReader (domain-parallel reads drop it)"
+                f"or with CaseNameDomainMeshReader"
             )
         key = f"{self.salt}/{global_data[CASE_NAME]}"
         g = torch.Generator().manual_seed(zlib.crc32(key.encode()))
