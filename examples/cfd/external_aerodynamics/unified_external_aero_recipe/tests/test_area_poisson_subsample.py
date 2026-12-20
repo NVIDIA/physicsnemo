@@ -15,7 +15,7 @@
 # limitations under the License.
 
 """``AreaPoissonSubsampleMesh``, a draw of a surface's cells in proportion to
-their area, and ``drivaer_ml_surface_area.yaml``, which scores a model on it."""
+their area, and ``drivaer_ml_surface_by_area.yaml``, which scores a model on it."""
 
 import re
 import shlex
@@ -197,13 +197,13 @@ def test_an_empty_draw_is_refused():
 
 
 def _readme_overrides() -> list[str]:
-    """The overrides of the README's ``drivaer_ml_surface_area`` command."""
+    """The overrides of the README's ``drivaer_ml_surface_by_area`` command."""
     readme = (_RECIPE_ROOT / "README.md").read_text()
     match = re.search(
-        r"python src/infer\.py [^\n]*drivaer_ml_surface_area(?:[^\n]*\\\n)*[^\n]*",
+        r"python src/infer\.py [^\n]*drivaer_ml_surface_by_area(?:[^\n]*\\\n)*[^\n]*",
         readme,
     )
-    assert match, "README has no drivaer_ml_surface_area command"
+    assert match, "README has no drivaer_ml_surface_by_area command"
     command = match.group(0).replace("<the trained run_id>", "area")
     return shlex.split(command.replace("\\\n", " "))[2:]
 
@@ -213,7 +213,7 @@ def test_the_area_dataset_is_drivaer_ml_surface_with_the_area_draw():
     surface and the area draw in SubsampleMesh's place, before
     SurfaceMeshToDomainMesh."""
     ours = load_dataset_config(
-        _RECIPE_ROOT / "datasets" / "drivaer_ml_surface_area.yaml"
+        _RECIPE_ROOT / "datasets" / "drivaer_ml_surface_by_area.yaml"
     )
     base = load_dataset_config(_RECIPE_ROOT / "datasets" / "drivaer_ml_surface.yaml")
     ours, base = OmegaConf.to_container(ours), OmegaConf.to_container(base)
@@ -244,7 +244,8 @@ def test_the_readme_command_scores_a_synthetic_case(tmp_path):
     ):
         cfg = compose(config_name="infer", overrides=_readme_overrides())
     assert (
-        cfg.dataset == "drivaer_ml_surface_area" and cfg.sampling_resolution == 200000
+        cfg.dataset == "drivaer_ml_surface_by_area"
+        and cfg.sampling_resolution == 200000
     )
     ds_cfg = load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml")
     draw = OmegaConf.merge(ds_cfg, {"sampling_resolution": cfg.sampling_resolution})

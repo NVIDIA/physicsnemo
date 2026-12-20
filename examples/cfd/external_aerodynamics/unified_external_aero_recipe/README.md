@@ -308,7 +308,7 @@ Available models and datasets:
 | Group | Files |
 |---|---|
 | `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
-| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `drivaer_ml_surface_area`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
+| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `drivaer_ml_surface_by_area`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
 
@@ -506,7 +506,7 @@ ${output_dir}/${run_id}/
 - Inference runs at full mesh resolution by default (a large
   `sampling_resolution` makes the reader's subsample a no-op).
 - **Scoring on cells drawn in proportion to their area** (DrivAerML
-  surface): `drivaer_ml_surface_area` feeds the model cells drawn with
+  surface): `drivaer_ml_surface_by_area` feeds the model cells drawn with
   probability proportional to their area, so its input points spread evenly
   over the surface, whatever the mesher's refinement, except in cells larger
   than the surface's area over `sampling_resolution`, which are always kept.
@@ -520,7 +520,7 @@ ${output_dir}/${run_id}/
   density it is given.
 
   ```bash
-  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_area \
+  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_by_area \
       run_id=<the trained run_id> sampling_resolution=200000
   ```
 
