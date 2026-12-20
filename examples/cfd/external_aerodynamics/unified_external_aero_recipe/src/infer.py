@@ -32,11 +32,12 @@ Usage::
 
     # HiLift surface (vanilla GeoTransolver)
     python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-        run_id=<the trained run_id> infer_split=test
+        run_id=<the trained run_id> train_split=full_train infer_split=full_test
 
     # HiLift volume
     python src/infer.py model=geotransolver_volume_highlift \
-        dataset=highlift_volume run_id=<the trained run_id> infer_split=test
+        dataset=highlift_volume run_id=<the trained run_id> \
+        train_split=full_train infer_split=full_test
 
 Output layout::
 

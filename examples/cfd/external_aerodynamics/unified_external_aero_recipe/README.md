@@ -989,10 +989,10 @@ python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
 [HiLiftAeroML](https://huggingface.co/datasets/nvidia/HiLiftAeroML)
 (Ashton et al., 2026) holds 1,800 wall-modeled LES solutions around 180
 variants of the NASA CRM-HL high-lift aircraft, each at 10 angles of attack,
-under the Creative Commons Attribution 4.0 licence (CC BY 4.0). The recipe
-ships no HiLiftAeroML data. `tools/convert_highlift.py` turns your download
-into the case files that `highlift_surface.yaml` reads. It needs each case's
-surface archive and reference values, and the split file:
+under the Creative Commons Attribution 4.0 International license (CC BY 4.0).
+The recipe ships no HiLiftAeroML data. `tools/convert_highlift.py` turns your
+download into the case files that `highlift_surface.yaml` reads. It needs
+each case's surface archive and reference values, and the split file:
 
 ```bash
 hf download nvidia/HiLiftAeroML --repo-type dataset --local-dir <download> \
@@ -1005,9 +1005,10 @@ python tools/convert_highlift.py <download> <out_dir>
 The patterns above fetch all 1,800 cases, about 22 TB. To fetch fewer,
 narrow both `geo_LHC*_AoA_*` patterns, for example to `geo_LHC001_AoA_*`
 for one geometry at its ten angles. Each surface archive is about 12 GB,
-and 21 GB unpacked. The converter unpacks one archive at a time into a
-temporary folder in `<out_dir>`. A case took 45 to 62 minutes and about
-140 GB of memory on a CPU node, and gives a 20 GB case file.
+and 21 GB unpacked. The converter unpacks one archive at a time into
+`<out_dir>/<case>/unpack.partial` and removes it once the case is saved. A
+rerun clears what a stopped run left there. Converting `geo_LHC001_AoA_4`
+took 8 minutes and 75 GB of memory on a CPU node, and gives a 20 GB case file.
 Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh`:
 
 - `vehicle`, the half model's wall as triangles, with the release's seven
@@ -1030,11 +1031,14 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 
 The manifest's splits come in families (`full`, `medium`, `scarce`,
 `geometry`, `aoa`, `stall`, ...), each with `_train`, `_val` and `_test`
-lists. To score a run on the test split:
+lists. To score a run on the test split, set the reference area to each
+case's `areaRef`. It is 297360 in every case, so CD and CL read as the
+published values:
 
 ```bash
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=<run_id> train_split=full_train infer_split=full_test
+    run_id=<run_id> train_split=full_train infer_split=full_test \
+    force_coefficients.reference_area=297360
 ```
 
 ### Dataset config anatomy

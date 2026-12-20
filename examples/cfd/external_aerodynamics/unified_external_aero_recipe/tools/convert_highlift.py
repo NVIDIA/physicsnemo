@@ -19,8 +19,8 @@
 HiLiftAeroML (Ashton et al., 2026) holds 1,800 wall-modeled LES solutions
 around 180 variants of the NASA CRM-HL high-lift aircraft, each at 10 angles
 of attack. Its data is licensed under the Creative Commons Attribution 4.0
-International license (CC BY 4.0). This script reads the user's own download of the
-Hugging Face dataset ``nvidia/HiLiftAeroML`` and ships no data.
+International license (CC BY 4.0). This script reads the user's own download
+of the Hugging Face dataset ``nvidia/HiLiftAeroML`` and ships no data.
 
 The input is the download's root: one ``geo_LHC<geometry>_AoA_<angle>/``
 folder per case, with ``boundary_<case>.vtu.tgz`` (or the ``.vtu`` it holds)
@@ -119,7 +119,7 @@ def read_global_data(path: Path) -> dict[str, torch.Tensor]:
 
 
 def convert_case(case_dir: Path, unpack: Path) -> DomainMesh:
-    """Read one case folder into a ``DomainMesh``, unpacking its VTU into ``unpack``."""
+    """Read one case into a ``DomainMesh``, unpacking its VTU into ``unpack``."""
     case = case_dir.name
     ### Read the CSV first, so that a case without one fails before its surface.
     global_data = read_global_data(case_dir / f"ref_values_{case}.csv")
