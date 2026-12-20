@@ -1152,8 +1152,10 @@ dataset indices and handles distributed sampling across ranks.
 
    `infer.py` checks `surface_normals_point` against the sign of the
    vehicle's enclosed volume and raises when that measurement is conclusive
-   and disagrees. An open surface draws a conclusion only when its holes
-   are small next to its enclosed volume. A half model is measured about its
+   and disagrees. An open surface draws a conclusion only when the net
+   vector area of its holes is small next to its enclosed volume. Openings
+   that face opposite ways, such as an inlet and an outlet, cancel in it, so
+   they are not caught. A half model is measured about its
    `symmetry` boundary, when the sample has one. A vehicle that carries
    effective cell measures draws no conclusion: any subsample, and any
    `point_sets` read with `retain_cells_as`, even one that keeps every cell.

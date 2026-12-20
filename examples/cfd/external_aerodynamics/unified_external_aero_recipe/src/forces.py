@@ -200,7 +200,9 @@ def enclosed_volume_evidence(
     the vehicle's bounding box, so :math:`|V| > B` gives one sign for every
     :math:`\mathbf{x}_0` in the box. That is the only conclusive case: the normals
     point outward if :math:`V > B` and inward if :math:`V < -B`. An open surface
-    draws a conclusion only when its holes are small next to its enclosed volume.
+    draws a conclusion only when the net vector area of its holes is small next
+    to its enclosed volume. Openings that face opposite ways, such as an inlet
+    and an outlet, cancel in it, so they are not caught.
 
     A half model is open at its symmetry plane. Given ``symmetry_plane``,
     :math:`\mathbf{x}_0` is the box center projected onto the plane, where the
