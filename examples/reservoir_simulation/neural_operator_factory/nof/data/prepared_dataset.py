@@ -491,12 +491,19 @@ class PreparedReservoirDataset(Dataset):
             targets = targets.squeeze(-1)
         return inputs, targets
 
-    def load_forecast_case(self, index: int) -> Tuple[Tensor, Tensor, Tensor]:
-        """Read causal forcing, targets and the original physical report clock together."""
+    def load_forecast_case(
+        self, index: int, *, region_columns: tuple[int, ...] = ()
+    ) -> tuple[Tensor, ...]:
+        """Read forcing, targets and clock, optionally retaining raw active region columns."""
         record = self.records[index]
         case = load_prepared_case(self.root / record.artifact, record=record)
         view = self if self._grid is not None else self.for_case(record.case_id)
+        # Copy only the initial active rows before any normalization or dense filling.
+        if region_columns:
+            regions = case.inputs[:, 0, region_columns]
         inputs, targets = view._format_case(case, require_causal_inputs=True)
+        if region_columns:
+            return inputs, targets, case.time_values, regions
         return inputs, targets, case.time_values
 
     def __getitem__(self, index: int) -> Tuple[Tensor, Tensor]:

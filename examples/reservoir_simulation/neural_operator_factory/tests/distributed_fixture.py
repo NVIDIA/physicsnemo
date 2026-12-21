@@ -29,7 +29,7 @@ from .test_prepare_wells import _sources
 from .test_prepared_field import _compose
 
 
-def prepare_training(root, gas, *, mapping="fixed_native"):
+def prepare_training(root, gas, *, mapping="fixed_native", region=False):
     """Generate three training, one validation and three test realizations."""
     geometry_options = {}
     prepare_options = []
@@ -44,6 +44,10 @@ def prepare_training(root, gas, *, mapping="fixed_native"):
             "representation.geometry_policy=per_realization",
             "representation.mapping.property_policy=per_realization",
         ]
+    if region:
+        prepare_options.append(
+            "case.inputs=[{name:rock,source:init,keyword:PERMX},{name:time,source:time}]"
+        )
     fields, wells, raw = (root / k for k in ("fields", "wells", "raw"))
     _sources(
         raw,

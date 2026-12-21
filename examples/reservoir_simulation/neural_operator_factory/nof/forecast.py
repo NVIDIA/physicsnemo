@@ -32,6 +32,7 @@ from nof.distributed_epoch import (
     sync_running_statistics,
 )
 from nof.field_bounds import FieldBounds
+from nof.sample_weights import SampleWeights
 from nof.spatial_losses import SpatialLoss, valid_field_weight
 from physicsnemo.distributed import fused_all_reduce
 
@@ -87,14 +88,35 @@ def validate_min_reference_norm(value):
     return float(value)
 
 
-def _field_loss(predicted, reference, loss_types, weights, min_reference_norm):
+def _field_loss(
+    predicted,
+    reference,
+    loss_types,
+    weights,
+    min_reference_norm,
+    cell_weights=None,
+    lead_weights=None,
+):
     """Reduce normalized fields over the original active cells at one forecast lead."""
     errors = predicted - reference
+    if lead_weights is not None:
+        weights = weights * lead_weights
+    if cell_weights is not None or lead_weights is not None:
+        # Exclude before taking norms or squares to avoid zero times infinity.
+        excluded = weights == 0
+        if cell_weights is not None:
+            excluded = excluded | (cell_weights == 0)
+        errors = errors.masked_fill(excluded, 0)
+        reference = reference.masked_fill(excluded, 0)
     if "relative_l2" in loss_types:
         # Keep the columnwise reduction also used by pre-policy checkpoints.
         # vector_norm gives a finite zero subgradient at an exact match.
-        error_norm = torch.linalg.vector_norm(errors, dim=0)
-        reference_norm = torch.linalg.vector_norm(reference, dim=0).clamp_min(
+        residual, target = errors, reference
+        if cell_weights is not None:
+            root = cell_weights.sqrt()
+            residual, target = residual * root, target * root
+        error_norm = torch.linalg.vector_norm(residual, dim=0)
+        reference_norm = torch.linalg.vector_norm(target, dim=0).clamp_min(
             min_reference_norm
         )
         # At zero error, avoid an overflowing weight / floor in the backward pass.
@@ -104,10 +126,11 @@ def _field_loss(predicted, reference, loss_types, weights, min_reference_norm):
     for i, kind in enumerate(loss_types):
         if kind == "relative_l2":
             terms.append(relative[i])
-        elif kind == "l1":
-            terms.append(errors[:, i].abs().mean())
-        else:  # mse, validated before iterating the realization split.
-            terms.append(errors[:, i].square().mean())
+        else:
+            values = errors[:, i].abs() if kind == "l1" else errors[:, i].square()
+            if cell_weights is not None:
+                values = values * cell_weights[:, i]
+            terms.append(values.mean())
     return weights.dot(torch.stack(terms))
 
 
@@ -259,6 +282,7 @@ def run_forecast_epoch(
     field_loss_types: Sequence[str] | None = None,
     spatial_loss: SpatialLoss | None = None,
     field_bounds: FieldBounds | None = None,
+    sample_weights: SampleWeights | None = None,
     min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
     score_well_ratios: bool = False,
@@ -275,6 +299,7 @@ def run_forecast_epoch(
     Field loss types follow the selected targets in order and act on normalized
     active-cell values. The relative-L2 denominator floors the reference L2 norm.
     Optional spatial terms use decoded physical errors during training only.
+    Sample weighting applies only to the normalized training field objective.
     Bounds can project the next state independently of field reporting.
     Raw predictions always supply the losses, well model and BHP calculation.
     Metrics pool physical errors across all cases, active cells and forecast leads.
@@ -282,6 +307,8 @@ def run_forecast_epoch(
     training = optimizer is not None
     if spatial_loss is not None and not training:
         raise ValueError("Spatial losses are training-only")
+    if sample_weights is not None and not training:
+        raise ValueError("Sample weights are training-only")
     penalize = field_bounds is not None and bool(field_bounds.penalties)
     if penalize and not training:
         raise ValueError("Field bounds penalties are training-only")
@@ -428,9 +455,20 @@ def run_forecast_epoch(
             mask = case_data.get_static_mask() if variable else shared_mask
             if variable and mask is not None:
                 mask = mask.to(device)
-            inputs, targets, physical_times = case_data.load_forecast_case(
-                0 if variable else index
-            )
+            case_index = 0 if variable else index
+            regions = cell_weights = temporal_weights = None
+            if sample_weights is not None and sample_weights.columns:
+                inputs, targets, physical_times, regions = case_data.load_forecast_case(
+                    case_index, region_columns=sample_weights.columns
+                )
+            else:
+                inputs, targets, physical_times = case_data.load_forecast_case(
+                    case_index
+                )
+            if sample_weights is not None:
+                cell_weights, temporal_weights = sample_weights.factors(
+                    regions, physical_times, device
+                )
             inputs, targets = inputs.to(device), targets.to(device)
             if len(keywords) == 1:
                 targets = targets.unsqueeze(-1)
@@ -525,9 +563,20 @@ def run_forecast_epoch(
                         physical_times[lead],
                         field_bounds,
                     )
-                field_term = _field_loss(
-                    active, truth, field_loss_types, weights, min_reference_norm
-                ) / (len(report_ids) - 1)
+                field_term = (
+                    _field_loss(
+                        active,
+                        truth,
+                        field_loss_types,
+                        weights,
+                        min_reference_norm,
+                        cell_weights,
+                        None
+                        if temporal_weights is None
+                        else temporal_weights[lead - 1],
+                    )
+                    / lead_count
+                )
                 objective = field_term
                 field_objective += field_term.detach()
                 physical = case_data.restore_target_units(active)
@@ -672,6 +721,8 @@ def run_forecast_epoch(
         report["spatial_loss"] = float(spatial_objective) / len(order)
     if field_bounds is not None:
         report["field_bounds"] = field_bounds.settings
+    if sample_weights is not None:
+        report["sample_weights"] = sample_weights.settings
     if penalize:
         report["bounds_loss"] = float(bounds_objective) / len(order)
     if score_well_ratios:

@@ -31,6 +31,7 @@ from nof.data.prepared_dataset import PreparedReservoirDataset
 from nof.field import open_field_dataset
 from nof.field_bounds import build_field_bounds
 from nof.forecast import run_forecast_epoch
+from nof.sample_weights import build_sample_weights
 from nof.spatial_losses import SpatialLoss, resolve_spatial_losses
 
 from .distributed_fixture import prepare_training
@@ -62,9 +63,9 @@ def _worker(rank, cfg, root):
     build = experiment._models
     replace = os.replace
 
-    def read(data, index):
+    def read(data, index, **kwargs):
         visits[data.mode].append(data.case_names[index])
-        return load_case(data, index)
+        return load_case(data, index, **kwargs)
 
     def capture(*args, **kwargs):
         built = build(*args, **kwargs)
@@ -116,6 +117,8 @@ def _reference(cfg):
     )
     spatial = SpatialLoss(terms, data) if terms else None
     bounds = build_field_bounds(opts["field_bounds"], data, training=True)
+    samples = build_sample_weights(opts["sample_weights"], data)
+    field_total = 0.0
     violations = []
     penalties = []
     spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
@@ -165,6 +168,7 @@ def _reference(cfg):
                 optimizer=probe,
                 spatial_loss=spatial,
                 field_bounds=bounds,
+                sample_weights=samples,
                 well_model=head,
                 well_cases=read_wells,
                 feedback=feedback,
@@ -176,6 +180,7 @@ def _reference(cfg):
                 ],
                 min_reference_norm=1e-3,
             )
+            field_total += report["field_loss"]
             if spatial is not None:
                 penalties.append(report["spatial_loss"])
             if bounds is not None:
@@ -192,7 +197,7 @@ def _reference(cfg):
             parameters, opts["grad_clip_norm"], error_if_nonfinite=True
         )
         adam.step()
-    return cases, field, head, adam, penalties, violations
+    return cases, field, head, adam, penalties, violations, field_total / len(cases)
 
 
 def _compare(actual, expected):
@@ -217,17 +222,28 @@ def _compare(actual, expected):
 )
 @pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
 @pytest.mark.parametrize(
-    "mapping,spatial,bounded",
+    "mapping,spatial,bounded,weighted",
     [
-        ("fixed_native", False, False),
-        ("fixed_hydraulic", False, False),
-        ("fixed_hydraulic", True, False),
-        ("fixed_hydraulic", True, True),
+        ("fixed_native", False, False, False),
+        ("fixed_hydraulic", False, False, False),
+        ("fixed_hydraulic", True, False, False),
+        ("fixed_hydraulic", True, True, False),
+        ("fixed_hydraulic", True, True, True),
     ],
 )
-def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping, spatial, bounded):
+def test_two_rank_field_and_well_forecasts(
+    tmp_path, gas, mapping, spatial, bounded, weighted
+):
     """Match field/head updates and score exactly the eligible observations on uneven shards."""
-    cfg = prepare_training(tmp_path, gas, mapping=mapping)
+    cfg = prepare_training(tmp_path, gas, mapping=mapping, region=weighted)
+    if weighted:
+        cfg["training"]["sample_weights"] = [
+            dict(
+                field="SWAT",
+                region=dict(channel="rock", multiplier=2),
+                time=dict(axis="lead", weights=[1, 2, 3, 0]),
+            )
+        ]
     if bounded:
         cfg["training"]["field_bounds"] = [
             dict(
@@ -250,7 +266,7 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping, spatial, boun
     run = tmp_path / "run"
     state = torch.load(run / "latest.pt", weights_only=True)
     assert state["kind"] == "distributed_training" and state["world_size"] == 2
-    cases, field, head, adam, penalties, violations = _reference(cfg)
+    cases, field, head, adam, penalties, violations, mean_loss = _reference(cfg)
     _compare(state["field_state"], field.state_dict())
     _compare(state["well_state"], head.state_dict())
     # The saved scheduler has advanced one epoch; Adam moment tensors describe
@@ -270,6 +286,9 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping, spatial, boun
     assert {"best.pt", "latest.pt", "test_metrics.json"} <= set(workers[0]["writes"])
     assert workers[1]["writes"] == []
     epoch = json.loads((run / "epochs.jsonl").read_text())
+    assert epoch["train"]["field_loss"] == pytest.approx(mean_loss)
+    assert ("sample_weights" in epoch["train"]) == weighted
+    assert "sample_weights" not in epoch["validation"]
     if bounded:
         assert len(violations) == len(cases) and sum(violations) > 0
         assert epoch["train"]["bounds_loss"] == pytest.approx(

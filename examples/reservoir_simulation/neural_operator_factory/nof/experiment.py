@@ -52,6 +52,7 @@ from nof.forecast import (
     valid_field_weight,
     validate_min_reference_norm,
 )
+from nof.sample_weights import build_sample_weights
 from nof.spatial_losses import SpatialLoss, resolve_spatial_losses
 
 
@@ -331,6 +332,9 @@ def _train(cfg, device):
         )
         if bounds is not None:
             options["field_bounds"] = bounds.settings
+        samples = build_sample_weights(options.pop("sample_weights", []), train_data)
+        if samples is not None:
+            options["sample_weights"] = samples.settings
         spatial = (
             SpatialLoss(options["spatial_losses"], train_data)
             if "spatial_losses" in options
@@ -390,6 +394,7 @@ def _train(cfg, device):
         val_data,
         spatial,
         bounds,
+        samples,
     )
 
 
@@ -477,7 +482,17 @@ def _optimizer_and_scheduler(field, head, options):
 
 
 def _fit(
-    models, contract, device, run, resume, stop, train_data, val_data, spatial, bounds
+    models,
+    contract,
+    device,
+    run,
+    resume,
+    stop,
+    train_data,
+    val_data,
+    spatial,
+    bounds,
+    samples,
 ):
     """Fit verified replicas and publish each epoch from the primary rank."""
     field, head, read_case, feedback = models
@@ -527,6 +542,7 @@ def _fit(
                 optimizer=optimizer,
                 spatial_loss=spatial,
                 field_bounds=bounds,
+                sample_weights=samples,
                 case_order=order,
                 grad_clip_norm=options["grad_clip_norm"],
                 **arguments,

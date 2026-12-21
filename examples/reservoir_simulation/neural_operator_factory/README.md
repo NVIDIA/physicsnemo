@@ -414,6 +414,45 @@ as `spatial_loss`, averaged over forecast leads and cases. Validation, checkpoin
 selection and held-out scores use their original definitions. Changing these
 terms requires a fresh run.
 
+#### Weight field errors by location and forecast time
+
+To emphasize water saturation in a particular zone or forecast interval,
+edit `training.sample_weights` in `config/train.yaml`. Use one entry per
+selected simulator keyword. Either `region` or `time` can be omitted.
+For example, if you prepared a binary static input named `zone`, use
+
+```yaml
+training:
+  sample_weights:
+    - field: SWAT
+      region: {channel: zone, multiplier: 3}
+      time: {axis: days, breaks: [30, 90], weights: [1, 3, 1]}
+```
+
+The example gives cells in the zone three times the weight of other active
+cells. Reports from day 30 up to but excluding day 90 receive three times
+the weight of the other reports. Days are measured from the initial selected
+report. To specify a factor per forecast step instead, use, for example,
+`time: {axis: lead, weights: [1, 2, 3, 0]}` for a four-step forecast. Lead
+numbers start at one. With either axis, a report at a break starts the next
+interval. To allow for rounding, a report within one representable time
+step below a day boundary also counts as reaching it. This uses the stored
+clock precision. All report times must be known before forecasting.
+
+Choose a static `init` input with the identity transform. Adding a new
+channel requires preparing the data again. The region factor uses the raw
+active-cell value `x` before normalization or mapping and equals
+`1 + (multiplier - 1) * x`. Use finite nonnegative values, multipliers and
+factors. Each case must retain positive weight on at least one cell and lead.
+
+For each realization and field, the cell and time factors each average to
+one. Cell factors weight absolute or squared errors. Relative L2 applies
+their square roots to both residual and reference before taking the norms.
+Time factors weight the resulting per-lead losses. Only the base training
+field loss changes. The separate spatial, bounds and well losses, validation
+and held-out metrics keep their definitions. Leave the default `[]` for
+equal weighting. Changing the active policy requires a fresh run.
+
 #### Optional field bounds
 
 Use the selected simulator keyword and specify `lower`, `upper` or both in

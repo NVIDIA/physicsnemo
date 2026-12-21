@@ -38,3 +38,5 @@ training:
   spatial_losses: []
   # Physical limits per target, applied only to training forecasts.
   field_bounds: []
+  # Optional per-field region and forecast-lead weights for training only.
+  sample_weights: []
