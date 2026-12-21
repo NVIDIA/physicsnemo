@@ -1008,7 +1008,7 @@ for one geometry at its ten angles. Each surface archive is about 12 GB,
 and 21 GB unpacked. The converter unpacks one archive at a time into
 `<out_dir>/<case>/unpack.partial` and removes it once the case is saved. A
 rerun clears what a stopped run left there. Converting `geo_LHC001_AoA_4`
-took 8 minutes and 75 GB of memory on a CPU node, and gives a 20 GB case file.
+took 8 minutes and about 80 GB of memory on a CPU node, and gives a 20 GB case file.
 Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh`:
 
 - `vehicle`, the half model's wall as triangles, with the release's seven

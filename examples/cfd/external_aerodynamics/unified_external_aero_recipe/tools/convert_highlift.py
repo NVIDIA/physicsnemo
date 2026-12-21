@@ -128,7 +128,9 @@ def convert_case(case_dir: Path, unpack: Path) -> DomainMesh:
         ### Stream the archive in one pass: a lookup by name would decompress
         ### it to its end first.
         with tarfile.open(case_dir / f"{vtu.name}.tgz", "r|gz") as tar:
-            member = next(m for m in tar if m.name == vtu.name)
+            member = next((m for m in tar if m.name == vtu.name), None)
+            if member is None:
+                raise FileNotFoundError(f"{vtu.name} is not in {tar.name}")
             vtu = unpack / vtu.name
             with vtu.open("wb") as dst:
                 shutil.copyfileobj(tar.extractfile(member), dst, 1 << 24)
@@ -181,8 +183,10 @@ def main(argv: list[str] | None = None) -> None:
         for folder in (partial, unpack):
             shutil.rmtree(folder, ignore_errors=True)
         unpack.mkdir()
-        convert_case(case_dir, unpack).save(partial)
-        shutil.rmtree(unpack)
+        try:
+            convert_case(case_dir, unpack).save(partial)
+        finally:
+            shutil.rmtree(unpack, ignore_errors=True)
         shutil.rmtree(dst, ignore_errors=True)
         partial.rename(dst)
         print(f"[{i}/{len(cases)}] {dst}", flush=True)

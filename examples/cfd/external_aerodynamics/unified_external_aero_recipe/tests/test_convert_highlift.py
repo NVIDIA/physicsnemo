@@ -250,6 +250,21 @@ def test_a_killed_run_leaves_nothing_a_rerun_does_not_clear(download, tmp_path):
     assert {p.name for p in unpack.parent.iterdir()} == {f"{case}.pdmsh"}
 
 
+def test_an_error_removes_the_unpacked_surface(download, tmp_path, monkeypatch):
+    """A conversion that raises, as on a corrupt surface, removes the surface
+    it unpacked."""
+    case = next(c for c, archive in CASES.items() if archive)
+
+    def corrupt(vtu: Path):
+        assert vtu.parent.name == "unpack.partial" and vtu.is_file()
+        raise RuntimeError("corrupt surface")
+
+    monkeypatch.setattr(convert_highlift, "read_vehicle", corrupt)
+    with pytest.raises(RuntimeError, match="corrupt surface"):
+        convert_highlift.main([str(download), str(tmp_path), "--limit", "1"])
+    assert not (tmp_path / case / "unpack.partial").exists()
+
+
 def test_a_missing_csv_fails_before_the_surface(tmp_path, monkeypatch):
     """A case without its ``ref_values_<case>.csv`` fails before its surface
     is read."""
