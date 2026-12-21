@@ -204,6 +204,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The fused HealDA FiLM tokenizer now computes the correct outputs and
+  parameter gradients when the output width requires padding, such as
+  8 or 24 channels (#2486).
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.
