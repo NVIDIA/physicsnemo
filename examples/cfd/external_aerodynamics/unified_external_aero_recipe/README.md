@@ -1152,8 +1152,9 @@ dataset indices and handles distributed sampling across ranks.
 
    `infer.py` checks `surface_normals_point` against the sign of the
    vehicle's enclosed volume, and raises when the measurement is conclusive
-   and disagrees. A half model such as HiLift's wing, a subsampled vehicle,
-   or one read through `point_sets` draws no conclusion. See `src/forces.py`.
+   and disagrees. A subsampled vehicle, one read through `point_sets`, and
+   HiLift's wing, a half model open at its symmetry plane, draw no
+   conclusion. See `src/forces.py`.
 9. Run `python src/train.py model=<some_model> dataset=<your_new_dataset>`.
 
 No Python code changes are needed.

@@ -37,8 +37,8 @@ Conventions and assumptions:
   surface must be wound consistently. :meth:`ForceContext.coefficients`
   checks the declaration against the sign of the vehicle's enclosed volume
   (:func:`enclosed_volume_evidence`) and raises when the measurement is
-  conclusive and disagrees. A half model such as HiLift's wing, open at its
-  symmetry plane, draws no conclusion, so its declaration stands. Nor does a
+  conclusive and disagrees. HiLift's wing, a half model open at its symmetry
+  plane, draws no conclusion, so its declaration stands. Nor does a
   vehicle that carries effective cell measures: any subsample, and any
   ``point_sets`` read with ``retain_cells_as``, even one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear

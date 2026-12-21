@@ -327,7 +327,7 @@ def test_a_closed_surface_reads_its_winding():
 
 
 def test_an_open_surface_is_inconclusive():
-    """A half model, open at its plane, draws no conclusion, so both declarations pass."""
+    """This half model, open at its plane, draws no conclusion, so both declarations pass."""
     body = _half_model()
     for surface in (body, _reversed(body)):
         assert _conclusion(surface) is None
