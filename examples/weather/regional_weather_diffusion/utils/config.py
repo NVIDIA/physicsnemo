@@ -97,6 +97,7 @@ class MuonConfig:
     min_dim: int = Field(
         default=0, ge=0
     )  # 2-D params whose smaller side is below this are optimized by AdamW
+    distributed_ns: bool = True  # Split Newton-Schulz across data-parallel ranks (False: every rank orthogonalizes every matrix)
 
 
 @dataclass(config={"extra": "forbid"})

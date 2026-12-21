@@ -71,6 +71,7 @@ optimizer:
   #   include: ["blocks."] # 2-D params whose name contains any of these use Muon
   #   exclude: [] # ... unless their name contains any of these
   #   min_dim: 0 # 2-D params whose smaller side is below this use AdamW
+  #   distributed_ns: True # Split Newton-Schulz across data-parallel ranks (False: every rank orthogonalizes every matrix)
 
 # Scheduler configuration (optional - warmup is handled via lr_rampup_steps, scheduler handles decay)
 # Any torch.optim.lr_scheduler class is supported. Use exact PyTorch class names.

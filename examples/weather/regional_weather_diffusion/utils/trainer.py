@@ -53,7 +53,6 @@ from utils.nn import (
     build_network_condition_and_target,
     unpack_batch,
 )
-from utils.checkpoint_compat import patch_physicsnemo_checkpoint
 from utils.optimizers import build_optimizer, param_group_base_lr
 from utils.parallel import ParallelHelper
 from utils.plots import save_validation_plots
@@ -800,7 +799,6 @@ class Trainer:
         """
         self.logger.info(f'Trying to resume from "{self.ckpt_path}"...')
 
-        patch_physicsnemo_checkpoint()
         metadata_dict: dict = {}
         total_steps = load_checkpoint(
             path=self.ckpt_path,
@@ -926,7 +924,10 @@ class Trainer:
             # Use (total_steps + 1) so that at step warmup_steps-1, lr_scale = 1.0
             lr_scale = (self.total_steps + 1) / self.warmup_steps
             for g in self.optimizer.param_groups:
-                g["lr"] = param_group_base_lr(g, self.cfg.training.optimizer) * lr_scale
+                g["lr"] = (
+                    param_group_base_lr(g, self.optimizer, self.cfg.training.optimizer)
+                    * lr_scale
+                )
 
         # Clean NaN gradients
         for param in self.net.parameters():
