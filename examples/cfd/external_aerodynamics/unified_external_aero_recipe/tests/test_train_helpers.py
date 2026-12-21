@@ -1021,7 +1021,11 @@ def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
         with train.get_autocast_context(prec):
             out = m(batch["x"])
         loss = (out.float() - batch["y"]).pow(2).mean()
-        return loss, TensorDict({"total": loss.detach()}, batch_size=[]), TensorDict({}, batch_size=[])
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
 
     monkeypatch.setattr(train, "forward_pass", _fake_forward)
     cfg = OmegaConf.create(
@@ -1056,4 +1060,3 @@ def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
     assert avg_loss > 0.0
     assert torch.isfinite(model.weight).all()
     assert not torch.equal(model.weight, w_before)
-
