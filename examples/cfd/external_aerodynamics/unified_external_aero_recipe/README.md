@@ -820,7 +820,7 @@ python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume 
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
 python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
-python src/train.py model=isla_surface_highlift dataset=highlift_surface
+python src/train.py model=isla_surface_highlift dataset=highlift_surface train_split=full_train val_split=full_val
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
@@ -928,8 +928,8 @@ the dataset files and the other models' samples stay as they are.
   before any augmentation, so every transform moves the box with the
   vehicle.
 - `isla_surface_highlift` predicts HiLift's five wing fields at the wing's
-  cells. Most HiLift case files store the wing alone, while the CFD domain
-  is the half space `y >= 0` inside a hemisphere. The dataset file holds the
+  cells. HiLift's case files store the wing alone, while the CFD domain is
+  the half space `y >= 0` inside a hemisphere. The dataset file holds the
   hemisphere as `domain_hemisphere` constants, and the config's
   `dataset_prepend_transforms: [AddHemisphereBoundaries]` builds it in the
   files' raw inches, split into `inlet` and `outlet` by each case's
