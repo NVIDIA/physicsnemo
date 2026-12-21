@@ -547,10 +547,9 @@ python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
   remove it. AirfRANS, `highlift_volume` and the point-set files do not
   center, so a posed translation there would need a `RandomTranslateMesh`
   keyed like the rotation.
-- The sharded read of domain parallelism
-  (`domain_parallelism.domain_size > 1`) keeps no case name. So
-  `store_case_name` and `CaseNameDomainMeshReader` refuse it when the reader
-  is built.
+- Domain parallelism (`domain_parallelism.domain_size > 1`) reads shards that
+  keep no case name. So a reader built with `store_case_name`, or a
+  `CaseNameDomainMeshReader`, refuses it.
 
 ### Benchmark datapipe throughput
 
