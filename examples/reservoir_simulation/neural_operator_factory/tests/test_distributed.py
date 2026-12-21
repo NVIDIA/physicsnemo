@@ -30,6 +30,7 @@ from nof import experiment
 from nof.data.prepared_dataset import PreparedReservoirDataset
 from nof.field import open_field_dataset
 from nof.forecast import run_forecast_epoch
+from nof.spatial_losses import SpatialLoss, resolve_spatial_losses
 
 from .distributed_fixture import prepare_training
 from .test_resume import assert_exact
@@ -103,6 +104,11 @@ def _reference(cfg):
     opts = cfg["training"]
     torch.manual_seed(opts["seed"])
     data = open_field_dataset(cfg["case"]["corpus_root"], cfg["mapping"]["mode"])
+    terms = resolve_spatial_losses(
+        opts["spatial_losses"], [c.keyword.upper() for c in data.target_channel_specs]
+    )
+    spatial = SpatialLoss(terms, data) if terms else None
+    penalties = []
     spec = {key: cfg[key] for key in ("arch", "mapping", "well")}
     field, head, read_wells, feedback, _ = experiment._models(
         cfg["case"], spec, data, torch.device("cpu")
@@ -143,11 +149,12 @@ def _reference(cfg):
         group = cases[start : start + 2]
         sums = [None] * len(parameters)
         for case in group:
-            run_forecast_epoch(
+            report = run_forecast_epoch(
                 field,
                 data.for_case(case),
                 device="cpu",
                 optimizer=probe,
+                spatial_loss=spatial,
                 well_model=head,
                 well_cases=read_wells,
                 feedback=feedback,
@@ -159,6 +166,8 @@ def _reference(cfg):
                 ],
                 min_reference_norm=1e-3,
             )
+            if spatial is not None:
+                penalties.append(report["spatial_loss"])
             for i, parameter in enumerate(parameters):
                 if parameter.grad is not None:
                     if sums[i] is None:
@@ -171,7 +180,7 @@ def _reference(cfg):
             parameters, opts["grad_clip_norm"], error_if_nonfinite=True
         )
         adam.step()
-    return cases, field, head, adam
+    return cases, field, head, adam, penalties
 
 
 def _compare(actual, expected):
@@ -195,10 +204,18 @@ def _compare(actual, expected):
     not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo"
 )
 @pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
-@pytest.mark.parametrize("mapping", ["fixed_native", "fixed_hydraulic"])
-def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping):
+@pytest.mark.parametrize(
+    "mapping,spatial",
+    [("fixed_native", False), ("fixed_hydraulic", False), ("fixed_hydraulic", True)],
+)
+def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping, spatial):
     """Match field/head updates and score exactly the eligible observations on uneven shards."""
     cfg = prepare_training(tmp_path, gas, mapping=mapping)
+    if spatial:
+        cfg["training"]["spatial_losses"] = [
+            dict(field="SWAT", kind="jump", weight=0.1),
+            dict(field="SWAT", kind="integral", measure="pore_volume", weight=0.5),
+        ]
     torch.multiprocessing.spawn(_worker, (cfg, tmp_path), nprocs=2)
     workers = [
         torch.load(tmp_path / f"rank-{r}.pt", weights_only=True) for r in range(2)
@@ -206,7 +223,7 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping):
     run = tmp_path / "run"
     state = torch.load(run / "latest.pt", weights_only=True)
     assert state["kind"] == "distributed_training" and state["world_size"] == 2
-    cases, field, head, adam = _reference(cfg)
+    cases, field, head, adam, penalties = _reference(cfg)
     _compare(state["field_state"], field.state_dict())
     _compare(state["well_state"], head.state_dict())
     # The saved scheduler has advanced one epoch; Adam moment tensors describe
@@ -226,6 +243,13 @@ def test_two_rank_field_and_well_forecasts(tmp_path, gas, mapping):
     assert {"best.pt", "latest.pt", "test_metrics.json"} <= set(workers[0]["writes"])
     assert workers[1]["writes"] == []
     epoch = json.loads((run / "epochs.jsonl").read_text())
+    if spatial:
+        assert len(penalties) == len(cases)
+        assert epoch["train"]["spatial_loss"] == pytest.approx(
+            sum(penalties) / len(cases)
+        )
+    else:
+        assert "spatial_loss" not in epoch["train"]
     assert (
         epoch["train"]["optimizer_updates"] == 2 and epoch["train"]["case_ids"] == cases
     )

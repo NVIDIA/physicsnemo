@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a neighbor graph to use instead of the mesh's own, such as a
   k-nearest-neighbor graph on a point cloud. It and
   `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
+- Reservoir training can match active-cell slopes, face jumps and weighted
+  field means on the original grid after decoding.
 - Reservoir forecasts can use analytically solved or learned bottom-hole pressure
   for the next field step. Learned feedback uses the existing temporal well head
   and can run without fluid or rock tables.

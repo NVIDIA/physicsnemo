@@ -34,3 +34,5 @@ training:
   field_losses: {PRESSURE: relative_l2, SWAT: relative_l2, SGAS: l1}
   # Use 1e-3 for a fresh run with this loss map, or the checkpoint floor on resume.
   relative_l2_min_norm: null
+  # Optional list of {field, kind, weight} terms in simulator units.
+  spatial_losses: []

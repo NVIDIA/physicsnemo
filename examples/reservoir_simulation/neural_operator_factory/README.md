@@ -310,6 +310,42 @@ For an older custom case, `training.field_losses=null`
 restores the original keyword rule (L1 for SGAS and relative L2 otherwise).
 Changing a selected loss, weight or floor requires a fresh training run.
 
+#### Optional spatial losses
+
+To add training penalties on the original active cells, edit the
+`training.spatial_losses` list in `config/train.yaml`. For example,
+
+```yaml
+training:
+  spatial_losses:
+    - {field: SWAT, kind: slope, axes: [i, j], weight: 0.1}
+    - {field: SWAT, kind: jump, weight: 0.1}
+    - {field: SWAT, kind: integral, measure: uniform, weight: 0.1}
+```
+
+Each term uses prediction minus reference in simulator units after decoding.
+Use selected target keywords, one positive coefficient per field and kind.
+Choose coefficients for the units of each field. The example values are
+illustrative. An empty list preserves the original training objective.
+
+- `slope` matches centered differences over three consecutive active cells.
+  It averages squared errors within each populated axis, then over those axes.
+- `jump` averages absolute signed-difference errors over all selected active
+  faces, counting each pair once. Both spatial differences use unit logical
+  IJK spacing and default to all axes. They ignore non-neighbor connections
+  and transmissibility, so an active face can cross a sealed fault. Missing
+  stencils contribute zero when no selected axis has valid neighbors.
+- `integral` squares the mean field error over a realization. Use `uniform`
+  (default) or `pore_volume`. The latter requires preparation with
+  `representation.mapping.property_policy=per_realization` for verified
+  case-specific pore volumes. Matching a reference mean does not enforce
+  a material balance.
+
+Training adds the weighted sum to the base objective and reports it separately
+as `spatial_loss`, averaged over forecast leads and cases. Validation, checkpoint
+selection and held-out scores use their original definitions. Changing these
+terms requires a fresh run.
+
 Adam applies coupled L2 decay (`training.field_weight_decay`) to trainable
 field parameters outside the named `branch1` and `branch2` modules. Both
 branches are exempt, including their biases. Trunk and decoder biases receive

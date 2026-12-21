@@ -51,6 +51,7 @@ from nof.forecast import (
     valid_field_weight,
     validate_min_reference_norm,
 )
+from nof.spatial_losses import SpatialLoss, resolve_spatial_losses
 
 
 def _path(case, key):
@@ -220,6 +221,9 @@ def _configure_field_loss(options, dataset, resume):
     keywords = _field_keywords(dataset)
     configured = options.get("field_losses")
     kinds = resolve_field_loss_types(keywords, configured)
+    terms = resolve_spatial_losses(options.pop("spatial_losses", []), keywords)
+    if terms:
+        options["spatial_losses"] = terms
     weights = options["field_weights"]
     if not isinstance(weights, dict):
         raise ValueError("field_weights must map simulator keywords to weights")
@@ -321,6 +325,11 @@ def _train(cfg, device):
         if train_data.output_channel_names != train_data.manifest.target_channel_names:
             spec["target_fields"] = list(train_data.output_channel_names)
         _configure_field_loss(options, train_data, resume)
+        spatial = (
+            SpatialLoss(options["spatial_losses"], train_data)
+            if "spatial_losses" in options
+            else None
+        )
         locations = forecast_query_locations(
             case.get("query_locations"), spec["arch"], train_data, spec["mapping"]
         )
@@ -373,6 +382,7 @@ def _train(cfg, device):
         stop,
         train_data,
         val_data,
+        spatial,
     )
 
 
@@ -459,7 +469,7 @@ def _optimizer_and_scheduler(field, head, options):
     return optimizer, scheduler
 
 
-def _fit(models, contract, device, run, resume, stop, train_data, val_data):
+def _fit(models, contract, device, run, resume, stop, train_data, val_data, spatial):
     """Fit verified replicas and publish each epoch from the primary rank."""
     field, head, read_case, feedback = models
     spec, options = contract["spec"], contract["training"]
@@ -506,6 +516,7 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data):
                 field,
                 train_data,
                 optimizer=optimizer,
+                spatial_loss=spatial,
                 case_order=order,
                 grad_clip_norm=options["grad_clip_norm"],
                 **arguments,

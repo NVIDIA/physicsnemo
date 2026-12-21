@@ -31,6 +31,7 @@ from nof.distributed_epoch import (
     gather_case_reports,
     sync_running_statistics,
 )
+from nof.spatial_losses import SpatialLoss, valid_field_weight
 from physicsnemo.distributed import fused_all_reduce
 
 _FIELD_LOSS_TYPES = ("relative_l2", "l1", "mse")
@@ -83,16 +84,6 @@ def validate_min_reference_norm(value):
             "relative_l2_min_norm must be positive, finite and normal in float32"
         )
     return float(value)
-
-
-def valid_field_weight(value):
-    """Check that the configured weight stays positive and finite on prepared fields."""
-    if (
-        type(value) not in (int, float)
-        or not 0 < value <= torch.finfo(torch.float32).max
-    ):
-        return False
-    return torch.tensor(float(value), dtype=torch.float32, device="cpu").item() > 0
 
 
 def _field_loss(predicted, reference, loss_types, weights, min_reference_norm):
@@ -262,6 +253,7 @@ def run_forecast_epoch(
     case_order: Sequence[int] | None = None,
     field_weights: Sequence[float] | None = None,
     field_loss_types: Sequence[str] | None = None,
+    spatial_loss: SpatialLoss | None = None,
     min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
     score_well_ratios: bool = False,
@@ -277,9 +269,12 @@ def run_forecast_epoch(
     equally after averaging over its eligible observations within the realization.
     Field loss types follow the selected targets in order and act on normalized
     active-cell values. The relative-L2 denominator floors the reference L2 norm.
+    Optional spatial terms use decoded physical errors during training only.
     Metrics pool physical errors across all cases, active cells and forecast leads.
     """
     training = optimizer is not None
+    if spatial_loss is not None and not training:
+        raise ValueError("Spatial losses are training-only")
     if score_well_ratios and (training or dataset.mode not in {"val", "test"}):
         raise ValueError(
             "Supplemental well ratios require a validation or test forecast"
@@ -361,6 +356,8 @@ def run_forecast_epoch(
     query_sums = torch.zeros_like(field_sums) if query_locations is not None else None
     per_case_queries = {}
     field_objective = field_sums.new_zeros(())
+    if spatial_loss is not None:
+        spatial_objective = field_sums.new_zeros(())
     well_objective = field_sums.new_zeros(())
     coverage = {
         "forecast_reports": 0,
@@ -406,6 +403,8 @@ def run_forecast_epoch(
             local_ids.append(name)
             case_data = dataset.for_case(name) if variable else dataset
             case_field = field_for_case(model, case_data, name)
+            if spatial_loss is not None:
+                spatial_loss.bind(case_data, name, device)
             queries = None
             if query_locations is not None:
                 queries = _CaseQueryReadout(
@@ -517,11 +516,16 @@ def run_forecast_epoch(
                 objective = field_term
                 field_objective += field_term.detach()
                 physical = case_data.restore_target_units(active)
-                with torch.no_grad():
+                with torch.set_grad_enabled(spatial_loss is not None):
                     delta = (
                         physical.double()
                         - case_data.restore_target_units(truth).double()
                     )
+                if spatial_loss is not None:
+                    spatial_term = spatial_loss(delta) / lead_count
+                    objective = objective + spatial_term
+                    spatial_objective += spatial_term.detach()
+                with torch.no_grad():
                     field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
                     field_leads[lead - 1, 1] += delta.square().sum(dim=0)
                     field_leads[lead - 1, 2] += delta.shape[0]
@@ -586,16 +590,22 @@ def run_forecast_epoch(
         if training:
             sync_running_statistics(model, well_model)
         # Keep the raw physical numerators and sample counts until every shard is in.
+        losses = [field_objective, well_objective]
+        if spatial_loss is not None:
+            losses.append(spatial_objective)
         totals = torch.cat(
             (
-                torch.stack((field_objective, well_objective)),
+                torch.stack(losses),
                 field_leads.new_tensor([well_cases_scored, *coverage.values()]),
             )
         )
         field_leads, well_leads, totals, ratio_sums = fused_all_reduce(
             (field_leads, well_leads, totals, ratio_sums)
         )
-        field_objective, well_objective, well_cases_scored, *counts = totals.tolist()
+        field_objective, well_objective, *counts = totals.tolist()
+        if spatial_loss is not None:
+            spatial_objective = counts.pop(0)
+        well_cases_scored = counts.pop(0)
         coverage = dict(zip(coverage, map(int, counts), strict=True))
         per_case_wells, feedback_counts = gather_case_reports(
             case_ids, local_ids, per_case_wells, feedback_counts
@@ -633,6 +643,8 @@ def run_forecast_epoch(
         "bhp_feedback": dict(feedback_counts) if feedback is not None else None,
         "optimizer_updates": (len(order) + size - 1) // size if training else 0,
     }
+    if spatial_loss is not None:
+        report["spatial_loss"] = float(spatial_objective) / len(order)
     if score_well_ratios:
         report["well_ratios"] = {}
         if ratio_names:
