@@ -17,17 +17,31 @@
 """Geometry cases shared by the ISLA geometry tests: closed surfaces and polygons
 with outward normals, an airfoil section, a folded fin, boxes with points at ties and
 on the wall, thin cells and sliver soups with their exact squared distance, queries
-near a wall, and the small interior model of the interior-geometry tests; also the
-search kernels' test parameters, a renumbering of a surface and a bitwise
-comparison."""
+near a wall, and the small interior models of the interior-geometry tests; also the
+search kernels' test parameters, a renumbering of a surface, a bitwise comparison,
+the model's exact signed distance and closest-point direction from one search, a
+surface's connected pieces, the smooth direction of the closest-point directions
+and an independent reference of its ball share."""
 
+import math
 from fractions import Fraction
 
+import numpy as np
 import pytest
 import torch
 
 from physicsnemo.experimental.models.isla import ISLA
+from physicsnemo.experimental.models.isla import _geometry as geometry
+from physicsnemo.experimental.models.isla import _geometry_fast as geometry_fast
+from physicsnemo.experimental.models.isla._geometry import (
+    _blend_pieces,
+    _closest_features,
+    _signed_geometry,
+    _weld,
+    _welded_pieces,
+)
 from physicsnemo.mesh import Mesh
+from physicsnemo.mesh.geometry import compute_cell_normals
 from physicsnemo.mesh.primitives.curves import circle_2d
 from physicsnemo.mesh.primitives.surfaces import cube_surface, sphere_icosahedral, torus
 from test.experimental.models.isla._marks import requires_cuda
@@ -35,6 +49,7 @@ from test.experimental.models.isla._meshes import orthogonal
 
 D = torch.float64
 PV = {"p": {"rank": 0}, "v": {"rank": 1}}
+WALL = {"wall": {}}
 _CUDA = [pytest.mark.cuda, requires_cuda]
 #: The ``kernel, device`` parameters of a test of both search kernels. Off CUDA the
 #: fast kernel runs the reference's torch code, so it runs on CUDA only.
@@ -132,6 +147,25 @@ def _interior(dim: int, **kw) -> ISLA:
             n_slices=8,
             interior=True,
             n_spatial_dims=dim,
+            **kw,
+        )
+        .double()
+        .eval()
+    )
+
+
+def _interior_wall(**kw) -> ISLA:
+    """The small interior model of the one condition ``wall`` (``WALL``)."""
+    torch.manual_seed(0)
+    kw.setdefault("boundary_schemas", WALL)
+    return (
+        ISLA(
+            output_schema=PV,
+            global_schema={"g": {"rank": 1}},
+            hidden=32,
+            n_layers=2,
+            n_slices=8,
+            interior=True,
             **kw,
         )
         .double()
@@ -364,6 +398,15 @@ def _renumbered(p, c, seed: int = 0):
     return p[perm], c2.roll(1, -1) if c.shape[1] == 3 else c2
 
 
+def _no_slabs(tree, like: torch.Tensor):
+    """Slabs that hold every point (a zero direction between infinite offsets), in
+    ``_geometry._node_slabs``' layout: with them the seed and ball searches skip nodes
+    by their boxes alone."""
+    n = tree[0].shape[0]
+    hi = torch.full((n,), torch.inf, dtype=torch.float32, device=like.device)
+    return torch.zeros(n, 3, dtype=torch.float32, device=like.device), -hi, hi
+
+
 def _bitwise(a, b) -> bool:
     """Whether two tensors are the same bit for bit, dtype included (``-0`` and NaN
     payloads too, where ``torch.equal`` passes ``-0 == 0`` and fails on NaN)."""
@@ -408,3 +451,124 @@ def _fan(n: int = 96):
     hub = torch.linspace(0.01, 0.5, 50, dtype=D)[:, None] * torch.tensor([0.0, 0, 1])
     q = torch.cat([hub, torch.rand(400, 3, dtype=D, generator=g) * 3 - 1.5])
     return q, points, cells
+
+
+def _check_boundary(query_points, cells):
+    if query_points.shape[-1] not in (2, 3):
+        raise NotImplementedError(
+            f"the exact boundary geometry is implemented in two and three dimensions; got {query_points.shape[-1]}"
+        )
+    if cells.shape[0] == 0:
+        raise ValueError(
+            "the boundary has no cells; there is no surface to measure distance to"
+        )
+
+
+def exact_boundary_geometry(query_points, points, cells, kernel="reference"):
+    """The model's signed distance and closest-point direction
+    (``_geometry._signed_geometry``) from one search over the whole surface: the
+    search op that ``kernel`` names on the model's welded canonical cells, without
+    the connected pieces' pairs of ``_geometry._closest_features``, whose distance
+    and direction it gives bitwise. The model's functions are looked up on their
+    modules at each call, so the tests' spies on them are reached. Two or three
+    dimensions and at least one cell, else it raises."""
+    _check_boundary(query_points, cells)
+    search = {
+        "reference": geometry._closest_candidates,
+        "fast": geometry._closest_candidates_fast,
+    }[kernel]
+    points = points.to(query_points.dtype)
+    if kernel == "fast":
+        welded = geometry._weld(points, geometry_fast.run_start)[cells]
+        cells, parity = geometry_fast.canonical_cells(
+            points, welded, geometry._canonical_cells
+        )
+    else:
+        welded = geometry._weld(points)[cells]
+        cells, parity = geometry._canonical_cells(points, welded)
+    cell64 = points[cells].double()
+    n64 = parity[:, None].double() * compute_cell_normals(cell64[:, 1:] - cell64[:, :1])
+    with torch.no_grad():
+        q, y = query_points, points
+        if q.dtype in (torch.float16, torch.bfloat16):
+            q, y = q.float(), y.float()
+        found = search(q, y, cells, parity, n64)
+    features = geometry._rebuilt_features(
+        query_points, points, cells, parity, n64, *found[:6]
+    )
+    return geometry._signed_geometry(*features)
+
+
+def surface_pieces(points: torch.Tensor, cells: torch.Tensor) -> torch.Tensor:
+    """The connected piece of each cell ``(F,)``, numbered from 0, as the model's
+    smooth direction finds them: the connected components of the surface after
+    coincident vertices are welded (``_weld``, as the model's search welds
+    them), so two cells sharing a vertex position are in one piece whatever mesh or
+    boundary condition they come from."""
+    return _welded_pieces(_weld(points)[cells], points.shape[0])
+
+
+def smooth_boundary_geometry(
+    query_points, points, cells, kernel="reference", prepared=None
+):
+    """The signed distance of ``exact_boundary_geometry``, bitwise, and the smooth
+    direction (``_blend_pieces``) with each piece's closest-point direction as its
+    term, where the model's terms are the pieces' interpolated normals: the blend as
+    such, on the model's search and pairs, with the model's weights. Where only one
+    piece is near it is the exact direction, bitwise. ``prepared``: the surface's
+    side made once (``_facet_normals.prepared_surface``), or ``None``."""
+    _check_boundary(query_points, cells)
+    features, pairs, _, _, _ = _closest_features(
+        query_points, points, cells, kernel, prepared
+    )
+    distance, direction = _signed_geometry(*features)
+    if pairs is None:
+        return distance, direction
+    pair_features, pq, pp, nearest = pairs
+    d_k, u_k = _signed_geometry(*pair_features)
+    return distance, _blend_pieces(
+        distance, direction, features[3], d_k, u_k, pq, pp, nearest
+    )
+
+
+### An independent numpy float64 implementation of the ball share against an opposed
+### tie, from the per-piece distances ``D`` ``(N, K)`` and terms ``U`` ``(N, K, n)``
+### alone: the reference of the model's smooth direction, written apart from it.
+
+
+def _nearest_piece(D, U):
+    j = np.argmin(D, axis=1)
+    d = D[np.arange(D.shape[0]), j]
+    u = U[np.arange(D.shape[0]), j]
+    return j, d, u
+
+
+def _normalize_blend(W, U, u_exact):
+    den = W.sum(1)
+    us = (W[..., None] * U).sum(1) / np.where(den > 0, den, 1.0)[:, None]
+    single = (W > 0).sum(1) <= 1
+    us[single] = u_exact[single]
+    return us
+
+
+def cap_share(t, n):
+    """The share of the unit ``n``-ball beyond a plane at signed distance ``t``."""
+    t = np.clip(t, -1.0, 1.0)
+    if n == 3:
+        x = (1 - t) / 2
+        return x * x * (3 - 2 * x)
+    if n == 2:
+        return (np.arccos(t) - t * np.sqrt(np.clip(1 - t * t, 0, None))) / math.pi
+    raise ValueError(n)
+
+
+def ball_share_opposed(D, U, n=None):
+    """The ball share's blend ``(N, n)`` of the terms ``U`` by the distances ``D``."""
+    n = U.shape[-1] if n is None else n
+    j, d, u = _nearest_piece(D, U)
+    t = (D - d[:, None]) / (2 * np.where(d > 0, d, 1.0)[:, None])
+    c = cap_share(t, n)
+    W = np.where(
+        np.isfinite(D) & (t < 1), c / np.where(t < 1, cap_share(-t, n), 1.0), 0.0
+    )
+    return _normalize_blend(W, U, u)

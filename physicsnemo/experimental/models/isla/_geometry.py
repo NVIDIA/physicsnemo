@@ -14,15 +14,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's geometric statistics of the boundary.
+r"""ISLA's geometric statistics of the boundary.
 
 :func:`rms_pairwise_distance` is the model's one length unit, a quadrature over
-the boundary tokens; :func:`exact_boundary_geometry` gives the prediction
-points' built-in signed distance and direction to the boundary *surface*, from
-the exact closest point on its cells. Both are built from differences of
-positions only, so they refer to no frame origin."""
+the boundary tokens; :func:`_closest_features` and :func:`_signed_geometry` give
+the prediction points' built-in signed distance and direction to the boundary
+*surface*, from the exact closest point on its cells. Both are built from
+differences of positions only, so they refer to no frame origin."""
 
 import bisect
+import functools
+import math
 from typing import Any
 
 import torch
@@ -31,12 +33,16 @@ from jaxtyping import Float, Int
 
 from physicsnemo.core.function_spec import FunctionSpec
 from physicsnemo.experimental.models.isla import _geometry_fast as geometry_fast
+from physicsnemo.experimental.models.isla._second_stream import SideStream, run_set_aside
 from physicsnemo.mesh.geometry import compute_cell_normals
 from physicsnemo.mesh.spatial import canonical_frame, frame_coordinates
 from physicsnemo.mesh.spatial.bvh import _compute_morton_codes
-from physicsnemo.mesh.spatial.cluster_tree import _WARP_MAX_ELEMENTS as WARP_MAX_ELEMENTS
+from physicsnemo.mesh.utilities._duplicate_detection import vectorized_connected_components
 from physicsnemo.nn.functional.geometry.sdf import _closest_point_weights
 from physicsnemo.utils._index_tuple_ops import unique_rows
+
+#: A Warp array holds fewer than this many entries.
+WARP_MAX_ELEMENTS = 2**31
 
 ### The (query, cell) pairs per chunk of the two-dimensional search, and the (point,
 ### direction) pairs per chunk of the least-norm solver: a bound on their blocks.
@@ -52,14 +58,14 @@ LENGTH_SOFTENING = 1e-6
 #: (:func:`_packed_winding_sum`; Barill et al. 2018's ``beta``): a BVH node's
 #: expansion stands in for its cells when the query lies farther than this many node
 #: radii from its centre. A performance setting, like the tree read's
-#: ``TREE_READ_THETA``: the error falls to zero as it grows. At 2 its error against
-#: the exact sum (float64, 3,000 queries each) is at most 3.1e-2 (median 1e-3) on an
-#: icosphere of 5,120 triangles, 1.9e-2 on a torus, and 1.2e-2 on a cube with a face
-#: removed. Off a closed or double-sided surface the exact ``w`` is an integer, half
-#: away from the threshold, so the sign is the surface's. The sign can depend on the
-#: tree only where the exact ``|w - sigma / 2|`` is below that error (behind an
-#: isolated sheet, across a hole).
-WINDING_NUMBER_BETA = 2.0
+#: ``TREE_READ_THETA``: the error falls to zero as it grows. At 3 its error against
+#: the exact sum (float64, 3,000 queries in the box twice the shape's, centred on it)
+#: is at most 2.5e-2 (median 4.5e-4) on an icosphere of 5,120 triangles, 1.2e-2 on a
+#: torus, and 3.7e-3 on a cube with a face removed. Off a closed or double-sided
+#: surface the exact ``w`` is an integer, half away from the threshold, so the sign
+#: is the surface's. The sign can depend on the tree only where the exact ``|w -
+#: sigma / 2|`` is below that error (behind an isolated sheet, across a hole).
+WINDING_NUMBER_BETA = 3.0
 
 
 def soft_log_length(s: torch.Tensor) -> torch.Tensor:
@@ -95,7 +101,7 @@ def rms_pairwise_distance(
     measure_weights: torch.Tensor | None,
     second_moments: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Measure-weighted RMS pairwise distance of a sampled boundary, shape (B, 1, 1).
+    r"""Measure-weighted RMS pairwise distance of a sampled boundary, shape (B, 1, 1).
 
     ``L^2 = sum_ij w~_i w~_j |x_i - x_j|^2`` with ``w~ = w / sum(w)`` (uniform
     weights when ``measure_weights`` is ``None``). It is evaluated in O(N) through the
@@ -145,7 +151,7 @@ def _weld(
     points: Float[torch.Tensor, "vertices dim"],
     run_start=None,
 ) -> Int[torch.Tensor, " vertices"]:
-    """For every vertex, the index of one representative of the vertices at
+    r"""For every vertex, the index of one representative of the vertices at
     bitwise the same position (a stable lexicographic sort; static shapes), so
     that a surface split into pieces, or stored as a triangle soup, has the
     connectivity of the surface it describes."""
@@ -165,13 +171,13 @@ def _weld(
 
 
 def _segment_distance2(q, a, b):
-    """Squared distance from points ``q`` to segments ``[a, b]`` (broadcast)."""
+    r"""Squared distance from points ``q`` to segments ``[a, b]`` (broadcast)."""
     r = q - a - _segment_t(q, a, b)[..., None] * (b - a)
     return (r * r).sum(-1)
 
 
 def _segment_t(q, a, b):
-    """The parameter ``t`` in [0, 1] of the point ``a + t (b - a)`` of each
+    r"""The parameter ``t`` in [0, 1] of the point ``a + t (b - a)`` of each
     segment closest to ``q`` (broadcast); exactly 0 or 1 in a vertex's region."""
     ab = b - a
     len2 = (ab * ab).sum(-1)
@@ -180,7 +186,7 @@ def _segment_t(q, a, b):
 
 
 def _canonical_cells(points, cells):
-    """Each cell's vertices in the lexicographic order of their positions ``(F,
+    r"""Each cell's vertices in the lexicographic order of their positions ``(F,
     d)``, and the parity of that permutation ``(F,)`` (+1 or -1). Both are functions
     of the positions alone, the same for every numbering of the vertices and every
     rotation of a cell's vertex list, so the closest points computed on them are too.
@@ -201,7 +207,7 @@ def _canonical_cells(points, cells):
 
 
 def _closest_weights(q, simplex, flat=None, fast=False):
-    """The barycentric weights ``(P, d)`` of the point of each simplex closest to
+    r"""The barycentric weights ``(P, d)`` of the point of each simplex closest to
     its query (Ericson 2005, Sec. 5.1.5), with exact zeros outside the face region.
     Call it in float64: the face-region weights are ratios of Gram determinants that
     cancel on thin cells. An edge-region point of a triangle is recomputed on the
@@ -266,14 +272,14 @@ _ORIENT_ERRBOUND = (3 + 16 * 2.0**-53) * 2.0**-53
 
 
 def _two_sum(a, b):
-    """``a + b`` exactly, as ``x + y`` (Knuth)."""
+    r"""``a + b`` exactly, as ``x + y`` (Knuth)."""
     x = a + b
     bv = x - a
     return x, (a - (x - bv)) + (b - bv)
 
 
 def _two_product(a, b):
-    """``a b`` exactly, as ``x + y`` (Dekker 1971, by splitting; no fused
+    r"""``a b`` exactly, as ``x + y`` (Dekker 1971, by splitting; no fused
     multiply-add)."""
     x = a * b
     ca, cb = 134217729.0 * a, 134217729.0 * b
@@ -282,60 +288,121 @@ def _two_product(a, b):
     return x, al * bl - (((x - ah * bh) - al * bh) - ah * bl)
 
 
+def _sum_signs(terms: torch.Tensor) -> torch.Tensor:
+    r"""The sign (``(n,)`` int64) of the exact sum of each row of ``terms`` ``(n, m)``
+    (float64), by Rump, Ogita and Oishi's (2008) error-free extraction: with
+    ``sigma = 2^(E + 8)`` above the row's largest magnitude ``2^E`` (``m`` + the
+    passes below ``2^8 - 2``), ``q = (sigma + x) - sigma`` and ``x - q`` split every
+    term exactly, the ``q`` sum exactly to ``tau``, and the rest sums to at most
+    ``m 2^-53 sigma`` in magnitude; so ``tau``'s sign is the sum's once ``|tau|``
+    exceeds that (or the rest is zero), and otherwise ``tau`` joins the rest, whose
+    largest magnitude is at least 37 binades lower. Every term stays a multiple of
+    the least unit among the inputs' last bits, so the rest is zero after a number of
+    passes that the inputs' exponent range bounds (one count read from the device)."""
+    n, m = terms.shape
+    nonzero = terms != 0
+    exponent = torch.frexp(terms)[1]
+    top = torch.where(nonzero, exponent, -(2**20)).amax(1)
+    least = torch.where(nonzero, exponent - 53, 2**20).amin(1)
+    span = torch.where(nonzero.any(1), top - least, 0)
+    passes = int(span.max()) // 37 + 2 if n else 0
+    x = torch.cat([terms, terms.new_zeros(n, passes)], 1)
+    sign = torch.zeros(n, dtype=torch.long, device=terms.device)
+    done = torch.zeros(n, dtype=torch.bool, device=terms.device)
+    for p in range(passes):
+        biggest = x.abs().amax(1)
+        sigma = torch.ldexp(torch.ones_like(biggest), torch.frexp(biggest)[1] + 8)[:, None]
+        q = (sigma + x) - sigma
+        x = x - q
+        tau = q.sum(1)
+        certain = (tau.abs() > (m + passes) * 2.0**-53 * sigma[:, 0]) | (x == 0).all(1)
+        sign = torch.where(done, sign, torch.sign(tau).long())
+        done = done | certain
+        x[:, m + p] = tau
+    return sign
+
+
+def _area_proven(tri: torch.Tensor) -> torch.Tensor:
+    r"""Whether the float64 filter of :func:`_zero_area` proves each triangle ``(F, 3,
+    3)`` (float64) of nonzero area ``(F,)``: some component of its cross product
+    beyond Shewchuk's (1997) error bound (:data:`_ORIENT_ERRBOUND`), the three
+    components at once."""
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    left, right = e1.roll(-1, 1) * e2.roll(-2, 1), e1.roll(-2, 1) * e2.roll(-1, 1)
+    return ((left - right).abs() > _ORIENT_ERRBOUND * (left.abs() + right.abs())).any(-1)
+
+
 def _zero_area(simplex: torch.Tensor, cells: torch.Tensor):
-    """Whether each cell ``simplex`` ``(F, d, d)`` (float64, the coordinates as the
+    r"""Whether each cell ``simplex`` ``(F, d, d)`` (float64, the coordinates as the
     search reads them) has exactly zero measure ``(F,)``, and whether any has. A
     segment has zero length when its two vertices coincide (welded, one index). A
     triangle has zero area when its cross product is exactly zero (two or three
     vertices coincide, or three distinct ones are collinear). Each component of the
-    cross product is first evaluated in float64 with Shewchuk's (1997) error bound,
-    which proves it nonzero for every cell of nonzero area but the very thinnest.
+    cross product is first evaluated in float64 with Shewchuk's (1997) error bound
+    (:func:`_area_proven`), which proves it nonzero for every cell of nonzero area but
+    the very thinnest.
     Those left are evaluated exactly: ``a x b + b x c + c x a`` as six exact products
-    (:func:`_two_product`) summed as a nonoverlapping expansion (Shewchuk's
-    Grow-Expansion), zero exactly when its every term is. The test is exact unless an
+    (:func:`_two_product`, twelve terms) whose exact sum's sign :func:`_sum_signs`
+    gives. The test is exact unless an
     intermediate overflows or underflows: always for float32 coordinates (in float64
     their products lie on a grid of ``2^-298``), and for float64 ones when every
-    nonzero magnitude lies in ``[2^-485, 2^510]``. Torch evaluates each operation by
+    nonzero magnitude lies in ``[2^-485, 2^507]``; a cell with a non-finite coordinate
+    reads as zero. Torch evaluates each operation by
     itself, without a fused multiply-add, and the caller runs in a custom op, which
     torch.compile does not trace."""
     if simplex.shape[-1] == 2:
         flat = cells[:, 0] == cells[:, 1]
         return flat, bool(flat.any())
-    a, b, c = simplex.unbind(1)
-    e1, e2 = b - a, c - a
-    axes = ((1, 2), (2, 0), (0, 1))
-    certain = torch.zeros_like(a[:, 0], dtype=torch.bool)
-    for i, j in axes:
-        left, right = e1[:, i] * e2[:, j], e1[:, j] * e2[:, i]
-        certain |= (left - right).abs() > _ORIENT_ERRBOUND * (left.abs() + right.abs())
+    certain = _area_proven(simplex)
     rows = (~certain).nonzero()[:, 0]
     flat = torch.zeros_like(certain)
     if rows.numel() == 0:
         return flat, False
     v = simplex[rows].unbind(1)
-    zero = torch.ones_like(rows, dtype=torch.bool)
-    for i, j in axes:
-        zero &= (torch.stack(_cross_expansion(*v, i, j)) == 0).all(0)
+    terms = torch.stack(_cross_terms(*v, [1, 2, 0], [2, 0, 1]), -1)
+    zero = (_sum_signs(terms.reshape(-1, terms.shape[-1])) == 0).view(-1, 3).all(-1)
     flat[rows] = zero
     return flat, bool(zero.any())
 
 
-def _cross_expansion(v0, v1, v2, i, j):
-    """The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row, exactly, as
-    ``v0 x v1 + v1 x v2 + v2 x v0``: six exact products (:func:`_two_product`) summed
-    as a nonoverlapping expansion (Shewchuk's Grow-Expansion), a list of terms of
-    increasing magnitude (zeros anywhere)."""
+def _cross_terms(v0, v1, v2, i, j):
+    r"""The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row as twelve
+    float64 terms whose exact sum it is, ``v0 x v1 + v1 x v2 + v2 x v0`` as six exact
+    products (:func:`_two_product`), each ``(n,)``; or of several components at once,
+    ``i`` and ``j`` lists of axes, each term ``(n, len(i))``."""
+    ### (the six products in one: the three pairs' x_i y_j and x_j y_i, the latter
+    ### negated, exactly)
+    a = torch.stack([v0[:, i], v0[:, j], v1[:, i], v1[:, j], v2[:, i], v2[:, j]])
+    b = torch.stack([v1[:, j], v1[:, i], v2[:, j], v2[:, i], v0[:, j], v0[:, i]])
+    high, low = _two_product(a, b)
     terms = []
-    for x, y in ((v0, v1), (v1, v2), (v2, v0)):
-        terms += [*_two_product(x[:, i], y[:, j]), *(-t for t in _two_product(x[:, j], y[:, i]))]
-    expansion = terms[:1]
-    for t in terms[1:]:
-        grown = []
-        for e in expansion:
-            t, h = _two_sum(t, e)
-            grown.append(h)
-        expansion = [*grown, t]
-    return expansion
+    for k in range(6):
+        terms += [high[k], low[k]] if k % 2 == 0 else [-high[k], -low[k]]
+    return terms
+
+
+def _cross_expansion(v0, v1, v2, i, j):
+    r"""The component ``(i, j)`` of ``(v1 - v0) x (v2 - v0)`` of each row, exactly: its
+    twelve terms (:func:`_cross_terms`) summed as a nonoverlapping expansion
+    (Shewchuk's Grow-Expansion), a list of terms of increasing magnitude (zeros
+    anywhere), each ``(n,)``; or of several components at once, ``i`` and ``j`` lists
+    of axes, each term ``(n, len(i))``."""
+    terms = _cross_terms(v0, v1, v2, i, j)
+    ### Grow-Expansion: term m (1 to 11) runs through slots 0 to m - 1, (t, slot i) =
+    ### two_sum(t, slot i), and lands in slot m. Term m meets slot i at step m + i, one
+    ### step after term m - 1 left it, so each step's meetings are independent: they run
+    ### as one two_sum, the same operations on the same operands as one at a time.
+    carry, slot = terms, terms[:1] + [None] * (len(terms) - 1)
+    last = len(terms) - 1
+    for step in range(1, 2 * last):
+        meet = [m for m in range((step + 2) // 2, min(step, last) + 1)]
+        t, h = _two_sum(torch.stack([carry[m] for m in meet]), torch.stack([slot[step - m] for m in meet]))
+        for k, m in enumerate(meet):
+            carry[m], slot[step - m] = t[k], h[k]
+        for m in meet:
+            if step - m == m - 1:
+                slot[m] = carry[m]
+    return slot
 
 
 #: Ericson's float64 closest point on a triangle of nonzero area is misplaced by at
@@ -485,10 +552,15 @@ _SWITCH_UNITS = 1
 #: are covered where every product stays normal, about ``|v| < 1e76`` with nonzero
 #: differences above ``1e-76``.
 _BAND_UNITS = {2: 17, 3: _SWITCH_UNITS + _FOOT_UNITS + 3}
+#: (the fast search's pair kernels' constants: 4 u64, sqrt(2) and the least normal
+#: float64, as the torch code's Python floats)
+_FOUR_U64 = wp.constant(wp.float64(4 * torch.finfo(torch.float64).eps / 2))
+_SQRT2 = wp.constant(wp.float64(2.0**0.5))
+_FLOAT64_TINY = wp.constant(wp.float64(torch.finfo(torch.float64).tiny))
 
 
 def _thin_bounds(simplex: torch.Tensor):
-    """Per triangle ``abc`` of ``simplex`` ``(F, 3, 3)`` (float64): ``delta``, a bound
+    r"""Per triangle ``abc`` of ``simplex`` ``(F, 3, 3)`` (float64): ``delta``, a bound
     on the angle between its computed float64 normal and the exact one, ``|E| /
     |X|`` with ``X`` the cross product ``(b - a) x (c - a)`` and ``E`` its components'
     a-priori error bounds, Shewchuk's ``_ORIENT_ERRBOUND (|l| + |r|)`` (as
@@ -511,7 +583,7 @@ def _thin_bounds(simplex: torch.Tensor):
 
 
 def _ericson_error(dist, delta, longest):
-    """The bound on the error of Ericson's distance ``dist`` to a cell whose point
+    r"""The bound on the error of Ericson's distance ``dist`` to a cell whose point
     is misplaced by at most ``delta`` (``kappa l^2``, :func:`_thin_bounds`) along the
     face: ``min(delta, delta^2 / (2 (dist - delta)))``, ``delta`` where ``dist <=
     delta``, and ``inf`` where ``delta`` exceeds the cell's longest edge (the bound's
@@ -531,7 +603,7 @@ def _ericson_error_wp(dist: wp.float64, delta: wp.float64, longest: wp.float64) 
 
 
 def _accurate_weights(q: torch.Tensor, simplex: torch.Tensor):
-    """The barycentric weights ``(P, 3)`` of the point of each triangle ``simplex``
+    r"""The barycentric weights ``(P, 3)`` of the point of each triangle ``simplex``
     ``(P, 3, 3)`` (canonical, nonzero area) closest to its query ``q`` ``(P, 3)``,
     float64, accurate whatever its shape, and that point's distance ``(P,)``: the
     nearest (the first at equal distances) of the three edge points, computed as
@@ -558,14 +630,10 @@ def _accurate_weights(q: torch.Tensor, simplex: torch.Tensor):
     length2 = torch.stack([((simplex[:, j] - simplex[:, i]) ** 2).sum(-1) for i, j in pairs], 1)
     slots = torch.tensor([[0, 1, 2], [0, 2, 1], [1, 2, 0]], device=q.device)[length2.argmax(1)]
     a, b, c = (simplex.gather(1, slots[:, k, None, None].expand(-1, 1, 3))[:, 0] for k in range(3))
-    cross = []
-    for i, j in ((1, 2), (2, 0), (0, 1)):
-        expansion = _cross_expansion(a, b, c, i, j)
-        total = expansion[0]
-        for term in expansion[1:]:
-            total = total + term
-        cross.append(total)
-    cross = torch.stack(cross, -1)
+    expansion = _cross_expansion(a, b, c, [1, 2, 0], [2, 0, 1])
+    cross = expansion[0]
+    for term in expansion[1:]:
+        cross = cross + term
     size = cross.norm(dim=-1)
     n = cross / size[:, None]
     ab = b - a
@@ -585,7 +653,7 @@ def _accurate_weights(q: torch.Tensor, simplex: torch.Tensor):
 
 
 def _covered(cells: torch.Tensor, flat: torch.Tensor, n_vertices: int) -> torch.Tensor:
-    """Whether each zero-area cell (``flat``, :func:`_zero_area`; canonical, welded
+    r"""Whether each zero-area cell (``flat``, :func:`_zero_area`; canonical, welded
     ``cells``) lies in the cells of nonzero measure, ``(F,)``: a point when it is one
     of their vertices; in three dimensions a segment when its edges between
     consecutive distinct vertices are edges of theirs, or its edge from first to last
@@ -611,7 +679,7 @@ def _covered(cells: torch.Tensor, flat: torch.Tensor, n_vertices: int) -> torch.
 
 
 def _min_norm_points(c: torch.Tensor) -> torch.Tensor:
-    """For each row of ``c`` ``(n, K, d)`` (``K`` distinct unit vectors), the point
+    r"""For each row of ``c`` ``(n, K, d)`` (``K`` distinct unit vectors), the point
     of their convex hull closest to the origin ``(n, d)``. One direction is its own
     point, and a pair's is its midpoint, since the vectors have equal norms: the
     midpoint where it meets the optimality condition ``c_k . x >= |x|^2`` to the
@@ -837,7 +905,7 @@ def _wolfe_kernel(
 
 
 def _wolfe_steps(c: torch.Tensor, valid: torch.Tensor):
-    """:func:`_wolfe_min_norm`'s points ``(n, d)`` and each row's number of steps
+    r""":func:`_wolfe_min_norm`'s points ``(n, d)`` and each row's number of steps
     ``(n,)`` (int32)."""
     n, k, d = c.shape
     if c.dtype != torch.float64 or d not in (2, 3):
@@ -859,7 +927,7 @@ def _wolfe_steps(c: torch.Tensor, valid: torch.Tensor):
 
 
 def _wolfe_min_norm(c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """The least-norm point of the hull of each row's directions ``c`` ``(n, K, d)``
+    r"""The least-norm point of the hull of each row's directions ``c`` ``(n, K, d)``
     (float64, ``d`` 2 or 3) where ``valid`` ``(n, K)`` (padding elsewhere), ``(n,
     d)``, by Wolfe's active-set method (1976), one Warp kernel with a thread per row.
     Each row keeps a corral of at most ``d + 1`` directions and their weights. A
@@ -889,7 +957,7 @@ def _wolfe_min_norm(c: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 
 def _grouped_min_norm(group: torch.Tensor, c: torch.Tensor, n_groups: int) -> torch.Tensor:
-    """The least-norm point of the hull of each group's distinct directions
+    r"""The least-norm point of the hull of each group's distinct directions
     (:func:`_min_norm_points`), ``(n_groups, d)``, zero for an empty group; the rows
     ``c`` ``(P, d)`` belong to the groups ``group`` ``(P,)``. The directions are
     de-duplicated and sorted per group, so each result is a function of its set.
@@ -997,6 +1065,27 @@ class _NodeChildren:
     ref_r: wp.int32
 
 
+#: The node visits of a round of :func:`_packed_winding_kernel` and of
+#: :func:`_ball_candidates_kernel`. A performance setting: no query's result depends
+#: on it.
+_WARP_ROUND = 16
+
+
+@wp.func_native(
+    """
+#if defined(__CUDA_ARCH__)
+    return __popc(__ballot_sync(0xffffffffu, flag != 0));
+#else
+    return flag != 0;
+#endif
+"""
+)
+def _warp_count(flag: wp.int32) -> wp.int32:
+    """How many threads of the calling warp have ``flag`` set; all 32 of them must
+    call it together. On the CPU a thread is its own warp."""
+    ...
+
+
 @wp.kernel
 def _ball_candidates_kernel(
     node_lo: wp.array(dtype=wp.vec3f),
@@ -1018,13 +1107,20 @@ def _ball_candidates_kernel(
     overflow_query: wp.array(dtype=wp.int64),
     overflow_cell: wp.array(dtype=wp.int64),
     overflow_count: wp.array(dtype=wp.int64),
+    masked: wp.int32,
+    node_bits: wp.array(dtype=wp.int64),
+    leaf_piece: wp.array(dtype=wp.int64),
+    query_piece: wp.array(dtype=wp.int64),
+    n: wp.int32,
 ):
-    """Every cell within ``radius`` of the query ``rows[tid]``. A depth-first
+    """Every cell within ``radius`` of the query ``rows[tid]`` (``masked``: of its
+    piece ``query_piece``, or every cell where that is -1, skipping the nodes without it, :func:`_piece_masks`). A depth-first
     traversal of the BVH from ``root``, left child first, reads one record per inner
     node (``children``): both children are tested where their parent is read, and the
     right one waits on a stack. It prunes the nodes whose boxes lie farther than
     ``radius32`` (float32 boxes rounded outward, a radius padded over float32
-    rounding) and the inner nodes whose slabs lie farther than ``reach32``. At a leaf,
+    rounding) and the inner nodes whose boxes and slabs together lie farther than
+    ``reach32`` (:func:`_joint_gap2`). At a leaf,
     a float32 lower bound on the cell's distance first rejects the far cells: the
     distance to the cell's plane and beyond its farthest edge, from the unit normals
     in ``planes`` (the plane's, then each edge's outward one in the plane, with their
@@ -1033,66 +1129,106 @@ def _ball_candidates_kernel(
     its ``kappa`` and longest edge). It writes the first ``cap`` cells from ``tid *
     cap`` on, and the others as (query, cell) pairs to the overflow list while it has
     room (its counter, shared by every thread, counts them all). ``count`` gets the
-    query's total."""
+    query's total.
+
+    The ``n`` rows run on whole warps (the launch is padded to a multiple of 32
+    threads, the spare ones idle), and the float64 test of a cell (some 100 float64
+    operations) is gathered as :func:`_packed_winding_kernel` gathers its solid angles:
+    a thread walks in rounds of at most ``_WARP_ROUND`` visits and stops a round early
+    at a cell that passes the float32 bound, and after each round the threads of a warp
+    that stopped so take their tests together. A thread meets its cells in the same
+    order as without the rounds, so its slots are the same."""
     tid = wp.tid()
-    q = rows[tid]
+    idle = tid >= n
+    q = rows[wp.min(tid, n - wp.int32(1))]
     x = query[q]
     x32 = query32[q]
     r2 = radius[q] * radius[q]
     r2_32 = radius32[q] * radius32[q]
     reach2 = reach32[q] * reach32[q]
+    piece = wp.int64(-1)
+    if masked != 0:
+        piece = query_piece[q]
     zero = wp.float32(0.0)
     k = wp.int64(0)
     stack = _nearest_stack()
     top = int(0)
     ref = root
-    go = _box_gap2(node_lo[0], node_hi[0], x32) <= r2_32
-    while go or top > 0:
-        if not go:
-            top -= 1
-            ref = stack[top]
-        go = False
-        if ref < wp.int32(0):
-            c = wp.int64(-1) - wp.int64(ref)
-            j = c * wp.int64(4)
-            h = planes[j]
-            s = h[0] * x32[0] + h[1] * x32[1] + h[2] * x32[2] - h[3]
-            o = zero
-            for e in range(1, 4):
-                h = planes[j + wp.int64(e)]
-                o = wp.max(o, h[0] * x32[0] + h[1] * x32[1] + h[2] * x32[2] - h[3])
-            ### (not ``<=``: a NaN, from a degenerate cell, keeps it)
-            i = c * wp.int64(3)
-            if not (s * s + o * o > reach2) and not _beyond(
-                x, corners[i], corners[i + wp.int64(1)], corners[i + wp.int64(2)], thin[c], radius[q], r2
-            ):
-                if k < cap:
-                    cells_out[wp.int64(tid) * cap + k] = c
-                else:
-                    slot = wp.atomic_add(overflow_count, 0, wp.int64(1))
-                    if slot < overflow_query.shape[0]:
-                        overflow_query[slot] = q
-                        overflow_cell[slot] = c
-                k += wp.int64(1)
-        else:
-            ch = children[ref]
-            ### (a slab's distance is never NaN: a NaN direction or offset counts as 0)
-            hit_l = _box_gap2(ch.lo_l, ch.hi_l, x32) <= r2_32
-            if hit_l and ch.ref_l >= wp.int32(0):
-                hit_l = _slab_gap2(ch.slab_l, ch.slab_lo_l, ch.slab_hi_l, x32) <= reach2
-            hit_r = _box_gap2(ch.lo_r, ch.hi_r, x32) <= r2_32
-            if hit_r and ch.ref_r >= wp.int32(0):
-                hit_r = _slab_gap2(ch.slab_r, ch.slab_lo_r, ch.slab_hi_r, x32) <= reach2
-            if hit_l:
-                if hit_r:
-                    stack[top] = ch.ref_r
-                    top += 1
-                ref = ch.ref_l
-                go = True
-            elif hit_r:
-                ref = ch.ref_r
-                go = True
-    count[tid] = k
+    go = (not idle) and _box_gap2(node_lo[0], node_hi[0], x32) <= r2_32
+    ### The cell that waits for its float64 test (-1: none).
+    pending = wp.int64(-1)
+    live = wp.int32(1)
+    while live > 0:
+        visits = wp.int32(0)
+        while visits < _WARP_ROUND and pending < wp.int64(0) and (go or top > 0):
+            visits += 1
+            if not go:
+                top -= 1
+                ref = stack[top]
+            go = False
+            if ref < wp.int32(0):
+                c = wp.int64(-1) - wp.int64(ref)
+                j = c * wp.int64(4)
+                h = planes[j]
+                s = h[0] * x32[0] + h[1] * x32[1] + h[2] * x32[2] - h[3]
+                o = zero
+                for e in range(1, 4):
+                    h = planes[j + wp.int64(e)]
+                    o = wp.max(o, h[0] * x32[0] + h[1] * x32[1] + h[2] * x32[2] - h[3])
+                ### (not ``<=``: a NaN, from a degenerate cell, keeps it)
+                near = not (s * s + o * o > reach2)
+                if piece >= wp.int64(0):
+                    near = near and leaf_piece[c] == piece
+                if near:
+                    pending = c
+            else:
+                ch = children[ref]
+                ### (a slab's distance is never NaN: a NaN direction or offset counts as 0)
+                hit_l = _box_gap2(ch.lo_l, ch.hi_l, x32) <= r2_32
+                if hit_l and ch.ref_l >= wp.int32(0):
+                    hit_l = _joint_gap2(ch.lo_l, ch.hi_l, ch.slab_l, ch.slab_lo_l, ch.slab_hi_l, x32) <= reach2
+                hit_r = _box_gap2(ch.lo_r, ch.hi_r, x32) <= r2_32
+                if hit_r and ch.ref_r >= wp.int32(0):
+                    hit_r = _joint_gap2(ch.lo_r, ch.hi_r, ch.slab_r, ch.slab_lo_r, ch.slab_hi_r, x32) <= reach2
+                if piece >= wp.int64(0):
+                    bit = wp.int64(1) << (piece % wp.int64(64))
+                    if hit_l and ch.ref_l >= wp.int32(0):
+                        hit_l = (node_bits[ch.ref_l] & bit) != wp.int64(0)
+                    if hit_r and ch.ref_r >= wp.int32(0):
+                        hit_r = (node_bits[ch.ref_r] & bit) != wp.int64(0)
+                if hit_l:
+                    if hit_r:
+                        stack[top] = ch.ref_r
+                        top += 1
+                    ref = ch.ref_l
+                    go = True
+                elif hit_r:
+                    ref = ch.ref_r
+                    go = True
+        waiting = wp.int32(0)
+        if pending >= wp.int64(0):
+            waiting = wp.int32(1)
+        ### (as in _packed_winding_kernel: the vote gathers the warp, and changes no slot)
+        if _warp_count(waiting) > 0:
+            if pending >= wp.int64(0):
+                c = pending
+                i = c * wp.int64(3)
+                if not _beyond(x, corners[i], corners[i + wp.int64(1)], corners[i + wp.int64(2)], thin[c], radius[q], r2):
+                    if k < cap:
+                        cells_out[wp.int64(tid) * cap + k] = c
+                    else:
+                        slot = wp.atomic_add(overflow_count, 0, wp.int64(1))
+                        if slot < overflow_query.shape[0]:
+                            overflow_query[slot] = q
+                            overflow_cell[slot] = c
+                    k += wp.int64(1)
+                pending = wp.int64(-1)
+        walking = wp.int32(0)
+        if go or top > 0:
+            walking = wp.int32(1)
+        live = _warp_count(walking)
+    if not idle:
+        count[tid] = k
 
 
 #: Candidate slots per query of :func:`_ball_candidates`, before its overflow list.
@@ -1118,17 +1254,25 @@ def _node_boxes_kernel(
 
 
 def _bottom_up(kernel, levels, arrays, ref: torch.Tensor):
-    """``kernel`` over the inner nodes of each level of a BVH, deepest first, one
-    launch per level (``arrays`` follow the node ids)."""
+    r"""``kernel`` over the inner nodes of each level of a BVH, deepest first, one
+    launch per level (``arrays`` follow the node ids): recorded for the deepest level
+    and replayed for the others with their nodes."""
     device, stream = FunctionSpec.warp_launch_context(ref)
     with FunctionSpec.warp_stream_scope(stream):
         wp.init()
+        launch = None
         for inner in reversed(levels):
-            wp.launch(kernel, dim=inner.shape[0], inputs=[wp.from_torch(inner, dtype=wp.int64), *arrays], device=device, stream=stream)
+            nodes = wp.from_torch(inner, dtype=wp.int64)
+            if launch is None:
+                launch = wp.launch(kernel, dim=inner.shape[0], inputs=[nodes, *arrays], device=device, stream=stream, record_cmd=True)
+            else:
+                launch.set_dim(inner.shape[0])
+                launch.set_param_at_index(0, nodes)
+            launch.launch(stream)
 
 
 def _morton_order(simplex: torch.Tensor) -> torch.Tensor:
-    """The cells ``simplex`` ``(F, 3, 3)`` in the Morton order of their centroids in the
+    r"""The cells ``simplex`` ``(F, 3, 3)`` in the Morton order of their centroids in the
     boundary's canonical frame (:func:`~physicsnemo.mesh.spatial._frame.canonical_frame`),
     stable at equal codes."""
     f = simplex.shape[0]
@@ -1139,16 +1283,17 @@ def _morton_order(simplex: torch.Tensor) -> torch.Tensor:
 
 
 def _tree_boxes(simplex, left, right, levels, leaf_cell):
-    """Each node's box ``(N, 3)`` twice (least and greatest corner): its cell's at a
+    r"""Each node's box ``(N, 3)`` twice (least and greatest corner): its cell's at a
     leaf, its children's above (one launch per level), in float32 rounded outward."""
-    leaf = leaf_cell >= 0
+    ### Each cell's leaf (leaf i holds row i).
+    leaf = _leaf_nodes(leaf_cell, simplex.shape[0])
     lo, hi = simplex.new_full((left.shape[0], 3), torch.inf), simplex.new_full((left.shape[0], 3), -torch.inf)
-    lo[leaf], hi[leaf] = simplex[leaf_cell[leaf]].amin(1), simplex[leaf_cell[leaf]].amax(1)
+    lo[leaf], hi[leaf] = simplex.amin(1), simplex.amax(1)
     children = [wp.from_torch(c.contiguous(), dtype=wp.int64) for c in (left, right)]
     _bottom_up(_node_boxes_kernel, levels, [*children, wp.from_torch(lo, dtype=wp.vec3d), wp.from_torch(hi, dtype=wp.vec3d)], simplex)
     lo32, hi32 = lo.float(), hi.float()
-    lo32 = torch.where(lo32.double() > lo, lo32.nextafter(lo32.new_tensor(-torch.inf)), lo32)
-    hi32 = torch.where(hi32.double() < hi, hi32.nextafter(hi32.new_tensor(torch.inf)), hi32)
+    lo32 = torch.where(lo32.double() > lo, lo32.nextafter(lo32.new_full((), -torch.inf)), lo32)
+    hi32 = torch.where(hi32.double() < hi, hi32.nextafter(hi32.new_full((), torch.inf)), hi32)
     return lo32, hi32
 
 
@@ -1202,19 +1347,35 @@ def _preorder_kernel(
     depth[p] = d
 
 
+def _query_order(query: torch.Tensor) -> torch.Tensor:
+    r"""The order in which the traversals' threads take the queries ``(Q, 3)``, their
+    Morton order: neighbours in one warp open the same nodes. It sets only the speed;
+    each query's result is its own."""
+    return _compute_morton_codes(query).argsort()
+
+
+def _leaf_nodes(leaf_cell: torch.Tensor, f: int) -> torch.Tensor:
+    r"""The leaves of a tree of :func:`_preorder_cell_tree` over ``f`` cells (the
+    nodes with a cell, ``leaf_cell >= 0``), ascending: it has exactly ``f``, so they
+    are found without the host learning how many."""
+    return torch.nonzero_static(leaf_cell >= 0, size=f)[:, 0]
+
+
 def _parents(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    """Each node's parent ``(N,)``, -1 at the root, from the nodes' children ``left``
+    r"""Each node's parent ``(N,)``, -1 at the root, from the nodes' children ``left``
     and ``right`` (-1 at a leaf)."""
-    node = torch.arange(left.shape[0], device=left.device)
-    ### (a leaf's -1 lands in a spare first slot)
-    parent = torch.full((left.shape[0] + 1,), -1, dtype=torch.int64, device=left.device)
-    parent[left + 1] = node
-    parent[right + 1] = node
-    return parent[1:]
+    n = left.shape[0]
+    node = torch.arange(n, device=left.device)
+    ### (a leaf's -1 lands in a spare slot of its own: no index repeats, which
+    ### deterministic mode would write one after another)
+    parent = torch.full((2 * n,), -1, dtype=torch.int64, device=left.device)
+    parent[torch.where(left >= 0, left, n + node)] = node
+    parent[torch.where(right >= 0, right, n + node)] = node
+    return parent[:n]
 
 
 def _inner_per_level(f: int) -> list[int]:
-    """The inner nodes at each depth, root first, of the midpoint-split tree over
+    r"""The inner nodes at each depth, root first, of the midpoint-split tree over
     ``f`` items with one per leaf (``build_lbvh_topology``'s host recurrence)."""
     sizes, counts = {f: 1}, []
     while any(s > 1 for s in sizes):
@@ -1228,8 +1389,8 @@ def _inner_per_level(f: int) -> list[int]:
     return counts
 
 
-def _preorder_cell_tree(simplex: torch.Tensor):
-    """A BVH over the cells ``simplex`` ``(F, 3, 3)``, one cell per leaf: the
+def _preorder_cell_tree(simplex: torch.Tensor, boxes: bool = True):
+    r"""A BVH over the cells ``simplex`` ``(F, 3, 3)``, one cell per leaf: the
     midpoint-split LBVH of :class:`physicsnemo.mesh.spatial.BVH`, built by one kernel,
     its nodes in depth-first preorder, so a node's left child is the next node. It
     holds what a stackless traversal needs: each node's two children; its escape
@@ -1239,8 +1400,9 @@ def _preorder_cell_tree(simplex: torch.Tensor):
     pruning. The cells are put in Morton order in the boundary's canonical frame
     (:func:`~physicsnemo.mesh.spatial._frame.canonical_frame`), so the tree, and the
     far field of :func:`_packed_winding_sum` on it, is the same in every pose of the
-    case. The boxes are in the queries' frame. Leaf ``i`` holds row ``i`` of
-    ``simplex[order]``, returned with ``order`` ``(F,)``."""
+    case. The boxes are in the queries' frame (``None`` without ``boxes``: the winding
+    number reads none). Leaf ``i`` holds row ``i`` of ``simplex[order]``, returned
+    with ``order`` ``(F,)``."""
     f, dev = simplex.shape[0], simplex.device
     order = _morton_order(simplex)
     n = 2 * f - 1
@@ -1260,46 +1422,15 @@ def _preorder_cell_tree(simplex: torch.Tensor):
     inner = torch.argsort(torch.where(left >= 0, depth, torch.iinfo(torch.int32).max), stable=True)[: sum(counts)]
     levels = list(inner.split(counts))
     s_sorted = simplex[order]
-    return (left, right, escape, levels, leaf_cell, *_tree_boxes(s_sorted, left, right, levels, leaf_cell)), order, s_sorted
+    box = _tree_boxes(s_sorted, left, right, levels, leaf_cell) if boxes else (None, None)
+    return (left, right, escape, levels, leaf_cell, *box), order, s_sorted
 
 
-def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.Tensor, tree, children, reach, flat=None):
-    """The (query, cell) pairs ``(P,)``, ``(P,)`` of every cell of ``simplex`` ``(F,
-    3, 3)`` within ``radius`` ``(Q,)`` of its query ``(Q, 3)``, all float64. A Warp
-    traversal of the BVH ``tree`` over the cells (:func:`_preorder_cell_tree`, its
-    nodes' ``children`` from :func:`_child_records`) prunes with its boxes and the
-    queries in float32 (rounded outward and padded), and takes the distances to the
-    cells in float64.
-
-    An inner node is also skipped where its slab (:func:`_node_slabs`) lies farther
-    than the padded radius of the cells' float32 lower bound. With the slab's
-    direction ``n`` as stored (``|n| <= 1 + 2^-23``) and offsets ``lo <= n . y <= hi``
-    over the node's cells (float64, rounded outward), a point ``y`` of a cell is at
-    least ``(n . x - hi) / |n|`` from ``x``. The float32 product, the direction's
-    length and the float64 offsets' rounding stay far inside that pad (``32 u32`` of
-    the magnitudes and ``1e-5`` of the radius), so every cell within ``radius`` is
-    still found. A cell the search keeps only for lack of a certificate (a zero-area
-    or thin one) can go with a node it lies beyond. It is then farther than
-    ``radius``, and no output of the caller depends on such a pair, wherever the
-    pairs' distances are numbers (the magnitudes ``_BAND_UNITS`` covers): it is not
-    the least, it fails the tie test, and a pair that ties on a vertex or an edge of
-    its cell would put the cell within ``radius``.
-
-    One pass fills ``_BALL_SLOTS`` slots per query and an overflow list of ``Q``
-    pairs. When that list is full, the queries that overflow their slots are searched
-    again with as many slots as they need, so no candidate is dropped. The pairs come
-    in no particular order (the caller sorts them). The queries are traversed in
-    Morton order, so neighbouring threads visit neighbouring nodes. ``reach`` is the
-    greatest norm of a vertex.
-
-    The zero-area cells ``flat`` ``(F,)`` (:func:`_zero_area`) have no plane, and the
-    float64 distance is not defined on them: they are kept wherever their boxes and
-    the slabs above them are reached. Nor are the planes used for a cell whose float64
-    normal is not certified to its float32 rounding (``delta > u32``,
-    :func:`_thin_bounds`): its float64 distance rejects it only beyond the bound on
-    its error (:func:`_beyond`)."""
-    dev = query.device
-    lo, hi = tree[5:]
+def _ball_cells(simplex: torch.Tensor, flat=None):
+    r"""The cells' side of :func:`_ball_candidates` (its ``simplex`` and ``flat``), as
+    its kernel reads them: the corners ``(3 F, 3)`` (NaN on a zero-area cell), each
+    cell's Ericson ``kappa`` and longest edge ``(F, 2)`` (:func:`_thin_bounds`), and
+    its planes ``(4 F, 4)``, float32 (NaN where the cell is not certified)."""
     ### Each cell's unit normal and its edges' outward unit normals in its plane
     ### (outward by the vertex order alone, the edges taken cyclically), with their
     ### offsets: a point's distance to the cell is at least the root sum of squares
@@ -1320,11 +1451,59 @@ def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.T
         unsure = unsure | flat
         corners = torch.where(flat[:, None, None], torch.nan, simplex)
     planes = torch.where(unsure.repeat_interleave(4)[:, None], torch.nan, planes)
+    return corners.reshape(-1, 3).contiguous(), torch.stack([kappa, longest], -1).contiguous(), planes.contiguous()
+
+
+def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.Tensor, tree, children, reach, flat=None, rows=None, piece=None, cells=None):
+    r"""The (query, cell) pairs ``(P,)``, ``(P,)`` of every cell of ``simplex`` ``(F,
+    3, 3)`` within ``radius`` ``(Q,)`` of its query ``(Q, 3)``, all float64. A Warp
+    traversal of the BVH ``tree`` over the cells (:func:`_preorder_cell_tree`, its
+    nodes' ``children`` from :func:`_child_records`) prunes with its boxes and the
+    queries in float32 (rounded outward and padded), and takes the distances to the
+    cells in float64.
+
+    An inner node is also skipped where its box and its slab (:func:`_node_slabs`)
+    together lie farther than the padded radius of the cells' float32 lower bound
+    (:func:`_joint_gap2`). With the slab's direction ``n`` as stored (``|n| <= 1 +
+    2^-23``) and offsets ``lo <= n . y <= hi`` over the node's cells (float64, rounded
+    outward), a point ``y`` of a cell is at least ``(n . x - hi) / |n|`` from ``x``,
+    and at least ``sqrt(t^2 + |x' - box|^2)`` with ``t = n . x - hi`` and ``x' = x - t
+    n``, up to the term ``t^2 (|n|^2 - 1)`` (:func:`_joint_gap2`): beside a
+    tilted patch the box alone reaches the query's foot on the patch's plane, and the
+    slab alone the plane. The float32 products, the moved query's rounding, the
+    direction's length and the float64 offsets' rounding stay far inside that pad
+    (``32 u32`` of the magnitudes and ``1e-5`` of the radius), so every cell within
+    ``radius`` is still found. A cell the search keeps only for lack of a certificate
+    (a zero-area or thin one) can go with a node it lies beyond. It is then farther
+    than ``radius``, and no output of the caller depends on such a pair, wherever the
+    pairs' distances are numbers (the magnitudes ``_BAND_UNITS`` covers): it is not
+    the least, it fails the tie test, and a pair that ties on a vertex or an edge of
+    its cell would put the cell within ``radius``.
+
+    One pass fills ``_BALL_SLOTS`` slots per query and an overflow list of ``Q``
+    pairs. When that list is full, the queries that overflow their slots are searched
+    again with as many slots as they need, so no candidate is dropped. The pairs come
+    in no particular order (the caller sorts them). The queries are traversed in
+    Morton order, so neighbouring threads visit neighbouring nodes. ``reach`` is the
+    greatest norm of a vertex.
+
+    The zero-area cells ``flat`` ``(F,)`` (:func:`_zero_area`) have no plane, and the
+    float64 distance is not defined on them: they are kept wherever their boxes and
+    the slabs above them are reached. Nor are the planes used for a cell whose float64
+    normal is not certified to its float32 rounding (``delta > u32``,
+    :func:`_thin_bounds`): its float64 distance rejects it only beyond the bound on
+    its error (:func:`_beyond`). With ``piece`` (the node bits, the cells' pieces in
+    leaf order and the queries' pieces, -1 for every cell, :func:`_piece_masks`), only
+    the cells of each query's piece. ``cells`` is :func:`_ball_cells` of ``simplex``
+    and ``flat``, made once for any number of searches (``None``: made here)."""
+    dev = query.device
+    lo, hi = tree[5:]
+    corners, thin, planes = _ball_cells(simplex, flat) if cells is None else cells
     q32 = query.float()
     ### (the query's own rounding, then a relative pad far above float32's on the
     ### box test's few operations)
     r32 = ((radius + (query - q32.double()).norm(dim=-1)) * (1 + 1e-5)).float()
-    r32 = r32.nextafter(r32.new_tensor(torch.inf))
+    r32 = r32.nextafter(r32.new_full((), torch.inf))
     ### (the lower bound's float32 rounding: the products and offsets, against the
     ### coordinates' magnitude)
     reach32 = ((r32.double() + 16 * torch.finfo(torch.float32).eps * (query.norm(dim=-1) + reach)) * (1 + 1e-5)).float()
@@ -1335,9 +1514,9 @@ def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.T
         ### (one cell: the root is its leaf)
         0 if simplex.shape[0] > 1 else -1,
         children[0],
-        wp.from_torch(corners.reshape(-1, 3).contiguous(), dtype=wp.vec3d),
-        wp.from_torch(torch.stack([kappa, longest], -1).contiguous(), dtype=wp.vec2d),
-        wp.from_torch(planes.contiguous(), dtype=wp.vec4f),
+        wp.from_torch(corners, dtype=wp.vec3d),
+        wp.from_torch(thin, dtype=wp.vec2d),
+        wp.from_torch(planes, dtype=wp.vec4f),
         wp.from_torch(query.contiguous(), dtype=wp.vec3d),
         wp.from_torch(q32.contiguous(), dtype=wp.vec3f),
         wp.from_torch(radius.contiguous(), dtype=wp.float64),
@@ -1349,6 +1528,11 @@ def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.T
     overflow_query, overflow_cell = (torch.empty(query.shape[0], dtype=torch.int64, device=dev) for _ in range(2))
     overflow_count = torch.zeros(1, dtype=torch.int64, device=dev)
     overflow = [wp.from_torch(t, dtype=wp.int64) for t in (overflow_query, overflow_cell, overflow_count)]
+    if piece is None:
+        none = wp.from_torch(torch.zeros(1, dtype=torch.int64, device=dev), dtype=wp.int64)
+        masks = [0, none, none, none]
+    else:
+        masks = [1, *(wp.from_torch(t.contiguous(), dtype=wp.int64) for t in piece)]
 
     def search(rows, cap):
         count = torch.zeros(rows.shape[0], dtype=torch.int64, device=dev)
@@ -1362,17 +1546,19 @@ def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.T
                 e = min(s + block, rows.shape[0])
                 wp.launch(
                     _ball_candidates_kernel,
-                    dim=e - s,
+                    dim=-(-(e - s) // 32) * 32,
                     inputs=[*fixed, wp.from_torch(rows[s:e], dtype=wp.int64), cap,
                             wp.from_torch(count[s:e], dtype=wp.int64),
-                            wp.from_torch(out[s * cap : e * cap], dtype=wp.int64), *overflow],
+                            wp.from_torch(out[s * cap : e * cap], dtype=wp.int64), *overflow, *masks, e - s],
                     device=device,
                     stream=stream,
                 )
         return count, out.reshape(-1, cap)
 
-    rows = _compute_morton_codes(query).argsort()
+    rows = _query_order(query) if rows is None else rows
     count, out = search(rows, _BALL_SLOTS)
+    ### (the host waits for the search here: the work set aside first)
+    run_set_aside()
     n_overflow = int(overflow_count[0])
     if n_overflow <= overflow_query.shape[0]:
         keep = torch.arange(_BALL_SLOTS, device=dev) < count[:, None]
@@ -1387,6 +1573,16 @@ def _ball_candidates(query: torch.Tensor, radius: torch.Tensor, simplex: torch.T
     keep = torch.arange(out.shape[1], device=dev) < count[:, None]
     return torch.cat([li, rows[:, None].expand_as(out)[keep]]), torch.cat([pk, out[keep]])
 
+
+#: Threads per block of the seed searches' launches (:func:`_nearest_cells`,
+#: :func:`_nearest_piece_cells`): two warps, the least block with which an SM's 32
+#: resident blocks fill its 2,048 thread slots. A block keeps its slots until its
+#: slowest query ends, and the seed searches' traversals vary the most from query
+#: to query (on a large interior case a warp's slowest query walks about 1.4 times
+#: its mean), so the smallest blocks free the slots soonest. The other traversals
+#: keep Warp's default block, which is as fast for them. A performance
+#: setting: no query's result depends on it; re-tune it when the searches change.
+_SEED_BLOCK = 64
 
 #: Entries of the traversal stacks of :func:`_nearest_cells` and
 #: :func:`_ball_candidates`; a midpoint-split tree of
@@ -1403,14 +1599,6 @@ _nearest_gaps = wp.types.vector(length=_NEAREST_STACK, dtype=wp.float32)
 #: nearly every box that holds the query before it meets a near cell, and a kernel
 #: takes as long as its slowest thread. Re-tune it when the search changes.
 _NEAREST_FIRST_PASS = 1.05**2
-
-#: :func:`_node_slabs` costs one more pass over the cells, in which every leaf walks to
-#: the root, and saves the seed search and the ball search a bounded time per query. So
-#: the slabs are built up to this many cells per query; above it both searches skip
-#: nodes by their boxes alone (:func:`_no_slabs`). A performance setting: the outputs
-#: are the same with the slabs as without; re-tune it when the searches change.
-_SLAB_CELLS_PER_QUERY = 32
-
 
 @wp.func
 def _vec3f(v: wp.vec3d) -> wp.vec3f:
@@ -1479,7 +1667,7 @@ def _node_slab_kernel(
 
 
 def _node_slabs(simplex: torch.Tensor, parity: torch.Tensor, tree):
-    """Per node of ``tree`` (:func:`_preorder_cell_tree`, its leaves holding the rows of
+    r"""Per node of ``tree`` (:func:`_preorder_cell_tree`, its leaves holding the rows of
     ``simplex`` ``(F, 3, 3)`` with orientations ``parity`` ``(F,)``), a slab that holds
     the node's cells: a direction ``(N, 3)`` and the least and the greatest offset of
     their vertices along it ``(N,)`` twice, in float32. The direction is the mean
@@ -1493,7 +1681,7 @@ def _node_slabs(simplex: torch.Tensor, parity: torch.Tensor, tree):
     accuracy of its float32 distances themselves. :func:`_ball_candidates`, which must
     not miss a cell, tests the slab against a padded radius."""
     left, right, _, levels, leaf_cell, _, _ = tree
-    n, leaf = left.shape[0], leaf_cell >= 0
+    n, leaf = left.shape[0], _leaf_nodes(leaf_cell, simplex.shape[0])
     cell = leaf_cell[leaf]
     e = simplex[cell, 1:] - simplex[cell, :1]
     total = simplex.new_zeros(n, 3)
@@ -1520,18 +1708,9 @@ def _node_slabs(simplex: torch.Tensor, parity: torch.Tensor, tree):
             stream=stream,
         )
     lo32, hi32 = lo.float(), hi.float()
-    lo32 = torch.where(lo32.double() > lo, lo32.nextafter(lo32.new_tensor(-torch.inf)), lo32)
-    hi32 = torch.where(hi32.double() < hi, hi32.nextafter(hi32.new_tensor(torch.inf)), hi32)
+    lo32 = torch.where(lo32.double() > lo, lo32.nextafter(lo32.new_full((), -torch.inf)), lo32)
+    hi32 = torch.where(hi32.double() < hi, hi32.nextafter(hi32.new_full((), torch.inf)), hi32)
     return direction.contiguous(), lo32, hi32
-
-
-def _no_slabs(tree, like: torch.Tensor):
-    """Slabs that hold every point (a zero direction between infinite offsets), in
-    :func:`_node_slabs`' layout: with them :func:`_nearest_cells` and
-    :func:`_ball_candidates` skip nodes by their boxes alone."""
-    n = tree[0].shape[0]
-    hi = torch.full((n,), torch.inf, dtype=torch.float32, device=like.device)
-    return torch.zeros(n, 3, dtype=torch.float32, device=like.device), -hi, hi
 
 
 @wp.kernel
@@ -1574,7 +1753,7 @@ def _pack_children_kernel(
 
 
 def _child_records(tree, slabs):
-    """One :class:`_NodeChildren` per node of ``tree`` (:func:`_preorder_cell_tree`;
+    r"""One :class:`_NodeChildren` per node of ``tree`` (:func:`_preorder_cell_tree`;
     unset at the leaves) from the nodes' boxes and ``slabs`` (:func:`_node_slabs`), as
     the Warp array the seed and ball traversals read, with the buffer that holds it. A
     traversal takes as long as its slowest query's chain of loads. With both children
@@ -1585,7 +1764,9 @@ def _child_records(tree, slabs):
     device, stream = FunctionSpec.warp_launch_context(left)
     with FunctionSpec.warp_stream_scope(stream):
         wp.init()
-        buffer = torch.empty(left.shape[0] * wp.types.type_size_in_bytes(_NodeChildren), dtype=torch.uint8, device=left.device)
+        ### (zeroed: the leaves' records and the records' padding are never written, and
+        ### a prepared surface's arrays are the same in every run, bit for bit)
+        buffer = torch.zeros(left.shape[0] * wp.types.type_size_in_bytes(_NodeChildren), dtype=torch.uint8, device=left.device)
         children = wp.array(ptr=buffer.data_ptr(), dtype=_NodeChildren, shape=(left.shape[0],), device=device)
         wp.launch(
             _pack_children_kernel,
@@ -1684,8 +1865,8 @@ def _nearest_cell_kernel(
         nearest[q] = found
 
 
-def _nearest_cells(query: torch.Tensor, simplex: torch.Tensor, tree, children) -> torch.Tensor:
-    """For each query ``(Q, 3)``, the index of a cell of ``simplex`` ``(F, 3, 3)``
+def _nearest_cells(query: torch.Tensor, simplex: torch.Tensor, tree, children, rows=None) -> torch.Tensor:
+    r"""For each query ``(Q, 3)``, the index of a cell of ``simplex`` ``(F, 3, 3)``
     nearest to it in float32 ``(Q,)``, up to the rounding of the slab test, by a Warp
     traversal of the BVH ``tree`` over the cells (:func:`_preorder_cell_tree`) on its
     nodes' ``children`` (:func:`_child_records`); which of the cells at equal distances
@@ -1709,31 +1890,378 @@ def _nearest_cells(query: torch.Tensor, simplex: torch.Tensor, tree, children) -
                 children[0],
                 wp.from_torch(simplex.reshape(-1, 3).float().contiguous(), dtype=wp.vec3f),
                 wp.from_torch(query.float().contiguous(), dtype=wp.vec3f),
-                wp.from_torch(_compute_morton_codes(query).argsort(), dtype=wp.int64),
+                wp.from_torch(_query_order(query) if rows is None else rows, dtype=wp.int64),
                 wp.from_torch(nearest, dtype=wp.int64),
             ],
             device=device,
             stream=stream,
+            block_dim=_SEED_BLOCK,
         )
     return nearest
 
 
-def _segment_candidates(query: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, margin: torch.Tensor):
-    """The (query, segment) pairs whose distance, computed in the queries'
+@wp.func
+def _padded_gap2(g: wp.float32, pad: wp.float32) -> wp.float32:
+    """The squared distance ``g`` of a node's box or slab less the length ``pad``."""
+    r = wp.max(wp.sqrt(g) - pad, wp.float32(0.0))
+    return r * r
+
+
+@wp.func
+def _joint_gap2(lo: wp.vec3f, hi: wp.vec3f, n: wp.vec3f, slo: wp.float32, shi: wp.float32, x: wp.vec3f) -> wp.float32:
+    """A lower bound on the squared distance from ``x`` to the points of the box ``[lo,
+    hi]`` that lie in the slab ``slo <= n . y <= shi`` (:func:`_node_slabs`): the larger
+    of the box's squared distance and ``t^2 + |x' - box|^2``, where ``t = n . x - shi``
+    (or ``n . x - slo``) is the query's offset beyond the slab and ``x' = x - t n``. For
+    every ``y`` in the slab, ``|x - y|^2 >= |x - y|^2 + 2 t (n . y - shi) = |y - x'|^2 + 2
+    t^2 - t^2 |n|^2``, at least ``|x' - box|^2 + t^2`` less ``t^2 (|n|^2 - 1)`` (the
+    slab's constraint by its Lagrange multiplier ``t``). ``n`` is a unit vector to
+    float32's rounding, so that term is rounding, which the callers' pad covers with the
+    rest (:func:`_nearest_piece_cells`). Where a patch of a smooth surface lies beside
+    the query, its box can reach as near as the query's own foot on the patch's plane
+    while its cells lie away from that foot; this bound is then the distance to the
+    patch's nearest part of the plane, not to the plane. Without slabs (a zero direction between infinite offsets) it is the box's."""
+    s = wp.dot(n, x)
+    t = wp.float32(0.0)
+    if s > shi:
+        t = s - shi
+    elif s < slo:
+        t = s - slo
+    g = _box_gap2(lo, hi, x)
+    if t != wp.float32(0.0):
+        g = wp.max(g, t * t + _box_gap2(lo, hi, x - t * n))
+    return g
+
+
+@wp.func
+def _ordered_children(ch: _NodeChildren, x: wp.vec3f):
+    """The two children of the record ``ch``, the nearer to ``x`` first, each with its
+    distance (:func:`_joint_gap2`), as ``near, g_near, far, g_far``; at equal distances,
+    as inside both boxes, the one with the nearer centre first. Neither distance is
+    ever NaN: Warp's ``max`` skips a NaN, so a NaN bound counts as 0 and its node is
+    opened, with the slabs as without."""
+    near = ch.ref_l
+    far = ch.ref_r
+    g_near = _joint_gap2(ch.lo_l, ch.hi_l, ch.slab_l, ch.slab_lo_l, ch.slab_hi_l, x)
+    g_far = _joint_gap2(ch.lo_r, ch.hi_r, ch.slab_r, ch.slab_lo_r, ch.slab_hi_r, x)
+    swap = g_far < g_near
+    if g_far == g_near:
+        e_near = wp.float32(0.5) * (ch.lo_l + ch.hi_l) - x
+        e_far = wp.float32(0.5) * (ch.lo_r + ch.hi_r) - x
+        swap = wp.dot(e_far, e_far) < wp.dot(e_near, e_near)
+    if swap:
+        near = ch.ref_r
+        far = ch.ref_l
+        g = g_near
+        g_near = g_far
+        g_far = g
+    return near, g_near, far, g_far
+
+
+@wp.func
+def _cell_d2(c: wp.int64, x_u: wp.vec3f, inv: wp.float32, unit: wp.array(dtype=wp.float32), corners: wp.array(dtype=wp.vec3f)):
+    """The float32 squared distance from the query ``x_u`` (in the length unit
+    ``1 / inv``) to the cell ``c``, scaled back by ``unit[1]``."""
+    i = c * wp.int64(3)
+    return unit[1] * _triangle_distance2(x_u, corners[i] * inv, corners[i + wp.int64(1)] * inv, corners[i + wp.int64(2)] * inv)
+
+
+@wp.func
+def _nearest_search(
+    bound: wp.float32,
+    cell: wp.int64,
+    scale: wp.float32,
+    padded: bool,
+    x: wp.vec3f,
+    pad: wp.float32,
+    root: wp.int32,
+    g_root: wp.float32,
+    children: wp.array(dtype=_NodeChildren),
+    corners: wp.array(dtype=wp.vec3f),
+    unit: wp.array(dtype=wp.float32),
+):
+    """One run of :func:`_nearest_piece_cells_kernel`'s search for the nearest cell:
+    from the bound ``bound`` and its cell ``cell``, the least float32 squared distance
+    from ``x`` below it and a cell at it, by a depth-first traversal from ``root``,
+    nearer child first (:func:`_ordered_children`), that opens a node whose distance
+    times ``scale`` is below the bound so far; with ``padded``, each node's distance is
+    taken less ``pad`` (:func:`_padded_gap2`)."""
+    inv = unit[0]
+    x_u = x * inv
+    nodes = _nearest_stack()
+    gaps = _nearest_gaps()
+    nodes[0] = root
+    gaps[0] = g_root
+    if padded:
+        gaps[0] = _padded_gap2(g_root, pad)
+    top = int(1)
+    while top > 0:
+        top -= 1
+        g = gaps[top]
+        if g * scale < bound:
+            ref = nodes[top]
+            if ref < wp.int32(0):
+                c = wp.int64(-1) - wp.int64(ref)
+                d2 = _cell_d2(c, x_u, inv, unit, corners)
+                if d2 < bound:
+                    bound = d2
+                    cell = c
+            else:
+                near, g_near, far, g_far = _ordered_children(children[ref], x)
+                if padded:
+                    g_near = _padded_gap2(g_near, pad)
+                    g_far = _padded_gap2(g_far, pad)
+                if g_far * scale < bound:
+                    nodes[top] = far
+                    gaps[top] = g_far
+                    top += 1
+                if g_near * scale < bound:
+                    nodes[top] = near
+                    gaps[top] = g_near
+                    top += 1
+    return bound, cell
+
+
+@wp.func
+def _piece_open(
+    ref: wp.int32,
+    g: wp.float32,
+    limit: wp.float32,
+    node_bits: wp.array(dtype=wp.int64),
+    leaf_piece: wp.array(dtype=wp.int64),
+    piece_best: wp.array(dtype=wp.float32),
+    base: wp.int64,
+    n_pieces: wp.int64,
+) -> bool:
+    """Whether :func:`_nearest_piece_cells_kernel` opens the node or leaf ``ref`` at
+    squared distance ``g``: within ``limit`` and nearer than the nearest cell so far
+    of some piece among its cells (every piece whose bit it holds)."""
+    go = bool(False)
+    if g < limit:
+        if ref < wp.int32(0):
+            go = g < piece_best[base + leaf_piece[wp.int64(-1) - wp.int64(ref)]]
+        else:
+            bits = node_bits[ref]
+            p = wp.int64(0)
+            while p < n_pieces and not go:
+                if (bits & (wp.int64(1) << (p % wp.int64(64)))) != wp.int64(0):
+                    go = g < piece_best[base + p]
+                p += wp.int64(1)
+    return go
+
+
+@wp.kernel
+def _nearest_piece_cells_kernel(
+    node_lo: wp.array(dtype=wp.vec3f),
+    node_hi: wp.array(dtype=wp.vec3f),
+    root: wp.int32,
+    children: wp.array(dtype=_NodeChildren),
+    corners: wp.array(dtype=wp.vec3f),
+    query32: wp.array(dtype=wp.vec3f),
+    rows: wp.array(dtype=wp.int64),
+    node_bits: wp.array(dtype=wp.int64),
+    leaf_piece: wp.array(dtype=wp.int64),
+    n_pieces: wp.int64,
+    band2: wp.float32,
+    unit: wp.array(dtype=wp.float32),
+    pad: wp.array(dtype=wp.float32),
+    nearest: wp.array(dtype=wp.int64),
+    piece_best: wp.array(dtype=wp.float32),
+    piece_cell: wp.array(dtype=wp.int64),
+):
+    """For the query ``rows[tid]``, the cell nearest to it in float32 (``nearest``) at
+    squared distance ``m``, and for each piece of the surface (``leaf_piece``, the
+    cells' pieces in leaf order; ``node_bits``, :func:`_piece_masks`) that piece's cell
+    nearest to it among those nearer than ``band2 m`` (``piece_cell``, row ``q`` of
+    ``(Q, n_pieces)``; -1 where it has none), with each piece's squared distance so far
+    in ``piece_best``. First two runs as :func:`_nearest_cell_kernel`'s, on this
+    kernel's bounds and distances (:func:`_nearest_search`): the plain search within
+    the factor ``_NEAREST_FIRST_PASS``, which ends early at a cell within that factor
+    of the nearest, then the exact one from its distance. The nearest cell's own piece
+    takes that cell (if ``m`` is below ``band2 m``). Then one traversal for every other
+    piece: from the bound ``band2 m`` on, it opens a node while it lies within the band
+    and nearer than the nearest cell so far of some other piece among its cells
+    (:func:`_piece_open`; the own piece's bound is -inf), so it opens no node beyond
+    the band and each piece's search stops at its own nearest cell in it. The cells'
+    distances are computed in the length unit ``unit[0]`` (its inverse and its square,
+    powers of two) and scaled back, which is exact, so that their products of four
+    lengths do not overflow at any scale: the pieces in the band are the same at every
+    scale (while the squared lengths are normal float32 numbers). The exact searches
+    take each node's distance (:func:`_joint_gap2`) less the query's ``pad`` (a length;
+    :func:`_padded_gap2`), which covers the float32 rounding of the corners, of the
+    nodes' distances and of the cells' float32 distances: a node they skip holds no
+    cell whose float32 distance passes their tests. Each bound only falls, so ``m`` is
+    the least of all the cells' (a NaN one aside) and each piece within the band has
+    the least of its cells'. The pieces in the band and these distances, though not
+    which of equally near cells is kept, are then the same with the slabs as without,
+    which the search builds or not by the number of queries
+    (:data:`_SLAB_CELLS_PER_QUERY`), and in any order of the traversal."""
+    q = rows[wp.tid()]
+    x = query32[q]
+    pq = pad[q]
+    g_root = _box_gap2(node_lo[0], node_hi[0], x)
+    first = wp.float32(_NEAREST_FIRST_PASS)
+    best, found = _nearest_search(
+        wp.float32(wp.inf), wp.int64(-1), first, False, x, pq, root, g_root, children, corners, unit
+    )
+    best, found = _nearest_search(best, found, wp.float32(1.0), True, x, pq, root, g_root, children, corners, unit)
+    base = q * n_pieces
+    limit = best * band2
+    p = wp.int64(0)
+    while p < n_pieces:
+        piece_best[base + p] = limit
+        p += wp.int64(1)
+    if found >= wp.int64(0):
+        nearest[q] = found
+        own = base + leaf_piece[found]
+        piece_best[own] = -wp.float32(wp.inf)
+        if best < limit:
+            piece_cell[own] = found
+    ### (every other piece in one traversal)
+    inv = unit[0]
+    x_u = x * inv
+    nodes = _nearest_stack()
+    gaps = _nearest_gaps()
+    nodes[0] = root
+    gaps[0] = _padded_gap2(g_root, pq)
+    top = int(1)
+    while top > 0:
+        top -= 1
+        g = gaps[top]
+        ref = nodes[top]
+        if _piece_open(ref, g, limit, node_bits, leaf_piece, piece_best, base, n_pieces):
+            if ref < wp.int32(0):
+                c = wp.int64(-1) - wp.int64(ref)
+                d2 = _cell_d2(c, x_u, inv, unit, corners)
+                slot = base + leaf_piece[c]
+                if d2 < piece_best[slot]:
+                    piece_best[slot] = d2
+                    piece_cell[slot] = c
+            else:
+                near, g_near, far, g_far = _ordered_children(children[ref], x)
+                g_near = _padded_gap2(g_near, pq)
+                g_far = _padded_gap2(g_far, pq)
+                if g_far < limit:
+                    nodes[top] = far
+                    gaps[top] = g_far
+                    top += 1
+                if g_near < limit:
+                    nodes[top] = near
+                    gaps[top] = g_near
+                    top += 1
+
+
+def _piece_masks(tree, leaf_piece: torch.Tensor) -> torch.Tensor:
+    r"""Per node of ``tree`` (:func:`_preorder_cell_tree`), the bit ``piece % 64`` of
+    every piece among its cells (``leaf_piece`` ``(F,)``, in leaf order), so that a
+    traversal for one piece skips the nodes without it; at a leaf the kernels read
+    ``leaf_piece`` itself."""
+    left, right, _, levels, leaf_cell, _, _ = tree
+    bits = torch.where(leaf_cell >= 0, 1 << (leaf_piece[leaf_cell.clamp_min(0)] % 64), 0)
+    for inner in reversed(levels):
+        bits[inner] = bits[left[inner]] | bits[right[inner]]
+    return bits
+
+
+def _nearest_piece_cells(query, simplex, tree, children, bits, leaf_piece, n_pieces: int, band: float, rows, reach):
+    r""":func:`_nearest_cells` in one kernel with, for each query ``(Q, 3)`` and
+    piece, the index of a cell of that piece nearest to it in float32 ``(Q,
+    n_pieces)``, or -1 where that piece has no cell within ``(1 + band)`` times the
+    nearest cell's distance (:func:`_nearest_piece_cells_kernel`); which of equally
+    near cells is unspecified. ``reach`` is the
+    greatest norm of a vertex. The nodes' distances are padded by the bound
+    :func:`_ball_candidates` pads its float32 lower bounds by, 16 float32 epsilons of
+    the query's and the vertices' magnitudes. It holds the float32 rounding of the
+    cells' corners (the boxes and slabs are of the float64 cells) and of the nodes'
+    joint bounds (:func:`_joint_gap2`: the query's offset beyond the slab, the moved
+    query and ``|n| - 1`` besides the box's distance), about 5 of its epsilons to first
+    order and at most 1.8 in a probe over thin tilted patches and far queries, and the
+    error of the cells' own float32 distances below the exact ones, at most 1.4 in a
+    probe over slivers, needles and far queries (Ericson's method errs high on slivers,
+    which is safe here), so no cell nearer than a test is skipped. (The kernel's
+    docstring names a cap on the slabs that the search does not have: it builds them
+    whatever its number of queries, :func:`_search_setup`. That text stays as it is,
+    since a Warp kernel's text names its compiled symbol, and under another symbol
+    this kernel can round its float32 distances otherwise, by an ulp.)"""
+    lo, hi = tree[5:]
+    dev = query.device
+    nearest = torch.zeros(query.shape[0], dtype=torch.int64, device=dev)
+    piece_best = torch.empty(query.shape[0] * n_pieces, dtype=torch.float32, device=dev)
+    piece_cell = torch.full((query.shape[0] * n_pieces,), -1, dtype=torch.int64, device=dev)
+    ### (the power of two nearest above the cells' extent: its inverse and its square)
+    e = torch.frexp(simplex.abs().amax().float()).exponent
+    unit = torch.ldexp(torch.ones(2, dtype=torch.float32, device=dev), torch.stack([-e, 2 * e]))
+    pad = (16 * torch.finfo(torch.float32).eps * (query.double().norm(dim=-1) + reach)).float()
+    device, stream = FunctionSpec.warp_launch_context(query)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        wp.launch(
+            _nearest_piece_cells_kernel,
+            dim=query.shape[0],
+            inputs=[
+                wp.from_torch(lo.contiguous(), dtype=wp.vec3f),
+                wp.from_torch(hi.contiguous(), dtype=wp.vec3f),
+                0 if simplex.shape[0] > 1 else -1,
+                children[0],
+                wp.from_torch(simplex.reshape(-1, 3).float().contiguous(), dtype=wp.vec3f),
+                wp.from_torch(query.float().contiguous(), dtype=wp.vec3f),
+                wp.from_torch(rows, dtype=wp.int64),
+                wp.from_torch(bits.contiguous(), dtype=wp.int64),
+                wp.from_torch(leaf_piece.contiguous(), dtype=wp.int64),
+                n_pieces,
+                float((1 + band) ** 2),
+                wp.from_torch(unit, dtype=wp.float32),
+                wp.from_torch(pad, dtype=wp.float32),
+                wp.from_torch(nearest, dtype=wp.int64),
+                wp.from_torch(piece_best, dtype=wp.float32),
+                wp.from_torch(piece_cell, dtype=wp.int64),
+            ],
+            device=device,
+            stream=stream,
+            block_dim=_SEED_BLOCK,
+        )
+    return nearest, piece_cell.reshape(-1, n_pieces)
+
+
+def piece_table_bytes(dim: int, dtype: torch.dtype) -> int:
+    r"""The most bytes per (query, piece) that the search's dense tables over the
+    surface's connected pieces hold at once (:func:`_search_query`, on a surface of
+    two or more pieces), from the dtypes of their allocations. In three dimensions:
+    each piece's float32 squared distance and int64 nearest cell
+    (:func:`_nearest_piece_cells`), then that cell with the flag of whether the piece
+    has one and the flags' int64 cast, where they are counted per query. In two: each
+    piece's least squared distance in the queries' ``dtype``
+    (:func:`_segment_candidates`), at its join with the chunks', then with its flags,
+    and with the flags and their count's cast."""
+    e, i64, b = dtype.itemsize, torch.int64.itemsize, torch.bool.itemsize
+    if dim == 3:
+        return max(torch.float32.itemsize + i64, i64 + b + i64)
+    return max(2 * e + b, e + b + i64)
+
+
+def _segment_candidates(query: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, margin: torch.Tensor, ends=None):
+    r"""The (query, segment) pairs whose distance, computed in the queries'
     precision, is within ``margin`` ``(Q,)`` of the query's least: a brute force
-    over the segments, chunked over the queries."""
+    over the segments, chunked over the queries. With ``ends``, the ends of runs of
+    the segments (the pieces, :func:`_closest_candidates_impl`), also each query's
+    least squared distance to each run ``(Q, runs)``, in the same precision."""
     a, b = points[cells[:, 0]][None], points[cells[:, 1]][None]
     chunk = max(1, _SEARCH_PAIRS // cells.shape[0])
     ### (seeded empty, so that zero queries give zero pairs)
     li = [torch.empty(0, dtype=torch.long, device=query.device)]
     pk = [torch.empty(0, dtype=torch.long, device=query.device)]
+    least = [query.new_empty(0, 0 if ends is None else len(ends))]
     for s in range(0, query.shape[0], chunk):
         d2 = _segment_distance2(query[s : s + chunk, None], a, b)
         reach = (d2.amin(-1, keepdim=True).sqrt() + margin[s : s + chunk, None]).square()
         i, k = (d2 <= reach).nonzero(as_tuple=True)
         li.append(s + i)
         pk.append(k)
-    return torch.cat(li), torch.cat(pk)
+        if ends is not None:
+            least.append(torch.stack([d2[:, a_:b_].amin(-1) for a_, b_ in zip([0, *ends[:-1]], ends)], -1))
+    if ends is None:
+        return torch.cat(li), torch.cat(pk)
+    return torch.cat(li), torch.cat(pk), torch.cat(least)
 
 
 @wp.func
@@ -1760,7 +2288,6 @@ def _node_moments_kernel(
     centre: wp.array(dtype=wp.vec3d),
     dipole: wp.array(dtype=wp.vec3d),
     spread: wp.array(dtype=wp.mat33d),
-    radius: wp.array(dtype=wp.float64),
 ):
     """The far-field moments of each node ``inner[tid]`` from its two children's
     (:func:`_packed_winding_sum`)."""
@@ -1777,23 +2304,43 @@ def _node_moments_kernel(
     ea = centre[a] - p
     eb = centre[b] - p
     spread[i] = spread[a] + wp.outer(dipole[a], ea) + spread[b] + wp.outer(dipole[b], eb)
-    radius[i] = wp.max(wp.length(ea) + radius[a], wp.length(eb) + radius[b])
+
+
+def _node_radii(simplex: torch.Tensor, centre: torch.Tensor, tree) -> torch.Tensor:
+    r"""The radius of each node of ``tree`` about its centre ``centre`` ``(N, 3)``:
+    the distance to the farthest vertex of its cells (``simplex``, in leaf order).
+    Each cell is measured from its leaf, then from each ancestor in turn, one level a
+    step, and each node keeps the greatest distance (a maximum, the same in any order
+    of the writes)."""
+    left, right, _, levels, leaf_cell, _, _ = tree
+    ### (the root, node 0, its own parent: a cell measured from it again changes
+    ### nothing)
+    parent = _parents(left, right).clamp_min(0)
+    ### (leaf i holds cell i, :func:`_preorder_cell_tree`)
+    node = _leaf_nodes(leaf_cell, simplex.shape[0])
+    radius = centre.new_zeros(centre.shape[0])
+    for _ in range(len(levels) + 1):
+        c = centre[node]
+        ### (one vertex at a time: no (F, 3, 3) temporary)
+        far = (simplex[:, 0] - c).norm(dim=-1)
+        for k in range(1, simplex.shape[1]):
+            far = torch.maximum(far, (simplex[:, k] - c).norm(dim=-1))
+        radius.scatter_reduce_(0, node, far, "amax")
+        node = parent[node]
+    return radius
 
 
 def _winding_moments(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree):
-    """The far-field data of :func:`_packed_winding_sum` per node of ``tree``, as
-    the Warp arrays its traversal reads: the centre, the squared far-field radius,
-    the dipole and its spread, then the cells' corners and parities."""
+    r"""The far-field data of :func:`_packed_winding_sum` per node of ``tree``: the
+    centre, the squared far-field radius, the dipole and its spread, then the cells'
+    corners and parities, contiguous, as its records and traversal read them."""
     left, right, escape, levels, leaf_cell, _, _ = tree
-    n, leaf = left.shape[0], leaf_cell >= 0
+    n, leaf = left.shape[0], _leaf_nodes(leaf_cell, simplex.shape[0])
     cell = leaf_cell[leaf]
     centroid = simplex.mean(1)
     weight, centre, dipole = simplex.new_zeros(n), simplex.new_zeros(n, 3), simplex.new_zeros(n, 3)
-    spread, radius = simplex.new_zeros(n, 3, 3), simplex.new_zeros(n)
+    spread = simplex.new_zeros(n, 3, 3)
     weight[leaf], centre[leaf], dipole[leaf] = area[cell].norm(dim=-1), centroid[cell], area[cell]
-    ### (one vertex at a time: the same norms and maximum, without an (F, 3, 3)
-    ### temporary)
-    radius[leaf] = torch.stack([(simplex[cell, k] - centroid[cell]).norm(dim=-1) for k in range(simplex.shape[1])], -1).amax(-1)
     _bottom_up(
         _node_moments_kernel,
         levels,
@@ -1803,39 +2350,30 @@ def _winding_moments(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Te
             wp.from_torch(centre, dtype=wp.vec3d),
             wp.from_torch(dipole, dtype=wp.vec3d),
             wp.from_torch(spread, dtype=wp.mat33d),
-            wp.from_torch(radius, dtype=wp.float64),
         ],
         simplex,
     )
-    ### (each float64 moment freed as it is rounded)
+    ### (each float64 moment freed as it is rounded, before the radii's temporaries)
     del weight, centroid
-    far2 = (WINDING_NUMBER_BETA * radius).square().float().contiguous()
-    del radius
     dipole = dipole.float().contiguous()
     spread = spread.float().contiguous()
-    return [
-        wp.from_torch(centre.contiguous(), dtype=wp.vec3d),
-        wp.from_torch(far2, dtype=wp.float32),
-        wp.from_torch(dipole, dtype=wp.vec3f),
-        wp.from_torch(spread, dtype=wp.mat33f),
-        wp.from_torch(simplex.reshape(-1, 3).contiguous(), dtype=wp.vec3d),
-        wp.from_torch(parity.contiguous(), dtype=wp.float64),
-    ]
+    far2 = (WINDING_NUMBER_BETA * _node_radii(simplex, centre, tree)).square().float().contiguous()
+    return centre.contiguous(), far2, dipole, spread, simplex.reshape(-1, 3).contiguous(), parity.contiguous()
 
 
 @wp.struct
 class _WindingNode:
     """What :func:`_packed_winding_kernel` reads of a node, in one record: the dipole and
     its spread, the squared far-field radius, the node after its subtree, its cell (-1
-    inside) and the centre (last: with the float64 centre first, :func:`_pack_winding_kernel`
-    runs several times slower)."""
+    inside) and the centre rounded to float32 (the exact pass reads the float64 centres
+    from their own array)."""
 
     dipole: wp.vec3f
     spread: wp.mat33f
     far2: wp.float32
     escape: wp.int32
     cell: wp.int32
-    centre: wp.vec3d
+    centre: wp.vec3f
 
 
 @wp.kernel
@@ -1848,9 +2386,11 @@ def _pack_winding_kernel(
     leaf_cell: wp.array(dtype=wp.int64),
     nodes: wp.array(dtype=_WindingNode),
 ):
+    """One :class:`_WindingNode` record per node ``i`` from the far-field arrays, its
+    centre rounded to float32."""
     i = wp.tid()
     node = _WindingNode()
-    node.centre = centre[i]
+    node.centre = _vec3f(centre[i])
     node.far2 = far2[i]
     node.dipole = dipole[i]
     node.spread = spread[i]
@@ -1859,96 +2399,308 @@ def _pack_winding_kernel(
     nodes[i] = node
 
 
-@wp.kernel
-def _packed_winding_kernel(
-    nodes: wp.array(dtype=_WindingNode),
-    corners: wp.array(dtype=wp.vec3d),
-    parity: wp.array(dtype=wp.float64),
-    query: wp.array(dtype=wp.vec3d),
-    rows: wp.array(dtype=wp.int64),
-    out: wp.array(dtype=wp.float64),
-):
-    """The sum of the signed solid angles of the cells seen from each query: a
+#: The unit roundoffs of float32 and float64, which the winding number's certificate
+#: (:func:`_certified_winding_kernel`) counts its bounds in, and the relative pad over
+#: the bounds' second-order terms and their own float32 rounding (each a few float32
+#: roundoffs, against the pad's 256).
+_ROUND32 = wp.constant(2.0**-24)
+_ROUND64 = wp.constant(2.0**-53)
+_BOUND_PAD = wp.constant(2.0**-16)
+
+
+def _winding_kernel(certify: bool):
+    r"""The winding number's traversal, :func:`_packed_winding_kernel` (``certify``
+    False) or :func:`_certified_winding_kernel` (True): one code, two kernels."""
+
+    @wp.kernel
+    def winding(
+        nodes: wp.array(dtype=_WindingNode),
+        centre: wp.array(dtype=wp.vec3d),
+        corners: wp.array(dtype=wp.vec3d),
+        parity: wp.array(dtype=wp.float64),
+        query: wp.array(dtype=wp.vec3d),
+        rows: wp.array(dtype=wp.int64),
+        n: wp.int32,
+        count: wp.array(dtype=wp.int32),
+        out: wp.array(dtype=wp.float64),
+        bound: wp.array(dtype=wp.float64),
+    ):
+        t = wp.tid()
+        active = t < wp.min(n, count[0])
+        q = rows[wp.min(t, n - 1)]
+        x = query[q]
+        x32 = _vec3f(x)
+        xn = wp.length(x32)
+        total = wp.float64(0.0)
+        ### (the certificate's float32 sum of bounds, the terms' magnitudes and count)
+        err = wp.float32(0.0)
+        size = wp.float32(0.0)
+        terms = wp.int32(0)
+        node = wp.int32(0)
+        if not active:
+            node = wp.int32(-1)
+        ### The cell of the near leaf the thread waits at (-1: none) and the node after it.
+        cell = wp.int32(-1)
+        after = wp.int32(-1)
+        live = wp.int32(1)
+        while live > 0:
+            visits = wp.int32(0)
+            while visits < _WARP_ROUND and cell < 0 and node >= 0:
+                nd = nodes[node]
+                r = wp.vec3f()
+                if wp.static(certify):
+                    r = nd.centre - x32
+                else:
+                    r = _vec3f(centre[node] - x)
+                r2 = wp.dot(r, r)
+                rho = wp.float32(0.0)
+                dr = wp.float32(0.0)
+                if wp.static(certify):
+                    rho = wp.sqrt(r2)
+                    pad = wp.float32(1.0) + wp.float32(_BOUND_PAD)
+                    dr = wp.float32(_ROUND32) * (wp.float32(2.0) * xn + wp.float32(3.0) * rho) * pad
+                    ### (not ``>``: a NaN offset stops the query too)
+                    if not (wp.abs(r2 - nd.far2) > ((wp.float32(2.0) * rho + dr) * dr + wp.float32(8.0) * wp.float32(_ROUND32) * r2) * pad):
+                        err = wp.float32(wp.inf)
+                        node = wp.int32(-1)
+                if node >= 0 and r2 > nd.far2:
+                    inv2 = wp.float32(1.0) / r2
+                    s = nd.spread
+                    near = wp.dot(nd.dipole, r) + s[0, 0] + s[1, 1] + s[2, 2]
+                    term = (near - wp.float32(3.0) * wp.dot(r, wp.mul(s, r)) * inv2) * inv2 * wp.sqrt(inv2)
+                    total += wp.float64(term)
+                    if wp.static(certify):
+                        if not (rho - dr > wp.float32(0.5) * rho):
+                            err = wp.float32(wp.inf)
+                        m = wp.length(nd.dipole)
+                        tr = wp.abs(s[0, 0]) + wp.abs(s[1, 1]) + wp.abs(s[2, 2])
+                        frob = wp.sqrt(wp.ddot(s, s))
+                        im = wp.float32(1.0) / (rho - dr)
+                        im3 = im * im * im
+                        grad = wp.float32(4.0) * m + (wp.float32(3.0) * tr + wp.float32(21.0) * frob) * im
+                        err += (grad * dr + wp.float32(64.0) * wp.float32(_ROUND32) * (m * (rho + dr) + tr + wp.float32(3.0) * frob)) * im3
+                        size += wp.abs(term)
+                        terms += wp.int32(1)
+                    node = nd.escape
+                elif node >= 0:
+                    if nd.cell >= wp.int32(0):
+                        cell = nd.cell
+                        after = nd.escape
+                    else:
+                        node = node + wp.int32(1)
+                visits += 1
+            waiting = wp.int32(0)
+            if cell >= 0:
+                waiting = wp.int32(1)
+            ### The vote changes no sum (no thread waits when it is 0): it gathers the warp
+            ### here, so that the waiting threads take their solid angles together.
+            if _warp_count(waiting) > 0:
+                if cell >= 0:
+                    i = wp.int64(cell) * wp.int64(3)
+                    angle = parity[cell] * _solid_angle(x, corners[i], corners[i + wp.int64(1)], corners[i + wp.int64(2)])
+                    total += angle
+                    if wp.static(certify):
+                        size += wp.float32(wp.abs(angle))
+                        terms += wp.int32(1)
+                    node = after
+                    cell = wp.int32(-1)
+            walking = wp.int32(0)
+            if node >= 0:
+                walking = wp.int32(1)
+            live = _warp_count(walking)
+        if active:
+            out[q] = total
+            if wp.static(certify):
+                ### (the float32 sums' rounding: at most K u of each, while K u < 1 / 4)
+                k = wp.float64(terms) * wp.float64(_ROUND32)
+                grow = wp.float64(1.0) + wp.float64(2.0) * k
+                b = wp.float64(err) * grow * (wp.float64(1.0) + wp.float64(_BOUND_PAD)) + wp.float64(2.0) * wp.float64(terms) * wp.float64(_ROUND64) * (wp.float64(size) + wp.float64(err)) * grow
+                if not (k < wp.float64(0.25)):
+                    b = wp.float64(wp.inf)
+                bound[q] = b
+
+    return winding
+
+
+_packed_winding_kernel = _winding_kernel(False)
+_packed_winding_kernel.__doc__ = """The sum of the signed solid angles of the cells seen from each query: a
     stackless depth-first traversal of the BVH (:func:`_preorder_cell_tree`, an inner
     node's left child is the next node; its nodes packed) that takes a node's expansion
-    (in float32, from the float64 offset of its centre) where the query is farther than
-    ``far2`` (squared) from it, and the exact solid angle (float64, the canonical
-    vertices ``corners`` times the cell's ``parity``) at the near leaves."""
-    q = rows[wp.tid()]
-    x = query[q]
-    total = wp.float64(0.0)
-    node = wp.int32(0)
-    while node >= 0:
-        nd = nodes[node]
-        r = _vec3f(nd.centre - x)
-        r2 = wp.dot(r, r)
-        if r2 > nd.far2:
-            inv2 = wp.float32(1.0) / r2
-            s = nd.spread
-            near = wp.dot(nd.dipole, r) + s[0, 0] + s[1, 1] + s[2, 2]
-            total += wp.float64((near - wp.float32(3.0) * wp.dot(r, wp.mul(s, r)) * inv2) * inv2 * wp.sqrt(inv2))
-            node = nd.escape
-        else:
-            c = nd.cell
-            if c >= wp.int32(0):
-                i = wp.int64(c) * wp.int64(3)
-                total += parity[c] * _solid_angle(x, corners[i], corners[i + wp.int64(1)], corners[i + wp.int64(2)])
-                node = nd.escape
-            else:
-                node = node + wp.int32(1)
-    out[q] = total
+    (in float32, from the float64 offset of its centre ``centre``) where the query is
+    farther than ``far2`` (squared) from it, and the exact solid angle (float64, the
+    canonical vertices ``corners`` times the cell's ``parity``) at the near leaves.
+    Only the first ``count[0]`` of the ``n`` rows are taken (the others' ``out`` stays).
+    ``bound`` is not read.
+
+    The ``n`` queries ``rows`` run on whole warps (the launch is padded to a multiple
+    of 32 threads, the spare ones idle). A thread walks its own nodes in rounds of at
+    most ``_WARP_ROUND`` visits and stops a round early at a near leaf; after each
+    round the threads of a warp that wait at a leaf take their solid angles together.
+    A solid angle is some 130 float64 operations, which would otherwise run for one
+    thread of the warp at a time while the other 31 wait. A thread reads its warp only
+    to learn when to go on: it meets its own nodes and adds their terms to its own sum
+    in depth-first order, the leaf's before any later node's, so each query's sum is
+    the same bit for bit whichever queries share its warp, and in a launch of its
+    own."""
+
+_certified_winding_kernel = _winding_kernel(True)
+_certified_winding_kernel.__doc__ = """:func:`_packed_winding_kernel` with each far node's offset in float32,
+    from the record's float32 centre and the query rounded once (no float64 work per
+    far node), and at each query a bound on its sum's distance from
+    :func:`_packed_winding_kernel`'s (``bound``; infinite where it gives none):
+
+    - the offsets differ by at most ``dr = u (2 |x| + 3 |r|)`` (``u`` float32's unit
+      roundoff; ``|c| <= |x| + |r|``), so the squared distances by at most ``(2 |r| +
+      dr) dr`` plus their dot products' rounding, ``3 u |r|^2`` each, padded to ``8 u
+      |r|^2`` for both. Where a node's lies
+      within that of ``far2``, the two traversals can open different nodes: the query
+      stops there, with no bound (and where a far node's ``|r| - dr`` is below half of
+      ``|r|``, it has none either);
+    - otherwise they open the same nodes and add the same terms in the same order. A
+      far node's expansion moves by at most its gradient's bound over the offsets,
+      ``(4 |m| + (3 s + 21 |N|) / |r|) / |r|^3`` times ``dr``, plus both float32
+      evaluations' rounding (each within ``22 u`` of the term's magnitude ``(|m| |r| +
+      s + 3 |N|) / |r|^3``: at most ``13 u`` in the numerator, ``9 u`` in ``|r|^-3``),
+      padded to ``64 u`` of it for both (``|r|`` at least ``|r| - dr``, ``s`` the sum
+      of the ``|N_ii|``, which ``near`` adds one by one and which bounds ``|tr N|``,
+      ``|N|`` the spread's Frobenius norm); the near leaves' solid angles are the same.
+      The bound sums these, with the float32 sum's rounding, and adds both float64
+      sums' rounding, ``2 K u_64`` of the terms' magnitudes (``K`` terms).
+
+    ``dr``, the squared distances' margin and the bound carry the relative pad
+    ``_BOUND_PAD`` over their second-order terms and their own float32 rounding."""
 
 
-def _packed_winding_sum(query: torch.Tensor, simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree):
-    """The generalized winding number times ``4 pi`` of the oriented triangles
+def _packed_winding_sum(query: torch.Tensor, simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree, rows=None, sigma=None):
+    r"""The generalized winding number times ``4 pi`` of the oriented triangles
     ``simplex`` ``(F, 3, 3)`` (canonical, orientation ``parity`` ``(F,)``, area vectors
     ``area`` ``(F, 3)``) at each query ``(Q, 3)``, all float64. It follows Barill,
     Dickson, Schmidt, Levin and Jacobson (2018) on the BVH ``tree`` from
     :func:`_preorder_cell_tree`, whose leaves hold the rows of ``simplex``. Every node
-    carries the area-weighted centre ``p`` of its cells, a radius about it, their
-    dipole moment ``m = sum a_f n_f`` and its spread ``N = sum a_f n_f (c_f - p)^T``
-    (one bottom-up pass over the levels). A node farther than ``WINDING_NUMBER_BETA``
-    radii takes the expansion of the solid angle about ``p`` to first order, ``m . r /
+    carries the area-weighted centre ``p`` of its cells, their dipole moment ``m =
+    sum a_f n_f`` and its spread ``N = sum a_f n_f (c_f - p)^T`` (one bottom-up pass
+    over the levels), and its radius, the distance from ``p`` to its farthest vertex
+    (:func:`_node_radii`). A node farther than ``WINDING_NUMBER_BETA`` radii takes the
+    expansion of the solid angle about ``p`` to first order, ``m . r /
     |r|^3 + tr(N) / |r|^3 - 3 r . N r / |r|^5`` with ``r = p - x``; the near leaves
     take the exact solid angle. The moments come first, then one record per node, then
     one traversal with the queries in Morton order. The lengths are first divided by
     the power of two nearest above the cells' extent. That is exact, so the sum is the
     same at every power-of-two scale, and the float32 moments (the spread grows as a
     length cubed, its product with ``r`` as the fifth power) neither overflow nor
-    underflow at any scale."""
+    underflow at any scale.
+
+    With ``sigma`` (the sign of the enclosed volume, :func:`_winding_sign`), each sum is
+    this one only where its sign against ``2 pi sigma`` needs it: a first traversal
+    takes the far nodes' offsets in float32, whose sum is certified to lie within its
+    bound of this one (:func:`_certified_winding_kernel`). Where that bound keeps
+    ``sigma / 2 - w`` on one side of 0, with the rounding of ``w = sum / (4 pi)`` and of
+    the difference, the first sum stands, and its sign is this one's; the other
+    queries take a second traversal, which gives this sum, on threads of their own. So
+    the sign at each query is this sum's bit for bit, without the float64 offsets at
+    most far nodes."""
+    return _winding_traverse(query, _winding_tree(simplex, parity, area, tree), rows, sigma)
+
+
+def _winding_tree(simplex: torch.Tensor, parity: torch.Tensor, area: torch.Tensor, tree):
+    r"""The boundary side of :func:`_packed_winding_sum` (its arguments as there): the
+    power of two ``unit`` nearest above the cells' extent, the node records
+    (:class:`_WindingNode`, a byte buffer), the float64 centres and the scaled cells'
+    corners and parities, which every traversal of queries reads
+    (:func:`_winding_traverse`)."""
     unit = torch.ldexp(torch.ones_like(simplex[0, 0, 0]), torch.frexp(simplex.abs().amax()).exponent)
-    query, simplex, area = query / unit, simplex / unit, area / unit.square()
+    simplex, area = simplex / unit, area / unit.square()
     left, _, escape, _, leaf_cell, _, _ = tree
     centre, far2, dipole, spread, corners, par = _winding_moments(simplex, parity, area, tree)
-    out = torch.empty(query.shape[0], dtype=torch.float64, device=query.device)
-    device, stream = FunctionSpec.warp_launch_context(query)
+    device, stream = FunctionSpec.warp_launch_context(simplex)
     with FunctionSpec.warp_stream_scope(stream):
         wp.init()
         size = wp.types.type_size_in_bytes(_WindingNode)
-        buffer = torch.empty(left.shape[0] * size, dtype=torch.uint8, device=query.device)
+        buffer = torch.zeros(left.shape[0] * size, dtype=torch.uint8, device=simplex.device)  # (padding, as _child_records)
         nodes = wp.array(ptr=buffer.data_ptr(), dtype=_WindingNode, shape=(left.shape[0],), device=device)
         wp.launch(
             _pack_winding_kernel,
             dim=left.shape[0],
-            inputs=[centre, far2, dipole, spread, wp.from_torch(escape, dtype=wp.int64), wp.from_torch(leaf_cell, dtype=wp.int64), nodes],
-            device=device,
-            stream=stream,
-        )
-        wp.launch(
-            _packed_winding_kernel,
-            dim=query.shape[0],
             inputs=[
+                wp.from_torch(centre, dtype=wp.vec3d),
+                wp.from_torch(far2, dtype=wp.float32),
+                wp.from_torch(dipole, dtype=wp.vec3f),
+                wp.from_torch(spread, dtype=wp.mat33f),
+                wp.from_torch(escape, dtype=wp.int64),
+                wp.from_torch(leaf_cell, dtype=wp.int64),
                 nodes,
-                corners,
-                par,
-                wp.from_torch(query.contiguous(), dtype=wp.vec3d),
-                wp.from_torch(_compute_morton_codes(query).argsort(), dtype=wp.int64),
-                wp.from_torch(out, dtype=wp.float64),
             ],
             device=device,
             stream=stream,
         )
+    return unit, buffer, centre, corners, par
+
+
+def _winding_traverse(query: torch.Tensor, built, rows=None, sigma=None):
+    r""":func:`_packed_winding_sum` at the queries ``(Q, 3)`` on its boundary side
+    ``built`` (:func:`_winding_tree`): the traversals alone."""
+    unit, buffer, centre, corners, par = built
+    query = query / unit
+    out = torch.empty(query.shape[0], dtype=torch.float64, device=query.device)
+    bound = torch.empty(query.shape[0] if sigma is not None else 1, dtype=torch.float64, device=query.device)
+    device, stream = FunctionSpec.warp_launch_context(query)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        nodes = wp.array(ptr=buffer.data_ptr(), dtype=_WindingNode, shape=(centre.shape[0],), device=device)
+        fixed = [
+            nodes,
+            wp.from_torch(centre, dtype=wp.vec3d),
+            wp.from_torch(corners, dtype=wp.vec3d),
+            wp.from_torch(par, dtype=wp.float64),
+        ]
+        rows = _query_order(query) if rows is None else rows
+
+        def traverse(kernel, rows, count):
+            wp.launch(
+                kernel,
+                dim=-(-query.shape[0] // 32) * 32,
+                inputs=[
+                    *fixed,
+                    wp.from_torch(query.contiguous(), dtype=wp.vec3d),
+                    wp.from_torch(rows, dtype=wp.int64),
+                    query.shape[0],
+                    wp.from_torch(count, dtype=wp.int32),
+                    wp.from_torch(out, dtype=wp.float64),
+                    wp.from_torch(bound, dtype=wp.float64),
+                ],
+                device=device,
+                stream=stream,
+            )
+
+        every = torch.full((1,), query.shape[0], dtype=torch.int32, device=query.device)
+        if sigma is None:
+            traverse(_packed_winding_kernel, rows, every)
+            return out
+        traverse(_certified_winding_kernel, rows, every)
+        ### (``not >``: a NaN sum or an infinite bound takes the second traversal)
+        w = out / (4 * torch.pi)
+        u64 = torch.finfo(torch.float64).eps / 2
+        tol = bound / (4 * torch.pi) * (1 + u64) + 4 * u64 * (0.5 * abs(sigma) + w.abs())
+        again = ~((0.5 * sigma - w).abs() > tol)[rows]
+        ### (those queries first, in the threads' order, so that they fill whole warps,
+        ### and their count on the device: the host does not wait for it)
+        traverse(_packed_winding_kernel, rows[torch.argsort((~again).to(torch.uint8), stable=True)], again.sum(dtype=torch.int32)[None])
     return out
+
+
+def _tree_winding_traverse(query, built, sigma, rows):
+    r""":func:`_tree_winding_sign` on the far field ``built`` (:func:`_winding_tree`)."""
+    return _winding_sign(sigma, _winding_traverse(query, built, rows, sigma) / (4 * torch.pi))
+
+
+def _tree_winding_sign(query, s_rep, p_rep, area, sigma, rows, built=None):
+    r""":func:`_winding_sign` at the queries ``(Q, 3)`` of the winding number of the
+    distinct cells ``s_rep`` (orientations ``p_rep``, area vectors ``area``) by
+    :func:`_packed_winding_sum` on their own tree (threads in the order ``rows``), or on
+    ``built``, the search's tree with its leaf order and its cells in leaf order, where
+    that tree holds them alone."""
+    tree, leaf_order, s_leaf = _preorder_cell_tree(s_rep, boxes=False) if built is None else built
+    return _winding_sign(sigma, _packed_winding_sum(query, s_leaf, p_rep[leaf_order], area[leaf_order], tree, rows, sigma) / (4 * torch.pi))
 
 
 @wp.kernel
@@ -1971,7 +2723,7 @@ def _segment_winding_kernel(
 
 
 def _segment_winding_numbers(query: torch.Tensor, simplex: torch.Tensor, parity: torch.Tensor):
-    """The winding number of the oriented segments ``simplex`` ``(F, 2, 2)``
+    r"""The winding number of the oriented segments ``simplex`` ``(F, 2, 2)``
     (canonical, orientation ``parity`` ``(F,)``) at each query ``(Q, 2)``, float64:
     the sum of the signed angles they subtend, over ``2 pi``, positive for a query on
     the side opposite to the normals; a brute force over the segments, one Warp
@@ -1996,7 +2748,7 @@ def _segment_winding_numbers(query: torch.Tensor, simplex: torch.Tensor, parity:
 
 
 def _winding_sign(sigma: torch.Tensor, w: torch.Tensor):
-    """The sign of the distance at each query, float64: ``sign(sigma / 2 - w)``.
+    r"""The sign of the distance at each query, float64: ``sign(sigma / 2 - w)``.
     ``w`` ``(Q,)`` is the generalized winding number of the oriented cells at the
     queries (Jacobson, Kavan and Sorkine-Hornung 2013; :func:`_packed_winding_sum` in
     three dimensions, :func:`_segment_winding_numbers` in two). ``sigma`` is the sign
@@ -2012,7 +2764,7 @@ def _winding_sign(sigma: torch.Tensor, w: torch.Tensor):
 
 
 def _oriented_areas(simplex: torch.Tensor, parity: torch.Tensor):
-    """The oriented area vectors ``a_f n_f`` of the cells ``(F, d)`` and the sign
+    r"""The oriented area vectors ``a_f n_f`` of the cells ``(F, d)`` and the sign
     ``sigma`` of the volume they enclose (:func:`_winding_sign`)."""
     e = simplex[:, 1:] - simplex[:, :1]
     if simplex.shape[-1] == 2:
@@ -2026,7 +2778,7 @@ def _oriented_areas(simplex: torch.Tensor, parity: torch.Tensor):
 
 
 def _centroid(simplex: torch.Tensor, flat=None) -> torch.Tensor:
-    """The measure-weighted centroid ``(d,)`` of the cells ``simplex`` ``(F, d, d)``
+    r"""The measure-weighted centroid ``(d,)`` of the cells ``simplex`` ``(F, d, d)``
     (float64; the zero-area ones ``flat`` weigh 0), a function of the set of cells,
     bitwise, whatever their order: each cell's measure and measure-weighted midpoint
     in float64, summed exactly in int64 fixed point (each column scaled so that ``F``
@@ -2042,131 +2794,396 @@ def _centroid(simplex: torch.Tensor, flat=None) -> torch.Tensor:
     scale = vals.abs().amax(0) * vals.shape[0]
     e = torch.frexp(scale.clamp_min(torch.finfo(torch.float64).tiny)).exponent
     tot = torch.ldexp(torch.ldexp(vals, 62 - e).trunc().long().sum(0).double(), e - 62)
-    if not bool(tot[0] > 0):
-        return simplex.new_zeros(simplex.shape[-1])
-    return tot[1:] / tot[0]
+    return torch.where(tot[0] > 0, tot[1:] / tot[0], 0.0)
 
 
-def _certified_tied(tq: torch.Tensor, c: torch.Tensor, tau: torch.Tensor, nq: int) -> torch.Tensor:
-    """Per query ``(nq,)``, whether its tie rows (``tq`` ``(P,)``, sorted) hold two
-    directions ``c`` ``(P, d)`` farther apart than the sum of their bounds ``tau``
-    ``(P,)`` (with zero bounds, two that differ). Chunked over the queries."""
-    tied = torch.zeros(nq, dtype=torch.bool, device=c.device)
-    if tq.numel() == 0:
+def _pair_count(start: torch.Tensor) -> int:
+    r"""The number of two-element subsets of each query's pairs (``start[q]`` to
+    ``start[q + 1]``), summed over the queries."""
+    held = start[1:] - start[:-1]
+    return int((held * (held - 1) // 2).sum())
+
+
+def _certified_tied(start, li, tie, c, tau, fast: bool = False) -> torch.Tensor:
+    r"""Per query, whether its tie rows (the pairs ``tie`` ``(P,)``; the pairs are
+    sorted by their queries ``li``, a query's are ``start[q]`` to ``start[q + 1]``)
+    hold two directions ``c`` ``(P, d)`` farther apart than the sum of their bounds
+    ``tau`` ``(P,)`` (with zero bounds, two that differ): every two pairs of one
+    query once, each with the later pairs of its query (:func:`_pair_count` in all),
+    those of two tie rows kept. Chunked. ``fast`` on CUDA takes one Warp thread per query
+    (:func:`_certified_tied_kernel`), bitwise this."""
+    if fast and c.is_cuda:
+        tied = torch.empty(start.shape[0] - 1, dtype=torch.bool, device=c.device)
+        device, stream = FunctionSpec.warp_launch_context(c)
+        with FunctionSpec.warp_stream_scope(stream):
+            wp.init()
+            wp.launch(
+                _certified_tied_kernel,
+                dim=tied.shape[0],
+                inputs=[
+                    wp.from_torch(start, dtype=wp.int64),
+                    wp.from_torch(tie, dtype=wp.bool),
+                    wp.from_torch(c.contiguous(), dtype=wp.float64),
+                    wp.from_torch(tau, dtype=wp.float64),
+                    wp.from_torch(tied, dtype=wp.bool),
+                ],
+                device=device,
+                stream=stream,
+            )
         return tied
-    ids, counts = torch.unique_consecutive(tq, return_counts=True)
-    start = torch.cumsum(counts, 0) - counts
-    for k in torch.unique(counts).tolist():
-        if k < 2:
-            continue
-        here = (counts == k).nonzero()[:, 0]
-        for s in range(0, here.shape[0], 65536):
-            h = here[s : s + 65536]
-            rows = start[h, None] + torch.arange(k, device=c.device)
-            cc, tt = c[rows], tau[rows]
-            dist = (cc[:, :, None] - cc[:, None, :]).norm(dim=-1)
-            tied[ids[h]] = (dist > tt[:, :, None] + tt[:, None, :]).flatten(1).any(1)
+    n_pairs = _pair_count(start)
+    tied = torch.zeros(start.shape[0] - 1, dtype=torch.bool, device=c.device)
+    ### (a pair's partners are numbered from end - later on)
+    later = start[li + 1] - 1 - torch.arange(li.shape[0], device=c.device)
+    end = torch.cumsum(later, 0)
+    for s in range(0, n_pairs, _SEARCH_PAIRS):
+        number = torch.arange(s, min(s + _SEARCH_PAIRS, n_pairs), device=c.device)
+        i = torch.searchsorted(end, number, right=True)
+        j = i + 1 + number - (end[i] - later[i])
+        apart = tie[i] & tie[j] & ((c[i] - c[j]).norm(dim=-1) > tau[i] + tau[j])
+        tied |= torch.zeros_like(tied, dtype=torch.int32).index_add_(0, li[i], apart.int()) > 0
     return tied
 
 
-def _closest_pair(li, pk, dist, err, points, cells, parity, nq):
-    """Per query ``(nq,)``: the pair of its closest point (an index into the pairs
-    ``li``, ``pk`` with distances ``dist`` and error bounds ``err``), the least
-    distance, and the least upper bound ``dist + err``. Cells at exactly the least
-    distance (cells sharing the closest point compute it bitwise) are ordered by their
-    positions, the lexicographic order of their canonical vertices as given
-    (``points[cells]``) and then their ``parity``, not by their indices, so the
-    closest cell, its bound and its weights do not depend on the cells' order."""
-    inf = dist.new_full((nq,), torch.inf)
-    d_min = inf.scatter_reduce(0, li, dist, "amin")
-    upper = inf.scatter_reduce(0, li, dist + err, "amin")
-    pair = torch.arange(li.shape[0], device=li.device)
-    first = torch.full((nq,), li.shape[0], dtype=torch.long, device=li.device).scatter_reduce(
-        0, li, torch.where(dist == d_min[li], pair, li.shape[0]), "amin"
-    )
-    ### The tie-break of the docstring, one key column at a time, each keeping the rows
-    ### at the query's least value;
-    ### identical keys are the same cell, so the least pair among them is the cell.
-    least = dist == d_min[li]
-    key = torch.cat([points[cells[pk]].flatten(1), parity[pk, None].to(points.dtype)], 1)
-    for k in key.unbind(1):
-        k_min = k.new_full((nq,), torch.inf).scatter_reduce(0, li, torch.where(least, k, torch.inf), "amin")
-        least = least & (k == k_min[li])
-    pick = torch.full_like(first, li.shape[0]).scatter_reduce(0, li, torch.where(least, pair, li.shape[0]), "amin")
-    first = torch.where(pick < li.shape[0], pick, first)
+### (no FMA contraction, and the norm's sum in the order of torch's CUDA reduction over
+### the last axis, ((x0^2 + x2^2) + x1^2) for three and x0^2 + x1^2 for two, so the
+### distances round as :func:`_certified_tied`'s torch code's on CUDA)
+@wp.kernel(enable_backward=False, module="unique", module_options={"fuse_fp": False})
+def _certified_tied_kernel(
+    start: wp.array(dtype=wp.int64),
+    tie: wp.array(dtype=wp.bool),
+    c: wp.array2d(dtype=wp.float64),
+    tau: wp.array(dtype=wp.float64),
+    tied: wp.array(dtype=wp.bool),
+):
+    """:func:`_certified_tied` of the query ``tid``: each two of its tie rows in turn,
+    until two are farther apart than the sum of their bounds."""
+    tid = wp.tid()
+    stop = start[tid + 1]
+    found = bool(False)
+    i = start[tid]
+    while i < stop:
+        if tie[i]:
+            j = i + wp.int64(1)
+            while j < stop:
+                if tie[j]:
+                    d0 = c[i, 0] - c[j, 0]
+                    d1 = c[i, 1] - c[j, 1]
+                    s2 = d0 * d0
+                    if c.shape[1] == 3:
+                        d2 = c[i, 2] - c[j, 2]
+                        s2 = (s2 + d2 * d2) + d1 * d1
+                    else:
+                        s2 = s2 + d1 * d1
+                    if wp.sqrt(s2) > tau[i] + tau[j]:
+                        found = True
+                        j = stop
+                j += wp.int64(1)
+            if found:
+                i = stop
+        i += wp.int64(1)
+    tied[tid] = found
+
+
+@wp.kernel
+def _closest_pair_kernel(
+    start: wp.array(dtype=wp.int64),
+    dist: wp.array(dtype=wp.float64),
+    err: wp.array(dtype=wp.float64),
+    pk: wp.array(dtype=wp.int64),
+    cells: wp.array2d(dtype=wp.int64),
+    points: wp.array2d(dtype=wp.float64),
+    parity: wp.array(dtype=wp.float64),
+    first: wp.array(dtype=wp.int64),
+    d_min: wp.array(dtype=wp.float64),
+    upper: wp.array(dtype=wp.float64),
+):
+    """:func:`_closest_pair` of the query ``tid``, whose pairs are ``start[tid]`` to
+    ``start[tid + 1]``: comparisons only, and the sum ``dist + err``. A pair's key is
+    read where two distances are equal: its cell's canonical vertices' coordinates
+    (``points[cells[pk]]``, vertex by vertex), then its ``parity``."""
+    tid = wp.tid()
+    none = wp.int64(dist.shape[0])
+    best = none
+    least = wp.float64(wp.inf)
+    bound = wp.float64(wp.inf)
+    n_key = cells.shape[1] * points.shape[1]
+    p = start[tid]
+    while p < start[tid + 1]:
+        d = dist[p]
+        bound = wp.min(bound, d + err[p])
+        if d < least or (d == least and best == none):
+            least = d
+            best = p
+        elif d == least:
+            ### (the first column that differs decides; equal keys keep the first pair)
+            a = pk[p]
+            b = pk[best]
+            k = int(0)
+            while k <= n_key:
+                x = parity[a]
+                y = parity[b]
+                if k < n_key:
+                    x = points[cells[a, k // points.shape[1]], k % points.shape[1]]
+                    y = points[cells[b, k // points.shape[1]], k % points.shape[1]]
+                if x < y:
+                    best = p
+                    k = n_key
+                elif x > y:
+                    k = n_key
+                k += 1
+        p += wp.int64(1)
+    first[tid] = best
+    d_min[tid] = least
+    upper[tid] = bound
+
+
+def _closest_pair(start, pk, dist, err, points, cells, parity):
+    r"""Per query: the pair of its closest point (an index into the pairs, cells
+    ``pk`` with distances ``dist`` and error bounds ``err``; the query's are
+    ``start[q]`` to ``start[q + 1]``), the least distance, and the least upper bound
+    ``dist + err``. Cells at exactly the least distance (cells sharing the closest
+    point compute it bitwise) are ordered by their positions, the lexicographic order
+    of their canonical vertices as given (``points[cells[pk]]``) and then their
+    ``parity``, not by their indices, so the closest cell, its bound and its weights
+    do not depend on the cells' order; identical keys are the same cell, so the least
+    pair among them is the cell. One Warp thread per query."""
+    nq = start.shape[0] - 1
+    first = torch.empty(nq, dtype=torch.int64, device=dist.device)
+    d_min, upper = dist.new_empty(nq), dist.new_empty(nq)
+    device, stream = FunctionSpec.warp_launch_context(dist)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        wp.launch(
+            _closest_pair_kernel,
+            dim=nq,
+            inputs=[
+                wp.from_torch(start, dtype=wp.int64),
+                wp.from_torch(dist, dtype=wp.float64),
+                wp.from_torch(err, dtype=wp.float64),
+                wp.from_torch(pk, dtype=wp.int64),
+                wp.from_torch(cells, dtype=wp.int64),
+                wp.from_torch(points.detach().double().contiguous(), dtype=wp.float64),
+                wp.from_torch(parity.double(), dtype=wp.float64),
+                wp.from_torch(first, dtype=wp.int64),
+                wp.from_torch(d_min, dtype=wp.float64),
+                wp.from_torch(upper, dtype=wp.float64),
+            ],
+            device=device,
+            stream=stream,
+        )
     return first, d_min, upper
 
 
-def _feature_reached(li, pk, w, cells, flat, n_vertices):
-    """Per pair, whether every cell sharing the feature of its closest point (a vertex
-    or an edge by the weights ``w``; a cell's interior is reached) is among the
-    query's pairs ``li``, ``pk``: a vertex or an edge point is a local minimum of the
-    distance on the surface only where every cell sharing that feature reaches the
-    same point. The zero-area cells ``flat`` (or ``None``) count their distinct
-    vertices and the edges between consecutive distinct ones once. Also each pair's
-    count of nonzero weights."""
-    nonzero = w > 0
-    n_nonzero = nonzero.sum(-1)
-    corners = cells[pk]
-    key = torch.where(n_nonzero == 1, corners.gather(1, w.argmax(-1, keepdim=True))[:, 0], -1)
+@wp.func
+def _lower_bound(keys: wp.array(dtype=wp.int64), x: wp.int64) -> wp.int64:
+    """The first index of the sorted ``keys`` whose key is not below ``x``."""
+    lo = wp.int64(0)
+    hi = wp.int64(keys.shape[0])
+    while lo < hi:
+        mid = (lo + hi) // wp.int64(2)
+        if keys[mid] < x:
+            lo = mid + wp.int64(1)
+        else:
+            hi = mid
+    return lo
+
+
+@wp.func
+def _upper_bound(keys: wp.array(dtype=wp.int64), x: wp.int64) -> wp.int64:
+    """The first index of the sorted ``keys`` whose key is above ``x``."""
+    lo = wp.int64(0)
+    hi = wp.int64(keys.shape[0])
+    while lo < hi:
+        mid = (lo + hi) // wp.int64(2)
+        if keys[mid] <= x:
+            lo = mid + wp.int64(1)
+        else:
+            hi = mid
+    return lo
+
+
+@wp.kernel
+def _pair_feature_kernel(
+    w: wp.array2d(dtype=wp.float64),
+    pk: wp.array(dtype=wp.int64),
+    cells: wp.array2d(dtype=wp.int64),
+    valence: wp.array(dtype=wp.int64),
+    edge_keys: wp.array(dtype=wp.int64),
+    n_vertices: wp.int64,
+    key: wp.array(dtype=wp.int64),
+    n_nonzero: wp.array(dtype=wp.int64),
+    count: wp.array(dtype=wp.int64),
+):
+    """The feature of pair ``tid``'s closest point, as :func:`_feature_reached`'s: its
+    count of nonzero weights ``w``; the vertex of the largest weight (the first, NaN
+    first) where one is nonzero, the edge key of the two corners whose weights are
+    nonzero (triangles), else -1; and the cells sharing it (``valence`` of the vertex,
+    the run of the edge's key in the sorted ``edge_keys``, or of the next key)."""
+    tid = wp.tid()
+    cell = pk[tid]
+    n = wp.int64(0)
+    best = int(0)
+    most = w[tid, 0]
+    for k in range(w.shape[1]):
+        x = w[tid, k]
+        if x > wp.float64(0.0):
+            n += wp.int64(1)
+        if k > 0 and (x > most or (wp.isnan(x) and not wp.isnan(most))):
+            best = k
+            most = x
+    feature = wp.int64(-1)
+    if n == wp.int64(1):
+        feature = cells[cell, best]
+    shared = valence[wp.max(feature, wp.int64(0))]
+    if cells.shape[1] == 3 and n == wp.int64(2):
+        ### (the corners of zero weight count as n_vertices, after every vertex)
+        e0 = n_vertices
+        e1 = n_vertices
+        for k in range(3):
+            if w[tid, k] > wp.float64(0.0):
+                v = cells[cell, k]
+                if v < e0:
+                    e1 = e0
+                    e0 = v
+                elif v < e1:
+                    e1 = v
+        feature = n_vertices + e0 * n_vertices + e1
+        at = wp.min(_lower_bound(edge_keys, feature), wp.int64(edge_keys.shape[0] - 1))
+        found = edge_keys[at]
+        shared = _upper_bound(edge_keys, found) - _lower_bound(edge_keys, found)
+    key[tid] = feature
+    n_nonzero[tid] = n
+    count[tid] = shared
+
+
+@wp.kernel
+def _shared_feature_kernel(
+    start: wp.array(dtype=wp.int64),
+    li: wp.array(dtype=wp.int64),
+    key: wp.array(dtype=wp.int64),
+    count: wp.array(dtype=wp.int64),
+    reached: wp.array(dtype=wp.bool),
+):
+    """Whether pair ``tid`` has no feature (its key negative) or every cell sharing it
+    (``count``) is a pair of its query (``start[q]`` to ``start[q + 1]``)."""
+    tid = wp.tid()
+    n = wp.int64(0)
+    if key[tid] >= wp.int64(0):
+        p = start[li[tid]]
+        while p < start[li[tid] + wp.int64(1)]:
+            if key[p] == key[tid]:
+                n += wp.int64(1)
+            p += wp.int64(1)
+    reached[tid] = key[tid] < wp.int64(0) or n == count[tid]
+
+
+def _feature_tables(cells, flat, n_vertices):
+    r"""The cells' side of :func:`_feature_reached` (its ``cells``, ``flat`` and
+    ``n_vertices``): every vertex's valence and the sorted keys of every cell's edges."""
+    vertices = cells
     if flat is not None:
         ### A zero-area cell's features are its distinct vertices and the edges between
         ### consecutive distinct ones, each counted once (n_vertices: none).
         consecutive = cells[:, 1:] != cells[:, :-1]
         vertices = torch.where(flat[:, None] & ~torch.cat([torch.ones_like(consecutive[:, :1]), consecutive], 1), n_vertices, cells)
-        count = torch.bincount(vertices.reshape(-1), minlength=n_vertices + 1)[key.clamp_min(0)]
-    else:
-        count = torch.bincount(cells.reshape(-1), minlength=n_vertices)[key.clamp_min(0)]
+    vertices = vertices.reshape(-1)
+    valence = torch.zeros(n_vertices + 1, dtype=torch.int64, device=cells.device).index_add_(0, vertices, torch.ones_like(vertices))
+    edge_keys = valence[:0]
     if cells.shape[1] == 3:
-        a, b = cells[:, [0, 0, 1]], cells[:, [1, 2, 2]]
+        v0, v1, v2 = cells.unbind(1)
+        a, b = torch.stack([v0, v0, v1], 1), torch.stack([v1, v2, v2], 1)
         if flat is not None:
             edges = torch.stack([consecutive[:, 0], torch.zeros_like(flat), consecutive[:, 1]], 1)
             a, b = (torch.where(flat[:, None] & ~edges, n_vertices, x) for x in (a, b))
-        edge_keys, edge_valence = torch.unique(
-            n_vertices + torch.minimum(a, b) * n_vertices + torch.maximum(a, b), return_counts=True
+        ### An edge's valence is its run in the sorted keys of every cell's edges
+        ### (an edge of no cell takes the run of the next key, or of the last).
+        edge_keys = (n_vertices + torch.minimum(a, b) * n_vertices + torch.maximum(a, b)).reshape(-1).sort().values
+    return valence, edge_keys
+
+
+def _feature_reached(start, li, pk, w, cells, flat, n_vertices, tables=None):
+    r"""Per pair, whether every cell sharing the feature of its closest point (a vertex
+    or an edge by the weights ``w``; a cell's interior is reached) is among the
+    query's pairs ``li``, ``pk`` (the query's are ``start[q]`` to ``start[q + 1]``): a
+    vertex or an edge point is a local minimum of the distance on the surface only
+    where every cell sharing that feature reaches the same point. The zero-area cells
+    ``flat`` (or ``None``) count their distinct vertices and the edges between
+    consecutive distinct ones once. Also each pair's count of nonzero weights. The
+    cells' vertex valences and sorted edge keys come from torch; each pair's feature
+    (:func:`_pair_feature_kernel`) and its query's share of it
+    (:func:`_shared_feature_kernel`) from Warp. ``tables`` is :func:`_feature_tables`
+    of the cells, made once for any number of calls (``None``: made here)."""
+    valence, edge_keys = _feature_tables(cells, flat, n_vertices) if tables is None else tables
+    key, n_nonzero, count = (torch.empty_like(pk) for _ in range(3))
+    reached = torch.empty(pk.shape, dtype=torch.bool, device=pk.device)
+    device, stream = FunctionSpec.warp_launch_context(key)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        wp.launch(
+            _pair_feature_kernel,
+            dim=key.shape[0],
+            inputs=[
+                wp.from_torch(w.contiguous(), dtype=wp.float64),
+                *(wp.from_torch(t, dtype=wp.int64) for t in (pk, cells, valence, edge_keys)),
+                wp.int64(n_vertices),
+                *(wp.from_torch(t, dtype=wp.int64) for t in (key, n_nonzero, count)),
+            ],
+            device=device,
+            stream=stream,
         )
-        ends = corners.masked_fill(~nonzero, n_vertices)
-        ends = ends.sort(-1).values  # the edge's two vertices, ascending
-        edge = n_vertices + ends[:, 0] * n_vertices + ends[:, 1]
-        key = torch.where(n_nonzero == 2, edge, key)
-        count = torch.where(
-            n_nonzero == 2,
-            edge_valence[torch.searchsorted(edge_keys, edge).clamp_max(edge_keys.shape[0] - 1)],
-            count,
+        wp.launch(
+            _shared_feature_kernel,
+            dim=key.shape[0],
+            inputs=[
+                *(wp.from_torch(t, dtype=wp.int64) for t in (start, li, key, count)),
+                wp.from_torch(reached, dtype=wp.bool),
+            ],
+            device=device,
+            stream=stream,
         )
-    reached = torch.ones_like(nonzero[:, 0])
-    on_feature = key >= 0
-    group = torch.stack([li[on_feature], key[on_feature]], -1)
-    _, inverse, counts = unique_rows(group, return_inverse=True, return_counts=True)
-    reached[on_feature] = counts[inverse] == count[on_feature]
     return reached, n_nonzero
 
 
-def _tie_uncertainty(st, q64, tq, eta, e_t, d_t, wall, on_cell):
-    """The certified uncertainty ``tau`` of each tie row's direction (cells ``st``,
-    queries ``q64[tq]``, storage roundings ``eta``, bands ``e_t``, distances ``d_t``):
-    ``sqrt(2) s`` (2 where ``s >= 1``), ``s`` a bound on the sine of the angle between
-    the computed direction and the exact one of the inputs as given; 0 on the surface
-    (``wall``), where normals that differ tie. ``on_cell`` rows take the cell's normal
-    with Ericson's misplacement, the others the direction from the point."""
+def _normal_bound(simplex, eta):
+    r"""Per cell of ``simplex`` ``(F, k, d)`` (float64) whose vertices are each within
+    ``eta`` ``(F,)`` of the exact ones (their storage rounding): ``s_n``, a bound on
+    the sine of the angle between its float64 unit normal and the exact one (``inf``
+    where none holds), and Ericson's ``kappa`` (:func:`_thin_bounds`; ``None`` for
+    segments). :func:`_tie_uncertainty` takes them per pair."""
+    ### |dX| <= 4 eta L + 4 eta^2 against the certified |X| - |E| (Shewchuk), with the
+    ### float64 normal's own bound (delta) and its normalization.
+    u64 = torch.finfo(torch.float64).eps / 2
+    kappa = None
+    if simplex.shape[-1] == 3:
+        delta, kappa, longest = _thin_bounds(simplex)
+        size = torch.linalg.cross(simplex[:, 1] - simplex[:, 0], simplex[:, 2] - simplex[:, 0], dim=-1).norm(dim=-1)
+        s_n = (4 * eta * longest + 4 * eta * eta) / (size * (1 - delta)) + delta + 4 * u64
+    else:
+        length = (simplex[:, 1] - simplex[:, 0]).norm(dim=-1)
+        s_n = 2 * eta / (length - 2 * eta) + 4 * u64
+    return torch.where(s_n >= 0, s_n, torch.inf), kappa
+
+
+def _tie_uncertainty(s_n, kappa, st, q, e_t, d_t, wall, on_cell):
+    r"""The certified uncertainty ``tau`` of each row's direction as a tie row (every
+    pair: the caller keeps the tie rows; cells ``st`` with their normals' bounds
+    ``s_n`` and Ericson's ``kappa`` or ``None`` (:func:`_normal_bound`), queries
+    ``q``, bands ``e_t``, distances ``d_t``): ``sqrt(2) s`` (2 where ``s >= 1``),
+    ``s`` a bound on the sine of the angle between the computed direction and the
+    exact one of the inputs as given; 0 on the surface (``wall``), where normals that
+    differ tie. ``on_cell`` rows take the cell's normal with Ericson's misplacement,
+    the others the direction from the point. The fast search's triangles take it in
+    :func:`_pair_direction_kernel`."""
     ### Off the surface, a tie is two certified-distinct directions, |c_i - c_j| >
     ### tau_i + tau_j; tau = sqrt(2) s is the chord of a sine error s < 1. A cell's
-    ### normal: its vertices each within eta = u |v| of the exact ones (their
-    ### storage rounding), so |dX| <= 4 eta L + 4 eta^2 against the certified
-    ### |X| - |E| (Shewchuk), with the float64 normal's own bound (delta) and its
-    ### normalization. A direction from a point: the point within the band E_k (and
-    ### Ericson's misplacement on a face), over D_k.
+    ### normal: within s_n. A direction from a point: the point within the band E_k
+    ### (and Ericson's misplacement on a face), over D_k.
     u64 = torch.finfo(torch.float64).eps / 2
-    if st.shape[-1] == 3:
-        delta_t, kappa_t, longest_t = _thin_bounds(st)
-        size = torch.linalg.cross(st[:, 1] - st[:, 0], st[:, 2] - st[:, 0], dim=-1).norm(dim=-1)
-        s_n = (4 * eta * longest_t + 4 * eta * eta) / (size * (1 - delta_t)) + delta_t + 4 * u64
-        mis = kappa_t * (q64[tq][:, None] - st).square().sum(-1).amax(-1)
+    if kappa is not None:
+        mis = kappa * (q[:, None] - st).square().sum(-1).amax(-1)
     else:
-        length = (st[:, 1] - st[:, 0]).norm(dim=-1)
-        s_n = 2 * eta / (length - 2 * eta) + 4 * u64
-        mis = torch.zeros_like(length)
-    s_n = torch.where(s_n >= 0, s_n, torch.inf)
+        mis = torch.zeros_like(d_t)
     s_p = torch.where(d_t > 0, (e_t + 4 * u64 * d_t) / d_t, torch.inf)
     s_c = s_n + torch.where(d_t > 0, (mis + e_t) / d_t, torch.inf)
     s = torch.where(wall, s_n, torch.where(on_cell, s_c, s_p))
@@ -2177,14 +3194,195 @@ def _tie_uncertainty(st, q64, tq, eta, e_t, d_t, wall, on_cell):
     return torch.where(wall, 0.0, torch.where(s < 1, 2.0**0.5 * s, 2.0))
 
 
-def _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast: bool):
-    """The closest-feature search (no gradient); see :func:`exact_boundary_geometry`.
+### The fast search's pairs (triangles on CUDA): each operation of resolve's torch code
+### on one pair, in its order, without FMA contraction. A sum over the vertex axis is
+### ((x0 + x1) + x2) + 0, over the last axis of three ((x0 + x2) + x1) + 0, and a norm
+### the root of ((x0^2 + x2^2) + x1^2), as torch's CUDA reductions evaluate them.
+@wp.kernel(enable_backward=False, module="unique", module_options={"fuse_fp": False})
+def _pair_distance_kernel(
+    x: wp.array2d(dtype=wp.float64),
+    li: wp.array(dtype=wp.int64),
+    qi: wp.array(dtype=wp.int64),
+    simplex: wp.array3d(dtype=wp.float64),
+    pk: wp.array(dtype=wp.int64),
+    w: wp.array2d(dtype=wp.float64),
+    given_q: wp.array(dtype=wp.float64),
+    given_reach: wp.array(dtype=wp.float64),
+    q_norm: wp.array(dtype=wp.float64),
+    reach: wp.array(dtype=wp.float64),
+    u_in: wp.float64,
+    share: wp.float64,
+    diff: wp.array2d(dtype=wp.float64),
+    dist: wp.array(dtype=wp.float64),
+    err: wp.array(dtype=wp.float64),
+):
+    """Pair ``tid``'s difference from its closest point (weights ``w`` on its cell
+    ``simplex[pk]``) to its query ``x[li]``, its length, and its band ``u_in (|x| +
+    R_k) + share (|x'| + R'_k)`` (query ``qi`` for the bounds), as resolve's torch code."""
+    tid = wp.tid()
+    q = li[tid]
+    k = pk[tid]
+    zero = wp.float64(0.0)
+    d = wp.vec3d()
+    for c in range(3):
+        foot = ((w[tid, 0] * simplex[k, 0, c] + w[tid, 1] * simplex[k, 1, c]) + w[tid, 2] * simplex[k, 2, c]) + zero
+        d[c] = x[q, c] - foot
+        diff[tid, c] = d[c]
+    dist[tid] = wp.sqrt((d[0] * d[0] + d[2] * d[2]) + d[1] * d[1])
+    r = qi[tid]
+    err[tid] = u_in * (given_q[r] + given_reach[k]) + share * (q_norm[r] + reach[k])
+
+
+@wp.kernel(enable_backward=False, module="unique", module_options={"fuse_fp": False})
+def _pair_direction_kernel(
+    x: wp.array2d(dtype=wp.float64),
+    li: wp.array(dtype=wp.int64),
+    simplex: wp.array3d(dtype=wp.float64),
+    pk: wp.array(dtype=wp.int64),
+    diff: wp.array2d(dtype=wp.float64),
+    dist: wp.array(dtype=wp.float64),
+    err: wp.array(dtype=wp.float64),
+    upper: wp.array(dtype=wp.float64),
+    on_wall: wp.array(dtype=wp.bool),
+    has_n: wp.array(dtype=wp.bool),
+    reached: wp.array(dtype=wp.bool),
+    n_nonzero: wp.array(dtype=wp.int64),
+    unit_n: wp.array2d(dtype=wp.float64),
+    wall_n: wp.array2d(dtype=wp.float64),
+    s_n: wp.array(dtype=wp.float64),
+    kappa: wp.array(dtype=wp.float64),
+    tie: wp.array(dtype=wp.bool),
+    tc: wp.array2d(dtype=wp.float64),
+    tau: wp.array(dtype=wp.float64),
+):
+    """Pair ``tid``'s tie flag, direction and certified bound, as resolve's torch code and
+    :func:`_tie_uncertainty`."""
+    tid = wp.tid()
+    q = li[tid]
+    k = pk[tid]
+    zero = wp.float64(0.0)
+    d_t = dist[tid]
+    e_t = err[tid]
+    wall = on_wall[q]
+    local = reached[tid]
+    if wall:
+        local = has_n[k]
+    tie[tid] = d_t - e_t <= upper[q] and local
+    on_cell = n_nonzero[tid] == wp.int64(3)
+    plane = ((diff[tid, 0] * unit_n[k, 0] + diff[tid, 2] * unit_n[k, 2]) + diff[tid, 1] * unit_n[k, 1]) + zero
+    length = d_t
+    if d_t < _FLOAT64_TINY:
+        length = _FLOAT64_TINY
+    for c in range(3):
+        v = diff[tid, c] / length
+        if on_cell:
+            v = unit_n[k, c]
+            if not (plane >= zero):
+                v = -v
+        if wall:
+            v = wall_n[k, c]
+        tc[tid, c] = v
+    ### the misplacement on the cell, kappa max_v |x - v|^2 (NaN first)
+    most = zero
+    for vertex in range(3):
+        a0 = x[q, 0] - simplex[k, vertex, 0]
+        a1 = x[q, 1] - simplex[k, vertex, 1]
+        a2 = x[q, 2] - simplex[k, vertex, 2]
+        l2 = ((a0 * a0 + a2 * a2) + a1 * a1) + zero
+        if vertex == 0 or l2 > most or (wp.isnan(l2) and not wp.isnan(most)):
+            most = l2
+    mis = kappa[k] * most
+    inf = wp.float64(wp.inf)
+    s_p = inf
+    s_c = inf
+    if d_t > zero:
+        s_p = (e_t + _FOUR_U64 * d_t) / d_t
+        s_c = (mis + e_t) / d_t
+    s_c = s_n[k] + s_c
+    bound = s_p
+    if on_cell:
+        bound = s_c
+    if wall:
+        bound = s_n[k]
+    out = wp.float64(2.0)
+    if bound < wp.float64(1.0):
+        out = _SQRT2 * bound
+    if wall:
+        out = zero
+    tau[tid] = out
+
+
+def _pair_distances(x, li, qi, simplex, pk, w, band_terms):
+    r"""Per pair (cells ``simplex[pk]`` with closest weights ``w``, queries ``x[li]``,
+    bounds of the queries ``qi``): the difference from its closest point to its query,
+    its length and its band (``band_terms``: ``|x|``, ``R``, ``|x'|``, ``R'``, ``u_in``
+    and ``share``), by :func:`_pair_distance_kernel`."""
+    given_q, given_reach, q_norm, reach, u_in, share = band_terms
+    diff = w.new_empty(w.shape[0], x.shape[1])
+    dist, err = w.new_empty(w.shape[0]), w.new_empty(w.shape[0])
+    device, stream = FunctionSpec.warp_launch_context(w)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        wp.launch(
+            _pair_distance_kernel,
+            dim=w.shape[0],
+            inputs=[
+                wp.from_torch(x, dtype=wp.float64),
+                *(wp.from_torch(t, dtype=wp.int64) for t in (li, qi)),
+                wp.from_torch(simplex, dtype=wp.float64),
+                wp.from_torch(pk, dtype=wp.int64),
+                wp.from_torch(w, dtype=wp.float64),
+                *(wp.from_torch(t, dtype=wp.float64) for t in (given_q, given_reach, q_norm, reach)),
+                wp.float64(u_in),
+                wp.float64(share),
+                *(wp.from_torch(t, dtype=wp.float64) for t in (diff, dist, err)),
+            ],
+            device=device,
+            stream=stream,
+        )
+    return diff, dist, err
+
+
+def _pair_directions(x, li, simplex, pk, diff, dist, err, upper, on_wall, has_n, reached, n_nonzero, unit_n, wall_n, s_n, kappa):
+    r"""Per pair: whether it is a tie row, its direction and its certified bound (as
+    resolve's torch code and :func:`_tie_uncertainty`), by :func:`_pair_direction_kernel`."""
+    tie = torch.empty(dist.shape, dtype=torch.bool, device=dist.device)
+    tc, tau = torch.empty_like(diff), torch.empty_like(dist)
+    device, stream = FunctionSpec.warp_launch_context(dist)
+    with FunctionSpec.warp_stream_scope(stream):
+        wp.init()
+        wp.launch(
+            _pair_direction_kernel,
+            dim=dist.shape[0],
+            inputs=[
+                wp.from_torch(x, dtype=wp.float64),
+                wp.from_torch(li, dtype=wp.int64),
+                wp.from_torch(simplex, dtype=wp.float64),
+                wp.from_torch(pk, dtype=wp.int64),
+                *(wp.from_torch(t, dtype=wp.float64) for t in (diff, dist, err, upper)),
+                *(wp.from_torch(t, dtype=wp.bool) for t in (on_wall, has_n, reached)),
+                wp.from_torch(n_nonzero, dtype=wp.int64),
+                *(wp.from_torch(t, dtype=wp.float64) for t in (unit_n, wall_n, s_n, kappa)),
+                wp.from_torch(tie, dtype=wp.bool),
+                *(wp.from_torch(t, dtype=wp.float64) for t in (tc, tau)),
+            ],
+            device=device,
+            stream=stream,
+        )
+    return tie, tc, tau
+
+
+def _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast: bool, piece=None):
+    r"""The closest-feature search (no gradient); see :func:`_signed_geometry`.
     For every query it gives the cell of its closest point ``(Q,)``; whether several
     features tie for it ``(Q,)``; at a tie, the least-norm point of the hull of their
     directions ``(Q, d)``; the sign of the distance from the winding number of the
     cells (:func:`_winding_sign`) ``(Q,)``; whether the query is on the surface
     (below) ``(Q,)``; and the barycentric weights of its closest point on its cell
-    (:func:`_closest_weights`, float64) ``(Q, d)``. ``cells`` come in canonical order
+    (:func:`_closest_weights`, float64) ``(Q, d)``; and the tie rows of the tied
+    queries, each tied feature's cell and the weights of its closest point there, as
+    rows of their query ``(T,)``, cell ``(T,)`` and weights ``(T, d)`` (float64, in the
+    order of (query, cell)). ``cells`` come in canonical order
     with their orientations ``parity`` (:func:`_canonical_cells`), the normals in
     float64.
 
@@ -2247,11 +3445,55 @@ def _closest_candidates_impl(query_points, points, cells, parity, face_normals, 
     repeat.
 
     ``fast`` computes the closest weights (:func:`_closest_weights`: Ericson's, the
-    thin-cell guard and the accurate point) by two Triton kernels on CUDA, bitwise the
-    torch code's."""
-    nq, dim = query_points.shape
-    dev = query_points.device
-    q64, simplex = query_points.double(), points.double()[cells]
+    thin-cell guard and the accurate point) by two Triton kernels on CUDA, and in three
+    dimensions each pair's distance, band, tie flag, direction and bound by two Warp
+    kernels (:func:`_pair_distances`, :func:`_pair_directions`) and each query's
+    certified tie by one (:func:`_certified_tied`), bitwise the torch code's.
+
+    With ``piece``, the cells' connected pieces ``(F,)`` (:func:`_welded_pieces`), the
+    search also returns, for the queries near two or more pieces, each such piece's own
+    search, the smooth direction's (query, piece) pairs (:func:`_blend_pieces`): their
+    queries and pieces ``(R,)``, sorted, and the outputs above but the sign, per pair;
+    or ``None`` without pairs. In three dimensions the seed traversal is
+    :func:`_nearest_piece_cells`, the same tree's one kernel that also finds each
+    piece's nearest cell in float32 within ``(1 + band)`` times the nearest one's
+    distance, the smooth direction's support (:data:`_BALL_SHARE_BAND`); a query with two or more
+    such pieces takes a pair for each, whose ball
+    search (:func:`_ball_candidates`, masked to the piece) runs at that cell's exact
+    distance plus its bound, and whose closest cell is the least of those candidates
+    (:func:`_closest_pair`). The pairs are more rows of the queries' own ball search
+    and resolution, which run once over both, as no row's result depends on the other
+    rows. In two dimensions the global brute force,
+    over the segments in the order of their pieces, also gives each query's least
+    distance to each piece; the pairs are the pieces within the band of the exact
+    distance by that distance and the brute force's margin, each a brute force of its
+    own segments. A pair's candidates then take the query's own steps (the closest cell, the
+    tie and its least-norm direction, signed +1, without a winding number): the search
+    of the piece's cells alone, in the whole surface's centred frame and with its
+    bounds. The global outputs are those without ``piece``: the seed only bounds the
+    search."""
+    return _search_query(query_points, points, _search_setup(points, cells, parity, face_normals, query_points.dtype, piece), fast, True)
+
+
+def _search_setup(points, cells, parity, face_normals, dtype, piece=None, prepared: bool = False) -> dict:
+    r"""The boundary side of :func:`_closest_candidates_impl`'s search (its ``points``,
+    ``cells``, ``parity``, ``face_normals`` and ``piece`` as there), for queries of
+    ``dtype``: the zero-area filter, the distinct cells and their order, the centred
+    frame, the cell tree with its slabs and child records, the piece masks, the
+    normals and their bounds. :func:`_search_query` gives the search of any queries
+    on it, bitwise :func:`_closest_candidates_impl`'s, so one setup serves every chunk
+    of a case. ``prepared`` also makes, once, what each search would otherwise make
+    of the boundary for itself: the winding number's far field and records, the ball
+    search's cell arrays and the feature tables; and, where no cell has zero area,
+    holds the cells' corners once, in leaf order, from which each search makes its
+    other copies (:func:`_search_query`).
+
+    Every tree holds its slabs (:func:`_node_slabs`): building them costs one more
+    pass over the cells, and they can only shorten the searches, while no output
+    depends on them (:func:`_nearest_cells`, :func:`_nearest_piece_cells`,
+    :func:`_ball_candidates`)."""
+    dim, dev = points.shape[1], points.device
+    simplex = points.double()[cells]
     ### A zero-area cell is the segment or the point its vertices span. Where that set
     ### lies in the other cells' it adds nothing to the surface and is left out, so the
     ### outputs are those without it.
@@ -2262,8 +3504,10 @@ def _closest_candidates_impl(query_points, points, cells, parity, face_normals, 
         if bool(covered.any()):
             kept = (~covered).nonzero()[:, 0]
             cells, parity, face_normals, simplex, flat = (x[kept] for x in (cells, parity, face_normals, simplex, flat))
+            piece = None if piece is None else piece[kept]
             any_flat = bool(flat.any())
     face_n = face_normals.double()
+    once = None
     ### The winding number is the surface's, not the cell list's: identical oriented
     ### cells count once. The cells go in the sorted order of their keys, so a surface
     ### stored with repeated cells has the same BVH, and the same far field, as the
@@ -2281,117 +3525,350 @@ def _closest_candidates_impl(query_points, points, cells, parity, face_normals, 
     ### The band: the storage term on the magnitudes as given, the arithmetic's on
     ### the centred ones. The float32 copies the BVH and the 2-D brute force read are
     ### the centred coordinates cast once.
+    u_in = torch.finfo(dtype).eps / 2
+    given_reach = simplex.norm(dim=-1).amax(-1)
+    origin = _centroid(simplex[rep], flat[rep] if any_flat else None).to(dtype).double()
+    simplex = simplex - origin
+    reach = simplex.norm(dim=-1).amax(-1)
+    s_rep, p_rep = simplex[rep], parity[rep].to(simplex)
+    ### (no normal, no area, no solid angle: its parity 0 in the winding number)
+    if any_flat:
+        p_rep = torch.where(flat[rep], 0.0, p_rep)
+    area, sigma = _oriented_areas(s_rep, p_rep)
+    setup = {
+        "dim": dim, "kept": kept, "cells": cells, "parity": parity, "flat": flat if any_flat else None,
+        "simplex": simplex, "given_reach": given_reach, "reach": reach, "origin": origin, "sigma": sigma,
+        "piece": piece, "n_pieces": 0 if piece is None else int(piece.max()) + 1,
+    }  # fmt: skip
+    if dim == 3:
+        ### Without repeated cells the two trees are one: the ball search and the
+        ### winding number traverse the same tree.
+        once = rep.shape[0] == cells.shape[0]
+        s_ord = s_rep if once else simplex[order]
+        tree, leaf_order, s_leaf = _preorder_cell_tree(s_ord)
+        del s_ord
+        slabs = _node_slabs(s_leaf, parity[order][leaf_order].to(simplex), tree)
+        f_leaf = flat[order][leaf_order] if any_flat else None
+        ### (each leaf's cell among the cells)
+        setup.update(leaf_cells=order[leaf_order], children=_child_records(tree, slabs))
+        del slabs
+        if piece is not None:
+            setup["leaf_piece"] = piece[setup["leaf_cells"]]
+            setup["bits"] = _piece_masks(tree, setup["leaf_piece"])
+        ### (the winding number's tree: the search's where it holds the distinct cells
+        ### alone, their own otherwise)
+        built = ((*tree[:5], None, None), leaf_order, s_leaf) if once else None
+        if prepared:
+            w_tree, w_order, w_leaf = _preorder_cell_tree(s_rep, boxes=False) if built is None else built
+            setup["winding"] = _winding_tree(w_leaf, p_rep[w_order], area[w_order], w_tree)
+            del w_tree, w_order, w_leaf, built
+            ### (the searches then read the root's box, the tree's child records and
+            ### these arrays of its cells alone)
+            root_box = tuple(box[:1].clone() for box in tree[5:])
+            setup.update(ball=_ball_cells(s_leaf, f_leaf), s32=s_leaf.float(), tree=(None,) * 5 + root_box)
+        else:
+            setup.update(s_leaf=s_leaf, f_leaf=f_leaf, tree=tree, s_rep=None if once else s_rep, p_rep=p_rep, area=area, built=built)
+        del tree, leaf_order, s_leaf, f_leaf
+    else:
+        setup.update(s_rep=s_rep, p_rep=p_rep, points_c=(points.double() - origin).to(points.dtype))
+        if piece is not None:
+            ### (the segments in the order of their pieces, so that the brute force
+            ### also gives each query's least distance to each piece)
+            setup["by_piece"] = torch.argsort(piece, stable=True)
+            setup["ends"] = torch.bincount(piece, minlength=setup["n_pieces"]).cumsum(0).tolist()
+    s_n, kappa = _normal_bound(simplex, u_in * given_reach)
+    setup.update(face_n=face_n, s_n=s_n, kappa=kappa)
+    if prepared:
+        setup["features"] = _feature_tables(cells, setup["flat"], points.shape[0])
+        if dim == 3 and not any_flat:
+            ### The cells' corners are then the ball search's alone (its leaves'): each
+            ### search makes the seed searches' float32 copy, the cells in their own
+            ### order and, on the search's tree, the winding number's scaled corners
+            ### from them, so the setup holds one copy.
+            leaf_cells = setup["leaf_cells"]
+            setup["leaf_inverse"] = torch.empty_like(leaf_cells).index_copy_(0, leaf_cells, torch.arange(cells.shape[0], device=dev))
+            setup["simplex"] = setup["s32"] = None
+            if once:
+                setup["winding"] = (*setup["winding"][:3], None, setup["winding"][4])
+    return setup
+
+
+def _cell_directions(face_n: torch.Tensor, flat):
+    r"""The cells' directions the search's resolution reads, from their float64 normals
+    ``face_n`` ``(F, d)`` and zero-area cells ``flat`` (or ``None``): on the surface,
+    the normals renormalized in float64 (the least-norm step needs unit vectors),
+    with whether a cell has one; off it, the unit normal (the normal as it is where
+    it has no length)."""
+    wall_n = face_n / face_n.norm(dim=-1, keepdim=True)
+    has_n = torch.isfinite(wall_n).all(-1)
+    if flat is not None:
+        ### (a zero-area cell's computed normal can be a unit vector of rounding)
+        has_n = has_n & ~flat
+    norm = face_n.norm(dim=-1, keepdim=True)
+    unit_n = torch.where(norm > 0, face_n / norm.clamp_min(torch.finfo(norm.dtype).tiny), face_n)
+    return wall_n, has_n, unit_n
+
+
+def _search_query(query_points, points, setup: dict, fast: bool, consume: bool = False):
+    r"""The search of the queries ``query_points`` ``(Q, d)`` on the boundary side
+    ``setup`` (:func:`_search_setup` of ``points`` and the cells, for queries of their
+    dtype): :func:`_closest_candidates_impl`'s outputs, bitwise. ``consume`` lets go
+    of each of the setup's arrays as the search finishes with it, as a search that
+    built its own does."""
+    nq, dim = query_points.shape
+    dev = query_points.device
+    cells, parity, flat, simplex, piece, kept = (setup[k] for k in ("cells", "parity", "flat", "simplex", "piece", "kept"))
+    given_reach, reach, origin, sigma = (setup[k] for k in ("given_reach", "reach", "origin", "sigma"))
+    any_flat = flat is not None
+    ### (the corners in leaf order, where the setup holds them alone: the cells in
+    ### their own order from them)
+    leaf_corners = setup["ball"][0].view(-1, dim, dim) if "ball" in setup else None
+    if simplex is None:
+        simplex = leaf_corners[setup["leaf_inverse"]]
+    q64 = query_points.double()
+    given_q = q64.norm(dim=-1)
+    q64 = q64 - origin
+    query_c, q_norm = q64.to(query_points.dtype), q64.norm(dim=-1)
     u_in, u64 = torch.finfo(query_points.dtype).eps / 2, torch.finfo(torch.float64).eps / 2
-    given_reach, given_q = simplex.norm(dim=-1).amax(-1), q64.norm(dim=-1)
-    origin = _centroid(simplex[rep], flat[rep] if any_flat else None).to(query_points.dtype).double()
-    q64, simplex = q64 - origin, simplex - origin
-    query_c, points_c = q64.to(query_points.dtype), (points.double() - origin).to(points.dtype)
-    reach, q_norm = simplex.norm(dim=-1).amax(-1), q64.norm(dim=-1)
     share = _BAND_UNITS[dim] * u64
 
     def band(qi, ki):
         return u_in * (given_q[qi] + given_reach[ki]) + share * (q_norm[qi] + reach[ki])
 
     err_max = u_in * (given_q + given_reach.max()) + share * (q_norm + reach.max())
-    s_rep, p_rep = simplex[rep], parity[rep].to(q64)
-    ### (no normal, no area, no solid angle: its parity 0 in the winding number)
-    if any_flat:
-        p_rep = torch.where(flat[rep], 0.0, p_rep)
-    area, sigma = _oriented_areas(s_rep, p_rep)
+    ### (the rows of the search: the queries, then any (query, piece) pairs)
+    x, n_rows, of_row = q64, nq, None
     if dim == 3:
-        ### Without repeated cells the two trees are one: the ball search and the
-        ### winding number traverse the same tree.
-        once = rep.shape[0] == cells.shape[0]
-        s_ord = s_rep if once else simplex[order]
-        f_ord = flat[order] if any_flat else None
-        tree, leaf_order, s_leaf = _preorder_cell_tree(s_ord)
-        if once:
-            ### (the leaves hold the cells; the winding number reads them there)
-            s_ord = s_rep = None
-        if s_leaf.shape[0] <= _SLAB_CELLS_PER_QUERY * nq:
-            slabs = _node_slabs(s_leaf, parity[order][leaf_order].to(q64), tree)
+        leaf_cells, tree, children = setup["leaf_cells"], setup["tree"], setup["children"]
+        if consume:
+            del setup["children"]
+        ### (the seed searches read the cells in float32: on a prepared setup its copy,
+        ### or one of the leaves' corners, and the ball search its own arrays of them)
+        if leaf_corners is None:
+            s_leaf, f_leaf = setup["s_leaf"], setup["f_leaf"]
+            s32 = s_leaf
         else:
-            slabs = _no_slabs(tree, s_leaf)
-        children = _child_records(tree, slabs)
-        seed = order[leaf_order[_nearest_cells(query_c, s_leaf, tree, children)]]
+            s32 = setup["s32"] if setup["s32"] is not None else leaf_corners.float()
+            s_leaf, f_leaf = s32, None
+        ### (one order of the queries for the three traversals)
+        rows = _query_order(query_c)
+        if piece is not None:
+            n_pieces, leaf_piece, bits = setup["n_pieces"], setup["leaf_piece"], setup["bits"]
+        ### The winding number's traversal, the search's longest kernel, reads the tree
+        ### and the queries alone. On CUDA it runs on the side stream, from after the
+        ### seed search's launch to the end, beside the searches and the host's waits
+        ### for them (:class:`SideStream`). Everything it reads of this function's is
+        ### in its arguments below, all made before ``ready``; the far field's moments
+        ### and node radii are made inside it, on the side stream, unless the setup
+        ### holds them.
+        if "winding" in setup:
+            built = setup["winding"]
+            if built[3] is None:
+                ### (on the search's tree: its leaves' corners in the far field's unit,
+                ### made before ``ready``)
+                built = (*built[:3], leaf_corners.reshape(-1, 3) / built[0], built[4])
+        side = SideStream(dev) if query_points.is_cuda else None
+        ready = None if side is None else torch.cuda.current_stream(dev).record_event()
+        if piece is None:
+            seed = leaf_cells[_nearest_cells(query_c, s32, tree, children, rows)]
+        else:
+            near, piece_cell = _nearest_piece_cells(
+                query_c, s32, tree, children, bits, leaf_piece, n_pieces, _BALL_SHARE_BAND, rows, reach.max()
+            )
+            seed = leaf_cells[near]
+        if "winding" in setup:
+            winding = functools.partial(_tree_winding_traverse, q64, built, sigma, rows)
+        else:
+            winding = functools.partial(
+                _tree_winding_sign, q64, setup["s_rep"], setup["p_rep"], setup["area"], sigma, rows, setup["built"]
+            )
+            if consume:
+                for k in ("s_rep", "p_rep", "area", "built"):
+                    del setup[k]
+        sign = winding() if side is None else side.run(ready, winding, winding.args)
         w0 = _closest_weights(q64, simplex[seed], flat[seed] if any_flat else None, fast)
         bound = (q64 - (w0[..., None] * simplex[seed]).sum(1)).norm(dim=-1) + band(torch.arange(nq, device=dev), seed)
-        ### (padded by twice the bound, the kernel's float64 distances against these,
-        ### and by the rounding of its box test)
-        radius = (bound + 3 * err_max) * (1 + 1e-12)
+        def padded(bound, qi):
+            ### (padded by twice the bound, the kernel's float64 distances against
+            ### these, and by the rounding of its box test)
+            return (bound + 3 * err_max[qi]) * (1 + 1e-12)
+
+        radius = padded(bound, slice(None))
+        ball_rows, masks = rows, None
+        if piece is not None:
+            ### Each piece within the band of a query near two or more, from its
+            ### nearest cell's exact distance, as the query's own search: one more
+            ### row of the queries' ball search (row nq + i of pair i), masked to its
+            ### piece, and of their resolution below.
+            has = piece_cell >= 0
+            ### (the host waits for the seed search here: the work set aside first)
+            run_set_aside()
+            pq, pp = (has & (has.sum(1) > 1)[:, None]).nonzero().unbind(1)
+            if pq.shape[0]:
+                ps = leaf_cells[piece_cell[pq, pp]]
+                wk = _closest_weights(q64[pq], simplex[ps], flat[ps] if any_flat else None, fast)
+                bound = (q64[pq] - (wk[..., None] * simplex[ps]).sum(1)).norm(dim=-1) + band(pq, ps)
+                x, n_rows, of_row = torch.cat([q64, q64[pq]]), nq + pq.shape[0], torch.cat([torch.arange(nq, device=dev), pq])
+                radius = torch.cat([radius, padded(bound, pq)])
+                ball_rows = torch.cat([rows, nq + _query_order(query_c[pq])])
+                masks = (bits, leaf_piece, torch.cat([pq.new_full((nq,), -1), pp]))
         li, pk = _ball_candidates(
-            q64, radius, s_leaf, tree, children, reach=reach.max(), flat=None if f_ord is None else f_ord[leaf_order]
+            x, radius, s_leaf, tree, children, reach=reach.max(),
+            flat=f_leaf, rows=ball_rows, piece=masks, cells=setup.get("ball"),
         )
         del children
-        pk = order[leaf_order[pk]]
-        ### (the winding number reads the tree's links and leaves, not its boxes)
-        tree = (*tree[:5], None, None)
-        if not once:
-            tree, leaf_order, s_leaf = _preorder_cell_tree(s_rep)
-        w_sum = _packed_winding_sum(q64, s_leaf, p_rep[leaf_order], area[leaf_order], tree)
+        pk = leaf_cells[pk]
+        if consume:
+            ### (the winding number reads the tree's links and leaves, not its boxes)
+            del setup["tree"], tree, s_leaf, s32
     else:
+        points_c = setup["points_c"]
         rounding = 40 * torch.finfo(query_points.dtype).eps / 2 * (q_norm + reach.max())
-        li, pk = _segment_candidates(query_c, points_c, cells, (2 * (rounding + err_max)).to(query_points.dtype))
-    ### In the order of (query, cell).
-    f = cells.shape[0]
-    key = (li * f + pk).sort().values
-    li, pk = key // f, key % f
-    tri = simplex[pk]
-    w = _closest_weights(q64[li], tri, flat[pk] if any_flat else None, fast)
-    diff = q64[li] - (w[..., None] * tri).sum(1)
-    dist = diff.norm(dim=-1)
-    err = band(li, pk)
-    first, d_min, upper = _closest_pair(li, pk, dist, err, points, cells, parity, nq)
-    idx, on_wall = pk[first], d_min - err[first] <= 0
-    reached, n_nonzero = _feature_reached(li, pk, w, cells, flat if any_flat else None, points.shape[0])
-    ### On the surface the directions are the cells' normals, renormalized in float64
-    ### (the least-norm step needs unit vectors); a degenerate cell has none.
-    wall_n = face_n / face_n.norm(dim=-1, keepdim=True)
-    has_n = torch.isfinite(wall_n).all(-1)
-    if any_flat:
-        ### (a zero-area cell's computed normal can be a unit vector of rounding)
-        has_n = has_n & ~flat
-    tie = (dist - err <= upper[li]) & torch.where(on_wall[li], has_n[pk], reached)
-    tq = li[tie]
-    fn, on_cell = face_n[pk[tie]], n_nonzero[tie] == dim
-    norm = fn.norm(dim=-1, keepdim=True)
-    fn = torch.where(norm > 0, fn / norm.clamp_min(torch.finfo(norm.dtype).tiny), fn)
-    dt = diff[tie]
-    plane = (dt * fn).sum(-1)
-    tc = torch.where(
-        on_cell[:, None],
-        torch.where((plane >= 0)[:, None], fn, -fn),
-        dt / dist[tie].clamp_min(torch.finfo(dist.dtype).tiny)[:, None],
-    )
-    wall = on_wall[tq]
-    tc = torch.where(wall[:, None], wall_n[pk[tie]], tc)
-    pt = pk[tie]
-    tau = _tie_uncertainty(simplex[pt], q64, tq, u_in * given_reach[pt], err[tie], dist[tie], wall, on_cell)
-    tied = _certified_tied(tq, tc, tau, nq)
-    if any_flat:
-        ### On a zero-area closest cell the direction is the tie's over the cells
-        ### that hold the query and have a normal: theirs, or 0 with none (the
-        ### least-norm element of the distance's gradient on a segment or a point).
-        tied = tied | (on_wall & flat[idx])
-    sel = tied[tq]
-    g, c, wall = tq[sel], tc[sel], wall[sel]
-    m = _grouped_min_norm(torch.cat([g, g[wall] + nq]), torch.cat([c, -c[wall]]), 2 * nq)
-    tie_u = torch.where(on_wall[:, None], 0.5 * (m[:nq] - m[nq:]), m[:nq])
-    winding = w_sum / (4 * torch.pi) if dim == 3 else _segment_winding_numbers(q64, s_rep, p_rep)
-    sign = _winding_sign(sigma, winding)
+        margin = (2 * (rounding + err_max)).to(query_points.dtype)
+        if piece is None:
+            li, pk = _segment_candidates(query_c, points_c, cells, margin)
+        else:
+            ### (the segments in the order of their pieces, so that the brute force
+            ### also gives each query's least distance to each piece)
+            by_piece, ends = setup["by_piece"], setup["ends"]
+            li, pk, piece_d2 = _segment_candidates(query_c, points_c, cells[by_piece], margin, ends)
+            pk = by_piece[pk]
+    ### On the surface the directions are the cells' normals, a degenerate cell's none;
+    ### off it, an on-cell row's direction is its cell's unit normal, within the bound
+    ### s_n (per cell, read per pair in resolve).
+    wall_n, has_n, unit_n = _cell_directions(setup["face_n"], flat)
+    s_n, kappa = setup["s_n"], setup["kappa"]
+    features = setup.get("features")
+
+    def resolve(li, pk, x, n_rows, of_row=None):
+        r"""The closest cell, tie, tie direction, on-surface flag and closest weights of
+        each row of the queries ``x`` ``(n_rows, d)`` (``of_row``: the query of each row
+        for the bounds) from its candidate cells (``li``, ``pk``), and the tie rows of
+        the tied rows (row, cell, weights)."""
+        f = cells.shape[0]
+        ### In the order of (query, cell).
+        key = (li * f + pk).sort().values
+        li, pk = key // f, key % f
+        start = torch.searchsorted(li, torch.arange(n_rows + 1, device=dev))
+        qi = li if of_row is None else of_row[li]
+        tri, xl = simplex[pk], x[li]
+        w = _closest_weights(xl, tri, flat[pk] if any_flat else None, fast)
+        ### (the fast search's triangles take each pair's steps in two Warp kernels,
+        ### bitwise the torch code)
+        fused = fast and dim == 3 and x.is_cuda
+        if fused:
+            del tri, xl
+            diff, dist, err = _pair_distances(x, li, qi, simplex, pk, w, (given_q, given_reach, q_norm, reach, u_in, share))
+        else:
+            ### (as _pair_distance_kernel)
+            diff = xl - (w[..., None] * tri).sum(1)
+            dist = diff.norm(dim=-1)
+            err = band(qi, pk)
+        first, d_min, upper = _closest_pair(start, pk, dist, err, points, cells, parity)
+        idx, on_wall = pk[first], d_min - err[first] <= 0
+        reached, n_nonzero = _feature_reached(start, li, pk, w, cells, flat, points.shape[0], features)
+        w_first = w[first]
+        if fused:
+            tie, tc, tau = _pair_directions(
+                x, li, simplex, pk, diff, dist, err, upper, on_wall, has_n, reached, n_nonzero, unit_n, wall_n, s_n, kappa
+            )
+            wall = on_wall[li]
+        else:
+            ### (as _pair_direction_kernel) In three dimensions every pair takes a tie
+            ### row's direction and bound, without the host learning which are tie rows
+            ### (most are).
+            tie = (dist - err <= upper[li]) & torch.where(on_wall[li], has_n[pk], reached)
+            if dim == 2:
+                ### The 2-D brute force keeps tens to hundreds of segments per query, few
+                ### of them tie rows: the tie logic takes the tie rows alone, where every
+                ### pair of rows would be a thousand times as many.
+                t = tie.nonzero()[:, 0]
+                li, pk, w, tri, xl, diff, dist, err, n_nonzero, tie = (
+                    x_[t] for x_ in (li, pk, w, tri, xl, diff, dist, err, n_nonzero, tie)
+                )
+                start = torch.searchsorted(li, torch.arange(n_rows + 1, device=dev))
+            fn, on_cell = unit_n[pk], n_nonzero == dim
+            plane = (diff * fn).sum(-1)
+            tc = torch.where(
+                on_cell[:, None],
+                torch.where((plane >= 0)[:, None], fn, -fn),
+                diff / dist.clamp_min(torch.finfo(dist.dtype).tiny)[:, None],
+            )
+            wall = on_wall[li]
+            tc = torch.where(wall[:, None], wall_n[pk], tc)
+            tau = _tie_uncertainty(s_n[pk], None if kappa is None else kappa[pk], tri, xl, err, dist, wall, on_cell)
+        tied = _certified_tied(start, li, tie, tc, tau, fused)
+        if any_flat:
+            ### On a zero-area closest cell the direction is the tie's over the cells
+            ### that hold the query and have a normal: theirs, or 0 with none (the
+            ### least-norm element of the distance's gradient on a segment or a point).
+            tied = tied | (on_wall & flat[idx])
+        sel = (tie & tied[li]).nonzero()[:, 0]
+        g, c = li[sel], tc[sel]
+        wall = wall[sel].nonzero()[:, 0]
+        m = _grouped_min_norm(torch.cat([g, g[wall] + n_rows]), torch.cat([c, -c[wall]]), 2 * n_rows)
+        tie_u = torch.where(on_wall[:, None], 0.5 * (m[:n_rows] - m[n_rows:]), m[:n_rows])
+        return idx, tied, tie_u, on_wall, w_first, d_min, (g, pk[sel], w[sel])
+
+    def tie_rows(ties, first, stop):
+        ### (the tie rows of rows first to stop, renumbered from first, their cells
+        ### those of the cells given)
+        g, k, w = (t[(ties[0] >= first) & (ties[0] < stop)] for t in ties)
+        return g - first, k if kept is None else kept[k], w
+
+    *resolved, ties = resolve(li, pk, x, n_rows, of_row)
+    idx, tied, tie_u, on_wall, w_first, d_min = (t[:nq] for t in resolved)
+    found = [idx if kept is None else kept[idx], tied, tie_u.to(query_points.dtype), None, on_wall, w_first, *tie_rows(ties, 0, nq)]
+
+    def signed():
+        ### (the sign last, after the host's waits: they would wait for the side stream)
+        nonlocal sign
+        if dim == 2:
+            sign = _winding_sign(sigma, _segment_winding_numbers(q64, setup["s_rep"], setup["p_rep"]))
+        elif side is not None:
+            side.join(sign)
+        found[3] = sign.to(query_points.dtype)
+        return tuple(found)
+
+    if piece is None:
+        return signed()
+    if dim == 2:
+        ### (the pieces within the band of the exact distance by their least distance
+        ### from the brute force, within its margin, for the queries it reaches two or
+        ### more; none on the surface), each a brute force of its own segments
+        near = (piece_d2.sqrt() < (1 + _BALL_SHARE_BAND) * d_min[:, None] + margin[:, None]) & ~on_wall[:, None]
+        pq, pp = (near & (near.sum(1) > 1)[:, None]).nonzero().unbind(1)
+        pair_li, pair_pk = [pq[:0]], [pq[:0]]
+        for k, (first_k, end_k) in enumerate(zip([0, *ends[:-1]], ends) if pq.shape[0] else ()):
+            rows = (pp == k).nonzero()[:, 0]
+            own = by_piece[first_k:end_k]
+            l_k, c_k = _segment_candidates(query_c[pq[rows]], points_c, cells[own], margin[pq[rows]])
+            pair_li.append(rows[l_k])
+            pair_pk.append(own[c_k])
+        pair_li, pair_pk = torch.cat(pair_li), torch.cat(pair_pk)
+    if pq.shape[0] == 0:
+        return signed(), None
+    ### (each pair has a candidate: its piece's nearest cell in three dimensions, the
+    ### piece's least segment in two)
+    if dim == 2:
+        *resolved, ties = resolve(pair_li, pair_pk, q64[pq], pq.shape[0], pq)
+    pair_idx, pair_tied, pair_u, pair_wall, pair_w, _ = (t[-pq.shape[0]:] for t in resolved)
     if kept is not None:
-        idx = kept[idx]
-    return idx, tied, tie_u.to(query_points.dtype), sign.to(query_points.dtype), on_wall, w[first]
+        pair_idx = kept[pair_idx]
+    pair_ties = tie_rows(ties, resolved[0].shape[0] - pq.shape[0], resolved[0].shape[0])
+    return signed(), (pq, pp, pair_idx, pair_tied, pair_u.to(query_points.dtype), pair_wall, pair_w, *pair_ties)
 
 
-_SearchOutputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+_SearchOutputs = tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]
 
 
 @torch.library.custom_op("physicsnemo::isla_closest_candidates", mutates_args=())
 def _closest_candidates(
     query_points: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor, face_normals: torch.Tensor
 ) -> _SearchOutputs:
-    """The closest-feature search, :func:`_closest_candidates_impl`: the reference,
+    r"""The closest-feature search, :func:`_closest_candidates_impl`: the reference,
     which defines it."""
     return _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast=False)
 
@@ -2400,7 +3877,7 @@ def _closest_candidates(
 def _closest_candidates_fast(
     query_points: torch.Tensor, points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor, face_normals: torch.Tensor
 ) -> _SearchOutputs:
-    """The closest-feature search, :func:`_closest_candidates_impl` with ``fast``: the
+    r"""The closest-feature search, :func:`_closest_candidates_impl` with ``fast``: the
     reference's outputs bitwise, from Triton kernels on CUDA."""
     return _closest_candidates_impl(query_points, points, cells, parity, face_normals, fast=True)
 
@@ -2408,7 +3885,9 @@ def _closest_candidates_fast(
 @_closest_candidates.register_fake
 @_closest_candidates_fast.register_fake
 def _(query_points, points, cells, parity, face_normals):
-    nq = query_points.shape[0]
+    nq, dim = query_points.shape
+    ### (the tie rows' count depends on the data)
+    nt = torch.library.get_ctx().new_dynamic_size()
     return (
         query_points.new_empty(nq, dtype=torch.long),
         query_points.new_empty(nq, dtype=torch.bool),
@@ -2416,11 +3895,171 @@ def _(query_points, points, cells, parity, face_normals):
         query_points.new_empty(nq),
         query_points.new_empty(nq, dtype=torch.bool),
         query_points.new_empty(query_points.shape, dtype=torch.float64),
+        query_points.new_empty(nt, dtype=torch.long),
+        query_points.new_empty(nt, dtype=torch.long),
+        query_points.new_empty(nt, dim, dtype=torch.float64),
     )
 
 
+#: The boundary side of the search as its custom ops pass it (:func:`_packed_setup`):
+#: each array's name in :func:`_search_setup`'s record, its dimensions and its dtype
+#: (``"points"``: the points'; ``"cpu"``: int64 on the host). An array the surface does
+#: not have (the tree in two dimensions, the pieces of a surface of one) is empty.
+_SETUP_ARRAYS = (
+    ("meta", 1, "cpu"), ("ends", 1, "cpu"),
+    ("cells", 2, torch.int64), ("parity", 1, torch.int64), ("kept", 1, torch.int64), ("flat", 1, torch.bool),
+    ("simplex", 3, torch.float64), ("given_reach", 1, torch.float64), ("reach", 1, torch.float64),
+    ("origin", 1, torch.float64), ("sigma", 0, torch.float64), ("piece", 1, torch.int64),
+    ("leaf_cells", 1, torch.int64), ("lo", 2, torch.float32), ("hi", 2, torch.float32), ("children", 1, torch.uint8),
+    ("leaf_piece", 1, torch.int64), ("bits", 1, torch.int64),
+    ("w_unit", 0, torch.float64), ("w_nodes", 1, torch.uint8), ("w_centre", 2, torch.float64),
+    ("w_corners", 2, torch.float64), ("w_parity", 1, torch.float64),
+    ("ball_corners", 2, torch.float64), ("ball_thin", 2, torch.float64), ("ball_planes", 2, torch.float32),
+    ("s32", 3, torch.float32), ("s_rep", 3, torch.float64), ("p_rep", 1, torch.float64), ("points_c", 2, "points"),
+    ("by_piece", 1, torch.int64), ("face_n", 2, torch.float64),
+    ("s_n", 1, torch.float64), ("kappa", 1, torch.float64), ("valence", 1, torch.int64), ("edge_keys", 1, torch.int64),
+    ("leaf_inverse", 1, torch.int64),
+)  # fmt: skip
+
+
+def _packed_setup(setup: dict, like: torch.Tensor) -> list[torch.Tensor]:
+    r"""A prepared :func:`_search_setup` record as the list of :data:`_SETUP_ARRAYS`,
+    for the custom ops (``like``: the points). Where no cell was left out, the cells,
+    their parities, normals and pieces are the canonical surface's, which follow the
+    list (``isla_geometry_setup``), and are empty here."""
+    flat = dict(setup)
+    if setup["kept"] is None:
+        flat["cells"] = flat["parity"] = flat["face_n"] = flat["piece"] = None
+    flat["meta"] = torch.tensor([setup["dim"], setup["n_pieces"], setup["kept"] is not None, setup["flat"] is not None], device="cpu")
+    flat["ends"] = torch.tensor(setup.get("ends", []), dtype=torch.int64, device="cpu")
+    if setup["dim"] == 3:
+        flat["lo"], flat["hi"] = setup["tree"][5:]
+        flat["children"] = setup["children"][1]
+        flat["w_unit"], flat["w_nodes"], flat["w_centre"], flat["w_corners"], flat["w_parity"] = setup["winding"]
+        flat["ball_corners"], flat["ball_thin"], flat["ball_planes"] = setup["ball"]
+    flat["valence"], flat["edge_keys"] = setup["features"]
+    ### (sigma, +1 or -1, in float64 whatever the default dtype)
+    flat["sigma"] = setup["sigma"].double()
+    out = []
+    for name, ndim, dtype in _SETUP_ARRAYS:
+        t = flat.get(name)
+        if t is None:
+            dtype = like.dtype if dtype == "points" else dtype
+            t = like.new_zeros((0,) * ndim, dtype=dtype) if ndim else like.new_zeros((), dtype=dtype)
+        out.append(t)
+    return out
+
+
+def _unpacked_setup(arrays: list[torch.Tensor]) -> dict:
+    r""":func:`_packed_setup`'s record back from a prepared surface's arrays (the list
+    ``isla_geometry_setup`` returns), for :func:`_search_query`."""
+    a = dict(zip((name for name, _, _ in _SETUP_ARRAYS), arrays))
+    dim, n_pieces, has_kept, has_flat = a["meta"].tolist()
+    if not has_kept:
+        a["cells"], a["parity"], a["face_n"], a["piece"] = arrays[_N_SETUP : _N_SETUP + 4]
+    setup = {k: a[k] for k in ("cells", "parity", "given_reach", "reach", "origin", "sigma", "face_n", "s_n")}
+    setup.update(
+        dim=dim, n_pieces=n_pieces, kept=a["kept"] if has_kept else None, flat=a["flat"] if has_flat else None,
+        piece=a["piece"] if n_pieces else None, kappa=a["kappa"] if dim == 3 else None,
+        features=(a["valence"], a["edge_keys"]),
+    )  # fmt: skip
+    ### (an array made from the leaves' corners per search is empty here: :func:`_search_setup`)
+    derived = {k: a[k] if a[k].numel() else None for k in ("simplex", "s32", "w_corners")}
+    setup.update(simplex=derived["simplex"], leaf_inverse=a["leaf_inverse"])
+    if dim == 3:
+        lo, hi, buffer = a["lo"], a["hi"], a["children"]
+        device, _ = FunctionSpec.warp_launch_context(lo)
+        wp.init()
+        size = wp.types.type_size_in_bytes(_NodeChildren)
+        view = wp.array(ptr=buffer.data_ptr(), dtype=_NodeChildren, shape=(buffer.shape[0] // size,), device=device)
+        setup.update(
+            leaf_cells=a["leaf_cells"], tree=(None,) * 5 + (lo, hi), children=(view, buffer), s32=derived["s32"],
+            winding=(a["w_unit"], a["w_nodes"], a["w_centre"], derived["w_corners"], a["w_parity"]),
+            ball=(a["ball_corners"], a["ball_thin"], a["ball_planes"]),
+        )  # fmt: skip
+        if n_pieces:
+            setup.update(leaf_piece=a["leaf_piece"], bits=a["bits"])
+    else:
+        setup.update(s_rep=a["s_rep"], p_rep=a["p_rep"], points_c=a["points_c"])
+        if n_pieces:
+            setup.update(by_piece=a["by_piece"], ends=a["ends"].tolist())
+    return setup
+
+
+def _fake_setup(points: torch.Tensor) -> list[torch.Tensor]:
+    r"""Fake arrays of :data:`_SETUP_ARRAYS` for ``points``: every size is the
+    surface's, dynamic (the search reads them in its op alone)."""
+    ctx = torch.library.get_ctx()
+    out = []
+    for _, ndim, dtype in _SETUP_ARRAYS:
+        shape = [ctx.new_dynamic_size() for _ in range(ndim)]
+        if dtype == "cpu":
+            out.append(torch.empty(shape, dtype=torch.int64, device="cpu"))
+        else:
+            out.append(points.new_empty(shape, dtype=points.dtype if dtype == "points" else dtype))
+    return out
+
+
+def _unaliased(outputs: list[torch.Tensor], inputs) -> list[torch.Tensor]:
+    r"""``outputs`` as a custom op returns them: none shares memory with ``inputs`` or
+    with another output (a shared one is copied)."""
+    out, seen = [], {t.untyped_storage()._cdata for t in inputs}
+    for t in outputs:
+        key = t.untyped_storage()._cdata
+        out.append(t.clone() if key in seen else t)
+        seen.add(key)
+    return out
+
+
+def _search_outputs(found, pairs, query_points: torch.Tensor) -> list[torch.Tensor]:
+    r""":func:`_closest_candidates_impl`'s outputs with ``piece`` (``found``, ``pairs``
+    or ``None``) as one list, the pairs empty where there are none."""
+    if pairs is None:
+        q, dim = query_points, query_points.shape[1]
+        none = q.new_zeros(0, dtype=torch.int64)
+        pairs = (none, none, none, none.bool(), q.new_zeros(0, dim), none.bool(), q.new_zeros(0, dim, dtype=torch.float64),
+                 none, none, q.new_zeros(0, dim, dtype=torch.float64))  # fmt: skip
+    return [*found, *pairs]
+
+
+#: The number of arrays of the search's boundary side in a prepared surface (the
+#: list ``isla_geometry_setup`` returns): the canonical cells, their parities, their
+#: float64 normals and their pieces follow.
+_N_SETUP = len(_SETUP_ARRAYS)
+
+
+@torch.library.custom_op("physicsnemo::isla_closest_query", mutates_args=())
+def _closest_query(query_points: torch.Tensor, points: torch.Tensor, setup: list[torch.Tensor], fast: bool) -> list[torch.Tensor]:
+    r"""The closest-feature search of the queries on a boundary side built once
+    (:func:`_search_query` on a prepared surface's arrays, the list
+    ``isla_geometry_setup`` makes): :func:`_closest_candidates_impl`'s outputs for the
+    queries, bitwise, and then its (query, piece) pairs' (empty without them), as one
+    list."""
+    found = _search_query(query_points, points, _unpacked_setup(setup), fast)
+    found = _search_outputs(*(found if isinstance(found[0], tuple) else (found, None)), query_points)
+    return _unaliased(found, (query_points, points, *setup))
+
+
+@_closest_query.register_fake
+def _(query_points, points, setup, fast):
+    nq, dim = query_points.shape
+    ctx = torch.library.get_ctx()
+    ### (the tie rows' and the pairs' counts depend on the data)
+    nt, n_pairs, n_pair_ties = (ctx.new_dynamic_size() for _ in range(3))
+    q = query_points
+    return [
+        q.new_empty(nq, dtype=torch.long), q.new_empty(nq, dtype=torch.bool), q.new_empty(q.shape), q.new_empty(nq),
+        q.new_empty(nq, dtype=torch.bool), q.new_empty(q.shape, dtype=torch.float64),
+        q.new_empty(nt, dtype=torch.long), q.new_empty(nt, dtype=torch.long), q.new_empty(nt, dim, dtype=torch.float64),
+        *(q.new_empty(n_pairs, dtype=torch.long) for _ in range(3)), q.new_empty(n_pairs, dtype=torch.bool),
+        q.new_empty(n_pairs, dim), q.new_empty(n_pairs, dtype=torch.bool), q.new_empty(n_pairs, dim, dtype=torch.float64),
+        q.new_empty(n_pair_ties, dtype=torch.long), q.new_empty(n_pair_ties, dtype=torch.long),
+        q.new_empty(n_pair_ties, dim, dtype=torch.float64),
+    ]  # fmt: skip
+
+
 class _StraightThrough(torch.autograd.Function):
-    """``value`` in the forward pass, bitwise; the backward pass sends the whole
+    r"""``value`` in the forward pass, bitwise; the backward pass sends the whole
     gradient to ``surrogate``, and none to ``value``."""
 
     @staticmethod
@@ -2432,14 +4071,36 @@ class _StraightThrough(torch.autograd.Function):
         return None, grad
 
 
+def _canonical_surface(points: torch.Tensor, cells: torch.Tensor, kernel: str):
+    r"""The welded cells (:func:`_weld`), the canonical cells and their parities
+    (:func:`_canonical_cells`), by ``kernel``'s implementation (:func:`_closest_features`)."""
+    if kernel == "fast":
+        welded = _weld(points, geometry_fast.run_start)[cells]
+        return (welded, *geometry_fast.canonical_cells(points, welded, _canonical_cells))
+    welded = _weld(points)[cells]
+    return (welded, *_canonical_cells(points, welded))
+
+
+def _surface_normals(points: torch.Tensor, cells: torch.Tensor, parity: torch.Tensor) -> torch.Tensor:
+    r"""The float64 unit normals ``(F, d)`` of the canonical ``cells`` with their
+    ``parity``, from the coordinates as given: the on-wall rule and the tie directions
+    read them, and the least-norm point of near-duplicate normals amplifies their
+    rounding, so they must not depend on the queries' precision."""
+    cell64 = points[cells].double()
+    return parity[:, None].double() * compute_cell_normals(cell64[:, 1:] - cell64[:, :1])
+
+
 def _closest_features(
     query_points: Float[torch.Tensor, "queries dim"],
     points: Float[torch.Tensor, "vertices dim"],
     cells: Int[torch.Tensor, "cells dim"],
     kernel: str = "reference",
+    prepared: list[torch.Tensor] | None = None,
 ):
-    """The closest surface point of each query and its feature; see
-    :func:`exact_boundary_geometry`. Returns, in order: the offset ``x - p`` from the
+    r"""The closest surface point of each query and its feature, and those of each of
+    the surface's connected pieces near it, within the support of the smooth
+    direction's weights (:func:`_blend_pieces`); see :func:`_signed_geometry`. Returns, in
+    order, first the features of the queries: the offset ``x - p`` from the
     point ``(Q, d)``, evaluated in float64 as ``(x - v_0) - sum_{i > 0} w_i (v_i -
     v_0)`` from the coordinates as given and rounded once to the queries' precision;
     whether the point is interior to its cell ``(Q,)``; the cell's unit normal ``(Q,
@@ -2447,33 +4108,83 @@ def _closest_features(
     ``(Q,)`` and its direction ``(Q, d)``; the sign of the distance ``(Q,)``; the
     distance at a tie ``(Q,)``; whether the query is on the surface ``(Q,)``; whether
     the point lies inside an edge of a triangle (off the surface, untied) ``(Q,)``;
-    and there the direction from the edge's closest point ``(Q, d)``, in float64 from
-    the query and the edge's vertices.
+    and there the direction from the edge's closest point ``(Q, d)`` and the distance
+    to it ``(Q,)``, in float64 from the query and the edge's vertices.
 
-    The last two serve the gradient. The offset is rebuilt from frozen weights, which
+    The last three serve the gradient. The offset is rebuilt from frozen weights, which
     hold the point fixed, while on an edge the point slides with the query and the
-    vertices, so the direction takes its gradient from the sliding one
-    (:class:`_StraightThrough`). ``kernel`` names the search's implementation."""
+    vertices, so the direction and the distance take their gradients from the sliding
+    ones (:class:`_StraightThrough`).
+
+    On a surface of one piece the search is the op that ``kernel`` names; with
+    several it is :func:`_closest_candidates_impl`'s with the connected pieces of the
+    welded cells (:func:`_welded_pieces`). Then follow the features of its (query,
+    piece) pairs, with the pairs' queries and pieces and the piece of each query's
+    closest cell (``None`` without pairs: on a surface of one piece, or with no query
+    near two pieces); the search's own outputs: the canonical cells and their
+    parities, their float64 normals, and each query's closest cell and the barycentric
+    weights of its closest point there (float64); each pair's closest cell and
+    weights (``None`` without pairs); and the tie rows of the tied queries and pairs,
+    each tied feature's cell and its closest point's weights there, as rows of their
+    query (``Q + i`` for pair ``i``) ``(T,)``, canonical cell ``(T,)`` and weights
+    ``(T, d)`` (float64).
+
+    ``kernel`` names the implementation of the search, not what it computes.
+    ``"reference"`` defines it, and ``"fast"`` gives the same outputs bitwise from
+    Triton kernels on CUDA for the weld, the canonical cells and the closest points'
+    weights (``_geometry_fast``).
+
+    ``prepared`` is the surface's side of every step that depends on the surface alone,
+    built once for its calls (``isla_geometry_setup`` of these ``points`` and
+    ``cells``, by ``kernel``'s implementation, for queries of this dtype): the search
+    then runs on it (``isla_closest_query``), with the same outputs in every bit."""
+    if kernel not in ("reference", "fast"):
+        raise ValueError(f"kernel must be 'reference' or 'fast', got {kernel!r}")
     search = {"reference": _closest_candidates, "fast": _closest_candidates_fast}[kernel]
     points = points.to(query_points.dtype)
-    if kernel == "fast":
-        cells, parity = geometry_fast.canonical_cells(points, _weld(points, geometry_fast.run_start)[cells], _canonical_cells)
+    if prepared is None:
+        welded, cells, parity = _canonical_surface(points, cells, kernel)
+        n64 = _surface_normals(points, cells, parity)
+        piece = _welded_pieces(welded, points.shape[0])
+        several = bool(piece.any())
     else:
-        cells, parity = _canonical_cells(points, _weld(points)[cells])
-    cell_points = points[cells]
-    all_n = parity[:, None].to(points.dtype) * compute_cell_normals(cell_points[:, 1:] - cell_points[:, :1])
-    ### The normals the on-wall rule and the tie directions read, in float64 from the
-    ### coordinates as given: the least-norm point of near-duplicate normals amplifies
-    ### their rounding, so they must not depend on the queries' precision.
-    cell64 = cell_points.double()
-    n64 = parity[:, None].double() * compute_cell_normals(cell64[:, 1:] - cell64[:, :1])
-    del cell_points, cell64
+        cells, parity, n64, piece = prepared[_N_SETUP : _N_SETUP + 4]
+        if torch.is_grad_enabled() and points.requires_grad:
+            ### (the normals take the vertices' gradient)
+            n64 = _surface_normals(points, cells, parity)
+        several = int(prepared[0][1]) > 0
     with torch.no_grad():
         q, y = query_points, points
         if q.dtype in (torch.float16, torch.bfloat16):
             q, y = q.float(), y.float()
-        idx, tied, tie_u, sign, on_wall, weights = search(q, y, cells, parity, n64)
-        corners = cells[idx]  # (Q, d)
+        if prepared is not None:
+            out = _closest_query(q, y, prepared, kernel == "fast")
+            found, pairs = out[:9], (out[9:] if several and out[9].shape[0] else None)
+        elif not several:
+            found = search(q, y, cells, parity, n64)
+            pairs = None
+        else:
+            found, pairs = _closest_candidates_impl(q, y, cells, parity, n64, kernel == "fast", piece)
+    features = _rebuilt_features(query_points, points, cells, parity, n64, *found[:6])
+    searched = (cells, parity, n64, found[0], found[5])
+    if pairs is None:
+        return features, None, searched, None, found[6:]
+    pq, pp, pair_idx, pair_tied, pair_u, pair_wall, pair_w, *pair_ties = pairs
+    pair_features = _rebuilt_features(
+        query_points[pq], points, cells, parity, n64, pair_idx, pair_tied, pair_u, query_points.new_ones(pq.shape[0]), pair_wall, pair_w
+    )
+    ### (the pairs' tie rows follow the queries', as rows Q + i of pair i)
+    pair_ties[0] = pair_ties[0] + query_points.shape[0]
+    ties = tuple(torch.cat([a, b]) for a, b in zip(found[6:], pair_ties))
+    return features, (pair_features, pq, pp, piece[found[0]]), searched, (pair_idx, pair_w), ties
+
+
+def _rebuilt_features(query_points, points, cells, parity, n64, idx, tied, tie_u, sign, on_wall, weights):
+    r""":func:`_closest_features`' outputs from the search's ``idx``, ``tied``,
+    ``tie_u``, ``sign``, ``on_wall`` and ``weights`` on the canonical ``cells``
+    with their ``parity`` and float64 normals ``n64``: the offsets rebuilt from the
+    queries and the vertices, differentiable in both."""
+    corners = cells[idx]  # (Q, d)
     simplex = points[corners]  # (Q, d, d)
     s64 = simplex.double()
     diff = ((query_points.double() - s64[:, 0]) - (weights[:, 1:, None] * (s64[:, 1:] - s64[:, :1])).sum(1)).to(query_points.dtype)
@@ -2482,9 +4193,13 @@ def _closest_features(
     ### (in float64: off the surface a lower precision can round it to 0, losing the sign)
     tie_dist = (query_points.double() - (weights[..., None] * simplex.double()).sum(1)).norm(dim=-1).to(dtype)
     ### (in half precision a small cell's cross product underflows to 0, so off the
-    ### surface too the normal comes from float64)
-    off_n = n64 if dtype in (torch.float16, torch.bfloat16) else all_n
-    face_n = torch.where(on_wall[:, None], n64[idx].to(dtype), off_n[idx].to(dtype))
+    ### surface too the normal comes from float64; else from the closest cells' own
+    ### coordinates)
+    if dtype in (torch.float16, torch.bfloat16):
+        off_n = n64[idx]
+    else:
+        off_n = parity[idx, None].to(dtype) * compute_cell_normals(simplex[:, 1:] - simplex[:, :1])
+    face_n = torch.where(on_wall[:, None], n64[idx].to(dtype), off_n.to(dtype))
     slide = (weights > 0).sum(-1) == 2
     slide = slide & ~on_wall & ~tied & (query_points.shape[-1] == 3)
     ### (on every row, finite with a finite gradient: the rows torch.where leaves out
@@ -2502,20 +4217,17 @@ def _closest_features(
     off = x - (a + t[:, None] * ab)
     r = off.norm(dim=-1, keepdim=True)
     slide_u = (off / torch.where(r > 0, r, 1.0)).to(dtype)
-    return diff, on_cell, face_n, tied, tie_u.to(dtype), sign.to(dtype), tie_dist, on_wall, slide, slide_u
+    return diff, on_cell, face_n, tied, tie_u.to(dtype), sign.to(dtype), tie_dist, on_wall, slide, slide_u, r[:, 0].to(dtype)
 
 
-def exact_boundary_geometry(
-    query_points: Float[torch.Tensor, "queries dim"],
-    points: Float[torch.Tensor, "vertices dim"],
-    cells: Int[torch.Tensor, "cells dim"],
-    kernel: str = "reference",
-) -> tuple[Float[torch.Tensor, " queries"], Float[torch.Tensor, "queries dim"]]:
-    r"""Signed distance and direction from a boundary surface to each query.
+def _signed_geometry(diff, on_cell, face_n, tied, tie_u, sign, tie_dist, on_wall, slide, slide_u, slide_r):
+    r"""The signed distance :math:`d` ``(Q,)`` and the closest-point direction :math:`u`
+    ``(Q, d)`` from a boundary surface to each query, from the features of
+    :func:`_closest_features`.
 
-    The surface is the union of the cells ``cells`` (``(F, dim)`` vertex
-    indices into ``points``, at least one; none raises a ``ValueError``):
-    segments in two dimensions, triangles in three.
+    The surface is the union of the cells given to :func:`_closest_features`
+    (``(F, dim)`` vertex indices, at least one): segments in two dimensions,
+    triangles in three.
     For every query :math:`x` the closest point :math:`p` on the surface is
     found exactly (a Warp BVH in three dimensions, a brute force over the
     segments in two), and
@@ -2594,26 +4306,17 @@ def exact_boundary_geometry(
     float64 from the query and its cell's vertices, with the barycentric weights of
     its Voronoi region (computed in float64; Ericson 2005, Sec. 5.1.5), and rounded
     once to the queries' precision. So :math:`d` and :math:`u` are differentiable in
-    the query and the vertex positions. :math:`d` has the gradient of the envelope
-    theorem (the closest point held fixed). :math:`u` has the derivative of the
-    direction to the closest point as it moves: fixed at a vertex, sliding along a
-    triangle's edge, the normal inside a cell. At a tie :math:`u` carries no
-    gradient.
-
-    ``kernel`` names the implementation of the search, not what it computes.
-    ``"reference"`` defines it, and ``"fast"`` gives the same outputs bitwise from
-    Triton kernels on CUDA for the weld, the canonical cells and the closest points'
-    weights (``_geometry_fast``).
+    the query and the vertex positions. :math:`d` and :math:`u` have the derivatives,
+    to every order, of the distance and the direction to the closest point as it
+    moves: fixed at a vertex, sliding along a triangle's edge, the plane distance and
+    the normal inside a cell. So inside an edge the Hessian of :math:`\lvert d \rvert`
+    in the query is :math:`(I - u u^\top - e e^\top) / \lvert x - p \rvert`
+    (:math:`e` the edge's direction). Their second derivatives jump where the closest
+    point passes from one feature's region to another's. Where features tie and on
+    the surface, :math:`d` and :math:`u` are not differentiable: at a tie :math:`u`
+    carries no gradient, and on the surface :math:`d` carries the gradient stated
+    above.
     """
-    if query_points.shape[-1] not in (2, 3):
-        raise NotImplementedError(
-            f"the exact boundary geometry is implemented in two and three dimensions; got {query_points.shape[-1]}"
-        )
-    if cells.shape[0] == 0:
-        raise ValueError("the boundary has no cells; there is no surface to measure distance to")
-    diff, on_cell, face_n, tied, tie_u, sign, tie_dist, on_wall, slide, slide_u = _closest_features(
-        query_points, points, cells, kernel
-    )
     dist = diff.norm(dim=-1)
     plane = (diff * face_n).sum(-1)  # the distance on a cell's interior, signed by its normal
     u = torch.where(
@@ -2628,6 +4331,9 @@ def exact_boundary_geometry(
     u = torch.where(tied[:, None], tie_u, u)
     ### (on the wall the distance along u, exactly zero, keeps its gradient: u)
     along = (diff * u).sum(-1)
+    ### (inside an edge the distance keeps its value, with the sliding point's
+    ### gradient)
+    dist = torch.where(slide, _StraightThrough.apply(dist, slide_r), dist)
     d = torch.where(
         on_wall,
         along - along.detach(),
@@ -2635,3 +4341,127 @@ def exact_boundary_geometry(
     )
     return d, u
 
+
+#: The relative band of the smooth direction's support (:func:`_blend_pieces`): a
+#: piece of the surface weighs in a query's direction while its distance is below
+#: :math:`(1 + 2) = 3` times the query's distance to the surface. Two opposed planes
+#: at distances :math:`d` and :math:`d_k` from a query tie halfway between them,
+#: :math:`(d_k - d) / 2` from the query, and that tie lies inside the largest empty
+#: ball around the query, of radius :math:`d`, while :math:`d_k < 3 d`. The 2 follows
+#: from the ball share; it is not a setting.
+_BALL_SHARE_BAND = 2.0
+
+
+def _welded_pieces(welded: torch.Tensor, n_vertices: int) -> torch.Tensor:
+    r"""The connected piece of each cell of the welded cells ``welded`` ``(F, d)``
+    (vertex indices after :func:`_weld`), numbered from 0 in the order of their least
+    welded vertex."""
+    with torch.no_grad():
+        pairs = torch.cat([torch.stack([welded[:, 0], welded[:, k]], 1) for k in range(1, welded.shape[1])])
+        label = vectorized_connected_components(pairs, n_vertices)
+        return torch.unique(label[welded[:, 0]], return_inverse=True)[1]
+
+
+def _ball_cap(t: torch.Tensor, n: int) -> torch.Tensor:
+    r"""The share of the unit ball in ``n`` (2 or 3) dimensions beyond a plane at
+    distance ``t`` from its centre, for ``|t| < 1``."""
+    if n == 3:
+        x = (1 - t) / 2
+        return x * x * (3 - 2 * x)
+    return (torch.acos(t) - t * (1 - t * t).sqrt()) / math.pi
+
+
+def _blend_pieces(distance, direction, tied, d_k, u_k, pq, pp, nearest):
+    r"""The smooth direction: a blend over the connected pieces of the surface near
+    each query's distance, so that it is continuous across the medial surfaces between
+    pieces (between two separate surfaces, as two bodies or a body and an enclosing
+    wall), where the nearest piece changes. The terms are ``direction`` ``(Q, d)``, each query's own from its
+    closest point (``tied`` at a closest-feature tie, ``(Q,)``), and ``u_k`` ``(P,
+    d)``, each (query ``pq``, piece ``pp``) pair's from that piece's closest point;
+    ``nearest`` is the piece of each query's closest cell. The blended direction
+    ``(Q, d)``, in ``direction``'s dtype.
+
+    The pieces are the connected components of the surface after coincident vertices
+    are welded (:func:`_weld`, :func:`_welded_pieces`), so two cells sharing a vertex
+    position are in one piece whatever mesh or boundary condition they come from.
+    With :math:`d = |\text{distance}|` the exact unsigned distance, and for each piece
+    :math:`k` its exact distance :math:`d_k`, weight :math:`w_k` and term :math:`u_k`,
+
+    .. math::
+
+        u_s = \frac{\sum_k w_k u_k}{\sum_k w_k}.
+
+    A piece weighs its share of the largest empty ball around the query, of radius
+    :math:`d`, against the nearest piece, as if the two were opposed planes. That
+    ball is the one length the geometry gives the query, so the share needs no
+    constant. Two opposed planes at distances :math:`d` and :math:`d_k` tie halfway
+    between them, at :math:`t_k d` from the query with :math:`t_k = (d_k - d) / (2
+    d)`, and split the ball there. With :math:`c_n(t)` the share of the unit ball in
+    the queries' :math:`n` dimensions beyond a plane at distance :math:`t` from its
+    centre (:math:`c_3(t) = 3 x^2 - 2 x^3` with :math:`x = (1 - t) / 2`, and
+    :math:`c_2(t) = (\arccos t - t \sqrt{1 - t^2}) / \pi`),
+
+    .. math::
+
+        w_k = \frac{c_n(t_k)}{c_n(-t_k)},
+
+    the odds of the piece's share, so that two pieces split the ball as the two planes
+    do. The nearest piece weighs 1, and a piece weighs while its tie enters the ball,
+    :math:`d_k < 3 d` (:data:`_BALL_SHARE_BAND`): the support follows from the ball.
+    With three or more pieces the weights are the two-piece odds normalized together
+    (Luce's choice rule), an assumption rather than a three-piece share of the ball.
+    The weights are :math:`C^1` at the edge of the support (:math:`C^{1,1}` in three
+    dimensions), so the direction has no kink there.
+
+    Each weight is continuous in :math:`x` and zero beyond the support, so
+    :math:`u_s` is continuous wherever :math:`d > 0` and the terms are, except across
+    the medial surfaces of a single piece (a connected box's corner bisectors, a
+    symmetric body's own mid-plane, a concave crease), where it is that piece's term and
+    jumps as that does: a known limit. Each weight reads :math:`d`, the least of the
+    :math:`d_k`, so :math:`u_s` has a kink where the nearest piece switches while a
+    third piece weighs. It is left unnormalized: :math:`|u_s| \le 1`, zero at a
+    symmetric tie between pieces. Where only one piece lies within the support it is
+    the query's own term, bitwise; so it is on the surface (:math:`d = 0`). It is
+    differentiable through each piece's distance and term and through :math:`d`.
+
+    The nearest piece's :math:`d_k` and :math:`u_k` are the query's own, except at a
+    tie between pieces, where each piece takes its own closest point. The pairs are
+    those of :func:`_closest_features` (:func:`_closest_candidates_impl`: each
+    piece's nearest cell within the support, from the queries' one search). The sums
+    run in a fixed order (the nearest piece's term, then the pieces in order), so the
+    result does not depend on the device's scheduling. A piece within the rounding of
+    the float32 traversal of the support's edge may be left out, where its weight is
+    below that rounding's order."""
+    d = distance.abs().to(torch.float64)
+    d_q = d[pq]
+    t = (d_k.abs().to(d.dtype) - d_q) / (_BALL_SHARE_BAND * torch.where(d_q > 0, d_q, 1.0))
+    ### (t is 1, the ball's edge, at the support's edge, and is held inside the ball
+    ### where the weight is 0, so that its gradient is finite)
+    inside = t < 1
+    t = torch.where(inside, t, 0.0)
+    n = u_k.shape[-1]
+    w = torch.where(inside, _ball_cap(t, n) / _ball_cap(-t, n), 0.0)
+    ### (the nearest piece untied takes the query's own term, at excess 0; none on the
+    ### surface)
+    alone = (d > 0) & ~tied
+    keep = (d_q > 0) & ((pp != nearest[pq]) | tied[pq])
+    w = torch.where(keep, w, 0.0)
+    ### A fixed-order sum per query: its terms in the columns of a dense table, the
+    ### nearest piece's first, then the pairs in the order of their pieces.
+    rows, inverse, counts = torch.unique_consecutive(pq, return_inverse=True, return_counts=True)
+    start = torch.cumsum(counts, 0) - counts
+    column = 1 + torch.arange(pq.shape[0], device=pq.device) - start[inverse]
+    width = 1 + int(counts.max())
+    w_near = alone[rows].to(d.dtype)
+    num = torch.zeros(rows.shape[0], width, u_k.shape[1], dtype=d.dtype, device=d.device)
+    num = num.index_put((inverse, column), w[:, None] * u_k.to(d.dtype))
+    num = num.index_put((torch.arange(rows.shape[0], device=d.device), torch.zeros_like(rows)), w_near[:, None] * direction[rows].to(d.dtype))
+    den = torch.zeros(rows.shape[0], width, dtype=d.dtype, device=d.device).index_put((inverse, column), w)
+    den = den.index_put((torch.arange(rows.shape[0], device=d.device), torch.zeros_like(rows)), w_near)
+    count = alone[rows].long() + torch.zeros(rows.shape[0], width, dtype=torch.long, device=d.device).index_put(
+        (inverse, column), (w > 0).long()
+    ).sum(1)
+    num, den = num.sum(1), den.sum(1)
+    u_s = (num / torch.where(den > 0, den, 1.0)[:, None]).to(direction.dtype)
+    blended = torch.where((count > 1)[:, None], u_s, direction[rows])
+    return direction.index_put((rows,), blended)

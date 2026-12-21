@@ -68,6 +68,7 @@ if _SRC_DIR not in sys.path:
 ### Recipe-local modules are imported by bare name, which only resolves
 ### after the sys.path insertion above (hence the E402 suppressions). The
 ### side-effect `import`s also register datapipe components.
+import domain_transforms  # noqa: F401, E402  (registers AddBoxBoundaries)
 import merge_global_data  # noqa: F401, E402  (registers MeshReaderWithGlobalData)
 import nondim  # noqa: F401, E402  (registers NonDimensionalizeByMetadata)
 import sdf  # noqa: F401, E402  (registers ComputeSDFFromBoundary, DropBoundary)
@@ -105,9 +106,11 @@ def apply_model_config(dataset_cfg: DictConfig, recipe_cfg: DictConfig) -> DictC
     ``dataset_overrides`` (merged into the dataset config with
     ``OmegaConf.merge``, which merges nested keys and replaces lists, for
     example a surface convention its appended transforms change), then
-    appends its ``dataset_append_transforms`` and, last, its
-    ``extra_task.transforms`` to ``pipeline.transforms`` (so steps one model
-    needs leave the dataset files and the other models' samples as they are).
+    prepends its ``dataset_prepend_transforms`` to ``pipeline.transforms``
+    and appends its ``dataset_append_transforms`` and, last, its
+    ``extra_task.transforms`` (so steps one model needs leave the dataset
+    files and the other models' samples as they are). Prepended steps see
+    the sample as read, before every augmentation.
     ``extra_task.targets`` and ``extra_task.target_sources`` join the
     dataset's; ``train.py`` reads ``extra_task.field_weights``. Without these
     keys the config is unchanged.
@@ -117,15 +120,16 @@ def apply_model_config(dataset_cfg: DictConfig, recipe_cfg: DictConfig) -> DictC
     if overrides:
         dataset_cfg = OmegaConf.merge(dataset_cfg, overrides)
     task = OmegaConf.select(recipe_cfg, "extra_task", default=None) or {}
+    prepends = OmegaConf.select(recipe_cfg, "dataset_prepend_transforms", default=None)
     appends = OmegaConf.select(recipe_cfg, "dataset_append_transforms", default=None)
     shared = (
         _share_normalizer_constants(t, dataset_cfg) for t in task.get("transforms", [])
     )
     extra = [*(appends or []), *shared]
     updates = {k: task[k] for k in ("targets", "target_sources") if k in task}
-    if extra:
+    if prepends or extra:
         own = dataset_cfg.pipeline.get("transforms") or []
-        updates["pipeline"] = {"transforms": [*own, *extra]}
+        updates["pipeline"] = {"transforms": [*(prepends or []), *own, *extra]}
     return OmegaConf.merge(dataset_cfg, updates) if updates else dataset_cfg
 
 

@@ -25,7 +25,7 @@ import torch
 from physicsnemo import Module
 from physicsnemo.experimental.models.ab_upt import ABUPT, ABUPTContext
 from physicsnemo.experimental.models.ab_upt.model import _AnchorBlock
-from test.common import (
+from physicsnemo.testing.common import (
     validate_amp,
     validate_checkpoint,
     validate_combo_optims,

@@ -38,7 +38,7 @@
 ### template may switch with `override /scheduler@training.scheduler: <name>`.
 defaults:
   - base
-  - scheduler@training.scheduler: step_lr
+  - scheduler@training.scheduler: warmup_cosine
   - _self_
   - model: geotransolver_volume
 

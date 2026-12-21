@@ -39,6 +39,16 @@ from physicsnemo.domain_parallel.shard_utils.ring import (
     finish_ring_iteration,
     perform_ring_iteration_funcol,
 )
+from physicsnemo.utils._chunked_sdpa import (
+    _chunked_decode_local,
+    _encode_local_bwd,
+    _encode_local_fwd,
+    _kernel_output_layout,
+    _lse_kernel_layout,
+    _num_chunks,
+    _select_encode_backend,
+    _split_kernel_lse,
+)
 
 aten = torch.ops.aten
 
@@ -68,31 +78,6 @@ def _apply_autocast(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return tensors
     dtype = torch.get_autocast_dtype(device_type)
     return tuple(t.to(dtype) if t.is_floating_point() else t for t in tensors)
-
-
-def _kernel_output_layout(t: torch.Tensor) -> torch.Tensor:
-    r"""Return ``t`` in the attention kernels' output memory layout.
-
-    The efficient-attention kernels write their ``(B, H, S, D)`` output with
-    ``(B, S, H, D)``-contiguous memory. In half precision the backward kernel
-    computes ``delta = rowsum(dO * O)`` itself and reads ``O`` assuming that
-    layout, so a saved output in plain ``(B, H, S, D)``-contiguous order gives
-    garbage dQ/dK (dV is unaffected); fp32 computes ``delta`` with strided ops
-    and does not care. Elementwise products of the kernel output keep the
-    layout, but collectives return contiguous tensors. No copy if ``t`` is
-    already in that layout.
-
-    Parameters
-    ----------
-    t : torch.Tensor
-        ``(B, H, S, D)`` attention output.
-
-    Returns
-    -------
-    torch.Tensor
-        Same values, ``(B, S, H, D)``-contiguous memory viewed as ``(B, H, S, D)``.
-    """
-    return t.transpose(1, 2).contiguous().transpose(1, 2)
 
 
 def add_log_sumexp(
@@ -219,21 +204,6 @@ def _ring_mask_block(
     return torch.nn.functional.pad(block, (0, -n % 16))[..., :n]
 
 
-def _lse_for_backward(raw_lse: torch.Tensor, global_lse: torch.Tensor) -> torch.Tensor:
-    r"""Combined log-sum-exp (``(B, H, S, 1)``) in the kernel's own layout.
-
-    The kernel pads the query dim of its log-sum-exp to an alignment multiple
-    and its backward reads that layout: embed the combined values in the valid
-    region of a block-kernel ``raw_lse``.
-    """
-    s_q = global_lse.shape[2]
-    if raw_lse.shape[-1] == s_q:
-        return global_lse.squeeze(-1)
-    out = raw_lse.clone()
-    out[..., :s_q] = global_lse.squeeze(-1)
-    return out
-
-
 class RingSDPA(torch.autograd.Function):
     r"""Performs scaled dot product attention on sharded Q, K, V.
 
@@ -345,8 +315,8 @@ class RingSDPA(torch.autograd.Function):
 
                 # Newer torch pads log_sumexp's query dim to a 32-element alignment;
                 # slice back to the real query length before it broadcasts against output.
-                raw_lse = log_sumexp
-                log_sumexp = log_sumexp[..., : output.shape[2]].unsqueeze(-1)
+                log_sumexp, lse_layout = _split_kernel_lse(log_sumexp, output.shape[2])
+                log_sumexp = log_sumexp.unsqueeze(-1)
                 log_output = torch.log(torch.abs(output))
                 sign_output = torch.sign(output)
 
@@ -375,7 +345,7 @@ class RingSDPA(torch.autograd.Function):
             )
         )
 
-        lse = _lse_for_backward(raw_lse, global_log_sumexp)
+        lse = _lse_kernel_layout(global_log_sumexp.squeeze(-1), lse_layout)
         return stable_output, lse, philox_seed, philox_offset
 
     @staticmethod
@@ -644,8 +614,8 @@ class RingSDPABlocking(torch.autograd.Function):
 
             # Add an extra dimension to the log_sumexp. Newer torch pads its query dim to a
             # 32-element alignment, so slice back to the real query length first.
-            raw_lse = log_sumexp
-            log_sumexp = log_sumexp[..., : output.shape[2]].unsqueeze(-1)
+            log_sumexp, lse_layout = _split_kernel_lse(log_sumexp, output.shape[2])
+            log_sumexp = log_sumexp.unsqueeze(-1)
             log_output = torch.log(torch.abs(output))
             sign_output = torch.sign(output)
 
@@ -678,7 +648,7 @@ class RingSDPABlocking(torch.autograd.Function):
             )
         )
 
-        lse = _lse_for_backward(raw_lse, global_log_sumexp)
+        lse = _lse_kernel_layout(global_log_sumexp.squeeze(-1), lse_layout)
         return stable_output, lse, philox_seed, philox_offset
 
     @staticmethod
@@ -908,6 +878,35 @@ def ring_sdpa(
     return x
 
 
+def _replicated_q_sdpa_backend(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> str:
+    r"""Choose the local kernel for :class:`ReplicatedQSDPA`.
+
+    cuDNN or flash attention is used when PyTorch would pick it for plain SDPA
+    on these inputs (``_select_encode_backend``), following PyTorch's backend
+    priority order, its cuDNN and flash-attention checks for this device,
+    deterministic mode, and an enclosing ``sdpa_kernel`` context. The direct
+    cuDNN and flash kernels need CUDA fp16/bf16 inputs with equal head dims
+    (<= 256, a multiple of 8). In every other case, including where PyTorch
+    would pick the math backend, the memory-efficient kernel is used.
+
+    The decision uses tensor metadata only and is cached per configuration;
+    under ``torch.compile`` it is a trace-time constant (no graph break).
+
+    Returns
+    -------
+    str
+        ``"cudnn"``, ``"flash"`` or ``"efficient"``.
+    """
+    return _select_encode_backend(
+        q.device.type,
+        q.device.index,
+        (q.dtype, k.dtype, v.dtype),
+        (int(q.shape[-1]), int(k.shape[-1]), int(v.shape[-1])),
+    )
+
+
 class ReplicatedQSDPA(torch.autograd.Function):
     r"""SDPA with replicated queries against sequence-sharded keys/values.
 
@@ -917,8 +916,13 @@ class ReplicatedQSDPA(torch.autograd.Function):
     flash-attention reduction: gather the per-block normalizers, form the
     global log-sum-exp, rescale each partial output, and all-reduce.
 
+    The local kernel is cuDNN, flash or memory-efficient attention, per
+    :func:`_replicated_q_sdpa_backend`. The local block is itself split along
+    its K/V length into chunks that run as extra heads and are merged with the
+    same log-sum-exp combine (see ``_encode_local_fwd``), so a long
+    local block keeps the GPU busy even when the number of queries is small.
     The backward mirrors :class:`RingSDPABlocking`'s per-block step: the
-    efficient-attention backward kernel with the *global* output and
+    matching backward kernel, run unchunked, with the *global* output and
     log-sum-exp against the *local* K/V block yields exact block gradients.
     ``grad_q`` is a sum of per-block contributions (all-reduce); ``grad_k`` /
     ``grad_v`` stay local to the block.
@@ -934,30 +938,34 @@ class ReplicatedQSDPA(torch.autograd.Function):
         v: torch.Tensor,
         mesh: DeviceMesh,
         attn_args: dict,
+        backend: str,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         r"""Compute the combined attention output over all K/V blocks.
+
+        ``backend`` is ``"cudnn"``, ``"flash"`` or ``"efficient"``, chosen by
+        the caller with :func:`_replicated_q_sdpa_backend`.
 
         Returns ``(output, global_log_sumexp, philox_seed, philox_offset)``;
         the extras are consumed by backward and marked non-differentiable.
         """
-        (
-            output,
-            log_sumexp,
-            philox_seed,
-            philox_offset,
-        ) = aten._scaled_dot_product_efficient_attention(
+        # Dropout and causal masking are rejected upstream, so splitting the
+        # local K/V block into chunks is always valid here.
+        num_chunks = _num_chunks(
+            q.shape[0], q.shape[1], k.shape[2], q.shape[2], q.device
+        )
+        # ``valid_lse`` is the plain fp32 (B, H, S_q) log-sum-exp. For
+        # bf16/fp16 inputs the local output stays fp32 too, so the result is
+        # rounded only once, after the cross-rank merge.
+        half = q.dtype in (torch.float16, torch.bfloat16)
+        output, valid_lse, philox_seed, philox_offset, lse_layout = _encode_local_fwd(
             q,
             k,
             v,
-            None,
-            compute_log_sumexp=True,
-            **attn_args,
+            backend,
+            num_chunks,
+            scale=attn_args["scale"],
+            out_dtype=torch.float32 if half else None,
         )
-
-        # The kernel pads log_sumexp's sequence dim to an alignment multiple;
-        # combine over the valid region only.
-        s_q = q.shape[2]
-        valid_lse = log_sumexp[..., :s_q]
 
         mesh_size = mesh.size(0)
         gathered_lse = funcol.all_gather_single(
@@ -973,34 +981,28 @@ class ReplicatedQSDPA(torch.autograd.Function):
         global_output = funcol.all_reduce(rescaled, "sum", (mesh, 0))
         if isinstance(global_output, funcol.AsyncCollectiveTensor):
             global_output = global_output.wait()
-        # log_sumexp is fp32, so ``rescaled`` is fp32 for bf16/fp16 inputs. The
-        # backward kernel requires output and q in the same dtype; without this
-        # cast a bf16 model gets garbage gradients.
-        # all_reduce hands back a plain contiguous tensor; the saved output
-        # must be in the kernel's layout for the half-precision backward.
-        global_output = _kernel_output_layout(global_output.to(output.dtype))
+        # The merge ran in fp32. The backward kernel requires output and q in
+        # the same dtype (without this cast a bf16 model gets garbage
+        # gradients), and all_reduce hands back a plain contiguous tensor:
+        # cast once and match the forward kernel's output layout.
+        global_output = _kernel_output_layout(global_output.to(q.dtype), like=output)
 
-        # The backward kernel expects log_sumexp in the forward kernel's
-        # (padded) layout: embed the combined values in the valid region and
-        # leave the padding as-is.
-        if log_sumexp.shape[-1] != s_q:
-            lse_for_backward = log_sumexp.clone()
-            lse_for_backward[..., :s_q] = global_log_sumexp
-        else:
-            lse_for_backward = global_log_sumexp
+        # The backward kernel expects log_sumexp in the forward kernel's layout.
+        lse_for_backward = _lse_kernel_layout(global_log_sumexp, lse_layout)
 
         return global_output, lse_for_backward, philox_seed, philox_offset
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
         r"""Save inputs and the combined stats for the backward pass."""
-        q, k, v, mesh, attn_args = inputs
+        q, k, v, mesh, attn_args, backend = inputs
         global_output, global_log_sumexp, philox_seed, philox_offset = output
         ctx.save_for_backward(
             q, k, v, global_output, global_log_sumexp, philox_seed, philox_offset
         )
         ctx.mesh = mesh
         ctx.attn_args = attn_args
+        ctx.backend = backend
         ctx.mark_non_differentiable(global_log_sumexp, philox_seed, philox_offset)
 
     @staticmethod
@@ -1010,26 +1012,23 @@ class ReplicatedQSDPA(torch.autograd.Function):
         _grad_log_sumexp: torch.Tensor | None = None,
         _grad_philox_seed: torch.Tensor | None = None,
         _grad_philox_offset: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None, None, None]:
         q, k, v, output, log_sumexp, philox_seed, philox_offset = ctx.saved_tensors
 
-        (
-            grad_q,
-            grad_k,
-            grad_v,
-            _grad_attn_mask,
-        ) = aten._scaled_dot_product_efficient_attention_backward(
-            grad_output.contiguous(),
+        # Unchunked: the backward kernels already parallelize over the K/V
+        # blocks, and the global output / log-sum-exp make each local block's
+        # gradient exact.
+        grad_q, grad_k, grad_v = _encode_local_bwd(
+            grad_output,
             q,
             k,
             v,
-            None,
             output,
             log_sumexp,
             philox_seed,
             philox_offset,
-            grad_input_mask=(True, True, True, False),
-            **ctx.attn_args,
+            ctx.backend,
+            scale=ctx.attn_args["scale"],
         )
 
         # Every K/V block contributes to the (replicated) queries' gradient.
@@ -1040,7 +1039,7 @@ class ReplicatedQSDPA(torch.autograd.Function):
         # The backward kernel returns grads in its BSHD layout; the upstream
         # graph folded contiguous forward tensors, so hand back grads in the
         # layout it recorded against.
-        return grad_q, grad_k.contiguous(), grad_v.contiguous(), None, None
+        return grad_q, grad_k.contiguous(), grad_v.contiguous(), None, None, None
 
 
 def sdpa_wrapper(
@@ -1181,7 +1180,22 @@ def sdpa_wrapper(
             local_k = GradReducer.apply(local_k, q._spec)
             local_v = GradReducer.apply(local_v, q._spec)
 
-        local_output = torch.nn.functional.scaled_dot_product_attention(
+        # When N_local >> S_kv (e.g. FLARE decode), unchunked SDPA backward
+        # parallelizes over K/V blocks (B * H CTAs), leaving SMs idle.
+        # The chunked decode folds chunks of N_local into the head dim and
+        # falls back to plain SDPA for a mask, dropout, small N_local or
+        # S_kv > 256. Different ranks may pick different chunk counts on
+        # uneven shards; this is safe because forward is local and
+        # GradReducer all-reduces (B, H, S_kv, D) gradients after local chunk
+        # reduction. The local tensors are stand-ins (FakeTensor /
+        # FunctionalTensor) under torch.compile, hence the entry point without
+        # the sharded-input check.
+        local_sdpa = (
+            _chunked_decode_local
+            if q_sharded
+            else torch.nn.functional.scaled_dot_product_attention
+        )
+        local_output = local_sdpa(
             ContiguousGrad.apply(q.to_local()),
             ContiguousGrad.apply(local_k),
             ContiguousGrad.apply(local_v),
@@ -1238,14 +1252,18 @@ def sdpa_wrapper(
         raise MissingShardPatch(
             "dropout is not supported with replicated q and sharded k/v"
         )
+    lq, lk, lv = _apply_autocast(
+        q.to_local().contiguous(),
+        k.to_local().contiguous(),
+        v.to_local().contiguous(),
+    )
     local_output, _lse, _seed, _offset = ReplicatedQSDPA.apply(
-        *_apply_autocast(
-            q.to_local().contiguous(),
-            k.to_local().contiguous(),
-            v.to_local().contiguous(),
-        ),
+        lq,
+        lk,
+        lv,
         mesh,
         kwargs,
+        _replicated_q_sdpa_backend(lq, lk, lv),
     )
     return wrap_output_like_q(local_output)
 

@@ -1,0 +1,262 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""SHIFT-SUV's CFD box, which the case files do not store: ``AddBoxBoundaries``
+builds it from the dataset files' ``domain_box`` constants, and
+``isla_surface_shift_suv.yaml`` adds it to the samples as their first transform."""
+
+from pathlib import Path
+
+import hydra
+import pytest
+import torch
+from collate import build_collate_fn
+from datasets import apply_model_config, build_dataset, load_dataset_config
+from domain_transforms import AddBoxBoundaries
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+from output_normalize import normalize_output_to_tensordict, resolve_output_layout
+
+from physicsnemo.datapipes.protocols import DatasetBase
+from physicsnemo.mesh import DomainMesh, Mesh
+
+_RECIPE_ROOT = Path(__file__).resolve().parents[1]
+
+#: SHIFT-SUV's CFD box and its pieces, as the dataset files store them.
+SUV_BOX = [[-40.0, 80.0], [-20.0, 20.0], [-0.024, 19.976]]
+SUV_FACES = {
+    "inlet": ["x_min"],
+    "outlet": ["x_max"],
+    "floor": ["z_min"],
+    "side_walls": ["y_min", "y_max"],
+    "roof": ["z_max"],
+}
+
+
+def _suv_vehicle(n_cells: int = 30) -> Mesh:
+    """A random vehicle surface with SHIFT-SUV's raw field names, inside the box."""
+    g = torch.Generator().manual_seed(0)
+    return Mesh(
+        points=torch.rand(3 * n_cells, 3, generator=g) * torch.tensor([4.6, 2.0, 1.6])
+        + torch.tensor([-0.8, -1.0, -0.0228]),
+        cells=torch.arange(3 * n_cells).reshape(n_cells, 3),
+        cell_data={
+            "pressure_average": torch.randn(n_cells, generator=g) + 101325.0,
+            "wall_shear_stress_average": torch.randn(n_cells, 3, generator=g),
+        },
+        global_data={"TimeValue": torch.tensor(0.0)},
+    )
+
+
+def test_add_box_boundaries_builds_the_closed_box_into_the_fluid():
+    """On a bare surface the transform returns a DomainMesh with the surface as
+    its interior and the six faces as the named boundaries: each a 20 x 20 grid
+    (722 triangles) on its plane, every normal into the box, together covering
+    the box's surface once."""
+    vehicle = _suv_vehicle()
+    out = AddBoxBoundaries(bounds=SUV_BOX, faces=SUV_FACES)(vehicle)
+    assert isinstance(out, DomainMesh)
+    assert torch.equal(out.interior.points, vehicle.points)
+    assert torch.equal(out.global_data["TimeValue"], torch.tensor(0.0))
+    assert set(out.boundary_names) == set(SUV_FACES)
+    box = torch.tensor(SUV_BOX)
+    centre = box.mean(dim=1)
+    area = 0.0
+    for name, faces in SUV_FACES.items():
+        b = out.boundaries[name]
+        assert b.n_cells == 722 * len(faces) and b.n_points == 400 * len(faces)
+        for f in faces:
+            axis, side = "xyz".index(f[0]), 0 if f.endswith("min") else 1
+            assert int((b.points[:, axis] == box[axis, side]).sum()) == 400
+        ### Into the box: each normal is its face's axis, signed toward the centre.
+        inward = ((centre - b.cell_centroids) * b.cell_normals).sum(dim=1)
+        assert bool((inward > 0).all())
+        torch.testing.assert_close(
+            b.cell_normals.abs().max(dim=1).values, torch.ones(b.n_cells)
+        )
+        assert bool((b.points >= box[:, 0]).all() and (b.points <= box[:, 1]).all())
+        area += float(b.cell_areas.double().sum())
+    ext = (box[:, 1] - box[:, 0]).double()
+    total = 2 * float(ext[0] * ext[1] + ext[1] * ext[2] + ext[0] * ext[2])
+    assert area == pytest.approx(total, rel=1e-6)
+    inlet = out.boundaries["inlet"].points
+    assert torch.equal(torch.unique(inlet[:, 1]), torch.linspace(-20.0, 20.0, 20))
+    assert torch.equal(torch.unique(inlet[:, 2]), torch.linspace(-0.024, 19.976, 20))
+
+
+def test_add_box_boundaries_on_a_domain_and_what_it_refuses():
+    """On a DomainMesh the faces join its boundaries, built once and given the
+    sample's dtype. A name it has, a face missing or held twice, and an empty
+    box are refused."""
+    t = AddBoxBoundaries(bounds=SUV_BOX, faces=SUV_FACES, n_per_side=(3, 4))
+    vehicle = _suv_vehicle()
+    domain = DomainMesh(
+        interior=Mesh(points=vehicle.points[:0]), boundaries={"vehicle": vehicle}
+    )
+    both = t.apply_to_domain(domain)
+    assert set(both.boundary_names) == {"vehicle", *SUV_FACES}
+    assert both.boundaries["roof"].n_cells == 2 * 2 * 3
+    assert torch.equal(both.boundaries["vehicle"].points, vehicle.points)
+    roof = both.boundaries["roof"].points
+    assert t(vehicle).boundaries["roof"].points.data_ptr() == roof.data_ptr()
+    wide = t(vehicle.to(torch.float64)).boundaries["roof"]
+    assert wide.points.dtype == torch.float64 and wide.cells.dtype == torch.long
+    assert torch.equal(wide.points, roof.double())
+    ### Each device and dtype gets its copy once, not one per sample.
+    again = t(vehicle.to(torch.float64)).boundaries["roof"]
+    assert again.points.data_ptr() == wide.points.data_ptr()
+    ### ...but each sample's face meshes are its own: a field written into one
+    ### sample's face does not reach the next sample.
+    again.cell_data["tag"] = torch.ones(again.n_cells)
+    assert "tag" not in t(vehicle.to(torch.float64)).boundaries["roof"].cell_data.keys()
+    with pytest.raises(ValueError, match="exist already"):
+        t.apply_to_domain(both)
+    with pytest.raises(ValueError, match="exactly once"):
+        AddBoxBoundaries(bounds=SUV_BOX, faces={**SUV_FACES, "roof": ["z_min"]})
+    with pytest.raises(ValueError, match="exactly once"):
+        AddBoxBoundaries(
+            bounds=SUV_BOX, faces={k: v for k, v in SUV_FACES.items() if k != "roof"}
+        )
+    with pytest.raises(ValueError, match="min < max"):
+        AddBoxBoundaries(bounds=[[0.0, 0.0], [0.0, 1.0], [0.0, 1.0]], faces=SUV_FACES)
+    with pytest.raises(ValueError, match="must define domain_box"):
+        AddBoxBoundaries(bounds=None, faces=None)
+
+
+def _sample(ds_cfg, augment: bool = True) -> DomainMesh:
+    dataset = build_dataset(ds_cfg, augment=augment, device=None, num_workers=1)
+    try:
+        dataset.set_generator(torch.Generator().manual_seed(0))
+        domain, _ = dataset[0]
+    finally:
+        DatasetBase.close(dataset)
+    return domain
+
+
+@pytest.mark.parametrize("variant", ["estate", "fastback"])
+def test_isla_shift_suv_config_moves_the_box_with_the_vehicle(tmp_path, variant):
+    """isla_surface_shift_suv.yaml adds the dataset file's box as the first
+    transform, before the dataset's own. Through the whole chain, augmentations
+    included, the box undergoes the vehicle's rigid motion and scaling, and one
+    ISLA forward reads it. Without the model config, the sample holds the same
+    vehicle and nothing else (compared without the random draws, whose
+    generators MeshDataset forks one per transform)."""
+    vehicle = _suv_vehicle(n_cells=2000)
+    source = DomainMesh(
+        interior=Mesh(points=torch.zeros(0, 3)),
+        boundaries={"vehicle": vehicle},
+        global_data={
+            "U_inf": torch.tensor([30.0, 0.0, 0.0]),
+            "rho_inf": torch.tensor(1.225),
+            "p_inf": torch.tensor(101325.0),
+            "L_ref": torch.tensor(4.6),
+        },
+    )
+    path = tmp_path / variant / "run_00001" / "domain.pdmsh"
+    path.parent.mkdir(parents=True)
+    source.save(path)
+    dataset_name = f"shift_suv_{variant}_surface"
+    plain = OmegaConf.merge(
+        load_dataset_config(_RECIPE_ROOT / "datasets" / f"{dataset_name}.yaml"),
+        {"dataset_paths": {"shift_suv": str(tmp_path)}, "sampling_resolution": 1500},
+    )
+    assert OmegaConf.to_container(plain.domain_box) == {
+        "bounds": SUV_BOX,
+        "faces": SUV_FACES,
+    }
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(
+            config_name="train",
+            overrides=["model=isla_surface_shift_suv", f"dataset={dataset_name}"],
+        )
+    ### The recipe config holds no box, so it resolves to null there.
+    first = OmegaConf.to_container(cfg.dataset_prepend_transforms, resolve=True)
+    assert first[0]["bounds"] is None
+
+    adapted = apply_model_config(plain, cfg)
+    box_cfg, *rest = OmegaConf.to_container(adapted.pipeline.transforms, resolve=True)
+    assert box_cfg.pop("_target_").endswith(".AddBoxBoundaries")
+    assert box_cfg == {"bounds": SUV_BOX, "faces": SUV_FACES}
+    assert rest == OmegaConf.to_container(plain.pipeline.transforms, resolve=True)
+    whole = {"sampling_resolution": 2000}  # no subsampling
+    theirs = _sample(OmegaConf.merge(plain, whole), augment=False)
+    ours = _sample(OmegaConf.merge(adapted, whole), augment=False)
+    assert theirs.boundary_names == ["vehicle"]
+    assert set(ours.boundary_names) == {"vehicle", *SUV_FACES}
+    for a, b in (
+        (ours.interior, theirs.interior),
+        (ours.boundaries["vehicle"], theirs.boundaries["vehicle"]),
+    ):
+        assert torch.equal(a.points, b.points) and torch.equal(a.cells, b.cells)
+        for data in ("point_data", "cell_data", "global_data"):
+            ref = getattr(b, data)
+            if data == "global_data":
+                ### CenterMesh stores the center on what it centers: the vehicle
+                ### Mesh, which keeps a copy, or here the DomainMesh the box made.
+                ref = ref.exclude("center")
+            assert set(getattr(a, data).keys()) == set(ref.keys())
+            for k, v in ref.items():
+                assert torch.equal(getattr(a, data)[k], v), (data, k)
+    assert set(ours.global_data.keys()) == set(theirs.global_data.keys())
+    for k, v in theirs.global_data.items():
+        assert torch.equal(ours.global_data[k], v), k
+
+    domain = _sample(adapted)
+    assert set(domain.boundary_names) == {"vehicle", *SUV_FACES}
+    out_vehicle = domain.boundaries["vehicle"]
+    torch.testing.assert_close(domain.interior.points, out_vehicle.cell_centroids)
+
+    box = AddBoxBoundaries(bounds=SUV_BOX, faces=SUV_FACES)(vehicle)
+    names = sorted(SUV_FACES)
+    for n in names:
+        assert domain.boundaries[n].n_cells == box.boundaries[n].n_cells
+    raw = torch.cat([box.boundaries[n].points for n in names]).double()
+    out = torch.cat([domain.boundaries[n].points for n in names]).double()
+    ### The similarity out = s R raw + t, fitted on the box (Kabsch with scale).
+    rc, oc = raw - raw.mean(0), out - out.mean(0)
+    u, sv, vt = torch.linalg.svd(rc.T @ oc)
+    rot = (u @ vt).T
+    scale = sv.sum() / rc.square().sum()
+    shift = out.mean(0) - scale * raw.mean(0) @ rot.T
+    torch.testing.assert_close(scale * raw @ rot.T + shift, out, atol=1e-4, rtol=0)
+    torch.testing.assert_close(
+        scale, torch.tensor(1 / 4.6, dtype=scale.dtype), atol=1e-6, rtol=0
+    )  # 1 / L_ref
+    mapped = scale * vehicle.points.double() @ rot.T + shift
+    nearest = torch.cdist(out_vehicle.points.double(), mapped).min(dim=1).values
+    assert nearest.max() < 1e-5
+
+    targets = OmegaConf.to_container(plain.targets)
+    collate = build_collate_fn(
+        input_type="mesh",
+        forward_kwargs_spec=OmegaConf.to_container(cfg.forward_kwargs, resolve=True),
+        target_config=targets,
+    )
+    batch = collate([(domain, {})])
+    small = OmegaConf.merge(
+        cfg.model, {"hidden": 16, "n_layers": 1, "n_slices": 4, "compile_blocks": False}
+    )
+    model = hydra.utils.instantiate(small, _convert_="partial")
+    with torch.no_grad():
+        output = model(**batch["forward_kwargs"])
+    pred = normalize_output_to_tensordict(
+        output, targets, "mesh", targets=batch["targets"], **resolve_output_layout(cfg)
+    )
+    for name in targets:
+        assert pred[name].shape == batch["targets"][name].shape
+        assert bool(torch.isfinite(pred[name]).all())

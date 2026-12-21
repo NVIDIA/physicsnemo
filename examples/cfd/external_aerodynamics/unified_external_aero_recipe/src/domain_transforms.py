@@ -1,0 +1,184 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Boundaries of the flow domain that a case file does not store.
+
+- :class:`AddBoxBoundaries`: the faces of a box-shaped domain (SHIFT-SUV's
+  CFD box), built from constants.
+
+Recipe-local module registered into the global datapipe component registry
+so the classes can be referenced via ``${dp:...}`` short names in Hydra
+YAML configs. Import this module before Hydra instantiation
+(``src/datasets.py`` does this at import time).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import torch
+
+from physicsnemo.datapipes.registry import register
+from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
+from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.primitives.planar import structured_grid
+
+_BOX_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+
+
+def _box_face(bounds: torch.Tensor, face: str, n_per_side: tuple[int, int]) -> Mesh:
+    """One face of the box ``bounds`` (``(3, 2)``, min and max per axis).
+
+    A structured grid of ``n_per_side`` points along its two in-plane axes (in
+    xyz order), two triangles per quad, every normal into the box.
+    """
+    axis, side = "xyz".index(face[0]), 0 if face.endswith("min") else 1
+    a, b = [i for i in range(3) if i != axis]
+    grid = structured_grid.load(
+        x_min=float(bounds[a, 0]),
+        x_max=float(bounds[a, 1]),
+        y_min=float(bounds[b, 0]),
+        y_max=float(bounds[b, 1]),
+        n_x=n_per_side[0],
+        n_y=n_per_side[1],
+        device=bounds.device,
+    )
+    points = torch.empty(grid.n_points, 3, dtype=bounds.dtype, device=bounds.device)
+    points[:, axis] = bounds[axis, side]
+    points[:, a], points[:, b] = grid.points[:, 0], grid.points[:, 1]
+    cells = grid.cells
+    p0, p1, p2 = points[cells[0]]
+    inward = 1.0 if side == 0 else -1.0
+    if float(torch.linalg.cross(p1 - p0, p2 - p0)[axis]) * inward < 0:
+        cells = cells[:, [0, 2, 1]]
+    return Mesh(points=points, cells=cells)
+
+
+@register()
+class AddBoxBoundaries(MeshTransform):
+    r"""Add the faces of a box-shaped flow domain as named boundaries.
+
+    For datasets whose case files store the body alone while the CFD domain
+    is a box. Each face is a structured grid of ``n_per_side`` points along
+    its two in-plane axes, triangulated, with every normal into the box (the
+    fluid). ``faces`` names each boundary and the faces it holds (several
+    faces merge into one mesh). It must hold each of the six faces exactly
+    once, so the box is closed.
+
+    On a :class:`~physicsnemo.mesh.DomainMesh` the faces join its boundaries.
+    On a bare :class:`~physicsnemo.mesh.Mesh` the result is a ``DomainMesh``
+    with the mesh as its interior and the faces as its boundaries, the shape
+    that ``MeshReaderWithGlobalData`` returns with ``domain_boundaries``.
+    Apply it in the files' raw coordinates, before every pose, so that the
+    later transforms move the faces with the body (for example first in a
+    model config's ``dataset_prepend_transforms``). The faces are built
+    once, on CPU, and each sample gets them on its own device and dtype.
+
+    Parameters
+    ----------
+    bounds : sequence of sequence of float
+        ``[[x_min, x_max], [y_min, y_max], [z_min, z_max]]``.
+    faces : dict[str, sequence of str]
+        ``{boundary name: [face, ...]}``, each face one of ``x_min``,
+        ``x_max``, ``y_min``, ``y_max``, ``z_min``, ``z_max``.
+    n_per_side : sequence of int, default (20, 20)
+        Points along each in-plane axis of a face (722 triangles per face at
+        the default).
+
+    Raises
+    ------
+    ValueError
+        If ``bounds`` or ``faces`` is unset (a dataset file without
+        ``domain_box``), if ``bounds`` is not ``(3, 2)`` with min < max on
+        each axis, if ``faces`` does not hold each face exactly once, or, on
+        a ``DomainMesh``, if it has a boundary of one of the names already.
+    """
+
+    def __init__(
+        self,
+        bounds: Sequence[Sequence[float]],
+        faces: dict[str, Sequence[str]],
+        n_per_side: Sequence[int] = (20, 20),
+    ) -> None:
+        super().__init__()
+        if bounds is None or faces is None:
+            raise ValueError(
+                "AddBoxBoundaries: bounds and faces are unset; the dataset file "
+                "must define domain_box"
+            )
+        self.bounds = torch.tensor(bounds, dtype=torch.float32)
+        if tuple(self.bounds.shape) != (3, 2) or not bool(
+            (self.bounds[:, 0] < self.bounds[:, 1]).all()
+        ):
+            raise ValueError(
+                f"AddBoxBoundaries: bounds must be [[min, max]] * 3 with min < max, "
+                f"got {bounds!r}"
+            )
+        self.faces = {str(name): [str(f) for f in fs] for name, fs in faces.items()}
+        held = sorted(f for fs in self.faces.values() for f in fs)
+        if held != sorted(_BOX_FACES) or not all(self.faces.values()):
+            raise ValueError(
+                f"AddBoxBoundaries: faces must hold each of {list(_BOX_FACES)} "
+                f"exactly once, got {self.faces!r}"
+            )
+        self.n_per_side = (int(n_per_side[0]), int(n_per_side[1]))
+        self._meshes = {}
+        for name, fs in self.faces.items():
+            parts = [_box_face(self.bounds, f, self.n_per_side) for f in fs]
+            self._meshes[name] = parts[0] if len(parts) == 1 else Mesh.merge(parts)
+        ### The faces on each device and dtype that samples use, copied once.
+        self._placed: dict[tuple[torch.device, torch.dtype], dict[str, Mesh]] = {}
+
+    def _boundaries(self, like: torch.Tensor) -> dict[str, Mesh]:
+        key = (like.device, like.dtype)
+        if key not in self._placed:
+            self._placed[key] = {
+                name: m.to(device=like.device, dtype=like.dtype)
+                for name, m in self._meshes.items()
+            }
+        ### Each sample gets its own face meshes over the cached tensors, so a
+        ### later step that writes into one cannot reach the next sample.
+        return {name: m.with_data() for name, m in self._placed[key].items()}
+
+    def __call__(self, mesh: Mesh) -> DomainMesh:  # type: ignore[override]
+        """The mesh as the interior of a ``DomainMesh`` whose boundaries are the faces."""
+        return DomainMesh(
+            interior=mesh,
+            boundaries=self._boundaries(mesh.points),
+            global_data=mesh.global_data,
+        )
+
+    def apply_to_domain(self, domain: DomainMesh) -> DomainMesh:
+        """Add the faces beside the domain's boundaries."""
+        taken = [n for n in self.faces if n in domain.boundary_names]
+        if taken:
+            raise ValueError(f"AddBoxBoundaries: boundaries {taken!r} exist already")
+        return DomainMesh(
+            interior=domain.interior,
+            boundaries={
+                **{n: domain.boundaries[n] for n in domain.boundary_names},
+                **self._boundaries(domain.interior.points),
+            },
+            global_data=domain.global_data,
+        )
+
+    def extra_repr(self) -> str:
+        """The box, its named faces and the grid size."""
+        return (
+            f"bounds={self.bounds.tolist()}, faces={self.faces}, "
+            f"n_per_side={self.n_per_side}"
+        )

@@ -16,8 +16,6 @@
 
 import json
 import random
-import re
-import sys
 import zipfile
 from pathlib import Path
 
@@ -26,11 +24,10 @@ import torch
 import torch.nn as nn
 
 from physicsnemo.core.module import Module
-from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.models.flare import FLARE, FLAREPlusPlus
 from physicsnemo.nn import FLARE as FLAREAttention
 from physicsnemo.nn import FLAREPlusPlus as FLAREPlusPlusAttention
-from test.common import (
+from physicsnemo.testing.common import (
     check_ort_version,
     validate_amp,
     validate_checkpoint,
@@ -41,7 +38,7 @@ from test.common import (
     validate_onnx_export,
     validate_onnx_runtime,
 )
-from test.conftest import requires_module
+from physicsnemo.testing.pytest_plugin import requires_module
 
 
 def _assert_parameter_gradients_close(
@@ -92,25 +89,6 @@ def _load_or_create_output_reference(
         )
     reference = torch.load(reference_path, weights_only=True)
     return next(iter(reference.values())).to(output.device)
-
-
-def test_flare_legacy_checkpoint_class_path():
-    """Test resolving the model class path stored by experimental checkpoints."""
-    # Drop the cached legacy modules so the shim warning fires again.
-    for module_name in list(sys.modules):
-        if module_name.startswith("physicsnemo.experimental.models.flare"):
-            del sys.modules[module_name]
-
-    with pytest.warns(
-        LegacyFeatureWarning, match=re.escape("physicsnemo.models.flare")
-    ):
-        from physicsnemo.experimental.models.flare import FLARE as LegacyPackageFLARE
-        from physicsnemo.experimental.models.flare.flare import (
-            FLARE as LegacyModuleFLARE,
-        )
-
-    assert LegacyPackageFLARE is FLARE
-    assert LegacyModuleFLARE is FLARE
 
 
 @pytest.mark.parametrize(

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's own scales: the ISLA-local keys of the field declarations, and the per-case scales.
+r"""ISLA's own scales: the ISLA-local keys of the field declarations, and the per-case scales.
 
 Next to its rank spec, a field of a boundary condition's schema, of ``global_schema``
 or of ``output_schema`` may carry the keys of :data:`SCALE_KEYS`: ``units``,
@@ -51,7 +51,7 @@ SCALE_KEYS = ("units", DEFINES, "scale")
 
 
 def _check_local(kind: str, name: str, local: Mapping) -> dict:
-    """One field's ISLA-local keys, checked and made JSON-safe.
+    r"""One field's ISLA-local keys, checked and made JSON-safe.
     :func:`parse_scales` checks, against every field, that its ``units`` name
     defined scales."""
     where = f"{kind}[{name!r}]"
@@ -102,7 +102,7 @@ def _check_local(kind: str, name: str, local: Mapping) -> dict:
 
 
 def split_scale_keys(kind: str, specs):
-    """``specs`` without the ISLA-local keys, and those keys by dotted field name.
+    r"""``specs`` without the ISLA-local keys, and those keys by dotted field name.
 
     A field is a :class:`~physicsnemo.mesh.fields.RankSpec` or a mapping with a
     non-mapping ``rank``. Any other mapping is a group, whose fields take its name as
@@ -132,7 +132,7 @@ def split_scale_keys(kind: str, specs):
 
 
 def merged(schema, extras: Mapping):
-    """The declaration a checkpoint stores: the parsed ``schema`` (``None`` when
+    r"""The declaration a checkpoint stores: the parsed ``schema`` (``None`` when
     empty) with each field's ISLA-local keys merged back."""
     if not extras:
         return schema or None
@@ -140,7 +140,7 @@ def merged(schema, extras: Mapping):
 
 
 def check_output_stats(stats, output_schema) -> dict | None:
-    """``output_stats`` (``{name: {"mean", "std"}}``, the format of
+    r"""``output_stats`` (``{name: {"mean", "std"}}``, the format of
     ``NormalizeMeshFields.stats``; a ``type`` key is ignored) as JSON-safe floats.
     Each name must be a declared output and each std positive. The mean of a field
     of rank 1 or more must be zero, since a nonzero mean breaks rotation covariance."""
@@ -181,7 +181,7 @@ def check_output_stats(stats, output_schema) -> dict | None:
 
 @dataclass(frozen=True)
 class DeclaredScales:
-    """The scales the declarations define (:func:`parse_scales`), as the model uses
+    r"""The scales the declarations define (:func:`parse_scales`), as the model uses
     them. Per field, the units and the constant ``scale`` of the outputs, the rank-0
     globals and each condition's fields. The rank-1 sources of the one RMS scale (the
     boundary's ``(condition, field)`` pairs or one global) and its name. The rank-0
@@ -213,7 +213,7 @@ def parse_scales(
     boundary_schemas,
     global_schema,
 ) -> DeclaredScales:
-    """The opt-in scales (the ISLA module docstring, *Scales*) from the declarations'
+    r"""The opt-in scales (the ISLA module docstring, *Scales*) from the declarations'
     ISLA-local keys (``out_extras``, ``g_extras`` and ``b_extras`` by condition, from
     :func:`split_scale_keys`). Checks them against the parsed schemas: which ranks
     may define a scale or carry units and a constant, at most one RMS scale (from
@@ -355,7 +355,7 @@ def parse_scales(
 
 
 def scale_factor(units: Mapping | None, scales: Mapping):
-    """``prod_k scales[k] ** units[k]`` (``None`` for a dimensionless field)."""
+    r"""``prod_k scales[k] ** units[k]`` (``None`` for a dimensionless field)."""
     if not units:
         return None
     factor = None
@@ -366,7 +366,7 @@ def scale_factor(units: Mapping | None, scales: Mapping):
 
 
 def rms_moments(sources):
-    """``(sum a, sum a |v|^2, sum a v)`` in float64 over ``sources``, pairs of a
+    r"""``(sum a, sum a |v|^2, sum a v)`` in float64 over ``sources``, pairs of a
     per-cell vector field ``v (n, d)`` and the cells' measures ``a (n,)``."""
     s0 = s2 = s1 = 0.0
     for v, a in sources:
@@ -378,7 +378,7 @@ def rms_moments(sources):
 
 
 def length_unit(meshes: Sequence[Mesh], measures: Sequence[torch.Tensor]) -> torch.Tensor:
-    """The length unit of ``meshes``, shape ``(1, 1, 1)`` in their dtype: the RMS
+    r"""The length unit of ``meshes``, shape ``(1, 1, 1)`` in their dtype: the RMS
     pairwise distance of their piecewise-flat cells
     (:func:`~physicsnemo.experimental.models.isla._geometry.rms_pairwise_distance`).
     Each cell enters with its centroid, its measure (``measures``, one ``(n_cells,)``
@@ -402,12 +402,10 @@ def case_scales(
     A model needs these scales to make a case's fields dimensionless. They depend
     only on the posed problem: the boundary and the fields that define a scale.
     Another model, or a preprocessing step that makes its inputs dimensionless,
-    gets from this function the numbers ISLA uses. It is as experimental as ISLA,
-    and moves with it out of ``physicsnemo.experimental``: until then a recipe, a
-    script or an experimental model can import it, but ``physicsnemo.models``,
-    ``physicsnemo.datapipes`` and ``physicsnemo.mesh`` cannot, since the layer
-    contract of ``.importlinter`` keeps them from importing
-    ``physicsnemo.experimental``.
+    gets from this function the numbers ISLA uses. Like ISLA it is experimental: a
+    script or another experimental model can import it; ``physicsnemo.models``,
+    ``physicsnemo.datapipes`` and ``physicsnemo.mesh`` cannot (the layer contract
+    in ``.importlinter``).
 
     Parameters
     ----------
@@ -503,7 +501,7 @@ def case_scales(
 
 
 def _check_boundary_meshes(boundary_meshes) -> None:
-    """The mesh checks of ISLA's ``forward`` that need no model: a non-empty mapping
+    r"""The mesh checks of ISLA's ``forward`` that need no model: a non-empty mapping
     of ``Mesh``, each the boundary of its domain (``Mesh[d - 1, d]``), all with one
     ``d`` and one floating dtype."""
     if not isinstance(boundary_meshes, Mapping) or not boundary_meshes:
@@ -534,7 +532,7 @@ def _check_boundary_meshes(boundary_meshes) -> None:
 
 
 def _rms_scale(unit: str, source, present: Mapping) -> torch.Tensor:
-    """The measure-weighted RMS magnitude of the cell fields ``source`` (pairs of a
+    r"""The measure-weighted RMS magnitude of the cell fields ``source`` (pairs of a
     boundary of ``present``, name to ``(mesh, measures)``, and a field), pooled in
     ISLA's order: by boundary name, then as listed."""
 
@@ -570,7 +568,7 @@ def _rms_scale(unit: str, source, present: Mapping) -> torch.Tensor:
             )
         fields.append((v, measure))
     s0, s2, _ = rms_moments(fields)
-    if not (bool(s0 > 0) and bool(s2 > 0)):
+    if not bool((s0 > 0) & (s2 > 0)):
         raise ValueError(
             f"defines[{unit!r}]: the sources {given!r} have no cells, no measure or are zero "
             "everywhere: the scale is undefined"
@@ -579,7 +577,7 @@ def _rms_scale(unit: str, source, present: Mapping) -> torch.Tensor:
 
 
 def _global_scale(unit: str, name: str, global_data, like: torch.Tensor) -> torch.Tensor:
-    """The norm of the rank-1 global field ``name`` of ``global_data``, or the value of
+    r"""The norm of the rank-1 global field ``name`` of ``global_data``, or the value of
     a rank-0 one, rounded to ``like``'s dtype and then taken in float64."""
     where = f"defines[{unit!r}]: global_data[{name!r}]"
     if isinstance(global_data, Mapping) and not isinstance(global_data, TensorDict):

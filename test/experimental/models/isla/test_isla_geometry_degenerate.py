@@ -27,8 +27,8 @@ import pytest
 import torch
 
 from physicsnemo.experimental.models.isla import _geometry as geometry
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.mesh.primitives.surfaces import cube_surface
+from test.experimental.models.isla._geometry_cases import exact_boundary_geometry
 from test.experimental.models.isla._marks import DEVICES
 
 D = torch.float64

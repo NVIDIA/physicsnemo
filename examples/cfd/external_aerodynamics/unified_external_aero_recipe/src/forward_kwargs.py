@@ -24,10 +24,10 @@ Each model YAML supplies a `forward_kwargs:` block that maps the model's
 
 Spec value semantics:
 
-- Strings are dotted paths into the source, walked via getattr-then-getitem
-  (e.g., ``"interior.points"``, ``"boundaries.vehicle.cell_data.normals"``,
-  ``"global_data.U_inf"``). The empty string ``""`` and the literal ``"."``
-  resolve to the source itself.
+- Strings are dotted paths into the source (e.g., ``"interior.points"``,
+  ``"boundaries.vehicle.cell_data.normals"``, ``"global_data.U_inf"``), walked
+  via getattr-then-getitem, except that a TensorDict's own key comes first.
+  The empty string ``""`` and the literal ``"."`` resolve to the source itself.
 - Numbers (int / float / bool) become 0-d float32 tensors.
 - Lists trigger ``torch.cat`` along the last dim of the resolved entries
   (used for tensor-input models that want concatenated feature vectors).
@@ -96,6 +96,12 @@ def walk_path(source: Any, path: str) -> Any:
 
     obj = source
     for part in path.split("."):
+        ### A TensorDict's own key wins over its attributes, so a boundary or
+        ### field named like a TensorDict method (``floor``, ``max``) resolves
+        ### to its value.
+        if isinstance(obj, TensorDict) and part in obj.keys():
+            obj = obj[part]
+            continue
         try:
             obj = getattr(obj, part)
         except AttributeError:

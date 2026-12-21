@@ -34,11 +34,14 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
 
 from physicsnemo.core.version_check import OptionalImport
+from physicsnemo.utils._chunked_sdpa import (
+    _chunked_decode_sdpa,
+    _chunked_encode_sdpa,
+)
 
 from .physics_attention import _project_input
 
@@ -48,16 +51,6 @@ te = OptionalImport("transformer_engine.pytorch")
 # FLARE attention kernels, shared by both FLARE layer variants and GALE_FA.
 # The SDPA kernels take ``(B, H, S, D)`` tensors; the
 # Transformer Engine kernels take ``(B, S, H, D)`` (``bshd``) tensors.
-
-
-def _flare_attention(
-    q: Float[torch.Tensor, "B H S_q D"],
-    k: Float[torch.Tensor, "B H S_kv D"],
-    v: Float[torch.Tensor, "B H S_kv D"],
-    scale: float,
-) -> Float[torch.Tensor, "B H S_q D"]:
-    r"""One scaled dot-product attention pass on ``(B, H, S, D)`` tensors."""
-    return F.scaled_dot_product_attention(q, k, v, scale=scale)
 
 
 def _flare_attention_te(
@@ -95,8 +88,8 @@ def _flare_gather_scatter(
         Z = \mathrm{softmax}(Q K^\top s) V, \qquad
         Y = \mathrm{softmax}(K Q^\top s) Z.
     """
-    z = _flare_attention(q, k, v, scale)
-    return _flare_attention(k, q, z, scale)
+    z = _chunked_encode_sdpa(q, k, v, scale=scale)
+    return _chunked_decode_sdpa(k, q, z, scale=scale)
 
 
 def _flare_gather_scatter_te(
@@ -357,10 +350,10 @@ class _FLARELayerBase(nn.Module):
         r"""View a per-head vector ``(H,)`` so it broadcasts over the backend layout."""
         return t.view(1, 1, -1, 1) if self.use_te else t.view(1, -1, 1, 1)
 
-    def _attend(self, q, k, v) -> torch.Tensor:
+    def _encode(self, q, k, v) -> torch.Tensor:
         if self.use_te:
             return _flare_attention_te(q, k, v, self.attn_fn, self.heads)
-        return _flare_attention(q, k, v, self.scale)
+        return _chunked_encode_sdpa(q, k, v, scale=self.scale)
 
     def _gather_scatter(self, q, k, v) -> torch.Tensor:
         if self.use_te:
@@ -1063,13 +1056,13 @@ class FLAREPlusPlus(_FLARELayerBase):
         )
 
         seeds = self.q_seed.to(dtype=x.dtype).expand(x.shape[0], -1, -1, -1)
-        queries = F.scaled_dot_product_attention(
-            seeds, query_k, query_v, scale=self.scale
-        )
-        routed_values = F.scaled_dot_product_attention(
+        # Two encodes (M queries over N keys/values), then one decode (N
+        # queries over M keys/values), as in :func:`_flare_self_attention`.
+        queries = _chunked_encode_sdpa(seeds, query_k, query_v, scale=self.scale)
+        routed_values = _chunked_encode_sdpa(
             queries, physical_k, physical_v, scale=self.scale
         )
-        output = F.scaled_dot_product_attention(
+        output = _chunked_decode_sdpa(
             physical_k, queries, routed_values, scale=self.scale
         )
         return output, physical_k
@@ -1118,7 +1111,7 @@ class FLAREPlusPlus(_FLARELayerBase):
 
         # Query synthesis: normalized seeds attend over the tokens.
         q0 = self._latents(self.q0_norm(self.latent_q0).to(dtype=k0.dtype), batch)
-        q_dynamic = self._attend(q0, k0, v0)
+        q_dynamic = self._encode(q0, k0, v0)
 
         # Anchored mix in fp32: fixed queries plus the gated dynamic queries.
         q_fixed = self._latents(self.q_fixed_norm(self.latent_q_fixed).float(), 1)

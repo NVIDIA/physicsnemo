@@ -202,18 +202,6 @@ To ensure correct calculation of drag and lift, and accurate overall metrics, th
 | Mean    | 0.0191 |        0.0496 |       0.0775 |       0.1047 |       0.1191 |                      456.371 |                 51.6484 |                 453.193 |                  53.624 |        1.8114 |
 ```
 
-  <!-- Alternatively, the model can be used
-directly on `.vtp` or `.stl` files as shown in `inference_on_vtp.py`.  Note that the
-script contains several parameters from the DrivaerML dataset as hardcoded variable
-names: `CpMeanTrim`, `pMeanTrim`, `wallShearStressMeanTrim`, which are used to
-compute the L2 metrics on the inference outputs. -->
-
-<!-- In `inference_on_zarr.py`, the dataset examples are downsampled and preprocessed
-exactly as in the training script.  In `inference_on_vtp.py`, however, the entire
-mesh is processed.  To enable the mesh to fit into GPU memory, the mesh is chunked
-into pieces that are then processed, and recombined to form the prediction on the
-entire mesh.  The outputs are then saved to .vtp files for downstream analysis. -->
-
 ## Transolver++
 
 Transolver++ is supported with the `plus` flag to the model. In our experiments, we did not see gains, but you are welcome to try it and share your results with us on GitHub!
