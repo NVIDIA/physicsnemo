@@ -265,6 +265,15 @@ def test_an_error_removes_the_unpacked_surface(download, tmp_path, monkeypatch):
     assert not (tmp_path / case / "unpack.partial").exists()
 
 
+def test_an_archive_without_the_surface_is_refused(tmp_path):
+    """An archive that lacks the case's VTU fails with an error that names it."""
+    case = next(c for c, archive in CASES.items() if archive)
+    _write_case(tmp_path, case, archive=True)
+    tarfile.open(tmp_path / case / f"boundary_{case}.vtu.tgz", "w:gz").close()
+    with pytest.raises(FileNotFoundError, match=f"boundary_{case}.vtu is not in"):
+        convert_highlift.convert_case(tmp_path / case, tmp_path)
+
+
 def test_a_missing_csv_fails_before_the_surface(tmp_path, monkeypatch):
     """A case without its ``ref_values_<case>.csv`` fails before its surface
     is read."""
