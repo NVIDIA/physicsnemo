@@ -3,8 +3,10 @@ ISLA (Experimental)
 
 ISLA (Invariant Slice Attention) is a measure-aware slice-attention surrogate
 for steady boundary-value problems. It is :math:`E(d)`-equivariant (covariant
-under rotations, reflections, and translations) in any spatial dimension
-:math:`d \geq 2`.
+under rotations, reflections, and translations). Its surface task runs in any
+spatial dimension :math:`d \geq 2`. Its interior task runs in two and three
+dimensions and takes boundary inputs up to rank 1. Odd-parity outputs need two
+or three dimensions.
 
 Each boundary comes in as a named :class:`~physicsnemo.mesh.mesh.Mesh`, one per
 boundary condition. The problem data are *named fields of declared tensor
@@ -18,39 +20,31 @@ rank*, specified with the mesh library's
   velocity or a loaded face's traction. A no-slip wall declares none.
 
 A surface task predicts at the cells of named boundaries. An interior task
-predicts at points in the domain. Its only input for each point is the point's
-position: the model itself computes the point's distance and direction to the
-boundary. Both tasks output named fields of declared rank: scalars, vectors,
-and tensors up to rank 4.
+predicts at points in the domain. Its inputs at each point are the point's
+position and any declared prior fields (``prior_schema``). The model itself
+computes the point's distance and direction to the boundary. Both tasks output
+named fields of declared rank: scalars, vectors, and tensors up to rank 4.
 
 Each output field is covariant according to its rank. The attention uses only
 invariants of each cell's and each point's vectors, such as its position, its
 normal, and the global directions. The output heads rebuild each field from
-those vectors, so the network is exactly covariant by construction.
+those vectors, so that the network is exactly covariant by construction. The full
+model is exactly covariant, up to roundoff, except on some symmetric or nearly
+symmetric boundaries. This exception arises because the interior task draws its
+boundary tokens, and in three dimensions orders its distance search, in the
+boundary's canonical frame. The module docstring below (*Where the covariance is
+exact*) says where the model is exact and why.
 
-The interior task samples its boundary tokens (a subset of the boundary's
-cells) and builds its spatial trees in the boundary's canonical frame. That
-frame's axes are the principal axes of the cells' measure-weighted covariance,
-each signed by its third moment. A tie is a boundary whose canonical frame is
-not unique. It has either a symmetry that reverses a principal axis (a mirror
-plane, a twofold axis, or a center of symmetry) or equal spread along two
-principal axes.
-
-Away from a tie, the full model is exactly covariant, up to roundoff. Near a
-tie, roundoff can change the cells that an interior task samples, so its
-outputs agree only approximately. At a tie, a surface task stays exact. An
-interior task is exact at a tie only when all of the following hold:
-
-- ``n_boundary_tokens`` is at least the total cell count of the boundaries.
-- ``tree_read_theta`` is ``0``.
-- The boundary is closed.
-
-Otherwise, the interior task is approximate at a tie.
+Either task can also read a known approximation of its solution at its
+prediction points, such as a cheaper model's fields, declared in
+``prior_schema``. Each output named in ``prior_residual`` then adds its prior,
+optionally with a learned gain for each case (``prior_affine``), so that the
+network predicts the difference.
 
 ISLA is in ``physicsnemo.experimental.models.isla`` and can change between
 releases. The class docstring below documents its inputs and outputs, and the
-module docstring of ``physicsnemo.experimental.models.isla.model`` documents
-its design.
+module docstring of ``physicsnemo.experimental.models.isla.model`` gives an
+overview of its design.
 
 Citation
 --------
@@ -58,7 +52,7 @@ Citation
 The architecture and its guarantees are described in Peter Sharpe, *ISLA: A
 Coordinate-Free, Measure-Weighted Transformer for Boundary-Driven PDEs*, arXiv
 preprint `arXiv:2611.17141 <https://arxiv.org/abs/2611.17141>`__, 2026. If you
-use or extend ISLA, please cite:
+use or extend ISLA, cite:
 
 .. code-block:: bibtex
 
@@ -105,7 +99,7 @@ sphere as the body, and a plane below it as the floor:
 
 For an interior task, set ``interior=True`` and pass ``prediction_points``, a
 point-cloud ``Mesh`` or an ``(N, n_spatial_dims)`` tensor, instead of
-``prediction_boundaries``. Pass the boundaries at full resolution: the forward
+``prediction_boundaries``. Pass the boundaries at full resolution. The forward
 pass samples up to ``n_boundary_tokens`` of their cells as boundary tokens. Each
 prediction depends only on its own point and the boundary, so ``forward``
 runs a large request in chunks of points (``query_chunk_pairs``), and
@@ -133,7 +127,7 @@ points around the same body:
 
 The `unified external aerodynamics recipe
 <https://github.com/NVIDIA/physicsnemo/tree/main/examples/cfd/external_aerodynamics/unified_external_aero_recipe#isla>`_
-trains and evaluates ISLA on DrivAerML with three configurations:
+has ISLA configurations, among them three on DrivAerML:
 
 - ``isla_surface``: a surface task on the vehicle.
 - ``isla_volume``: an interior task.
@@ -145,13 +139,18 @@ Its README documents how the dataset maps to the model's inputs.
 .. autoclass:: physicsnemo.experimental.models.isla.ISLA
     :show-inheritance:
     :members:
-    :exclude-members: forward
+    :exclude-members: forward, MetaData
 
 .. automodule:: physicsnemo.experimental.models.isla.model
     :no-members:
 
-.. autoclass:: physicsnemo.experimental.models.isla.QueryChunks
+.. autoclass:: physicsnemo.experimental.models.isla.QueryChunks()
     :members:
-    :special-members: __call__
+
+    .. automethod:: __call__(start, stop)
 
 .. autofunction:: physicsnemo.experimental.models.isla.case_scales
+
+.. autoclass:: physicsnemo.experimental.models.isla.ISLAFallbackWarning
+
+.. autoclass:: physicsnemo.experimental.models.isla.ISLAReferencePathWarning

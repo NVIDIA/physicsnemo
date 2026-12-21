@@ -19,8 +19,8 @@ boundary read live.
 
 Every model here goes through ``live`` (``_meshes.py``), which seeds the boundary
 read's zero-initialized output projection, so each contract holds for a read that
-contributes. The read walks a forest of cluster trees built in the boundary's own
-frame at the opening angle ``TREE_READ_THETA``; the tests set the model's
+contributes. The read walks a forest of intrinsic trees (one per condition, split by
+the cells' own moments) at the opening angle ``TREE_READ_THETA``; the tests set the model's
 ``tree_read_theta`` to 0 for the exact read (every cell pair read). The in-model
 draw keeps ``n_boundary_tokens`` of the cells when the boundary has more. Each test
 states its property and the reason for its tolerance; every tolerance is absolute
@@ -28,17 +28,18 @@ states its property and the reason for its tolerance; every tolerance is absolut
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import physicsnemo.experimental.models.isla.model as isla_model
-from physicsnemo.experimental.models.isla import ISLA
+from physicsnemo.experimental.models.isla import ISLA, _geometry
 from physicsnemo.experimental.models.isla._tree_read import TREE_READ_THETA
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import EFFECTIVE_MEASURE_KEY
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
-from test.experimental.models.isla._marks import requires_cuda_triton
+from test.experimental.models.isla._marks import requires_cuda, requires_cuda_triton
 from test.experimental.models.isla._meshes import (
     cloud,
     law,
@@ -153,11 +154,11 @@ def test_renumbering_the_boundary_cells_changes_no_interior_prediction(
     theta, budget, monkeypatch
 ):
     """Renumbering the boundary's cells and vertices changes no interior prediction:
-    the draw keeps the same physical cells, the forest holds them in the same order
-    with the same nodes, every point's list names the same cells and nodes (bitwise,
-    the cells mapped through the renumbering), and the outputs agree to 1e-12 (the
-    only difference is the summation order of the frame's and the length unit's
-    sums). With ``budget`` below the cell count the draw subsamples."""
+    the draw keeps the same physical cells, the forest has the same nodes (as sets of
+    cells: a leaf holds its cells in token order, which follows the numbering), every
+    point reads the same cells and nodes, and the outputs agree to 1e-12 (the only
+    difference is the summation order). With ``budget`` below the cell count the draw
+    subsamples."""
     kw = {} if budget is None else {"n_boundary_tokens": budget}
     m = _model(theta=theta, **kw)
     seen = _spy(m, monkeypatch)
@@ -176,21 +177,27 @@ def test_renumbering_the_boundary_cells_changes_no_interior_prediction(
     pos0[old0] = torch.arange(k)
     map10 = pos0[old1]
     (f0,), (f1,) = (w.forests for w in seen["walks"])
-    assert torch.equal(map10[f1.cells], f0.cells)
-    for name in ("range_start", "range_count", "left", "right", "coherent"):
-        assert torch.equal(getattr(f1, name), getattr(f0, name)), name
-    (qi0, si0, n0), (qi1, si1, n1) = (w.lists[0] for w in seen["walks"])
-    si1 = torch.where(si1 < k, map10[si1.clamp(max=k - 1)], si1)
-    assert n0 == n1 and torch.equal(qi1, qi0)
-    if theta == 0.0:
-        ### the exact read lists each point's cells in token order, which follows the
-        ### numbering: the same pairs, compared as sets
-        def pairs(qi, si):
-            return (qi * (k + f0.n_nodes) + si).sort().values
 
-        assert torch.equal(pairs(qi1, si1), pairs(qi0, si0))
-    else:
-        assert torch.equal(si1, si0)
+    def node_sets(f, to):
+        return [
+            frozenset(to[f.cells[a : a + n]].tolist())
+            for a, n in zip(f.range_start.tolist(), f.range_count.tolist())
+        ]
+
+    s0, s1 = node_sets(f0, torch.arange(k)), node_sets(f1, map10)
+    assert sorted(map(sorted, s0)) == sorted(map(sorted, s1))
+    index0 = {v: i for i, v in enumerate(s0)}
+    node10 = torch.tensor([index0[v] for v in s1])
+    (qi0, si0, n0), (qi1, si1, n1) = (w.lists[0] for w in seen["walks"])
+    si1 = torch.where(
+        si1 < k, map10[si1.clamp(max=k - 1)], k + node10[(si1 - k).clamp(min=0)]
+    )
+    assert n0 == n1
+
+    def pairs(qi, si):
+        return (qi * (k + f0.n_nodes) + si).sort().values
+
+    assert torch.equal(pairs(qi1, si1), pairs(qi0, si0))
 
 
 @THETAS
@@ -246,9 +253,26 @@ def test_query_chunks_with_the_draw_active_equal_the_forward_pass(theta, monkeyp
         assert torch.allclose(p.grad, ref[name], rtol=1e-9, atol=1e-12 * scale), name
 
 
-@pytest.mark.parametrize("measures", ["effective", "geometric", "given_with_grad"])
+@pytest.mark.parametrize(
+    "measures, vectors",
+    [
+        ("effective", False),
+        ("geometric", False),
+        ("given_with_grad", True),
+        # each measure and each field set once above: the slow cases
+        *(
+            pytest.param(m, v, marks=pytest.mark.slow)
+            for m, v in [
+                ("given_with_grad", False),
+                ("effective", True),
+                ("geometric", True),
+            ]
+        ),
+    ],
+    ids=lambda v: {False: "plain", True: "boundary_vectors"}.get(v, v),
+)
 def test_query_chunks_carry_the_gradients_of_the_boundary_points_and_global_data(
-    measures,
+    measures, vectors
 ):
     """With the boundary points and the global direction requiring gradients, three
     chunks' backward passes and QueryChunks.backward give both inputs the gradients of
@@ -257,10 +281,19 @@ def test_query_chunks_carry_the_gradients_of_the_boundary_points_and_global_data
     With ``geometric`` measures (no ``_effective_measure``) the cells' measures are
     their areas, so the read's sources' log measures depend on the points too. With
     ``given_with_grad`` the given ``_effective_measure`` requires a gradient as well,
-    and gets the one of one forward pass."""
-    m = _model()
+    and gets the one of one forward pass. With ``boundary_vectors`` (a rank-1 field)
+    the clusters' means of the read's rank-1 inputs take the cells' weights' gradient
+    too, through a leaf of their own."""
+    extra = {"boundary_schemas": {"wall": {"u": {"rank": 1}}}} if vectors else {}
+    m = _model(**extra)
     mesh, drv, q = _case()
     cell_data = mesh.cell_data
+    if vectors:
+        u = torch.randn(
+            mesh.n_cells, 3, generator=torch.Generator().manual_seed(5), dtype=D
+        )
+        cell_data = cell_data.clone()
+        cell_data["u"] = u
     if measures == "geometric":
         cell_data = cell_data.exclude(EFFECTIVE_MEASURE_KEY)
 
@@ -295,6 +328,38 @@ def test_query_chunks_carry_the_gradients_of_the_boundary_points_and_global_data
     for got, ref in zip(grads(chunked=True), grads(chunked=False), strict=True):
         assert got is not None and float(ref.abs().max()) > 0
         assert torch.allclose(got, ref, rtol=0, atol=1e-12 * float(ref.abs().max()))
+
+
+@pytest.mark.parametrize("theta", [0.0, 1.0])
+def test_the_parameters_gradients_do_not_depend_on_the_points_requiring_one(theta):
+    """With a boundary vector field (rank-1 sources of the read, from a learned map):
+    every parameter's gradient is the same whether or not the prediction points require
+    a gradient, to 1e-12 of the largest (float64). The read's pair invariants take the
+    rank-1 inputs detached in both cases, so their map learns through the read's values
+    only."""
+    m = _model(theta=theta, boundary_schemas={"wall": {"u": {"rank": 1}}})
+    pts, nrm, w, drv = cloud(200, seed=4)
+    u = torch.randn(200, 3, generator=torch.Generator().manual_seed(5), dtype=D)
+    mesh = soup(pts, nrm, w, cell_data={"u": u})
+    q = pts[:60] + 0.3 * nrm[:60]
+
+    def grads(points_grad):
+        m.zero_grad()
+        x = q.clone().requires_grad_(points_grad)
+        out = m(
+            boundary_meshes={"wall": mesh},
+            prediction_points=points_mesh(x),
+            global_data={"g": drv},
+        )
+        sum(v.square().sum() for v in outputs(out).values()).backward()
+        return [p.grad for p in m.parameters()]
+
+    for got, want in zip(grads(True), grads(False)):
+        assert (got is None) == (want is None)
+        if want is not None:
+            assert torch.allclose(
+                got, want, rtol=0, atol=1e-12 * float(want.abs().max())
+            )
 
 
 def test_query_chunks_carry_the_prediction_points_gradient_through_the_read():
@@ -429,6 +494,352 @@ def test_forward_runs_its_points_in_chunks_of_at_most_query_chunk_pairs(
         assert torch.allclose(g, ref[name], rtol=1e-9, atol=1e-12 * scale), name
 
 
+def test_spans_by_memory_respect_the_budget_and_fall_with_it():
+    """``QueryChunks.spans(max_bytes=...)``: consecutive ranges from the start, each
+    predicted (``_chunk_bytes``) within the budget, the fewest so filled (one more
+    point would not fit), and never more ranges for more memory, in prediction and
+    in a training step's grad mode; a budget below one point raises
+    ``torch.OutOfMemoryError``. A chunk's predicted memory grows with its pairs and points, and is larger with a
+    gradient than without. A bound that is not a positive integer of pairs, or an
+    integer of bytes or ``"free"``, raises ``ValueError``."""
+    m = _model()
+    mesh, drv, q = _case()
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    chunks = m.query_chunks(**kw)
+    counts = chunks.pair_counts
+    cum = torch.cat([counts.new_zeros(1), counts.cumsum(0)]).tolist()
+    n = chunks.n_points
+    for grad in (False, True):
+        with torch.set_grad_enabled(grad):
+            whole, fixed = chunks._chunk_bytes(cum[-1], n), chunks._chunk_bytes(0, 0)
+            assert chunks._chunk_bytes(cum[-1] + 1, n) > whole
+            assert chunks._chunk_bytes(cum[-1], n + 1) > whole
+            with pytest.raises(torch.OutOfMemoryError, match="alone"):
+                chunks.spans(max_bytes=fixed)
+            sizes = []
+            for f in (0.1, 0.3, 0.5, 0.7, 0.9, 1.0, 2.0):
+                budget = fixed + int(f * (whole - fixed))
+                spans = chunks.spans(max_bytes=budget)
+                assert spans[0][0] == 0 and spans[-1][1] == n
+                assert all(b == a for (_, b), (a, _) in zip(spans, spans[1:]))
+                cost = [chunks._chunk_bytes(cum[b] - cum[a], b - a) for a, b in spans]
+                assert all(c <= budget for c in cost)
+                assert all(
+                    chunks._chunk_bytes(cum[b + 1] - cum[a], b + 1 - a) > budget
+                    for a, b in spans[:-1]
+                )
+                assert 1 < len(spans) < n if f < 1 else len(spans) == 1
+                sizes.append(len(spans))
+            assert sizes == sorted(sizes, reverse=True)
+    with torch.no_grad():
+        prediction = chunks._chunk_bytes(cum[-1], n)
+    assert chunks._chunk_bytes(cum[-1], n) > prediction
+    ### Both bounds: each range within both, the fewest so filled.
+    with torch.no_grad():
+        budget = (
+            chunks._chunk_bytes(0, 0)
+            + (chunks._chunk_bytes(cum[-1], n) - chunks._chunk_bytes(0, 0)) // 2
+        )
+        for max_pairs in (cum[-1] // 5, cum[-1]):
+            both = chunks.spans(max_pairs, max_bytes=budget)
+            assert all(
+                cum[b] - cum[a] <= max_pairs
+                and chunks._chunk_bytes(cum[b] - cum[a], b - a) <= budget
+                for a, b in both
+            )
+            ### The fewest so filled: one more point would break a bound.
+            assert all(
+                cum[b + 1] - cum[a] > max_pairs
+                or chunks._chunk_bytes(cum[b + 1] - cum[a], b + 1 - a) > budget
+                for a, b in both[:-1]
+            )
+            assert len(both) > 1
+    with pytest.raises(ValueError, match="a bound"):
+        chunks.spans()
+    for bad in (0, -5, True, 2.5):
+        with pytest.raises(ValueError, match="max_pairs must be a positive integer"):
+            chunks.spans(bad)
+    for bad in (True, 2.5, "all"):
+        with pytest.raises(ValueError, match="max_bytes is a number of bytes"):
+            chunks.spans(max_bytes=bad)
+
+
+def test_planned_bytes_grow_with_the_pieces_as_the_search_s_table(monkeypatch):
+    """A chunk's predicted memory counts the geometry search's table of every point
+    and connected piece, a stage of its own: the points times the pieces times
+    ``piece_table_bytes``, on the table the search allocates (one row per point, one
+    column per piece of a soup, each cell its own piece), and nothing on a surface of
+    one piece. With ``ready``, the points' geometry is measured at once only where
+    the bytes of it that grow with the points, the table included, are within the
+    bound's (``_SECOND_STREAM_GEOMETRY_POINTS`` points on a surface of one piece)."""
+    real, tables = _geometry._nearest_piece_cells, []
+
+    def spy(*args, **kw):
+        out = real(*args, **kw)
+        tables.append(tuple(out[1].shape))
+        return out
+
+    monkeypatch.setattr(_geometry, "_nearest_piece_cells", spy)
+    ### (40 points of float64 geometry, results and working memory 1,952 bytes each, against a bound of
+    ### 64 such points: at once with 40 pieces' tables, 17 bytes per point and piece, not with 120)
+    monkeypatch.setattr(isla_model, "_SECOND_STREAM_GEOMETRY_POINTS", 64)
+    m = _model()
+    rates = []
+    for n in (40, 120):
+        mesh, drv, q = _case(n=n, nq=40)
+        given = ({"wall": mesh}, points_mesh(q), {"g": drv})
+        chunks = m.query_chunks(
+            boundary_meshes=given[0], prediction_points=given[1], global_data=given[2]
+        )
+        with torch.no_grad():
+            chunks(0, chunks.n_points)
+            assert tables[-1] == (chunks.n_points, n)
+            assert chunks._piece_bytes == n * _geometry.piece_table_bytes(3, D)
+            for grad in (False, True):
+                with torch.set_grad_enabled(grad):
+                    stage = chunks._chunk_cost(False)[-1]
+                    assert stage[:2] == (0, chunks._piece_bytes)
+                    assert chunks._chunk_bytes(0, 40) >= 40 * stage[1] + stage[2]
+            rates.append(chunks._piece_bytes)
+            assert (m._second_stream_part(*given)[2] is None) == (n == 120)
+    assert rates[1] - rates[0] == (120 - 40) * _geometry.piece_table_bytes(3, D)
+    sphere = sphere_icosahedral.load(radius=1.0, subdivisions=1)
+    mesh = Mesh(points=sphere.points.to(D), cells=sphere.cells)
+    one = m.query_chunks(
+        boundary_meshes={"wall": mesh},
+        prediction_points=points_mesh(1.5 * mesh.points),
+        global_data={"g": drv},
+    )
+    assert one._piece_bytes == 0
+
+
+def test_spans_by_memory_take_the_wide_rate_only_past_2_31_pairs():
+    """A range of ``2**31`` pairs or more takes 64-bit pair indices, so its rate per
+    pair is the wide one: each range is within the budget at its own rate, and the
+    narrow rate holds a range up to the last stop below ``2**31`` pairs."""
+    stub = type(
+        "Stub", (), {"n_points": 10, "pair_counts": torch.full((10,), 5 * 10**8)}
+    )()
+    stub._chunk_cost = lambda wide: [(20 if wide else 10, 0, 0)]
+    stub._chunk_bytes = lambda pairs, points: (20 if pairs >= 2**31 else 10) * pairs
+    assert isla_model.QueryChunks.spans(stub, max_bytes=25 * 10**9) == [
+        (0, 4),
+        (4, 8),
+        (8, 10),
+    ]
+    ### Below 2**31 pairs the narrow rate alone: chunks of 2 points (10**9 pairs).
+    assert isla_model.QueryChunks.spans(stub, max_bytes=10**10) == [
+        (a, a + 2) for a in range(0, 10, 2)
+    ]
+
+
+def test_spans_in_free_memory_read_the_allocator_only_where_needed(monkeypatch):
+    """``spans(max_bytes="free")``: first within the device's free memory (within the
+    memory fraction), with no allocator snapshot; where that splits the points, within
+    the model's figure of free memory (``_free_bytes``); the default chunks (``2**28``
+    pairs, or ``max_pairs``) off CUDA, where ``torch.cuda.mem_get_info`` fails, or
+    where the figure is ``None``. (A stand-in for the chunks, one GiB per pair, and
+    for the device, in GiB.)"""
+    gib, state = 2**30, {"free": 0.0, "reserved": 0.0, "figure": 0.0, "reads": 0}
+
+    def figure(self):
+        state["reads"] += 1
+        return None if state["figure"] is None else int(state["figure"] * gib)
+
+    stub = type(
+        "Stub",
+        (),
+        {
+            "n_points": 50,
+            "pair_counts": torch.full((50,), 20),
+            "_query": {"points": torch.empty(0, device="meta")},
+            "_chunk_cost": lambda self, wide: [(gib, 0, 0)],
+            "_chunk_bytes": lambda self, pairs, points: gib * pairs,
+            "_free_bytes": figure,
+            "spans": isla_model.QueryChunks.spans,
+            "_spans_in_free_memory": isla_model.QueryChunks._spans_in_free_memory,
+        },
+    )()
+    plan = isla_model.QueryChunks.spans
+    assert plan(stub, max_bytes="free") == plan(stub, 2**28) == [(0, 50)]
+    assert plan(stub, 300, max_bytes="free") == plan(stub, 300)
+    with pytest.raises(ValueError, match="'free'"):
+        plan(stub, max_bytes="all")
+    stub._query = {"points": SimpleNamespace(device=torch.device("cuda", 0))}
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda d: (int(state["free"] * gib), 10**6 * gib)
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", lambda d: int(state["reserved"] * gib)
+    )
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda d: 1.0)
+
+    def free(free, reserved, figure):
+        state.update(free=free, reserved=reserved, figure=figure, reads=0)
+        return plan(stub, max_bytes="free"), state["reads"]
+
+    whole = [(0, 50)]
+    assert free(1000.0, 40.0, 0.0) == (whole, 0)
+    assert free(500.0, 40.0, 1000.0) == (whole, 1)
+    assert free(500.0, 40.0, 600.0) == (plan(stub, max_bytes=600 * gib), 1)
+    assert free(500.0, 40.0, 500.0) == (plan(stub, max_bytes=500 * gib), 1)
+    assert free(0.0, 40.0, 700.0) == (plan(stub, max_bytes=700 * gib), 1)
+    assert free(500.0, 40.0, None) == (plan(stub, 2**28), 1)
+
+    def fails(device=None):
+        raise RuntimeError("no figure")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fails)
+    assert plan(stub, max_bytes="free") == plan(stub, 2**28)
+
+
+def test_auto_query_chunk_pairs_reads_the_free_memory_and_falls_back(monkeypatch):
+    """With ``query_chunk_pairs="auto"`` the interior forward without a gradient runs
+    its points in the default's chunks (``2**28`` pairs), made smaller where the free
+    memory the chunks may take (``QueryChunks._free_bytes``), less what the outputs
+    hold, would not take them: ``spans(2**28, max_bytes=...)``, with outputs equal to
+    one chunk's up to summation order (float64: 1e-11 absolute), and bitwise the
+    default's where the memory takes its chunks. It takes the default alone where the
+    device gives no free memory (``_free_bytes`` is ``None``: off CUDA, or where
+    ``torch.cuda.mem_get_info`` is missing or fails), where not even a chunk of one
+    point is predicted to fit, and under a gradient."""
+    m = _model()
+    mesh, drv, q = _case()
+    kw = {
+        "boundary_meshes": {"wall": mesh},
+        "prediction_points": points_mesh(q),
+        "global_data": {"g": drv},
+    }
+    with torch.no_grad():
+        whole = outputs(m(**kw))
+        chunks = m.query_chunks(**kw)
+    assert chunks._free_bytes() is None
+    bounds, calls = [], []
+    spans = isla_model.QueryChunks.spans
+
+    def spy(self, max_pairs=None, *, max_bytes=None):
+        bounds.append((max_pairs, max_bytes))
+        out = spans(self, max_pairs, max_bytes=max_bytes)
+        calls.append(out)
+        return out
+
+    monkeypatch.setattr(isla_model.QueryChunks, "spans", spy)
+    m.query_chunk_pairs = "auto"
+    with torch.no_grad():
+        assert same(outputs(m(**kw)), whole, atol=0)
+    m.zero_grad(set_to_none=True)
+    sum(v.square().sum() for v in outputs(m(**kw)).values()).backward()
+    assert bounds == [(2**28, None)] * 2 and calls == [[(0, q.shape[0])]] * 2
+    ### A free memory that holds about a third of the points' predicted memory beyond the
+    ### fixed part, and one that holds no point.
+    with torch.no_grad():
+        total = chunks._chunk_bytes(int(chunks.pair_counts.sum()), chunks.n_points)
+        fixed, one = chunks._chunk_bytes(0, 0), chunks._chunk_bytes(0, 1)
+    held = 2 * q.shape[0] * chunks._output_bytes()
+    third = fixed + (total - fixed) // 3
+    for free, bound in ((third, third), (one - 1, None), (100 * total, 100 * total)):
+        monkeypatch.setattr(
+            isla_model.QueryChunks, "_free_bytes", lambda self, free=free: free + held
+        )
+        bounds.clear()
+        calls.clear()
+        with torch.no_grad():
+            got = outputs(m(**kw))
+        ### Where no point fits, the planner refuses the budget and the default's chunks run.
+        tried = (
+            [(2**28, bound)] if bound is not None else [(2**28, free), (2**28, None)]
+        )
+        assert bounds == tried
+        assert len(calls[0]) in ((3, 4) if bound == third else (1,))
+        assert same(got, whole, atol=1e-11 if bound == third else 0)
+        ### Under a gradient the default alone, whatever the free memory.
+        bounds.clear()
+        outputs(m(**kw))
+        assert bounds == [(2**28, None)]
+    ### Where the memory takes the default's chunks, they are the default's, bit for bit.
+    counts = chunks.pair_counts
+    monkeypatch.setattr(isla_model, "_QUERY_CHUNK_PAIRS", int(counts.sum()) // 5)
+    calls.clear()
+    with torch.no_grad():
+        auto = outputs(m(**kw))
+        m.query_chunk_pairs = int(counts.sum()) // 5
+        fixed_chunks = outputs(m(**kw))
+    assert (
+        calls[0] == calls[1] and len(calls[0]) >= 5 and same(auto, fixed_chunks, atol=0)
+    )
+
+
+def test_free_bytes_is_the_allocators_room_within_the_memory_fraction(monkeypatch):
+    """``_free_bytes(device)`` (the model's one figure of free memory, which
+    ``QueryChunks._free_bytes`` reads): the device's free memory, capped by the
+    process's memory fraction, plus the allocator's reserved and unallocated memory,
+    less what the second stream's pools and the private pools hold idle; ``None`` off
+    CUDA and where ``torch.cuda.mem_get_info`` fails. (A stand-in for the device, in
+    GiB: 100 total, 60 free, 30 reserved of which 10 allocated, 4 held idle.)"""
+    gib, cuda = 2**30, torch.device("cuda", 0)
+    state = {"fraction": 1.0}
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (60 * gib, 100 * gib)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 30 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 10 * gib)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_per_process_memory_fraction",
+        lambda device=None: state["fraction"],
+    )
+    held = type(
+        "Held",
+        (),
+        {"idle_bytes": lambda self, private_pools=False: 4 * gib * private_pools},
+    )()
+    monkeypatch.setattr(isla_model, "second_stream", lambda device: held)
+    assert isla_model._free_bytes(cuda) == (60 + 30 - 10 - 4) * gib
+    ### A fraction of 0.5 lets the allocator reserve 50 GiB, 20 more than it holds.
+    state["fraction"] = 0.5
+    assert isla_model._free_bytes(cuda) == (20 + 30 - 10 - 4) * gib
+    ### Below what it holds: none of the device's free memory.
+    state["fraction"] = 0.2
+    assert isla_model._free_bytes(cuda) == (30 - 10 - 4) * gib
+    assert isla_model._free_bytes(torch.device("cpu")) is None
+
+    def fails(device=None):
+        raise RuntimeError("no figure")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fails)
+    assert isla_model._free_bytes(cuda) is None
+
+
+@requires_cuda
+def test_free_bytes_reads_the_device_under_a_memory_fraction():
+    """``QueryChunks._free_bytes`` on CUDA, under a real per-process memory fraction:
+    within the device's free and the allocator's idle memory, and within what the
+    fraction lets the allocator reserve beyond what it holds."""
+    m = _model().float().cuda()
+    mesh, drv, q = _case()
+    kw = {
+        "boundary_meshes": {"wall": mesh.to("cuda").to(torch.float32)},
+        "prediction_points": points_mesh(q.float().cuda()),
+        "global_data": {"g": drv.float().cuda()},
+    }
+    with torch.no_grad():
+        chunks = m.query_chunks(**kw)
+    free, total = torch.cuda.mem_get_info()
+    reserved = torch.cuda.memory_reserved()
+    idle = reserved - torch.cuda.memory_allocated()
+    assert 0 <= chunks._free_bytes() <= free + idle
+    fraction = torch.cuda.get_per_process_memory_fraction()
+    try:
+        torch.cuda.set_per_process_memory_fraction((reserved + 2**30) / total)
+        assert chunks._free_bytes() <= 2**30 + idle
+    finally:
+        torch.cuda.set_per_process_memory_fraction(fraction)
+
+
 @THETAS
 @pytest.mark.parametrize("improper", [False, True], ids=["rotation", "reflection"])
 @pytest.mark.parametrize("dim", [3, 2])
@@ -438,8 +849,8 @@ def test_every_rank_and_parity_is_covariant_in_the_interior_task(dim, improper, 
     output of the interior task maps by its rank (R applied on each axis) and an
     odd-parity one also by det R, ranks 0 to 4, in two and three dimensions. The read
     is exact at theta 0, and at the default theta the same approximation in every
-    pose (the forest lives in the boundary's own frame). Float64 roundoff of outputs
-    of order one: 1e-11 absolute."""
+    pose (its trees read no frame). Float64 roundoff of outputs of order one: 1e-11
+    absolute."""
     m = _model(dim, theta, output_schema=EVERY_RANK)
     mesh, drv, q = _case(dim)
     base = _run(m, mesh, drv, q)

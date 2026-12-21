@@ -14,23 +14,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A warmup to training.optimizer.lr, then a cosine decay, one step per epoch
-# (scheduler_update_mode: epoch). Both halves follow a half cosine. Select it from a
-# model config with `defaults: [override /scheduler@training.scheduler:
-# warmup_cosine]`, or with `scheduler@training.scheduler=warmup_cosine` on
-# the CLI. The run starts at lr / div_factor and ends at
-# lr / (div_factor * final_div_factor): 1e-6 at lr 3.75e-4.
-#
-# pct_start is the warmup's share of the run. The default 0.01 assumes about
-# 500 epochs (a 5-epoch warmup). At training.num_epochs=100 OneCycleLR raises
-# ZeroDivisionError, and below 100 epochs there is no warmup. For another
-# length set training.scheduler.pct_start=<5 / num_epochs>, e.g. 0.05 at 100.
-# Under scheduler_update_mode: step, set training.scheduler.total_steps to the
-# number of optimizer updates: it counts epochs here, and OneCycleLR raises
-# once the updates pass it.
+# torch's OneCycleLR: a half-cosine warmup to training.optimizer.lr over the
+# first pct_start of the run, then a half-cosine decay. The run starts at
+# lr / div_factor and ends at lr / (div_factor * final_div_factor): 1e-6 at
+# lr 3.75e-4. Select it from a model config with `defaults: [override
+# /scheduler@training.scheduler: warmup_cosine]`, or with
+# `scheduler@training.scheduler=warmup_cosine` on the CLI.
 _target_: torch.optim.lr_scheduler.OneCycleLR
+# Read by train.py, not passed to OneCycleLR: step after every optimizer
+# update, as OneCycleLR is designed for. train.py fills steps_per_epoch with the
+# number of updates per epoch, or 1 under update_mode: epoch. It drops a
+# warmup of one step or less, on which OneCycleLR would raise
+# ZeroDivisionError.
+update_mode: step
 max_lr: ${training.optimizer.lr}
-total_steps: ${training.num_epochs}
+# null: epochs * steps_per_epoch. A value here sets the length instead.
+total_steps: null
+epochs: ${training.num_epochs}
+steps_per_epoch: ???
 pct_start: 0.01
 div_factor: 5
 final_div_factor: 75

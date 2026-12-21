@@ -214,6 +214,13 @@ def test_save_overwrites_existing_checkpoint(tmp_path, legacy_format):
     assert [p.name for p in tmp_path.iterdir()] == ["checkpoint.mdlus"]
 
 
+def test_save_compiled_module(tmp_path):
+    """``Module.save`` on a compiled module writes the module it wraps."""
+    compiled = torch.compile(M1(3.0), backend="eager")
+    physicsnemo.core.Module.save(compiled, tmp_path / "checkpoint.mdlus")
+    assert M1.from_checkpoint(str(tmp_path / "checkpoint.mdlus")).b == 3.0
+
+
 @pytest.mark.parametrize("legacy_format", [False, True], ids=["zip", "tar"])
 def test_save_failure_leaves_destination_intact(tmp_path, monkeypatch, legacy_format):
     from fsspec.implementations.local import LocalFileSystem

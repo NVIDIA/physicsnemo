@@ -16,6 +16,10 @@
 # limitations under the License.
 
 # Select dataset=drivaer_ml_volume.
+# SMART keeps StepLR, with its own step_size and gamma under training.scheduler.
+defaults:
+  - override /scheduler@training.scheduler: step_lr
+
 input_type: tensors
 output_type: tensors
 compile: false

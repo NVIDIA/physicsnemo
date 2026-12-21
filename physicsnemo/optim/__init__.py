@@ -17,6 +17,7 @@
 """Optimizer utilities for PhysicsNeMo."""
 
 from physicsnemo.optim.combined_optimizer import CombinedOptimizer
+from physicsnemo.optim.ema import ExponentialMovingAverage
 from physicsnemo.optim.muon import Muon
 
-__all__ = ["CombinedOptimizer", "Muon"]
+__all__ = ["CombinedOptimizer", "ExponentialMovingAverage", "Muon"]

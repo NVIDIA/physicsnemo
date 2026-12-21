@@ -1031,6 +1031,114 @@ def test_sdf_backward_is_sync_free():
     torch.cuda.synchronize()
 
 
+def test_sdf_backward_ignores_misses(device):
+    """A query beyond ``max_dist`` leaves the vertex gradients finite and unchanged."""
+    points = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [6.0, 5.0, 0.0],
+            [5.0, 6.0, 0.0],
+        ],
+        device=device,
+        requires_grad=True,
+    )
+    cells = torch.tensor([[0, 1, 2], [3, 4, 5]], device=device)
+    query = torch.tensor([[5.2, 5.2, 0.5], [100.0, 100.0, 100.0]], device=device)
+
+    sdf_out, _, faces = signed_distance_field(
+        Mesh(points=points, cells=cells), query, max_dist=1.0
+    )
+    assert faces.tolist() == [1, -1]
+    (grad_points,) = torch.autograd.grad(sdf_out[0], (points,))
+
+    assert torch.isfinite(grad_points).all()
+    torch.testing.assert_close(grad_points[:3], torch.zeros(3, 3, device=device))
+
+
+def test_sdf_backward_does_not_depend_on_the_unit_of_length(device):
+    """Shrinking the mesh and the query together leaves the gradients unchanged."""
+    grads = []
+    # Powers of two, so the scaled coordinates are exact in float32.
+    for scale in (1.0, 2.0**-10):
+        mesh = _box_mesh(scale).to(device)
+        points = mesh.points.clone().requires_grad_(True)
+        # Just outside the corner (10, 0.5, 1), along its diagonal.
+        query = (torch.tensor([[10.0, 0.5, 1.0]], device=device) + 2.0**-8) * scale
+        query.requires_grad_(True)
+        sdf_out, _, _ = signed_distance_field(
+            Mesh(points=points, cells=mesh.cells), query
+        )
+        grads.append(torch.autograd.grad(sdf_out.sum(), (points, query)))
+
+    (grad_points, grad_query), milli_scale_grads = grads
+    direction = torch.ones(3, device=device) / math.sqrt(3.0)
+    torch.testing.assert_close(grad_query[0], direction)
+    torch.testing.assert_close(grad_points[6], -direction)
+    for at_unit_scale, at_milli_scale in zip(grads[0], milli_scale_grads, strict=True):
+        torch.testing.assert_close(at_milli_scale, at_unit_scale)
+
+
+def test_sdf_backward_half_precision_queries(device):
+    """Rounding the hit point to a float16 query dtype does not turn the gradient."""
+    points = torch.tensor(
+        [[0.0, -1.0, 0.0], [2.0, -1.0, 2.0], [0.0, 3.0, 0.0]],
+        device=device,
+        requires_grad=True,
+    )
+    cells = torch.tensor([[0, 1, 2]], device=device)
+    query = torch.tensor(
+        [[1.0, 0.0, 1.0009765625]],
+        device=device,
+        dtype=torch.float16,
+        requires_grad=True,
+    )
+
+    sdf_out, _, _ = signed_distance_field(Mesh(points=points, cells=cells), query)
+    grad_points, grad_query = torch.autograd.grad(sdf_out.sum(), (points, query))
+
+    # The closest point (1.00048828125, 0, 1.00048828125) lies between two
+    # float16 values; the query sits on the side its face normal points to.
+    direction = torch.tensor([-1.0, 0.0, 1.0], device=device) / math.sqrt(2.0)
+    torch.testing.assert_close(grad_query[0].float(), direction, atol=1e-3, rtol=0.0)
+    weights = torch.tensor([0.249755859375, 0.500244140625, 0.25], device=device)
+    torch.testing.assert_close(
+        grad_points, -weights[:, None] * direction, atol=1e-6, rtol=0.0
+    )
+
+
+def test_sdf_backward_on_the_surface_is_the_face_normal(device):
+    """On a face, the gradient is the face normal, times -lambda_k for vertex k."""
+    mesh = _flat_triangle_mesh().to(device)
+    points = mesh.points.clone().requires_grad_(True)
+    weights = torch.tensor([[0.2, 0.3, 0.5], [0.6, 0.2, 0.2]], device=device)
+    query = (weights @ mesh.points).requires_grad_(True)
+
+    sdf_out, _, _ = signed_distance_field(Mesh(points=points, cells=mesh.cells), query)
+    grad_points, grad_query = torch.autograd.grad(sdf_out.sum(), (points, query))
+
+    normal = torch.tensor([0.0, 0.0, 1.0], device=device)
+    torch.testing.assert_close(grad_query, normal.expand(2, 3))
+    torch.testing.assert_close(
+        grad_points, -weights.sum(dim=0)[:, None] * normal, atol=1e-6, rtol=0.0
+    )
+
+
+def test_sdf_hit_points_carry_no_gradient(device):
+    """Only the distance is differentiable, as the docstring says."""
+    mesh = _box_mesh().to(device)
+    points = mesh.points.clone().requires_grad_(True)
+    query = torch.tensor([[11.0, 0.2, 0.5]], device=device, requires_grad=True)
+
+    _, hit_points, _ = signed_distance_field(
+        Mesh(points=points, cells=mesh.cells), query
+    )
+
+    assert not hit_points.requires_grad
+
+
 def _flat_triangle_mesh() -> Mesh:
     """One triangle in the plane z = 0 with normal +z and largest coordinate 10."""
     points = torch.tensor([[8.0, -1.0, 0.0], [10.0, -1.0, 0.0], [9.0, 1.0, 0.0]])

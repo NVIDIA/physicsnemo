@@ -20,38 +20,12 @@ Integrated aerodynamic force and moment coefficients from surface fields.
 Surface models in this recipe predict, per surface cell, a pressure
 coefficient :math:`C_p = (p - p_\\infty)/q_\\infty` and a skin-friction
 coefficient vector :math:`C_f = \\tau_w / q_\\infty` (the pipeline's
-``NonDimensionalizeByMetadata`` produces exactly these). The net
-aerodynamic load on the body follows from integrating the surface
-traction over the vehicle:
-
-.. math::
-    \\mathbf{t} = -C_p\\,\\mathbf{n} + s\\,\\mathbf{C}_f
-
-where :math:`\\mathbf{n}` is the unit normal that points out of the body,
-and :math:`s` is :math:`+1` when the dataset's wall shear stress is the
-stress the fluid exerts on the body and :math:`-1` when it is the stress
-the wall exerts on the fluid. Stored surfaces differ in both respects (see
-"Normal orientation" and "Wall shear side" below). The force and
-moment coefficient vectors are
-
-.. math::
-    \\mathbf{C}_F = \\frac{1}{A_\\text{ref}} \\int_S \\mathbf{t}\\,dA,
-    \\qquad
-    \\mathbf{C}_M = \\frac{1}{A_\\text{ref} L_\\text{ref}}
-        \\int_S (\\mathbf{x} - \\mathbf{x}_\\text{ref}) \\times \\mathbf{t}\\,dA .
-
-The surface integral is evaluated with the mesh quadrature utility
-:meth:`physicsnemo.mesh.Mesh.integrate` (cell-data / P0 rule:
-:math:`\\int_S f\\,dA = \\sum_c f_c\\,\\mu_c`, where :math:`\\mu_c` is the
-complete effective measure returned by ``cell_measures(mesh)``).
-
-The coefficient vectors are then projected onto an orthonormal
-(drag, lift, side) triad built from the per-sample freestream direction
-and a global "up" reference, yielding the conventional scalars:
-
-- ``CD`` (drag, along the freestream), ``CL`` (lift), ``CS`` (side force).
-- ``CMR`` / ``CMP`` / ``CMY`` (roll / pitch / yaw moment about the
-  drag / side / lift axes).
+``NonDimensionalizeByMetadata`` produces exactly these). They are
+integrated over the vehicle by
+:func:`physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+which documents the traction, the integrals and the (drag, lift, side) axes of
+the returned ``CD``, ``CL``, ``CS``, ``CMR``, ``CMP`` and ``CMY``. This module
+passes it the conventions that the dataset declares.
 
 Conventions and assumptions:
 
@@ -112,9 +86,10 @@ Conventions and assumptions:
   cap.
 """
 
+import math
 import warnings
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, get_args
 
 import torch
 from forward_kwargs import walk_path
@@ -126,105 +101,15 @@ from utils import by_source_fields
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.metrics.cae.surface_forces import (
+    NormalsOrientation,
+    WallShearSide,
+    surface_force_moment_coefficients,
+)
 
 ### Coefficient keys returned by :func:`force_moment_coefficients`, in a
 ### stable order so callers can build tables / accumulators against them.
 COEFFICIENT_NAMES: tuple[str, ...] = ("CD", "CL", "CS", "CMR", "CMP", "CMY")
-
-### Conventions a dataset YAML declares for its stored surface (see the
-### module docstring): where the cell normals point, and which side the wall
-### shear stress acts on.
-NormalsOrientation = Literal["outward", "inward"]
-WallShearSide = Literal["body", "fluid"]
-
-
-def _convention_sign(value: str, *, positive: str, negative: str, key: str) -> float:
-    """Return ``+1.0`` or ``-1.0`` for a declared convention, or raise."""
-    if value == positive:
-        return 1.0
-    if value == negative:
-        return -1.0
-    raise ValueError(f"{key} must be {positive!r} or {negative!r}, got {value!r}.")
-
-
-def normal_sign(surface_normals_point: str) -> float:
-    """Sign that turns the stored cell normals into outward normals.
-
-    Args:
-        surface_normals_point: ``"outward"`` or ``"inward"``.
-
-    Returns:
-        ``+1.0`` for ``"outward"`` and ``-1.0`` for ``"inward"``.
-
-    Raises:
-        ValueError: If ``surface_normals_point`` is neither value.
-    """
-    return _convention_sign(
-        surface_normals_point,
-        positive="outward",
-        negative="inward",
-        key="surface_normals_point",
-    )
-
-
-def friction_sign(wall_shear_acts_on: str) -> float:
-    """Sign of the wall shear stress in the traction on the body.
-
-    Args:
-        wall_shear_acts_on: ``"body"`` if the wall shear stress is the stress
-            the fluid exerts on the body, ``"fluid"`` if it is the stress the
-            wall exerts on the fluid (OpenFOAM's ``wallShearStress``).
-
-    Returns:
-        ``+1.0`` for ``"body"`` and ``-1.0`` for ``"fluid"``.
-
-    Raises:
-        ValueError: If ``wall_shear_acts_on`` is neither value.
-    """
-    return _convention_sign(
-        wall_shear_acts_on, positive="body", negative="fluid", key="wall_shear_acts_on"
-    )
-
-
-def build_axis_frame(
-    flow_direction: Float[torch.Tensor, "3"],
-    up_direction: Float[torch.Tensor, "3"],
-    *,
-    eps: float = 1e-8,
-) -> tuple[
-    Float[torch.Tensor, "3"], Float[torch.Tensor, "3"], Float[torch.Tensor, "3"]
-]:
-    r"""Build an orthonormal (drag, lift, side) triad.
-
-    The drag axis is the freestream direction. The lift axis is the
-    component of ``up_direction`` orthogonal to drag (re-normalized); if
-    ``up_direction`` is (nearly) parallel to the freestream, a world axis
-    least aligned with the freestream is substituted. The side axis
-    completes a right-handed triad as ``lift x drag``.
-
-    Args:
-        flow_direction: Freestream velocity (need not be unit), shape ``(3,)``.
-        up_direction: Global "up" reference (need not be unit), shape ``(3,)``.
-        eps: Numerical floor for norms / degeneracy handling.
-
-    Returns:
-        ``(drag_hat, lift_hat, side_hat)`` unit vectors, each shape ``(3,)``.
-    """
-    drag = flow_direction / (flow_direction.norm() + eps)
-
-    up = up_direction / (up_direction.norm() + eps)
-    lift = up - (up @ drag) * drag
-    if lift.norm() < eps:
-        ### up ~ parallel to the freestream: pick the world axis least
-        ### aligned with drag as a surrogate "up", then re-orthogonalize.
-        world = torch.eye(3, dtype=drag.dtype, device=drag.device)
-        surrogate = world[(world * drag).sum(-1).abs().argmin()]
-        lift = surrogate - (surrogate @ drag) * drag
-    lift = lift / (lift.norm() + eps)
-
-    side = torch.linalg.cross(lift, drag)
-    side = side / (side.norm() + eps)
-    return drag, lift, side
 
 
 def force_moment_coefficients(
@@ -276,40 +161,21 @@ def force_moment_coefficients(
         (``CD``, ``CL``, ``CS``, ``CMR``, ``CMP``, ``CMY``).
     """
     mesh = vehicle.scale(length_scale) if length_scale != 1.0 else vehicle
-    device = mesh.points.device
-    dtype = torch.float32
-
-    ### (C, 3) unit normals, pointing out of the body.
-    normals = normal_sign(surface_normals_point) * mesh.cell_normals.to(dtype)
-    centroids = mesh.cell_centroids.to(dtype)  # (C, 3)
-
-    cp = pressure_coeff.to(device=device, dtype=dtype).reshape(-1)  # (C,)
-    cf = shear_coeff.to(device=device, dtype=dtype).reshape(cp.shape[0], -1)  # (C, 3)
-
-    ### Surface traction coefficient on the body, t = -Cp n +/- Cf (force per
-    ### area / q_inf); the friction sign follows the dataset's convention.
-    traction = -cp.unsqueeze(-1) * normals + friction_sign(wall_shear_acts_on) * cf
-
-    ### Quadrature: Mesh.integrate sums field_c * effective_measure_c.
-    force = mesh.integrate(traction, data_source="cells")  # (3,)
-    arm = centroids - moment_center.to(device=device, dtype=dtype)  # (C, 3)
-    moment = mesh.integrate(
-        torch.linalg.cross(arm, traction), data_source="cells"
-    )  # (3,)
-
-    c_f = force / reference_area
-    c_m = moment / (reference_area * reference_length)
-
-    drag, lift, side = build_axis_frame(
-        flow_direction.to(device=device, dtype=dtype),
-        up_direction.to(device=device, dtype=dtype),
+    coefficients = surface_force_moment_coefficients(
+        mesh,
+        pressure_coeff,
+        shear_coeff,
+        flow_direction=flow_direction,
+        up_direction=up_direction,
+        moment_center=moment_center,
+        reference_area=reference_area,
+        reference_length=reference_length,
+        surface_normals_point=surface_normals_point,
+        wall_shear_acts_on=wall_shear_acts_on,
     )
-
     ### Batched D2H: one .tolist() for all six coefficients.
-    coeffs = torch.stack(
-        [c_f @ drag, c_f @ lift, c_f @ side, c_m @ drag, c_m @ side, c_m @ lift]
-    ).tolist()
-    return dict(zip(("CD", "CL", "CS", "CMR", "CMP", "CMY"), coeffs))
+    values = torch.stack([coefficients[name] for name in COEFFICIENT_NAMES])
+    return dict(zip(COEFFICIENT_NAMES, values.tolist()))
 
 
 def surface_force_fields(
@@ -363,8 +229,14 @@ class ForceContext:
 
     def __post_init__(self) -> None:
         ### Fail at setup, not on the first sample, for a misspelled value.
-        normal_sign(self.surface_normals_point)
-        friction_sign(self.wall_shear_acts_on)
+        for key, allowed in (
+            ("surface_normals_point", get_args(NormalsOrientation)),
+            ("wall_shear_acts_on", get_args(WallShearSide)),
+        ):
+            if getattr(self, key) not in allowed:
+                raise ValueError(
+                    f"{key} must be one of {allowed}, got {getattr(self, key)!r}."
+                )
 
     @classmethod
     def from_config(
@@ -514,8 +386,10 @@ class ForceAccumulator:
     """Running sums of per-sample force/moment coefficients for reporting.
 
     Accumulates predicted / reference means and per-coefficient MAE across
-    samples. ``totals`` and ``count`` are public so an external all-reduce
-    can fold them across ranks before :meth:`summary`.
+    samples. A sample with a non-finite coefficient, such as one with a NaN
+    cell, is left out and counted in ``skipped``, as the field metrics leave
+    out NaN. ``totals``, ``count`` and ``skipped`` are public so an external
+    all-reduce can fold them across ranks before :meth:`summary`.
     """
 
     def __init__(self) -> None:
@@ -533,9 +407,17 @@ class ForceAccumulator:
             for stat in ("pred", "true", "mae")
         }
         self.count: int = 0
+        self.skipped: int = 0
 
     def update(self, pred: dict[str, float], true: dict[str, float]) -> None:
         """Fold one sample's predicted / reference coefficients into the sums."""
+        if not all(
+            math.isfinite(sample[name])
+            for sample in (pred, true)
+            for name in COEFFICIENT_NAMES
+        ):
+            self.skipped += 1
+            return
         for name in COEFFICIENT_NAMES:
             self.totals[f"{name}_pred"] += pred[name]
             self.totals[f"{name}_true"] += true[name]

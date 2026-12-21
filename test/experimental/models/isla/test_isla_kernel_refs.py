@@ -143,7 +143,11 @@ def _run_region(fused, leaves, wts, k, p, autocast=False, logits_bf16=False):
 @pytest.mark.cuda
 @requires_cuda_triton
 @pytest.mark.parametrize("bf16", [True, False], ids=["bf16_logits", "fp32_logits"])
-@pytest.mark.parametrize("k, p", [(1, 0), (2, 1)], ids=["K1P0", "K2P1"])
+@pytest.mark.parametrize(
+    "k, p",
+    [pytest.param(1, 0, marks=pytest.mark.slow), (2, 1)],
+    ids=["K1P0", "K2P1"],
+)
 def test_fused_geo_region_bf16_backward_obeys_the_2x_error_rule(k, p, bf16):
     """Under bfloat16 autocast (bfloat16 or float32 pre-logits, the model's is
     float32), the fused region's three outputs and the gradients of every leaf are as
@@ -178,7 +182,7 @@ def _assert_region_exact(fused, eager, tol=1e-11):
 
 @pytest.mark.cuda
 @requires_cuda_triton
-@pytest.mark.parametrize("s", [257, 513, 1024])
+@pytest.mark.parametrize("s", [257, 513, pytest.param(1024, marks=pytest.mark.slow)])
 def test_fused_geo_region_matches_eager_past_every_slice_branch(s):
     """Slice counts past the launch branches at 256 and 512 slices, and the most the
     kernel takes (``MAX_SLICES``): forward and backward in float64 at 1e-11 relative."""
@@ -191,19 +195,48 @@ def test_fused_geo_region_matches_eager_past_every_slice_branch(s):
 
 @pytest.mark.cuda
 @requires_cuda_triton
-@pytest.mark.parametrize("block", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "block",
+    # 2 (a partial last tile): the routine case
+    [pytest.param(b, marks=pytest.mark.slow) if b != 2 else b for b in (1, 2, 4, 8)],
+)
 def test_fused_geo_region_matches_eager_at_every_tile_size(block, monkeypatch):
-    """``FWD_BLOCK_N`` and ``BWD_BLOCK_N`` set (the launch overrides): every tile size
+    """``_fwd_block`` and ``_bwd_block`` patched to one tile size: every tile size
     gives the eager region's outputs and gradients in float64 at 1e-11 relative, on 100
     points (a partial last tile at each size but 1 and 4)."""
-    monkeypatch.setattr(geo_kernel, "FWD_BLOCK_N", block)
-    monkeypatch.setattr(geo_kernel, "BWD_BLOCK_N", block)
+    monkeypatch.setattr(geo_kernel, "_fwd_block", lambda s, k=1: block)
+    monkeypatch.setattr(geo_kernel, "_bwd_block", lambda s, k=1: block)
     leaves, wts = _region_case(2, 101, 40, 1, 1, D, seed=block)
     with ran(geo_kernel._fwd_block, geo_kernel._bwd_block) as r:
         fused = _run_region(True, leaves, wts, 1, 1)
     assert r.returns(geo_kernel._fwd_block) == [block] and r.returns(
         geo_kernel._bwd_block
     ) == [block]
+    _assert_region_exact(fused, _run_region(False, leaves, wts, 1, 1))
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize(
+    "programs",
+    # (2, 3) (six programs over 101 tiles, some with one tile more): the routine case
+    [
+        pytest.param(p, marks=pytest.mark.slow) if p != (2, 3) else p
+        for p in ((1, 1), (2, 3), (7, 9))
+    ],
+)
+def test_fused_geo_region_backward_sums_many_tiles_per_program(programs, monkeypatch):
+    """``_bwd_programs`` patched to fewer programs than one-point tiles, so that each
+    program's loop sums several (one program all 101; six, 16 or 17 each; 63, one or
+    two each): the eager region's gradients in float64 at 1e-11 relative."""
+    monkeypatch.setattr(geo_kernel, "_bwd_block", lambda s, k=1: 1)
+    monkeypatch.setattr(
+        geo_kernel, "_bwd_programs", lambda n_tiles, b, warps, device: programs
+    )
+    leaves, wts = _region_case(2, 101, 40, 1, 1, D, seed=7)
+    with ran(geo_kernel._bwd_programs) as r:
+        fused = _run_region(True, leaves, wts, 1, 1)
+    assert r.returns(geo_kernel._bwd_programs) == [programs]
     _assert_region_exact(fused, _run_region(False, leaves, wts, 1, 1))
 
 
@@ -309,7 +342,9 @@ def test_the_fused_read_differentiates_the_log_measure(dtype):
 # --------------------------------------------------------------------------- float16 narrow paths
 @pytest.mark.cuda
 @requires_cuda_triton
-@pytest.mark.parametrize("dim, n_vecs", [(3, 1), (2, 0)])
+@pytest.mark.parametrize(
+    "dim, n_vecs", [(3, 1), pytest.param(2, 0, marks=pytest.mark.slow)]
+)
 def test_fused_kernel_basis_under_float16_autocast_obeys_the_2x_error_rule(
     dim, n_vecs, monkeypatch
 ):
@@ -347,17 +382,48 @@ def test_fused_kernel_basis_under_float16_autocast_obeys_the_2x_error_rule(
         _two_x(name, a, b, e, 1e-3)
 
 
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize("block", [32, pytest.param(128, marks=pytest.mark.slow)])
+def test_the_float32_fused_basis_has_the_same_bits_at_any_tile(block, monkeypatch):
+    """The float32 forward basis kernel sums each pair's dots within that pair's row, so
+    its tile of pairs (``BASIS_BLOCK_FLOAT32``) changes no
+    bit of the basis. (The Triton kernel: where the Gluon float32 forward runs, its own
+    test compares it with this one bit for bit.)"""
+    monkeypatch.setattr(
+        fused_basis, "gluon_kernels", lambda device, meta, backward=False: None
+    )
+    geometry_, plan, basis = _basis_case(3, 1)
+    dev = torch.device("cuda")
+    geo_c, plan_c = _to(geometry_, dev, torch.float32), _to(plan, dev, torch.float32)
+    basis_c = basis.float().to(dev)
+
+    def out():
+        with torch.no_grad():
+            w = fused_basis.mlp_weights(basis_c)
+            return tree_read._chunked_basis_from_plan(
+                basis_c, plan_c, 0, int(plan_c.qi.shape[0]), 0, 0, geo_c, w
+            )
+
+    with ran(fused_basis._FusedBasis) as r:
+        default = out()
+        monkeypatch.setattr(fused_basis, "BASIS_BLOCK_FLOAT32", block)
+        other = out()
+    assert r.count(fused_basis._FusedBasis) >= 2
+    assert default.dtype == torch.float32 and torch.equal(other, default)
+
+
 # --------------------------------------------------------------------------- never-run paths
-def test_the_fast_walk_of_no_points():
-    """The fast walk of no points gives empty lists, and zero counts with
+def test_the_walk_of_no_points():
+    """The walk of no points gives empty lists, and zero counts with
     ``count_only``."""
     pts, nrm, w, _ = cloud(300, d=3, seed=1)
     f = BoundaryForest.build(pts, w, nrm, None, theta=1.0)
     q = f.frame_points(cloud(40, d=3, seed=2, scale=(3.0,) * 3)[0])
-    qi, si, n_node = f.frame_pairs(q[:0], walk="fast")
+    qi, si, n_node = f.frame_pairs(q[:0])
     assert qi.shape == si.shape == (0,) and n_node == 0
     assert torch.equal(
-        f.frame_pairs(q[:0], walk="fast", count_only=True),
+        f.frame_pairs(q[:0], count_only=True),
         torch.zeros(0, dtype=torch.long),
     )
 
@@ -461,12 +527,12 @@ def test_geo_kernel_auto_disqualifiers_on_cuda():
     }
     assert cases["five global directions"]._n_global_vectors == 5
     m = cases["two directions, three boundary vectors"]
-    assert m._n_global_vectors + m._n_block_vecs == 5
+    assert m._n_global_vectors + m._n_boundary_vecs == 5
     m = cases["rank-2 boundary input"]
     ### (symmetric: its two derived vectors keep K + P at 3, so the rank-2 input alone
     ### disqualifies; a general one adds four and passes MAX_DIRECTIONS too)
-    assert m._n_block_tens == 1
-    assert m._n_global_vectors + m._n_block_vecs <= geo_kernel.MAX_DIRECTIONS
+    assert m._n_boundary_tens == 1
+    assert m._n_global_vectors + m._n_boundary_vecs <= geo_kernel.MAX_DIRECTIONS
     for name, m in cases.items():
         assert m._geo_kernel == "auto" and m._resolve_geo_kernel(pts) == "eager", name
     m = _geo_model(n_spatial_dims=4)

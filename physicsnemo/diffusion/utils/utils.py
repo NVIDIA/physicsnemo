@@ -50,7 +50,7 @@ def _unwrap_module(model: torch.nn.Module, target_cls: type[_T]) -> _T:
     """
     m: Any = model
     while not isinstance(m, target_cls):
-        if isinstance(m, torch._dynamo.eval_frame.OptimizedModule):
+        if isinstance(m, torch._dynamo.OptimizedModule):
             m = m._orig_mod
         elif hasattr(m, "module"):
             m = m.module
