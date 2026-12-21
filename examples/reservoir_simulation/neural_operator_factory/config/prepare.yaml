@@ -24,6 +24,8 @@ hydra:
 
 source:
   root: ${case.simulation_root}
+  # Optional field-only JSON manifest relative to root, in place of deck discovery.
+  array_manifest: null
   patterns: ["*.DATA", "*.AFI"]
   recursive: true
   # Use either exact case_ids or a deterministic max_cases sample. Selection

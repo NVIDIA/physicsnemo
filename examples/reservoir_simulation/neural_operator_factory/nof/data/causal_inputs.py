@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from nof.data.prepared_case import PreparedReservoirCase, _apply_transform
+from nof.data.prepared_case import PreparedReservoirCase, _report_feature
 
 
 def field_only_input_issues(case: PreparedReservoirCase) -> list[str]:
@@ -39,17 +39,18 @@ def field_only_input_issues(case: PreparedReservoirCase) -> list[str]:
                 issues.append(
                     f"{channel.source.upper()} input {channel.name!r} varies by report"
                 )
-        elif channel.source == "time":
+        elif channel.source in {"time", "report"}:
             if channel.transform not in {"identity", "scale"}:
                 issues.append(
                     f"time input {channel.name!r} must be an identity or scaled clock"
                 )
                 continue
             clock = torch.from_numpy(
-                _apply_transform(case.time_values.cpu().numpy(), channel)
+                _report_feature(case.time_values.cpu().numpy(), channel)
             ).to(values)
             if not torch.equal(values, clock[None, :].expand_as(values)):
                 issues.append(
-                    f"time input {channel.name!r} differs from recorded report times"
+                    f"{channel.source} input {channel.name!r} differs from "
+                    "recorded report times"
                 )
     return issues

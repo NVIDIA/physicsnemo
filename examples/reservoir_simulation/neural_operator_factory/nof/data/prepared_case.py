@@ -107,7 +107,7 @@ class FieldChannel:
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _name(self.name, "channel name"))
         source = str(self.source).strip().lower()
-        if source not in {"init", "restart", "time", "grid", "schedule"}:
+        if source not in {"init", "restart", "time", "report", "grid", "schedule"}:
             raise ValueError(f"Unknown field channel source {source!r}")
         object.__setattr__(self, "source", source)
         if source == "time":
@@ -123,11 +123,14 @@ class FieldChannel:
             "init": {"identity", "log10", "active_max"},
             "restart": {"identity", "log10"},
             "time": {"identity", "log10", "scale"},
+            "report": {"identity"},
             "grid": {"minmax"} if self.keyword in ("X", "Y", "Z") else {"identity"},
             "schedule": {"identity"},
         }
         if transform not in transforms[source]:
             raise ValueError(f"Invalid {source} transform {transform!r}")
+        if source == "report" and self.keyword not in {"INDEX", "FRACTION", "NEXT_DT"}:
+            raise ValueError("Report keyword must be INDEX, FRACTION, or NEXT_DT")
         if source == "grid" and self.keyword not in {"X", "Y", "Z", "ACTNUM"}:
             raise ValueError("Grid keyword must be X, Y, Z, or ACTNUM")
         if source == "schedule":
@@ -194,6 +197,22 @@ def _apply_transform(values: np.ndarray, channel: FieldChannel) -> np.ndarray:
     elif channel.transform == "scale":
         result = result / channel.divisor
     return result
+
+
+def _report_feature(time_values: np.ndarray, channel: FieldChannel) -> np.ndarray:
+    """Derive forcing on the selected physical clock before any forecast slicing."""
+    if channel.source == "time":
+        values = time_values
+    elif channel.source != "report":
+        raise ValueError("Report features require a time or report channel")
+    elif channel.keyword == "NEXT_DT":
+        # Forcing at report i predicts i+1. The final report has no successor.
+        values = np.diff(time_values, append=time_values[-1:])
+    else:
+        values = np.arange(len(time_values), dtype=np.float32)
+        if channel.keyword == "FRACTION":
+            values /= max(len(time_values) - 1, 1)
+    return _apply_transform(values, channel)
 
 
 def active_cell_vector(values: Any, grid: ReservoirGridData, label: str) -> np.ndarray:
@@ -295,10 +314,12 @@ def _simulator_days(headers: Sequence[Any]) -> np.ndarray:
     return days
 
 
-def _elapsed_times(times: Sequence[Any], steps: Sequence[int]) -> np.ndarray:
+def _elapsed_times(
+    times: Sequence[Any], steps: Sequence[int], *, dtype=np.float32
+) -> np.ndarray:
     """Validate physical time before exposing it as a model input."""
     try:
-        values = np.asarray(times, dtype=np.float32)
+        values = np.asarray(times, dtype=dtype)
     except (TypeError, ValueError) as exc:
         raise ValueError("restart TIME must contain numeric elapsed times") from exc
     if values.shape != (len(steps),) or not np.isfinite(values).all():
@@ -354,6 +375,12 @@ class PreparedReservoirCase:
                 raise ValueError(f"case repeats a {label} channel name")
         if any(channel.source != "restart" for channel in target_channels):
             raise ValueError("target channels must come from restart fields")
+        if any(channel.source == "report" for channel in input_channels):
+            clocks = [channel for channel in input_channels if channel.source == "time"]
+            if len(clocks) != 1 or clocks[0].transform not in {"identity", "scale"}:
+                raise ValueError(
+                    "Report features require exactly one identity or scaled time input"
+                )
         object.__setattr__(self, "input_channels", input_channels)
         object.__setattr__(self, "target_channels", target_channels)
         steps = tuple(int(value) for value in self.timestep_ids)
@@ -490,6 +517,40 @@ def case_from_ecl_reader(
             schedule, grid.logical_indices, time_values, schedule_keys
         )
 
+    return case_from_fields(
+        grid,
+        case_id=case_id,
+        timestep_ids=timestep_ids,
+        input_channels=inputs,
+        target_channels=targets,
+        source_fingerprint=source_fingerprint,
+        init_data=init_data,
+        restart=restart,
+        time_values=time_values,
+        schedule_values=schedule_values,
+        schedule_support=schedule_support,
+        schedule_fingerprint=schedule_fingerprint,
+    )
+
+
+def case_from_fields(
+    grid: ReservoirGridData,
+    *,
+    case_id: str,
+    timestep_ids: Sequence[int],
+    input_channels: Sequence[FieldChannel],
+    target_channels: Sequence[FieldChannel],
+    source_fingerprint: Optional[str],
+    init_data: Mapping,
+    restart: Mapping,
+    time_values: np.ndarray,
+    schedule_values=None,
+    schedule_support=None,
+    schedule_fingerprint=None,
+) -> PreparedReservoirCase:
+    """Apply one field ordering and transform policy to both source formats."""
+    inputs, targets = tuple(input_channels), tuple(target_channels)
+
     def materialize(channel: FieldChannel) -> np.ndarray:
         if channel.source in {"init", "grid"}:
             if channel.source == "init":
@@ -508,9 +569,10 @@ def case_from_ecl_reader(
             )
         elif channel.source == "schedule":
             values = schedule_values[channel.keyword]
-        elif channel.source == "time":
-            values = np.broadcast_to(
-                time_values[None, :], (grid.num_active, len(timestep_ids))
+        elif channel.source in {"time", "report"}:
+            return np.broadcast_to(
+                _report_feature(time_values, channel)[None, :],
+                (grid.num_active, len(timestep_ids)),
             )
         else:
             columns = [

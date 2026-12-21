@@ -268,6 +268,8 @@ def prepare_well_corpus(
         raise FileExistsError(f"Well output already exists: {output}")
     field_path = field_root / "manifest.json"
     manifest = load_prepared_manifest(field_path)
+    if manifest.simulator_format == "array_fields":
+        raise ValueError("Array corpora are field-only. Use well=off.")
     sources = discover_simulator_cases(
         source_root, case_ids=[record.case_id for record in manifest.cases]
     )

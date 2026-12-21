@@ -143,6 +143,74 @@ python preprocessing/prepare_reservoir.py \
 For native or geometric mapping on different grids, only the geometry override
 is needed. The well preparation command is the same for both geometry policies.
 
+#### Optional field-only arrays
+
+If you have already extracted static properties and field trajectories, set
+`source.array_manifest` in [prepare.yaml](config/prepare.yaml) to the path
+of a JSON manifest relative to `source.root`. This replaces deck discovery
+for field preparation. Keep the original simulation files for the Norne
+workflow with wells or hydraulic mapping.
+
+For example, the following manifest describes three oil/water realizations.
+All file paths are relative to the same source root.
+
+```json
+{
+  "input_axes": "IJKC",
+  "target_axes": "TIJKC",
+  "inputs": [{"keyword": "PERMX", "unit": "mD"}],
+  "targets": [{"keyword": "PRESSURE", "unit": "bar"}, {"keyword": "SWAT", "unit": "1"}],
+  "timestep_ids": [0, 2, 5],
+  "time_unit": "hours",
+  "cases": [
+    {"id": "a", "inputs": "xa.npy", "targets": "ya.npy", "times": [0, 24, 72]},
+    {"id": "b", "inputs": "xb.pt", "targets": "yb.pt", "times": [0, 24, 72]},
+    {"id": "c", "inputs": "xc.npy", "targets": "yc.npy", "times": [0, 24, 72]}
+  ]
+}
+```
+
+Use one numeric NumPy array (`.npy`) or one dense PyTorch tensor (`.pt`) per
+file. Declare each axis exactly once in storage order. I, J and K identify
+logical grid axes, T identifies reports, and C follows the listed keywords.
+The initial report seeds the rollout. Target files must be distinct across
+cases. Declare all field units consistently. Only times are converted to days,
+from `days`, `hours` or `seconds`.
+
+Each case may also supply `mask` (a boolean I × J × K file) and `centers`
+(an I × J × K × 3 file in XYZ order with a top-level `coordinate_unit`).
+Omitting these selects all cells and logical coordinates, respectively.
+Use `representation.geometry_policy=per_realization` for changing grids.
+Array cells have uniform weights. No pore volumes or flow paths are inferred.
+
+For this example, set the following entries in your shared case profile.
+Set the source, corpus and run directories as usual.
+
+```yaml
+report_steps: [0, 2, 5]
+split_sizes: [1, 1, 1]
+field_input_population: active_cells
+inputs:
+  - {name: permx, source: init, keyword: PERMX}
+  - {name: time, source: time}
+  - {name: next_dt, source: report, keyword: NEXT_DT}
+targets:
+  - {name: pressure, source: restart, keyword: PRESSURE}
+  - {name: swat, source: restart, keyword: SWAT}
+```
+
+Preparation orders the columns by the profile, fits statistics only on
+training cases and writes the usual corpus. Skip well preparation and train
+with `well=off`. Use `case.target_fields` to select or reorder predictions
+from that corpus.
+
+For either source, keep one physical time channel. Additional `report`
+inputs are optional. `INDEX` counts selected reports from zero and `FRACTION`
+divides that index by the last index. `NEXT_DT` gives the days from the
+current report to the next, with zero at the last report. The example above
+produces intervals of 1, 2 and 0 days. Use these features only when the
+forecast schedule is known in advance.
+
 ### 4. Prepare well inputs
 
 Run well preparation after field preparation. The Norne profile reads

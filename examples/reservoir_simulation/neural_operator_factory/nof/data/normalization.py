@@ -258,7 +258,7 @@ def compute_spatial_norm_stats(
     """Fit grid inputs, sparse controls and active-cell targets in their own populations.
 
     Inactive native grid rows contribute zero to field features other than the
-    clock, which is present on the entire grid. Each declared completion cell
+    clock and its report features, which span the grid. Each declared completion cell
     contributes its control value, including physical zero. Accumulate one
     report at a time without allocating the dense grid.
     """
@@ -277,7 +277,11 @@ def compute_spatial_norm_stats(
             schema = case.input_channels
             sparse = sparse_input_indices(schema)
             regular = [i for i in range(len(schema)) if i not in sparse]
-            clocks = [j for j, i in enumerate(regular) if schema[i].source == "time"]
+            clocks = [
+                j
+                for j, i in enumerate(regular)
+                if schema[i].source in {"time", "report"}
+            ]
             input_dtype, target_dtype = case.inputs.dtype, case.targets.dtype
         elif case.input_channels != schema:
             raise ValueError(

@@ -309,7 +309,7 @@ class PreparedReservoirDataset(Dataset):
         if input_fields and self._dense_input_fill is not None:
             dense[...] = self._dense_input_fill
             for channel, spec in enumerate(self.input_channel_specs):
-                if spec.source == "time":
+                if spec.source in {"time", "report"}:
                     dense[..., channel] = values[0, :, channel]
         else:
             dense.zero_()

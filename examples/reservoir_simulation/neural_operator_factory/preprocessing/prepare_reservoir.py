@@ -15,7 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hydra entry point for the OPM/ECLIPSE preparation gate."""
+"""Hydra entry point for OPM/ECLIPSE or declared array sources."""
 
 import sys
 from pathlib import Path

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration-driven preparation for OPM/ECLIPSE cases.
+"""Configuration-driven preparation for OPM/ECLIPSE and array cases.
 
 The orchestration in this module is deliberately independent of Hydra and of
 the concrete simulator reader.  Hydra is a thin entry-point concern, while a
@@ -37,6 +37,7 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any, Optional
 
+from nof.data.array_source import ArraySource
 from nof.data.prepared_artifact import (
     PreparedDatasetManifest,
     build_prepared_manifest,
@@ -49,6 +50,7 @@ from nof.data.prepared_artifact import (
 from nof.data.prepared_case import (
     FieldChannel,
     case_from_ecl_reader,
+    case_from_fields,
     load_prepared_case,
     reservoir_grid_from_ecl_reader,
     write_hydraulic_properties,
@@ -225,6 +227,26 @@ def discover_simulator_cases(
             )
         by_id[identity] = deck
 
+    selected_ids = _select_ids(
+        by_id, case_ids=case_ids, max_cases=max_cases, selection_seed=selection_seed
+    )
+    result = []
+    for case_id in selected_ids:
+        deck = by_id[case_id]
+        files = resolve_case_source_files(deck)
+        result.append(
+            DiscoveredSimulatorCase(
+                case_id=case_id,
+                deck_path=deck,
+                source_files=files,
+                source_fingerprint=fingerprint_source_files(files, root=root),
+            )
+        )
+    return tuple(result)
+
+
+def _select_ids(by_id, *, case_ids, max_cases, selection_seed):
+    """Apply the same deterministic subset before opening either source format."""
     if case_ids is not None and max_cases is not None:
         raise ValueError("source.case_ids and source.max_cases are mutually exclusive")
     if case_ids is not None:
@@ -249,19 +271,7 @@ def discover_simulator_cases(
     else:
         selected_ids = tuple(sorted(by_id))
 
-    result = []
-    for case_id in selected_ids:
-        deck = by_id[case_id]
-        files = resolve_case_source_files(deck)
-        result.append(
-            DiscoveredSimulatorCase(
-                case_id=case_id,
-                deck_path=deck,
-                source_files=files,
-                source_fingerprint=fingerprint_source_files(files, root=root),
-            )
-        )
-    return tuple(result)
+    return selected_ids
 
 
 def _reader_factory_default(deck_path: str) -> Any:
@@ -372,10 +382,7 @@ def prepare_reservoir_corpus(
             source_cfg.get("patterns", ("*.DATA", "*.AFI")), "source.patterns"
         )
     )
-    cases = discover_simulator_cases(
-        source_root,
-        patterns=patterns,
-        recursive=bool(source_cfg.get("recursive", True)),
+    selection = dict(
         case_ids=source_cfg.get("case_ids"),
         max_cases=source_cfg.get("max_cases"),
         selection_seed=int(source_cfg.get("selection_seed", 42)),
@@ -383,6 +390,24 @@ def prepare_reservoir_corpus(
     input_channels = _channel_specs(channel_cfg.get("inputs"), "channels.inputs")
     target_channels = _channel_specs(channel_cfg.get("targets"), "channels.targets")
     timestep_ids = _integers(config.get("timestep_ids"), "timestep_ids")
+    array_manifest = source_cfg.get("array_manifest")
+    arrays = None
+    if array_manifest is not None:
+        if reader_factory is not None:
+            raise ValueError("Choose either an array manifest or a simulator reader")
+        arrays = ArraySource(
+            source_root, array_manifest, input_channels, target_channels, timestep_ids
+        )
+        cases = tuple(
+            arrays.cases[name] for name in _select_ids(arrays.cases, **selection)
+        )
+    else:
+        cases = discover_simulator_cases(
+            source_root,
+            patterns=patterns,
+            recursive=bool(source_cfg.get("recursive", True)),
+            **selection,
+        )
     split_sizes = _integers(split_cfg.get("sizes"), "split.sizes")
     if len(split_sizes) != 3 or any(size < 1 for size in split_sizes):
         raise ValueError("split.sizes must contain positive train, val, and test sizes")
@@ -414,6 +439,10 @@ def prepare_reservoir_corpus(
     case_geometry = geometry_policy == "per_realization"
     if case_geometry and mapping_reference_case is not None:
         raise ValueError("reference_case requires shared geometry")
+    if arrays is not None and mapping_policy not in {"case_local", "require_shared"}:
+        raise ValueError(
+            "Array fields do not supply hydraulic properties or a reference case"
+        )
     if output_root.exists():
         raise FileExistsError(
             f"refusing to replace existing prepared corpus: {output_root}"
@@ -442,11 +471,20 @@ def prepare_reservoir_corpus(
         native_shapes = {}
         properties_by_support = {}
         for index, source_case in ordered:
-            reader = factory(str(source_case.deck_path))
-            if mapping_policy == "per_realization":
-                grid = reservoir_grid_from_ecl_reader(reader, require_hydraulic=True)
+            if arrays is not None:
+                source_files = (arrays.path, *source_case.paths.values())
+                fingerprint = fingerprint_source_files(source_files, root=source_root)
+                grid, static, dynamic = arrays.load(source_case)
             else:
-                grid = reservoir_grid_from_ecl_reader(reader)
+                source_files = source_case.source_files
+                fingerprint = source_case.source_fingerprint
+                reader = factory(str(source_case.deck_path))
+                if mapping_policy == "per_realization":
+                    grid = reservoir_grid_from_ecl_reader(
+                        reader, require_hydraulic=True
+                    )
+                else:
+                    grid = reservoir_grid_from_ecl_reader(reader)
             decision = select_grid_representation(
                 grid, requested=requested, atol=atol, rtol=rtol
             )
@@ -500,17 +538,31 @@ def prepare_reservoir_corpus(
                 schedule_fingerprint = fingerprint_source_files(
                     schedule_files, root=source_root
                 )
-            prepared = case_from_ecl_reader(
-                reader,
-                mapping_grid,
+            case_options = dict(
                 case_id=source_case.case_id,
                 timestep_ids=timestep_ids,
                 input_channels=input_channels,
                 target_channels=target_channels,
-                source_fingerprint=source_case.source_fingerprint,
-                schedule=schedule,
-                schedule_fingerprint=schedule_fingerprint,
+                source_fingerprint=fingerprint,
             )
+            if arrays is not None:
+                prepared = case_from_fields(
+                    mapping_grid,
+                    **case_options,
+                    init_data=static,
+                    restart=dynamic,
+                    time_values=source_case.times,
+                )
+                del static, dynamic
+            else:
+                prepared = case_from_ecl_reader(
+                    reader,
+                    mapping_grid,
+                    **case_options,
+                    schedule=schedule,
+                    schedule_fingerprint=schedule_fingerprint,
+                )
+                del reader
             records[source_case.case_id] = write_prepared_case(
                 stage, f"cases/{index:06d}.pt", prepared, mapping_grid
             )
@@ -522,12 +574,10 @@ def prepare_reservoir_corpus(
                 )
             case_reports[source_case.case_id] = {
                 "case_id": source_case.case_id,
-                "deck": source_case.deck_path.relative_to(source_root).as_posix(),
                 "source_files": [
-                    path.relative_to(source_root).as_posix()
-                    for path in source_case.source_files
+                    path.relative_to(source_root).as_posix() for path in source_files
                 ],
-                "source_fingerprint": source_case.source_fingerprint,
+                "source_fingerprint": fingerprint,
                 "support_fingerprint": support,
                 "realization_property_fingerprint": properties,
                 "mapping_geometry_fingerprint": records[
@@ -536,6 +586,10 @@ def prepare_reservoir_corpus(
                 "representation_reason": decision.reason,
                 "max_axis_residual": decision.max_axis_residual,
             }
+            if arrays is None:
+                case_reports[source_case.case_id]["deck"] = (
+                    source_case.deck_path.relative_to(source_root).as_posix()
+                )
             if schedule_fingerprint is not None:
                 case_reports[source_case.case_id]["schedule_fingerprint"] = (
                     schedule_fingerprint
@@ -544,7 +598,7 @@ def prepare_reservoir_corpus(
                     path.relative_to(source_root).as_posix() for path in schedule_files
                 ]
             # Release this realization's reader, fields and geometry before opening the next one.
-            del reader, prepared, grid
+            del prepared, grid
 
         manifest = build_prepared_manifest(
             dataset_id=dataset_id,
@@ -569,7 +623,9 @@ def prepare_reservoir_corpus(
             timestep_ids=timestep_ids,
             input_channel_names=tuple(channel.name for channel in input_channels),
             target_channel_names=tuple(channel.name for channel in target_channels),
-            simulator_format=str(config.get("simulator_format", "OPM/ECLIPSE")),
+            simulator_format="array_fields"
+            if arrays is not None
+            else str(config.get("simulator_format", "OPM/ECLIPSE")),
         )
         if query_locations is not None:
             validate_query_bounds(
@@ -660,6 +716,8 @@ def prepare_reservoir_corpus(
                 "runtime_adapter": True,
             },
         }
+        if arrays is not None:
+            report["array_source"] = arrays.schema
         if case_geometry:
             report["mapping"].update(
                 geometry_policy=geometry_policy,
