@@ -379,6 +379,7 @@ class FixedPointCloudOperator(nn.Module):
         self.model = core
         self.mapping = mapping
         self.input_window = getattr(core, "input_window", 1)
+        self.output_window = getattr(core, "output_window", 1)
         self.branch2_source = getattr(core, "branch2_source", None)
         self.has_branch2 = getattr(core, "has_branch2", False)
         if hasattr(core, "mionet_inputs"):
@@ -395,8 +396,20 @@ class FixedPointCloudOperator(nn.Module):
         return getattr(self.model, "temporal_head", None)
 
     def set_output_window(self, size: int):
-        """Set the underlying field model's forecast window."""
+        r"""Set the forecast length before creating the optimizer.
+
+        Parameters
+        ----------
+        size : int
+            Number of reports predicted in each field call.
+
+        Returns
+        -------
+        None
+            Updates the underlying model and its mapped view in place.
+        """
         self.model.set_output_window(size)
+        self.output_window = size
 
     def forward(
         self,

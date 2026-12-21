@@ -355,8 +355,8 @@ python train.py
 
 The [training settings](config/train.yaml) control the random seed, epoch
 budget, field loss weights and optimizer. Training uses one realization per
-update on a single device. The initial report seeds the field state. Each later
-step uses the previous prediction and the known forcing.
+update on a single device. The initial report seeds the field state. Later
+field calls use the model's predictions and the known forcing.
 
 Choose a loss for each simulator keyword in `training.field_losses`. Norne uses
 relative L2 for pressure and water saturation, and mean absolute error (`l1`)
@@ -471,7 +471,7 @@ training:
 - `penalty_weight` multiplies the mean squared distance outside the interval
   on active cells, averaged over forecast leads and realizations. Training
   reports the sum of these weighted terms as `bounds_loss`.
-- `clip_feedback` limits the detached prediction passed to the next report.
+- `clip_feedback` limits detached predictions in the next field input.
   It preserves observed history and uses the target's training statistics.
   For log-transformed targets, feedback limits must be at least the stored
   positive log floor.
@@ -520,6 +520,33 @@ response to future conditions, replaying those changes measures performance
 conditional on that geometry. Realized controls and observed responses are
 used to score eligible predictions.
 
+#### Choose the forecast windows
+
+The Norne example uses one input report and predicts one report per field
+call. For grid xDeepONet and grid MIONet with a time trunk, set the two
+lengths independently. For example, to read two reports and predict three
+with analytic BHP feedback, use
+
+```bash
+python train.py arch.input_window=2 arch.output_window=3 well.feedback=analytic case.run_root=./window_run
+python evaluate.py case.run_root=./window_run
+```
+
+For a seed at report 0, both branches first read reports `[0, 0]` and
+predict fields for `[1, 2, 3]`. The next call reads `[2, 3]`, using the
+predicted states, known forcing and any enabled BHP feedback at those reports.
+The initial report fills missing history. Resume requires both window lengths
+to match the checkpoint.
+
+The learned head processes every forecast report in order with its own
+`well.head.history`, current controls and completions. Analytic or learned
+BHP can affect the next field call through the retained input reports.
+Use `arch.output_window=1` when each pressure or schedule change must
+influence the very next field prediction. The temporal projection uses the
+first target time to predict the block. Query decoders use each scheduled
+time. Only real reports in the final block enter the losses, well calculations
+and metrics.
+
 #### Select fields from a prepared corpus
 
 The case profile's `targets` list defines what preparation stores. Leave
@@ -536,7 +563,7 @@ python train.py case.run_root=./joint_run
 
 All selections reuse the original split and train-only statistics for the
 chosen channels. Only the initial selected state seeds the rollout. Each
-next step consumes the model's own selected predictions. For branch inputs
+later call consumes the model's own selected predictions. For branch inputs
 that name a previous state explicitly, choose a field in the selection.
 
 A populated learned well head needs predicted pressure and water saturation
@@ -761,7 +788,7 @@ device or with multiple workers.
 
 For a reservoir with known controls, completion locations and observed BHP at
 the forecast origin, the temporal head can also supply pressure to the next
-field step. Set these entries in your case profile before well preparation.
+field call. Set these entries in your case profile before well preparation.
 
 ```yaml
 well_feedback: learned
@@ -831,7 +858,7 @@ exceeds the field input dtype's range, check the training gauge scales or
 select a wider input dtype. The evaluation report
 records accepted, held and unavailable pressures alongside learned well errors.
 `reported_bhp_source` identifies the learned head when it is active.
-`bhp_feedback_source` identifies the pressure input used for the next field step.
+`bhp_feedback_source` identifies the pressure input used for the next field call.
 
 The Norne feedback policy, `legacy_orat`, uses the declared oil rate for
 producer history controls and a 600 bar injector cap. If your reservoir uses
@@ -850,7 +877,7 @@ separate conversion.
 To train with hydraulic mapping, use the per-realization field corpus from
 step 3 and the prepared wells from step 4. The head reads decoded fields
 at the original completion cells. Either pressure source enters the next field
-step through the same realization's encoder.
+call through the same realization's encoder.
 
 ```bash
 python train.py mapping.mode=fixed_hydraulic well=temporal well.feedback=analytic case.run_root=./hydraulic_run

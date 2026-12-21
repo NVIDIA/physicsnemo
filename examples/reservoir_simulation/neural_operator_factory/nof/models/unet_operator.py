@@ -107,19 +107,22 @@ class FieldOperator(DeepONet):
     -------
     x : torch.Tensor
         Primary features of shape :math:`(B, S_1, \ldots, S_d, T, C_1)`.
-        The spatial branch uses the first time slice, so :math:`T > 0`.
-        MIONet requires exactly one report, :math:`T = 1`.
+        For a configured multi-report input, the spatial lift consumes all
+        reports in chronological order. The default uses the first slice.
+        Grid MIONet requires exactly the configured history length.
     target_times : torch.Tensor, optional, default=None
         Shared query times of shape :math:`(Q,)` or :math:`(Q, 1)`.
         Use either ``target_times`` or ``query_coordinates`` for a call.
-        MIONet requires an explicit scheduled time with :math:`Q = 1`.
+        Grid MIONet and multi-report histories require explicit target times.
+        Supply up to the configured output length for a final partial block.
     x_branch2 : torch.Tensor, optional, default=None
         Required when a second branch is configured. A history of shape
         :math:`(B, S_1, \ldots, S_d, H, C_2)` is flattened in time/channel order.
         A prepacked tensor of shape :math:`(B, S_1, \ldots, S_d, H C_2)`
         is forwarded directly to the core. Both forms share the primary batch
         and spatial axes, and a supplied history requires :math:`H > 0`.
-        MIONet accepts one report, :math:`H = 1`, or its prepacked form.
+        Grid MIONet and multi-report inputs require the same history length
+        in both branches, or its prepacked equivalent.
     query_coordinates : torch.Tensor, optional, default=None
         Space-time queries of shape :math:`(B, S_1, \ldots, S_d, Q, d+1)`
         for an aligned-grid trunk. This layout requires explicit coordinates.
@@ -134,6 +137,25 @@ class FieldOperator(DeepONet):
         length :math:`K` in place of :math:`Q`.
     """
 
+    def set_output_window(self, K: int) -> None:
+        r"""Set the number of reports per call before creating the optimizer.
+
+        Parameters
+        ----------
+        K : int
+            Positive forecast length. Temporal projection replaces its learned
+            head, while query decoders keep their parameters.
+
+        Returns
+        -------
+        None
+            Updates the forecast window in place.
+        """
+        if type(K) is not int or K < 1:
+            raise ValueError("K must be a positive integer")
+        super().set_output_window(K)
+        self.output_window = K
+
     def forward(
         self,
         x: Float[Tensor, "batch *grid history channels"],
@@ -147,39 +169,57 @@ class FieldOperator(DeepONet):
         query_coordinates: Float[Tensor, "batch *grid queries coords"] | None = None,
     ) -> Float[Tensor, "batch *grid steps outputs"]:
         r"""Forecast fields using the packed inputs and query layouts in :class:`FieldOperator`."""
-        if (
-            getattr(self, "requires_target_times", False)
-            and not torch.compiler.is_compiling()
-        ):
-            if target_times is None or target_times.shape not in ((1,), (1, 1)):
+        history = getattr(self, "input_window", 1)
+        if getattr(self, "requires_target_times", False):
+            horizon = self.output_window
+            valid_times = (
+                target_times is not None
+                and target_times.ndim in (1, 2)
+                and 1 <= target_times.shape[0] <= horizon
+                and (target_times.ndim == 1 or target_times.shape[1] == 1)
+            )
+            valid_first = x.ndim == self.dimension + 3 and x.shape[-2] == history
+            valid_second = x_branch2 is None or (
+                x_branch2.ndim in (self.dimension + 2, self.dimension + 3)
+                and x_branch2.shape[: self.dimension + 1]
+                == x.shape[: self.dimension + 1]
+                and (
+                    x_branch2.ndim == self.dimension + 2
+                    or x_branch2.shape[-2] == history
+                )
+            )
+            if torch.compiler.is_compiling():
+                torch._assert(valid_times, "Invalid scheduled target times.")
+                torch._assert(valid_first, "Invalid primary input window.")
+                torch._assert(valid_second, "Invalid secondary input window or grid.")
+            elif not valid_times:
                 actual = (
                     "None"
                     if target_times is None
                     else f"tensor of shape {tuple(target_times.shape)}"
                 )
                 raise ValueError(
-                    "target_times: Expected tensor of shape (1,) or (1, 1) "
+                    "target_times: Expected tensor of shape (Q,) or (Q, 1) "
                     f"but got {actual}. "
-                    "MIONet requires one explicit scheduled target time per call"
+                    f"Supply 1 to {horizon} scheduled target times"
                 )
-            if x.ndim != self.dimension + 3 or x.shape[-2] != 1:
+            elif not valid_first:
                 raise ValueError(
-                    f"x: Expected tensor of shape (B, *grid[{self.dimension}], 1, C1) "
+                    f"x: Expected tensor of shape (B, *grid[{self.dimension}], {history}, C1) "
                     f"but got tensor of shape {tuple(x.shape)}. "
-                    "MIONet branch1 requires exactly one input report on its grid"
+                    f"Branch 1 requires {history} input report(s) on its grid"
                 )
-            if x_branch2 is not None and (
-                x_branch2.ndim not in (self.dimension + 2, self.dimension + 3)
-                or x_branch2.shape[: self.dimension + 1]
-                != x.shape[: self.dimension + 1]
-                or (x_branch2.ndim == x.ndim and x_branch2.shape[-2] != 1)
-            ):
+            elif not valid_second:
                 sizes = ", ".join(str(axis) for axis in x.shape[: self.dimension + 1])
                 raise ValueError(
                     f"x_branch2: Expected tensor of shape ({sizes}, C2) "
-                    f"or ({sizes}, 1, C2) but got tensor of shape {tuple(x_branch2.shape)}. "
-                    "MIONet branch2 requires one input report on the same grid"
+                    f"or ({sizes}, {history}, C2) but got tensor of shape {tuple(x_branch2.shape)}. "
+                    f"Branch 2 requires {history} input report(s) on the same grid"
                 )
+        if history > 1:
+            # Native packed xDeepONet selects the first time slice of its primary
+            # branch. Present the complete chronological history in that slice.
+            x = x.flatten(-2).unsqueeze(-2)
         if self.has_branch2 != (x_branch2 is not None):
             raise ValueError(
                 "Supply x_branch2 exactly when a secondary branch is configured."

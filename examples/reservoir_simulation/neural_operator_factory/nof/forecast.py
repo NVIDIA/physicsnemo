@@ -176,16 +176,24 @@ def field_for_case(model, dataset, case_id):
 def predict_from_state(
     model, forcing, state, target_times, *, history=None, query_points=None
 ):
-    """Forecast one lead using known forcing and the preceding field state.
+    """Forecast a block from known forcing and the preceding field states.
 
-    Space-time FNOs and ordered sensors retain history per realization. At startup
-    the first available report fills the missing slots. Pack the channels on
-    their original cells before applying any fixed grid mapping.
+    At startup the first available report fills the missing history slots.
+    Keep inputs on the original cells until the model applies its grid mapping.
     """
     if query_points is not None and getattr(model, "sensor_contract", None) is None:
         raise ValueError(
             "External query locations require an ordered-sensor vector operator"
         )
+    length = getattr(model, "input_window", 1)
+    if length > 1:
+        if history is None:
+            history = deque(maxlen=length)
+        if not history:
+            history.extend([(forcing, state)] * (length - 1))
+        history.append((forcing, state))
+        forcing = torch.cat([pair[0] for pair in history], dim=-2)
+        state = torch.cat([pair[1] for pair in history], dim=-2)
     if hasattr(model, "mionet_inputs"):
         if model.mionet_inputs is None:
             raise ValueError(
@@ -195,13 +203,6 @@ def predict_from_state(
         return model(primary, x_branch2=secondary, target_times=target_times)
     if getattr(model, "previous_state_in_primary", False):
         packed = torch.cat((forcing, state), dim=-1)
-        if history is None:
-            history = deque(maxlen=getattr(model, "input_window", 1))
-        if history.maxlen > 1:
-            if not history:
-                history.extend([packed] * (history.maxlen - 1))
-            history.append(packed)
-            packed = torch.cat(tuple(history), dim=-2)
         if query_points is not None:
             return model(packed, target_times=target_times, query_points=query_points)
         return model(packed, target_times=target_times)
@@ -293,7 +294,8 @@ def run_forecast_epoch(
 
     Each update uses the mean case objective over one realization per participating
     rank. The final group can contain fewer cases. Detached predictions
-    seed the next report. The current report's well loss can differentiate through
+    seed the next block. Each report advances the well history and BHP feedback
+    in order, including the final partial block. A well loss differentiates through
     its predicted completion fields. Each nonempty response channel is weighted
     equally after averaging over its eligible observations within the realization.
     Field loss types follow the selected targets in order and act on normalized
@@ -452,6 +454,8 @@ def run_forecast_epoch(
                 if export_queries:
                     per_case_queries[name] = queries.report
             field_history = deque(maxlen=getattr(case_field, "input_window", 1))
+            horizon = getattr(case_field, "output_window", 1)
+            fixed_output = getattr(case_field, "has_temporal_projection", False)
             mask = case_data.get_static_mask() if variable else shared_mask
             if variable and mask is not None:
                 mask = mask.to(device)
@@ -529,20 +533,37 @@ def run_forecast_epoch(
                 forcing = inputs[..., lead - 1 : lead, :]
                 if case_feedback is not None:
                     forcing = case_feedback.augment(forcing, steps[lead - 1])
-                prediction = predict_from_state(
-                    case_field,
-                    forcing.unsqueeze(0),
-                    state.unsqueeze(0),
-                    times[lead : lead + 1],
-                    history=field_history,
-                    query_points=queries.points if queries is not None else None,
-                )
-                if queries is not None:
-                    prediction, readout = prediction
-                if prediction.shape != (1, *state.shape):
-                    raise ValueError(
-                        f"Expected one forecast for every field and cell at report {report_ids[lead]}"
+                offset = (lead - 1) % horizon
+                if offset == 0:
+                    block_loss = None
+                    count = min(horizon, len(report_ids) - lead)
+                    # A temporal projection emits the entire block from its first
+                    # target time. Query decoders evaluate only the real dates.
+                    times_to_query = 1 if fixed_output else count
+                    block = predict_from_state(
+                        case_field,
+                        forcing.unsqueeze(0),
+                        state.unsqueeze(0),
+                        times[lead : lead + times_to_query],
+                        history=field_history,
+                        query_points=queries.points if queries is not None else None,
                     )
+                    if queries is not None:
+                        block, readout = block
+                    outputs = horizon if fixed_output else count
+                    expected_shape = (1, *state.shape[:-2], outputs, state.shape[-1])
+                    if block.shape != expected_shape:
+                        raise ValueError(
+                            f"Expected forecast shape {expected_shape} at report "
+                            f"{report_ids[lead]}, got {tuple(block.shape)}"
+                        )
+                elif field_history.maxlen > 1:
+                    # Capture this report before the next BHP update. It can
+                    # affect the next block but never a prediction already made.
+                    field_history.append((forcing.unsqueeze(0), state.unsqueeze(0)))
+                prediction = (
+                    block if horizon == 1 else block[..., offset : offset + 1, :]
+                )
                 state = prediction[0].detach()
                 if field_bounds is not None and lead < lead_count:
                     state = field_bounds.next_state(state)
@@ -642,7 +663,12 @@ def run_forecast_epoch(
                         f"Nonfinite objective for {name} at report {report_ids[lead]}"
                     )
                 if training:
-                    objective.backward()
+                    # All real leads in this block share one field graph.
+                    block_loss = (
+                        objective if block_loss is None else block_loss + objective
+                    )
+                    if offset + 1 == count:
+                        block_loss.backward()
             if case_feedback is not None:
                 feedback_counts.update(case_feedback.counts)
             if steps is not None and not torch.equal(seen, expected):

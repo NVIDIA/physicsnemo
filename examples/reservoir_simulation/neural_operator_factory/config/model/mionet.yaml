@@ -21,6 +21,7 @@ arch:
   dimension: 3
   width: 32
   padding: auto
+  input_window: 1
   output_window: 1
   branch1:
     # Select fields by their prepared names. Each list preserves the declared order.

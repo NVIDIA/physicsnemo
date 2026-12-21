@@ -59,11 +59,10 @@ def main(cfg: DictConfig) -> None:
     model = build_field_operator(arch, dataset, **mapping).to(cfg.device).eval()
     dataset = dataset.for_case(dataset.case_names[0])
     model = field_for_case(model, dataset, dataset.case_names[0])
-    horizon = int(cfg.arch.output_window)
-    if dataset.time_steps <= horizon:
-        raise ValueError(
-            "Supply an initial state and at least output_window later reports"
-        )
+    horizon = min(cfg.arch.output_window, dataset.time_steps - 1)
+    if horizon < 1:
+        raise ValueError("Supply an initial state and at least one later report")
+    projection = getattr(model, "has_temporal_projection", False)
     time_channels = [
         i for i, c in enumerate(dataset.input_channel_specs) if c.source == "time"
     ]
@@ -76,7 +75,8 @@ def main(cfg: DictConfig) -> None:
     else:
         inputs, targets = dataset[0]
     # Read the query from an active cell. IJK (0,0,0) may be inactive.
-    times = inputs[..., 1 : horizon + 1, time_channels[0]]
+    queries = 1 if projection else horizon
+    times = inputs[..., 1 : queries + 1, time_channels[0]]
     times = dataset.project_to_active_cells(times, batched=False)[0]
     if dataset.num_output_channels == 1:
         targets = targets.unsqueeze(-1)
@@ -111,9 +111,13 @@ def main(cfg: DictConfig) -> None:
         else:
             prediction = model(forcing, target_times=times)
         active = dataset.project_to_active_cells(prediction)
-    shape = (1, dataset.grid.num_active, horizon, dataset.num_output_channels)
-    if tuple(active.shape) != shape or not torch.isfinite(active).all():
-        raise ValueError(f"Expected finite active-cell predictions with shape {shape}")
+    outputs = cfg.arch.output_window if projection else horizon
+    shape = (1, dataset.grid.num_active, outputs, dataset.num_output_channels)
+    if tuple(active.shape) != shape:
+        raise ValueError(f"Expected active-cell predictions with shape {shape}")
+    active = active[..., :horizon, :]
+    if not torch.isfinite(active).all():
+        raise ValueError("Expected finite active-cell predictions")
     print(
         json.dumps(
             {

@@ -361,6 +361,11 @@ def _train(cfg, device):
                 len(train_data.input_channel_names) + feedback_width,
                 train_data.num_output_channels,
             )
+        # Older grid checkpoints omit the implicit single-report history.
+        arch = spec["arch"]
+        if arch.get("kind") in (None, "mionet") and arch.get("input_window") == 1:
+            spec["arch"] = dict(arch)
+            spec["arch"].pop("input_window")
         spec["mapping"] = dict(spec["mapping"])
         if spec["mapping"].get("logical_shape") is None:
             spec["mapping"].pop("logical_shape", None)
@@ -420,7 +425,10 @@ def _initialize_lifts(field, forcing_width, target_width):
     ):
         if branch is None:
             continue
-        width = channels + (branch.dimension if branch.coord_features else 0)
+        # Each lift receives all history channels and a single coordinate grid.
+        width = channels * getattr(core, "input_window", 1)
+        if branch.coord_features:
+            width += branch.dimension
         for layer in branch.lift.modules():
             if (
                 isinstance(layer, torch.nn.LazyLinear)

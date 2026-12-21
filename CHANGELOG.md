@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a neighbor graph to use instead of the mesh's own, such as a
   k-nearest-neighbor graph on a point cloud. It and
   `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
+- Reservoir forecasts with grid xDeepONet and MIONet can use multiple input
+  and output reports per call with analytic or learned well pressure feedback.
 - Reservoir training can weight individual field losses by static region
   and forecast time while keeping validation and held-out scores unchanged.
 - Reservoir preparation accepts field-only arrays with explicit axes and

@@ -20,6 +20,7 @@ arch:
   dimension: 3
   width: 96
   padding: 8
+  input_window: 1
   output_window: 1
   branch1:
     encoder: {type: linear, activation_fn: gelu}

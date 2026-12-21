@@ -556,7 +556,7 @@ def _padding(arch: Mapping) -> int | str:
 def build_field_model(
     arch: Mapping[str, Any], *, in_channels: int | None = None
 ) -> FieldOperator | SpatialFNO3D | SpaceTimeFNO4D:
-    """Configure an FNO, spatial DeepONet or temporal two-branch operator.
+    r"""Configure an FNO, spatial DeepONet or temporal two-branch operator.
 
     Parameters
     ----------
@@ -566,23 +566,25 @@ def build_field_model(
         secondary branch gives a single-branch operator. A secondary branch
         uses either previous state or a separate user-supplied field. For
         ``kind=mionet``, the caller supplies the two resolved branches in
-        declared channel order plus one explicit scheduled target time.
+        declared channel order and the scheduled target times.
 
-    in_channels : int, optional
+    in_channels : int, optional, default=None
         FNO4D input width, including known forcing and prior field channels.
 
     Returns
     -------
     FieldOperator or SpatialFNO3D or SpaceTimeFNO4D
-        An operator taking primary inputs of shape ``(B, *grid, T, C)``.
-        The spatial branch uses the first primary slice. Pass the complete
-        secondary history via ``x_branch2`` for a two-branch operator. FNO3D and
+        An operator taking primary inputs of shape
+        :math:`(B, S_1, \ldots, S_d, T, C)`.
+        For multi-report grid forecasts, both branches pack the configured
+        causal history in time-major order. Pass the secondary history via
+        ``x_branch2`` for a two-branch operator. FNO3D and
         FNO4D pack previous state after forcing in the primary channels. FNO4D
         consumes ``input_window`` causal slices along the time axis and returns
         one scheduled report conditioned on its known target time. Supply target times via
         ``target_times``. An aligned-grid trunk accepts explicit space-time
         coordinates via ``query_coordinates``. The output is
-        ``(B, *grid, K, out_channels)``.
+        :math:`(B, S_1, \ldots, S_d, K, C_o)`.
     """
     if arch.get("kind") in {"deeponet_sensors", "mionet_sensors"}:
         raise ValueError(
@@ -611,15 +613,13 @@ def build_field_model(
             raise ValueError(
                 "MIONet grid forecasts require an explicit scheduled time and a time trunk"
             )
-        if _positive_int(arch.get("output_window", 1), "arch.output_window") != 1:
-            raise ValueError("MIONet grid forecasts require arch.output_window=1")
     if arch.get("kind") == "fno4d":
         return _build_fno4d(arch, in_channels)
     if arch.get("kind") == "fno3d":
         return _build_fno3d(arch)
     _check_keys(
         arch,
-        "dimension width padding out_channels output_window branch1 branch2 trunk decoder",
+        "dimension width padding out_channels input_window output_window branch1 branch2 trunk decoder",
         "arch",
     )
     dimension = arch["dimension"]
@@ -644,6 +644,14 @@ def build_field_model(
     source = None if secondary is None else secondary.get("source")
     if secondary is not None and source not in ("previous_state", "second_input"):
         raise ValueError("branch2.source must be previous_state or second_input.")
+    history = _positive_int(arch.get("input_window", 1), "arch.input_window")
+    horizon = _positive_int(arch.get("output_window", 1), "arch.output_window")
+    if history > 1 and (query_layout is not None or trunk_input != "time"):
+        raise ValueError("Multi-report inputs require a shared time trunk")
+    if history > 1 and not (mionet or source == "previous_state"):
+        raise ValueError(
+            "Multi-report inputs require a previous-state branch or grid MIONet"
+        )
     # Keep module initialization order consistent with construction from the
     # native branch, trunk and secondary branch in that order.
     primary = _build_branch(arch["branch1"], "branch1", dimension, width)
@@ -676,15 +684,17 @@ def build_field_model(
         width=width,
         out_channels=fields,
         **decoder,
-        output_window=arch.get("output_window"),
+        output_window=horizon,
         auto_pad=True,
         padding=padding,
         trunk_input=trunk_input,
         **query_options,
     )
     model.branch2_source = source
+    model.input_window = history
+    model.output_window = horizon
     model.consumes_previous_state = mionet or source == "previous_state"
-    model.requires_target_times = mionet
+    model.requires_target_times = mionet or history > 1
     if mionet:
         model.mionet_inputs = None  # The prepared dataset binds these before rollout.
     return model

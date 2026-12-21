@@ -236,6 +236,21 @@ def test_two_rank_field_and_well_forecasts(
 ):
     """Match field/head updates and score exactly the eligible observations on uneven shards."""
     cfg = prepare_training(tmp_path, gas, mapping=mapping, region=weighted)
+    _check_two_ranks(tmp_path, cfg, gas, spatial, bounded, weighted)
+
+
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo"
+)
+@pytest.mark.parametrize("gas", [False, True], ids=["oil-water", "oil-water-gas"])
+def test_two_rank_well_windows(tmp_path, gas):
+    """Include a partial final block in the gradient and held-out comparisons."""
+    cfg = prepare_training(tmp_path, gas, mapping="fixed_hydraulic", region=True)
+    cfg["arch"].update(input_window=2, output_window=3)
+    _check_two_ranks(tmp_path, cfg, gas, spatial=True, bounded=True, weighted=True)
+
+
+def _check_two_ranks(tmp_path, cfg, gas, spatial, bounded, weighted):
     if weighted:
         cfg["training"]["sample_weights"] = [
             dict(
@@ -319,7 +334,7 @@ def test_two_rank_field_and_well_forecasts(
         test["reported_bhp_source"] == "learned"
         and test["bhp_feedback"]["accepted"] > 0
     )
-    test_count = 80 if mapping == "fixed_hydraulic" else 84
+    test_count = 80 if cfg["mapping"]["mode"] == "fixed_hydraulic" else 84
     for split, report, count in (
         ("val", epoch["validation"], 28),
         ("test", test, test_count),
