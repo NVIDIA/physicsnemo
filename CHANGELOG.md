@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
+  a neighbor graph to use instead of the mesh's own, such as a
+  k-nearest-neighbor graph on a point cloud. It and
+  `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
 - Reservoir forecasts can use analytically solved or learned bottom-hole pressure
   for the next field step. Learned feedback uses the existing temporal well head
   and can run without fluid or rock tables.
@@ -136,6 +140,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Mesh LSQ point gradients, and the derivative, divergence, and curl functions
+  built on them, run on Warp by default for volumes and planar meshes that are
+  not `float64`, where it is faster and gives the same answer.
+  `physicsnemo.mesh.functional.mesh_lsq_gradient` (and its deprecated
+  `physicsnemo.nn.functional` alias) follows the same rule, so
+  `float64` inputs and `weight_power` other than 2 now run on PyTorch.
 - `index_select` and integer-tensor indexing along a `ShardTensor`'s sharded
   dimension no longer block the host to copy the shard boundaries to the GPU.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
@@ -214,6 +224,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- Mesh functionals moved from `physicsnemo.nn.functional` to
+  `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
+  `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
+  so that `physicsnemo.mesh` can become its own library. Their old names in
+  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
+  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
+  `physicsnemo.nn.functional.geometry.deform`, no longer import.
 - `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
   favor of
   `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
@@ -222,12 +239,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The deprecated `physicsnemo.experimental.models.flare` and
+  `physicsnemo.experimental.nn.flare_attention` modules, and the `FLARE` name in
+  `physicsnemo.experimental.nn`. FLARE has been in `physicsnemo.models.flare`
+  and `physicsnemo.nn` since 2.2.0; import it from there. Saved FLARE
+  checkpoints still load.
 - The `transformer_models` external aerodynamics example drops its unused
   `deprecated/` folder and `src/preprocess.py`, which nothing imported.
   `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
 
 ### Fixed
 
+- The Warp backend of the mesh least-squares gradient now works with
+  `torch.compile` through its backward pass, and gives second derivatives that
+  agree with its first derivatives.
+- `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
+  without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
+  raised or returned wrong results such as a wrong `mean()`.
+- The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
+  there are more queries than points. It used to reserve hash grid memory for every
+  query.
+- `physicsnemo.nn.functional.radius_search` now supports backward passes through
+  the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
+  raise a `RuntimeError`.
 - `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
   triangle at all, as it already fans the polygons VTK splits wrongly. It used
   to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
@@ -336,7 +370,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation with interacting surface/volume anchors, reusable query
   contexts, input scaling and chunked forward decoding, and a finite-difference
   vorticity helper that undoes coordinate and velocity scaling.
-
 - `physicsnemo.mesh.sampling.sample_cells_systematic` draws a fixed number of
   a mesh's cells with probability proportional to their measure, with
   Horvitz-Thompson weights for unbiased sums. The sample is spread over the
