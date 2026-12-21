@@ -970,8 +970,9 @@ varies per case, so `geotransolver_volume_airfrans` and
 and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
 speed in place. Inference writes this standardized `U_inf_mag` with its
 predictions, and `U_inf` keeps the physical speed. The dataset file sets
-`metric_spatial_dims: 2`, so the per-axis metrics cover x and y only, and the
-joint `velocity_*` metrics still count all three components. To score a run on
+`metric_spatial_dims: 2`, so the per-component metrics cover x and y only.
+Metrics of the whole vector, such as `velocity_l2`, still count all three
+components. To score a run on
 the test split:
 
 ```bash
