@@ -507,11 +507,11 @@ ${output_dir}/${run_id}/
   `sampling_resolution` makes the reader's subsample a no-op).
 - **Scoring on cells drawn in proportion to their area** (DrivAerML
   surface): `drivaer_ml_surface_by_area` feeds the model cells drawn with
-  probability proportional to their area, so its input points spread evenly
-  over the surface, whatever the mesher's refinement, except in cells larger
-  than the surface's area over `sampling_resolution`, which are always kept.
-  Its reader reads each surface whole, as infer's default does, so the file
-  is for scoring.
+  probability proportional to their area. So its input points spread evenly
+  over the surface, whatever the mesher's refinement. Only cells larger than
+  the surface's area over `sampling_resolution` are under-sampled, since they
+  are always kept. Its reader reads each surface whole, as infer's default
+  does, so the file is meant for scoring, not training.
   `AreaPoissonSubsampleMesh` keeps about `sampling_resolution` cells of the
   whole surface and divides each kept cell's measure by its inclusion
   probability. The metrics are measure-weighted on both dataset files. So
