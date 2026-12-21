@@ -403,7 +403,7 @@ def _run_epoch(
     Args:
         mode: ``"train"`` or ``"val"``. ``"train"`` requires *optimizer*
             and *scheduler*; ``"val"`` ignores them.
-        scaler: GradScaler for fp16 (train mode only).
+        scaler: Optional ``GradScaler`` for loss scaling (train mode only).
         writer: TensorBoard writer for the matching split. Per-epoch
             metrics are written to it on rank 0; per-step metrics are
             written only in train mode.
@@ -543,7 +543,7 @@ def _run_epoch(
 
             if is_train:
                 optimizer.zero_grad()
-                if precision == "float16" and scaler is not None:
+                if scaler is not None:
                     scaler.scale(loss).backward()
                     scaler.step(optimizer)
                     scaler.update()
@@ -652,6 +652,25 @@ def _run_epoch(
             )
 
     return avg_loss, {**avg_losses, **avg_metrics}
+
+
+def _build_grad_scaler(
+    precision: Precision,
+    grad_scaler: bool | None = None,
+) -> GradScaler | None:
+    """Return a :class:`torch.amp.GradScaler` or ``None``.
+
+    ``grad_scaler=None`` enables scaling for ``"float16"`` and disables it
+    for ``"bfloat16"`` and ``"float32"``. Explicit ``True`` / ``False``
+    overrides that default.
+    """
+    if grad_scaler is not None and not isinstance(grad_scaler, bool):
+        raise ValueError(
+            f"training.grad_scaler must be null or bool, got {grad_scaler!r} "
+            f"({type(grad_scaler).__name__})"
+        )
+    use_scaler = precision == "float16" if grad_scaler is None else grad_scaler
+    return GradScaler() if use_scaler else None
 
 
 @profile
@@ -1010,7 +1029,7 @@ def main(cfg: DictConfig) -> None:
     scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=optimizer)
 
     precision = cfg.precision
-    scaler = GradScaler() if precision == "float16" else None
+    scaler = _build_grad_scaler(precision, cfg.training.get("grad_scaler", None))
 
     # -- Log full config + model params (rank 0) ---------------------------------
     if is_rank0:
