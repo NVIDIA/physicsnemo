@@ -196,7 +196,7 @@ class AddBoxBoundaries(MeshTransform):
 
 def far_field_hemisphere(
     radius: float, theta_resolution: int = 64, phi_resolution: int = 32
-) -> Mesh:
+) -> Mesh[2, 3]:
     """The far field of a half-model domain: a hemisphere over ``y >= 0``.
 
     The library's hemisphere primitive of ``radius`` about the origin, turned
@@ -223,11 +223,10 @@ class AddHemisphereBoundaries(MeshTransform):
 
     For datasets whose case files store the body alone while the CFD domain
     is the half space ``y >= 0`` inside a hemisphere about the origin, as
-    HiLift's is. The far field is the library's hemisphere primitive of
-    ``radius``, turned so that its pole is on ``+y`` and its equator on the
-    plane ``y = 0``, with every normal toward the origin (into the fluid). Its
-    cells are split by each case's freestream ``global_data["U_inf"]``, which
-    must lie in the plane ``y = 0`` (no sideslip, as in a half-model's CFD).
+    HiLift's is. The far field is :func:`far_field_hemisphere` of ``radius``,
+    ``theta_resolution`` and ``phi_resolution``. Its cells are split by each
+    case's freestream ``global_data["U_inf"]``, which must lie in the plane
+    ``y = 0`` (no sideslip, as in a half-model's CFD).
     Each cell's image under a half turn about the pole axis is another cell,
     and the turn changes the sign of ``dot(centroid, U_inf)``. Of each such
     pair, the cell with the smaller ``dot(centroid, U_inf)`` is in ``inlet``

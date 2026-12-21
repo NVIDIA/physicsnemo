@@ -31,9 +31,9 @@ wing as ``.../boundaries/symmetry``:
   every edge with both, and its normals point into the fluid (``+y``).
 
 A model config reads it with ``dataset_reader_overrides: {domain_boundaries:
-[symmetry]}``. A case whose root is not closed loops on ``y = 0``, such as
-one with an open wing, is refused by name. After a change to
-``domain_hemisphere``, rerun with ``--overwrite``.
+[symmetry]}``. A case whose open edges on ``y = 0`` do not form closed loops
+is refused by name. After a change to ``domain_hemisphere``, rerun with
+``--overwrite``.
 
 Usage::
 
