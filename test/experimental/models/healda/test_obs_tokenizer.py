@@ -46,11 +46,14 @@ def _film_reference(
     return alpha * obs.unsqueeze(-1) + beta
 
 
-def _make_module(use_platform: bool, seed: int = 0) -> ObsTokenizerFiLM:
+def _make_module(
+    use_platform: bool, seed: int = 0, out_dim: int = OUT_DIM
+) -> ObsTokenizerFiLM:
     torch.manual_seed(seed)
     return ObsTokenizerFiLM(
         meta_dim=META_DIM,
-        out_dim=OUT_DIM,
+        out_dim=out_dim,
+        hidden_dim=32,  # Keep the fused MLP width a power of two for padded outputs.
         n_embed=N_EMBED,
         obs_type_embed_dim=OBS_TYPE_EMBED_DIM,
         channel_embed_dim=CHANNEL_EMBED_DIM,
@@ -99,13 +102,14 @@ def test_film_tokenizer_cpu_reference_smoke(use_platform):
     reason="fused FiLM tokenizer Triton kernel requires CUDA",
 )
 @pytest.mark.parametrize("use_platform", [False, True])
-def test_film_tokenizer_triton_matches_reference(use_platform):
+@pytest.mark.parametrize("out_dim", [8, 16, 24])
+def test_film_tokenizer_triton_matches_reference(use_platform, out_dim):
     pytest.importorskip("triton")
     from physicsnemo.experimental.models.healda.obs_tokenizer import (
         _fused_film_tokenizer_triton,
     )
 
-    module = _make_module(use_platform).cuda()
+    module = _make_module(use_platform, out_dim=out_dim).cuda()
     obs, float_metadata, obs_type, channel, platform = _make_inputs(
         130, use_platform, device="cuda"
     )
@@ -128,8 +132,19 @@ def test_film_tokenizer_triton_matches_reference(use_platform):
     )
     ref = _film_reference(module, obs, float_metadata, obs_type, channel, platform)
 
+    grad_out = torch.randn_like(ref) / ref.shape[0] ** 0.5
+    params = tuple(module.parameters())
+    actual = torch.autograd.grad(triton_out, params, grad_out)
+    expected = torch.autograd.grad(ref, params, grad_out)
+
     assert triton_out.shape == ref.shape
     torch.testing.assert_close(triton_out, ref, rtol=2e-2, atol=2e-2)
+    for (name, _), grad, ref_grad in zip(
+        module.named_parameters(), actual, expected, strict=True
+    ):
+        torch.testing.assert_close(
+            grad, ref_grad, rtol=2e-2, atol=2e-2, msg=lambda msg: f"{name}: {msg}"
+        )
 
 
 @pytest.mark.skipif(
