@@ -31,6 +31,7 @@ from nof.distributed_epoch import (
     gather_case_reports,
     sync_running_statistics,
 )
+from nof.field_bounds import FieldBounds
 from nof.spatial_losses import SpatialLoss, valid_field_weight
 from physicsnemo.distributed import fused_all_reduce
 
@@ -207,7 +208,7 @@ class _CaseQueryReadout:
         self.sums = sums
         self.report = {"reference_rows": list(rows), "reports": []} if export else None
 
-    def observe(self, case_data, values, truth, report_id, days):
+    def observe(self, case_data, values, truth, report_id, days, bounds=None):
         """Record direct predictions in physical units and pool errors on matching rows."""
         expected = (1, self.points.shape[0], 1, self.sums.shape[-1])
         if not isinstance(values, torch.Tensor) or values.shape != expected:
@@ -219,8 +220,11 @@ class _CaseQueryReadout:
             raise ValueError(
                 f"query readout: Expected tensor of shape {expected} but got {actual}."
             )
-        physical = case_data.restore_target_units(values[0, :, 0, :])
-        if not torch.isfinite(physical).all():
+        raw = values[0, :, 0, :]
+        physical = case_data.restore_target_units(raw)
+        if bounds is not None:
+            physical = bounds.reported(raw, physical)
+        elif not torch.isfinite(physical).all():
             raise ValueError("Nonfinite external query prediction")
         if self.active_rows.numel():
             delta = (
@@ -254,6 +258,7 @@ def run_forecast_epoch(
     field_weights: Sequence[float] | None = None,
     field_loss_types: Sequence[str] | None = None,
     spatial_loss: SpatialLoss | None = None,
+    field_bounds: FieldBounds | None = None,
     min_reference_norm: float = LEGACY_MIN_REFERENCE_NORM,
     grad_clip_norm: float | None = None,
     score_well_ratios: bool = False,
@@ -270,11 +275,16 @@ def run_forecast_epoch(
     Field loss types follow the selected targets in order and act on normalized
     active-cell values. The relative-L2 denominator floors the reference L2 norm.
     Optional spatial terms use decoded physical errors during training only.
+    Bounds can project the next state independently of field reporting.
+    Raw predictions always supply the losses, well model and BHP calculation.
     Metrics pool physical errors across all cases, active cells and forecast leads.
     """
     training = optimizer is not None
     if spatial_loss is not None and not training:
         raise ValueError("Spatial losses are training-only")
+    penalize = field_bounds is not None and bool(field_bounds.penalties)
+    if penalize and not training:
+        raise ValueError("Field bounds penalties are training-only")
     if score_well_ratios and (training or dataset.mode not in {"val", "test"}):
         raise ValueError(
             "Supplemental well ratios require a validation or test forecast"
@@ -358,6 +368,8 @@ def run_forecast_epoch(
     field_objective = field_sums.new_zeros(())
     if spatial_loss is not None:
         spatial_objective = field_sums.new_zeros(())
+    if penalize:
+        bounds_objective = field_sums.new_zeros(())
     well_objective = field_sums.new_zeros(())
     coverage = {
         "forecast_reports": 0,
@@ -494,6 +506,8 @@ def run_forecast_epoch(
                         f"Expected one forecast for every field and cell at report {report_ids[lead]}"
                     )
                 state = prediction[0].detach()
+                if field_bounds is not None and lead < lead_count:
+                    state = field_bounds.next_state(state)
                 if mask is not None:
                     state = state.masked_fill(~mask[..., None, None], 0)
                 active = case_data.project_to_active_cells(
@@ -509,6 +523,7 @@ def run_forecast_epoch(
                         truth,
                         report_ids[lead],
                         physical_times[lead],
+                        field_bounds,
                     )
                 field_term = _field_loss(
                     active, truth, field_loss_types, weights, min_reference_norm
@@ -516,16 +531,22 @@ def run_forecast_epoch(
                 objective = field_term
                 field_objective += field_term.detach()
                 physical = case_data.restore_target_units(active)
+                reference = case_data.restore_target_units(truth).double()
                 with torch.set_grad_enabled(spatial_loss is not None):
-                    delta = (
-                        physical.double()
-                        - case_data.restore_target_units(truth).double()
-                    )
+                    delta = physical.double() - reference
                 if spatial_loss is not None:
                     spatial_term = spatial_loss(delta) / lead_count
                     objective = objective + spatial_term
                     spatial_objective += spatial_term.detach()
+                if penalize:
+                    penalty = field_bounds.penalty(physical) / lead_count
+                    objective = objective + penalty
+                    bounds_objective += penalty.detach()
                 with torch.no_grad():
+                    if field_bounds is not None:
+                        reported = field_bounds.reported(active, physical)
+                        if field_bounds.output:
+                            delta = reported.double() - reference
                     field_leads[lead - 1, 0] += delta.abs().sum(dim=0)
                     field_leads[lead - 1, 1] += delta.square().sum(dim=0)
                     field_leads[lead - 1, 2] += delta.shape[0]
@@ -593,6 +614,8 @@ def run_forecast_epoch(
         losses = [field_objective, well_objective]
         if spatial_loss is not None:
             losses.append(spatial_objective)
+        if penalize:
+            losses.append(bounds_objective)
         totals = torch.cat(
             (
                 torch.stack(losses),
@@ -605,6 +628,8 @@ def run_forecast_epoch(
         field_objective, well_objective, *counts = totals.tolist()
         if spatial_loss is not None:
             spatial_objective = counts.pop(0)
+        if penalize:
+            bounds_objective = counts.pop(0)
         well_cases_scored = counts.pop(0)
         coverage = dict(zip(coverage, map(int, counts), strict=True))
         per_case_wells, feedback_counts = gather_case_reports(
@@ -645,6 +670,10 @@ def run_forecast_epoch(
     }
     if spatial_loss is not None:
         report["spatial_loss"] = float(spatial_objective) / len(order)
+    if field_bounds is not None:
+        report["field_bounds"] = field_bounds.settings
+    if penalize:
+        report["bounds_loss"] = float(bounds_objective) / len(order)
     if score_well_ratios:
         report["well_ratios"] = {}
         if ratio_names:

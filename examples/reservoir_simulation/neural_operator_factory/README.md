@@ -346,6 +346,51 @@ as `spatial_loss`, averaged over forecast leads and cases. Validation, checkpoin
 selection and held-out scores use their original definitions. Changing these
 terms requires a fresh run.
 
+#### Optional field bounds
+
+Use the selected simulator keyword and specify `lower`, `upper` or both in
+simulator units. The switches default to false and the penalty defaults to
+zero. An empty list preserves the original forecast and checkpoint contract.
+
+For example, to penalize water saturation outside the unit interval and limit
+its use in the next training step, edit [train.yaml](config/train.yaml).
+
+```yaml
+training:
+  field_bounds:
+    - {field: SWAT, lower: 0, upper: 1, penalty_weight: 0.1, clip_feedback: true}
+```
+
+- `penalty_weight` multiplies the mean squared distance outside the interval
+  on active cells, averaged over forecast leads and realizations. Training
+  reports the sum of these weighted terms as `bounds_loss`.
+- `clip_feedback` limits the detached prediction passed to the next report.
+  It preserves observed history and uses the target's training statistics.
+  For log-transformed targets, feedback limits must be at least the stored
+  positive log floor.
+- `clip_output` limits reported field MAE and RMSE inputs and direct query
+  predictions. It leaves the next state unchanged.
+
+The base and spatial losses, completion fields and well pressure calculation
+use the raw current prediction. Feedback can change later predictions. The
+limits are independent for each field and do not constrain their sum.
+
+Training settings apply only to training rollouts. Changing them requires a
+fresh run. Validation for checkpoint selection remains unbounded. Standalone
+evaluation uses only [evaluate.yaml](config/evaluate.yaml), where the training
+penalty is unavailable. To limit reported values while keeping the original
+rollout, set
+
+```yaml
+field_bounds:
+  - {field: SWAT, lower: 0, upper: 1, clip_output: true}
+```
+
+Reports record enabled settings. Leave both lists empty for comparison with
+the published Norne scores.
+
+#### Optimizer and schedule
+
 Adam applies coupled L2 decay (`training.field_weight_decay`) to trainable
 field parameters outside the named `branch1` and `branch2` modules. Both
 branches are exempt, including their biases. Trunk and decoder biases receive

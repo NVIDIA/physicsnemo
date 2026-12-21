@@ -20,6 +20,8 @@ defaults:
 
 device: auto
 split: test
+# Independent physical limits for feedback and reported fields.
+field_bounds: []
 hydra:
   job:
     chdir: false

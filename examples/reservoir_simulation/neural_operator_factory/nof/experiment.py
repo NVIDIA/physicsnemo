@@ -43,6 +43,7 @@ from nof.distributed import (
     world_size,
 )
 from nof.field import build_field_operator, forecast_query_locations, open_field_dataset
+from nof.field_bounds import build_field_bounds
 from nof.forecast import (
     LEGACY_MIN_REFERENCE_NORM,
     NORNE_MIN_REFERENCE_NORM,
@@ -325,6 +326,11 @@ def _train(cfg, device):
         if train_data.output_channel_names != train_data.manifest.target_channel_names:
             spec["target_fields"] = list(train_data.output_channel_names)
         _configure_field_loss(options, train_data, resume)
+        bounds = build_field_bounds(
+            options.pop("field_bounds", []), train_data, training=True
+        )
+        if bounds is not None:
+            options["field_bounds"] = bounds.settings
         spatial = (
             SpatialLoss(options["spatial_losses"], train_data)
             if "spatial_losses" in options
@@ -383,6 +389,7 @@ def _train(cfg, device):
         train_data,
         val_data,
         spatial,
+        bounds,
     )
 
 
@@ -469,7 +476,9 @@ def _optimizer_and_scheduler(field, head, options):
     return optimizer, scheduler
 
 
-def _fit(models, contract, device, run, resume, stop, train_data, val_data, spatial):
+def _fit(
+    models, contract, device, run, resume, stop, train_data, val_data, spatial, bounds
+):
     """Fit verified replicas and publish each epoch from the primary rank."""
     field, head, read_case, feedback = models
     spec, options = contract["spec"], contract["training"]
@@ -517,6 +526,7 @@ def _fit(models, contract, device, run, resume, stop, train_data, val_data, spat
                 train_data,
                 optimizer=optimizer,
                 spatial_loss=spatial,
+                field_bounds=bounds,
                 case_order=order,
                 grad_clip_norm=options["grad_clip_norm"],
                 **arguments,
@@ -612,6 +622,9 @@ def _evaluate(cfg, device):
                 f"Requested target order differs from the checkpoint: expected {saved_targets}"
             )
         keywords = _field_keywords(dataset)
+        bounds = build_field_bounds(
+            cfg.get("field_bounds", []), dataset, training=False
+        )
         loss_types, norm_floor = checkpoint_field_losses(
             checkpoint["training"],
             keywords,
@@ -641,6 +654,7 @@ def _evaluate(cfg, device):
             else None,
             split=split,
             prepared_manifest=dataset.manifest.fingerprint,
+            field_bounds=bounds.settings if bounds else [],
             query_locations=locations,
             identity=identity,
             spec=spec,
@@ -652,6 +666,7 @@ def _evaluate(cfg, device):
         field,
         dataset,
         field_weights=_field_weights(checkpoint["training"], dataset),
+        field_bounds=bounds,
         field_loss_types=[loss_types[key] for key in keywords],
         min_reference_norm=norm_floor,
         score_well_ratios=True,

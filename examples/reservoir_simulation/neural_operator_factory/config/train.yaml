@@ -36,3 +36,5 @@ training:
   relative_l2_min_norm: null
   # Optional list of {field, kind, weight} terms in simulator units.
   spatial_losses: []
+  # Physical limits per target, applied only to training forecasts.
+  field_bounds: []
