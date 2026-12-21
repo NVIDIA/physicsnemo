@@ -1021,7 +1021,11 @@ def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
         with train.get_autocast_context(prec):
             out = m(batch["x"])
         loss = (out.float() - batch["y"]).pow(2).mean()
-        return loss, TensorDict({"total": loss.detach()}, batch_size=[]), TensorDict({}, batch_size=[])
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
 
     monkeypatch.setattr(train, "forward_pass", _fake_forward)
     cfg = OmegaConf.create(
@@ -1084,7 +1088,11 @@ def test_run_epoch_grad_clip_norm_fp32(monkeypatch):
     orig_step = optimizer.step
 
     def _recording_step(*args, **kwargs):
-        grads = [p.grad.detach().reshape(-1) for p in model.parameters() if p.grad is not None]
+        grads = [
+            p.grad.detach().reshape(-1)
+            for p in model.parameters()
+            if p.grad is not None
+        ]
         seen_norms.append(torch.cat(grads).norm().item())
         return orig_step(*args, **kwargs)
 
@@ -1093,7 +1101,11 @@ def test_run_epoch_grad_clip_norm_fp32(monkeypatch):
     def _fake_forward(batch, m, prec, lc, mc, **_):
         out = m(batch["x"]) * 100.0
         loss = out.pow(2).mean()
-        return loss, TensorDict({"total": loss.detach()}, batch_size=[]), TensorDict({}, batch_size=[])
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
 
     monkeypatch.setattr(train, "forward_pass", _fake_forward)
     cfg = OmegaConf.create(
@@ -1104,7 +1116,9 @@ def test_run_epoch_grad_clip_norm_fp32(monkeypatch):
             "training": {"scheduler_update_mode": "epoch"},
         }
     )
-    dm = SimpleNamespace(rank=0, world_size=1, device=torch.device("cpu"), distributed=False)
+    dm = SimpleNamespace(
+        rank=0, world_size=1, device=torch.device("cpu"), distributed=False
+    )
     lc = SimpleNamespace(mask_nonfinite_targets=False)
     mc = SimpleNamespace(mask_nonfinite_targets=False)
     logger = SimpleNamespace(info=lambda *a, **k: None)
@@ -1153,7 +1167,11 @@ def test_run_epoch_grad_clip_norm_fp16_grad_scaler_and_combined_optimizer(monkey
         with train.get_autocast_context(prec):
             out = m(batch["x"]) * batch["gain"]
         loss = (out.float() - batch["y"]).pow(2).mean()
-        return loss, TensorDict({"total": loss.detach()}, batch_size=[]), TensorDict({}, batch_size=[])
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
 
     monkeypatch.setattr(train, "forward_pass", _fake_forward)
     cfg = OmegaConf.create(
@@ -1171,7 +1189,13 @@ def test_run_epoch_grad_clip_norm_fp16_grad_scaler_and_combined_optimizer(monkey
 
     w_before = model.weight.detach().clone()
     train._run_epoch(
-        [{"x": torch.randn(2, 8, device=device), "y": torch.randn(2, 4, device=device), "gain": 10.0}],
+        [
+            {
+                "x": torch.randn(2, 8, device=device),
+                "y": torch.randn(2, 4, device=device),
+                "gain": 10.0,
+            }
+        ],
         model,
         lc,
         mc,
@@ -1187,11 +1211,17 @@ def test_run_epoch_grad_clip_norm_fp16_grad_scaler_and_combined_optimizer(monkey
         scaler=scaler,
         grad_clip_norm=0.5,
     )
-    grad_norm = torch.cat(
-        [p.grad.detach().reshape(-1) for p in model.parameters() if p.grad is not None]
-    ).norm().item()
+    grad_norm = (
+        torch.cat(
+            [
+                p.grad.detach().reshape(-1)
+                for p in model.parameters()
+                if p.grad is not None
+            ]
+        )
+        .norm()
+        .item()
+    )
     assert grad_norm <= 0.5 + 1e-4
     assert torch.isfinite(model.weight).all()
     assert not torch.equal(model.weight, w_before)
-
-
