@@ -950,7 +950,8 @@ the dataset files and the other models' samples stay as they are.
   field's equator with no point of its own, so the plane shares every edge
   with both, and writes it beside the wing as `boundaries/symmetry`. It
   refuses, by name, any case whose open edges on `y = 0` do not form closed
-  loops. After a change to `domain_hemisphere`, rerun it with `--overwrite`. The other models never read `symmetry`.
+  loops. After a change to `domain_hemisphere`, rerun it with `--overwrite`.
+  The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
 DrivAerML and HiLift files wind the vehicle with its normals into the body,
