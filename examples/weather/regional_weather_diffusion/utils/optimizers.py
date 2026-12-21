@@ -15,10 +15,9 @@
 # limitations under the License.
 
 r"""
-Optimizer utilities for StormCast training.
+Optimizer utilities for training.
 
-Provides a factory function to build optimizers from configuration, including
-Muon for selected 2-D weights combined with AdamW for all other parameters.
+Provides a factory function to build optimizers from configuration.
 """
 
 import torch
