@@ -508,9 +508,10 @@ ${output_dir}/${run_id}/
 - **Scoring on cells drawn in proportion to their area** (DrivAerML
   surface): `drivaer_ml_surface_by_area` feeds the model cells drawn with
   probability proportional to their area. So its input points spread evenly
-  over the surface, whatever the mesher's refinement. Only cells larger than
-  the surface's area over `sampling_resolution` are under-sampled, since they
-  are always kept. Its reader reads each surface whole, as infer's default
+  over the surface, whatever the mesher's refinement. The largest cells are
+  always kept, so the points are sparser there. These are the cells of area
+  at least the surface's area over `sampling_resolution`, and perhaps some
+  smaller ones. Its reader reads each surface whole, as infer's default
   does, so the file is meant for scoring, not training.
   `AreaPoissonSubsampleMesh` keeps about `sampling_resolution` cells of the
   whole surface and divides each kept cell's measure by its inclusion

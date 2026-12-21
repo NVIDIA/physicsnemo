@@ -203,8 +203,9 @@ class AreaPoissonSubsampleMesh(MeshTransform):
     unbiased (Horvitz-Thompson) estimate of the integral over the surface.
 
     The kept cells sample the surface uniformly by area, whatever the mesher's
-    refinement, except in cells larger than the surface's area over
-    ``n_cells_expected``, which are always kept. :class:`SubsampleMesh` samples
+    refinement, except in the cells that are always kept. These are the cells
+    of area at least the surface's area over ``n_cells_expected``, and perhaps
+    some smaller ones that the pass caps. :class:`SubsampleMesh` samples
     uniformly over cells instead, and so follows the refinement. Scoring a
     model on this draw shows how much its error depends on the mesh that
     samples the surface. The kept count varies per sample around
