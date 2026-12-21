@@ -213,7 +213,7 @@ geometric embeddings.
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
 | Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
-| Precision | bfloat16 (`float16` / `float32` also supported; `training.grad_scaler` defaults to on for `float16`, off otherwise) |
+| Precision | bfloat16 (`float16` / `float32` also supported; `training.grad_scaler` defaults to on for `float16`, off otherwise; optional `training.grad_clip_norm`) |
 | Batch size | 1 |
 
 ### DomainMesh contract and the data-to-model mapping

@@ -372,6 +372,7 @@ def _run_epoch(
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
     ema: ExponentialMovingAverage | None = None,
+    grad_clip_norm: float | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -545,10 +546,19 @@ def _run_epoch(
                 optimizer.zero_grad()
                 if scaler is not None:
                     scaler.scale(loss).backward()
+                    if grad_clip_norm is not None:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), grad_clip_norm
+                        )
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
+                    if grad_clip_norm is not None:
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), grad_clip_norm
+                        )
                     optimizer.step()
                 if ema is not None:
                     ema.update()
@@ -673,6 +683,23 @@ def _build_grad_scaler(
     return GradScaler() if use_scaler else None
 
 
+def _resolve_grad_clip_norm(value: Any) -> float | None:
+    """Validate ``training.grad_clip_norm`` (``None`` or positive finite float)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"training.grad_clip_norm must be null or a positive number, "
+            f"got {value!r} ({type(value).__name__})"
+        )
+    max_norm = float(value)
+    if not math.isfinite(max_norm) or max_norm <= 0.0:
+        raise ValueError(
+            f"training.grad_clip_norm must be finite and > 0, got {value!r}"
+        )
+    return max_norm
+
+
 @profile
 def train_epoch(
     dataloader: DataLoader,
@@ -692,6 +719,7 @@ def train_epoch(
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
     ema: ExponentialMovingAverage | None = None,
+    grad_clip_norm: float | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -712,6 +740,7 @@ def train_epoch(
         writer=train_writer,
         log_jsonl=log_jsonl,
         ema=ema,
+        grad_clip_norm=grad_clip_norm,
     )
 
 
@@ -1030,6 +1059,7 @@ def main(cfg: DictConfig) -> None:
 
     precision = cfg.precision
     scaler = _build_grad_scaler(precision, cfg.training.get("grad_scaler", None))
+    grad_clip_norm = _resolve_grad_clip_norm(cfg.training.get("grad_clip_norm", None))
 
     # -- Log full config + model params (rank 0) ---------------------------------
     if is_rank0:
@@ -1137,6 +1167,7 @@ def main(cfg: DictConfig) -> None:
                 train_writer=train_writer,
                 log_jsonl=log_jsonl,
                 ema=ema,
+                grad_clip_norm=grad_clip_norm,
             )
 
             val_loss, val_metrics = val_epoch(
