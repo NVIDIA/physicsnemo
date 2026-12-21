@@ -181,8 +181,7 @@ def _build_muon(net: torch.nn.Module, cfg: OptimizerConfig) -> CombinedOptimizer
         adjust_lr_fn=muon_cfg.adjust_lr_fn,
         distributed_ns=muon_cfg.distributed_ns,
     )
-    # AdamW first: the trainer logs the LR of param_groups[0], and existing
-    # Muon checkpoints of this recipe list the AdamW group first.
+    # AdamW first: the trainer logs the LR of param_groups[0].
     optimizers = [muon]
     if adamw_params:
         optimizers.insert(0, _build_adamw(adamw_params, cfg))
