@@ -40,8 +40,9 @@ Conventions and assumptions:
   disagrees, it raises for a watertight vehicle and warns for an open one,
   whose openings can reverse the sign of its volume. HiLift's wing, a half
   model open at its symmetry plane, draws no conclusion, so its declaration
-  stands. Nor does a vehicle that carries effective cell measures: any subsample, and any
-  ``point_sets`` read with ``retain_cells_as``, even one that keeps every cell.
+  stands. Nor does a vehicle that carries effective cell measures: any
+  subsample, and any ``point_sets`` read with ``retain_cells_as``, even one
+  that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
   exerts on the fluid, so the friction force on the body is its negative.
@@ -247,7 +248,7 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
 def check_surface_normals_point(
     volume: float, margin: float, declared: NormalsOrientation, vehicle: Mesh
 ) -> None:
-    """Raise if :func:`enclosed_volume_evidence` is conclusive and disagrees.
+    """Raise or warn if :func:`enclosed_volume_evidence` is conclusive and disagrees.
 
     Only a conclusive contradiction reads the vehicle's topology. A watertight
     vehicle then raises. An open one warns, with the same text for every sample,
