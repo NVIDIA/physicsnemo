@@ -507,6 +507,11 @@ def test_isla_highlift_config_moves_the_far_field_with_the_wing(tmp_path):
         target_config=targets,
     )
     batch = collate([(domain, {})])
+    ### Rotation, translation and scaling keep each triangle's vertex order, so
+    ### ISLA reads each far-field half's own cells, under its own name.
+    for name in names:
+        mesh = batch["forward_kwargs"]["boundary_meshes"][name]
+        assert torch.equal(mesh.cells, raw.boundaries[name].cells), name
     small = OmegaConf.merge(
         cfg.model, {"hidden": 16, "n_layers": 1, "n_slices": 4, "compile_blocks": False}
     )
