@@ -204,6 +204,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `ldc_pinns` example trains with `DistributedDataParallel` when launched
+  with `torchrun` on several GPUs. Each rank samples its own collocation
+  points, and only rank 0 writes logs and plots. Its `config.yaml` now sets the
+  model size, learning rate decay and number of iterations, in place of the
+  unused `arch.decoder` and `arch.fno` blocks.
+
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.

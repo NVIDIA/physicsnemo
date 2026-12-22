@@ -20,7 +20,6 @@ import numpy as np
 import torch
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.utils.logging import PythonLogger
-from physicsnemo.models.fno import FNO
 from physicsnemo.models.mlp.fully_connected import FullyConnected
 from sympy import Function, Number, Symbol
 
@@ -34,6 +33,7 @@ from physicsnemo.sym.eq.phy_informer import PhysicsInformer
 from physicsnemo.utils import StaticCaptureEvaluateNoGrad, StaticCaptureTraining
 from omegaconf import DictConfig
 from torch.nn import MSELoss
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim import Adam, lr_scheduler
 
 
@@ -79,9 +79,13 @@ def ldc_trainer(cfg: DictConfig) -> None:
     DistributedManager.initialize()  # Only call this once in the entire script!
     dist = DistributedManager()  # call if required elsewhere
 
+    # each rank samples different collocation points
+    torch.manual_seed(cfg.training.seed + dist.rank)
+
     # initialize monitoring
     log = PythonLogger(name="ldc")
-    log.file_logging()
+    if dist.rank == 0:
+        log.file_logging()
 
     # domain geometry using physicsnemo.mesh
     height = 0.1
@@ -122,8 +126,21 @@ def ldc_trainer(cfg: DictConfig) -> None:
         return {"x": x, "y": y, "sdf": sdf}
 
     model = FullyConnected(
-        in_features=2, out_features=3, num_layers=6, layer_size=512
+        in_features=cfg.arch.fully_connected.in_features,
+        out_features=cfg.arch.fully_connected.out_features,
+        num_layers=cfg.arch.fully_connected.num_layers,
+        layer_size=cfg.arch.fully_connected.layer_size,
     ).to(dist.device)
+
+    # gradients are averaged across ranks when launched with torchrun
+    if dist.world_size > 1:
+        model = DistributedDataParallel(
+            model,
+            device_ids=[dist.local_rank] if dist.device.type == "cuda" else None,
+            output_device=dist.device if dist.device.type == "cuda" else None,
+            broadcast_buffers=dist.broadcast_buffers,
+            find_unused_parameters=dist.find_unused_parameters,
+        )
 
     ns = NavierStokes(nu=0.01, rho=1.0, dim=2, time=False)
     phy_inf = PhysicsInformer(
@@ -135,7 +152,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
 
     optimizer = Adam(model.parameters(), lr=cfg.scheduler.initial_lr)
     scheduler = lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lambda step: 0.9999871767586216**step
+        optimizer, lr_lambda=lambda step: cfg.scheduler.decay_rate**step
     )
 
     # inference geometry
@@ -147,7 +164,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
         torch.from_numpy(yy).to(torch.float).to(dist.device),
     )
 
-    for i in range(10000):
+    for i in range(cfg.training.max_steps):
         optimizer.zero_grad()
 
         bc_data = sample_boundary(2000, dist.device)
@@ -207,7 +224,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
         optimizer.step()
         scheduler.step()
 
-        if i % 1000 == 0:
+        if dist.rank == 0 and i % 1000 == 0:
             with torch.no_grad():
                 inf_out = model(
                     torch.cat([xx.reshape(-1, 1), yy.reshape(-1, 1)], dim=1)

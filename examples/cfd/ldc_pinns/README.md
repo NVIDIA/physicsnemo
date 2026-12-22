@@ -50,6 +50,21 @@ shows how this maps from the older `physicsnemo-sym` PDE / `make_nodes` workflow
 
 The results would get saved in the `./outputs/` directory.
 
+The model size, learning rate decay and number of iterations are set in
+`config.yaml`.
+
+### Multi-GPU Training
+
+To train on several GPUs of one node, run
+
+```bash
+torchrun --standalone --nproc_per_node=<NUM_GPUS> train.py
+```
+
+The model is wrapped in `DistributedDataParallel`, so gradients are averaged
+across GPUs. Each GPU samples its own collocation points, so every iteration
+uses `<NUM_GPUS>` times more points in total. Only rank 0 writes logs and plots.
+
 ## Additional Reading
 
 This example demonstrates computing physics losses on point clouds. For more examples
