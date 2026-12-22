@@ -321,13 +321,6 @@ class ForceContext:
         *target_sources*, the pressure and shear targets are integrated on
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
-
-        Moments are taken about the origin of the centered integration frame
-        when ``moment_center`` is ``None``. Otherwise ``moment_center`` is in
-        the case files' coordinates, and the sample's stored
-        ``global_data.center`` is subtracted from it when present. A transform
-        that rotates or moves the geometry after reading, such as an
-        augmentation, does not move that point.
         """
         if "vehicle" not in domain.boundary_names:
             return None
