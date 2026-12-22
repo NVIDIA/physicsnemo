@@ -286,7 +286,8 @@ def test_merge_global_data_caches_memmap_handles_and_clears_on_close(
         return orig_mesh_load(path, *args, **kwargs)
 
     def counting_td_load(cls, path, *args, **kwargs):
-        td_calls.append(str(path))
+        if Path(path).name == "global_data":
+            td_calls.append(str(path))
         return orig_td_load(path, *args, **kwargs)
 
     monkeypatch.setattr(Mesh, "load", classmethod(counting_mesh_load))
