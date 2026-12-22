@@ -207,9 +207,14 @@ def far_field_hemisphere(
     Raises
     ------
     ValueError
-        If ``theta_resolution`` is odd, since :class:`AddHemisphereBoundaries`
-        splits the cells by a half turn about the pole.
+        If ``radius`` is not finite and positive, or if ``theta_resolution``
+        is odd, since :class:`AddHemisphereBoundaries` splits the cells by a
+        half turn about the pole.
     """
+    if not (math.isfinite(radius) and radius > 0):
+        raise ValueError(
+            f"far_field_hemisphere: radius must be finite and > 0, got {radius!r}"
+        )
     if int(theta_resolution) % 2:
         raise ValueError(
             "far_field_hemisphere: theta_resolution must be even, got "
@@ -294,11 +299,6 @@ class AddHemisphereBoundaries(MeshTransform):
             raise ValueError(
                 "AddHemisphereBoundaries: radius is unset; the dataset file must "
                 "define domain_hemisphere"
-            )
-        if not (math.isfinite(radius) and radius > 0):
-            raise ValueError(
-                "AddHemisphereBoundaries: radius must be finite and > 0, got "
-                f"{radius!r}"
             )
         self.radius = float(radius)
         self.theta_resolution = int(theta_resolution)

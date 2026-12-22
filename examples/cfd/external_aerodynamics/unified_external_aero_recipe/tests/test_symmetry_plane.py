@@ -213,6 +213,15 @@ def test_an_odd_grid_is_refused_and_keeps_the_plane(tmp_path, monkeypatch):
         AddHemisphereBoundaries(**dataset.domain_hemisphere)
 
 
+@pytest.mark.parametrize("radius", [0.0, -500.0, float("nan"), float("inf")])
+def test_the_far_field_refuses_a_radius_the_transform_refuses(radius):
+    """The tool and the training transform share one radius check."""
+    with pytest.raises(ValueError, match="radius must be finite and > 0"):
+        far_field_hemisphere(radius, theta_resolution=4)
+    with pytest.raises(ValueError, match="radius must be finite and > 0"):
+        AddHemisphereBoundaries(radius=radius, theta_resolution=4, phi_resolution=2)
+
+
 def test_the_tool_refuses_an_empty_wing_and_builds_the_next(tmp_path, capsys):
     """An empty wing is refused by name, and the next case gets its plane."""
     empty = Mesh(points=torch.empty(0, 3), cells=torch.empty(0, 3, dtype=torch.long))
