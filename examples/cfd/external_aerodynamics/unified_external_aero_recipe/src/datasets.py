@@ -1093,6 +1093,12 @@ def build_dataloaders(
         ### A dataset embedded in a lower-dimensional space (AirfRANS: the
         ### plane z = 0) caps the per-component metrics at its axes.
         ds_metric_dims = OmegaConf.select(ds_yaml, "metric_spatial_dims", default=3)
+        n_axes = field_dim("vector")
+        if type(ds_metric_dims) is not int or not 1 <= ds_metric_dims <= n_axes:
+            raise ValueError(
+                f"Dataset {ds_name!r} declares metric_spatial_dims="
+                f"{ds_metric_dims!r}, which must be an integer from 1 to {n_axes}."
+            )
         if first_targets is None:
             first_targets, first_metrics = ds_targets, ds_metrics
             first_target_sources = ds_sources

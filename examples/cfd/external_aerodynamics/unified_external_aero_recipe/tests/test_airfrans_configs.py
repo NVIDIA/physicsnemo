@@ -229,7 +229,7 @@ def test_inference_returns_the_targets_to_physical_units(case_root):
 def test_training_and_inference_report_no_out_of_plane_metrics(case_root, tmp_path):
     """The velocity has a z component on the plane z = 0, so ``train.py``'s
     validation and ``infer.py`` report per-axis velocity metrics for x and y
-    only, beside the joint velocity metric."""
+    only, beside the joint velocity metric, in every record of all four phases."""
     import json
     import shutil
 
@@ -280,11 +280,14 @@ def test_training_and_inference_report_no_out_of_plane_metrics(case_root, tmp_pa
         for log in sorted(tmp_path.glob("*/run/*.jsonl"))
         for line in log.read_text().splitlines()
     ]
-    keys = {
-        key
-        for r in records
-        if r["phase"] in ("val_step", "val_summary", "infer_step", "infer_summary")
-        for key in r.get("metrics", r)
+    phases = ("val_step", "val_summary", "infer_step", "infer_summary")
+    by_phase = {
+        phase: [set(r.get("metrics", r)) for r in records if r["phase"] == phase]
+        for phase in phases
     }
-    assert {"velocity_x_l2", "velocity_y_l2", "velocity_l2", "pressure_l2"} <= keys
-    assert not any(k.startswith("velocity_z") for k in keys)
+    assert all(by_phase.values()), {p: len(keys) for p, keys in by_phase.items()}
+    for phase, records_keys in by_phase.items():
+        for keys in records_keys:
+            expected = {"velocity_x_l2", "velocity_y_l2", "velocity_l2", "pressure_l2"}
+            assert expected <= keys, (phase, sorted(keys))
+            assert not any(k.startswith("velocity_z") for k in keys), phase

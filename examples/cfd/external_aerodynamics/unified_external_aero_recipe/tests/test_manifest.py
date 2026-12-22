@@ -753,6 +753,32 @@ class TestMultiDatasetManifestOffsets:
         with pytest.raises(ValueError, match="declares targets="):
             build_dataloaders(cfg)
 
+    @pytest.mark.parametrize("dims", [0, 4, 2.5, True, "2"])
+    def test_metric_spatial_dims_counts_a_vectors_axes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dims
+    ):
+        """A dataset's metric_spatial_dims is an integer from 1 to 3, so the
+        metric summary never names an axis that its samples lack."""
+        self._make_datadir(tmp_path, n_samples=2)
+        (tmp_path / "manifest.json").write_text(
+            json.dumps({"train": ["run_0"], "val": ["run_1"]})
+        )
+        name = "drivaer_ml_surface"
+        cfg = self._loader_cfg(name, [], train_split="train", val_split="val")
+        ds_yaml = self._augmented_ds_yaml(tmp_path)
+
+        self._patch_configs(
+            monkeypatch, {name: OmegaConf.merge(ds_yaml, {"metric_spatial_dims": 1})}
+        )
+        *_, dataset_info = build_dataloaders(cfg)
+        assert dataset_info["metric_spatial_dims"] == 1
+
+        self._patch_configs(
+            monkeypatch, {name: OmegaConf.merge(ds_yaml, {"metric_spatial_dims": dims})}
+        )
+        with pytest.raises(ValueError, match="must be an integer from 1 to 3"):
+            build_dataloaders(cfg)
+
     @pytest.mark.parametrize("manifest_first", [True, False])
     def test_mixed_manifest_and_directory_offsets_are_split_specific(
         self,
