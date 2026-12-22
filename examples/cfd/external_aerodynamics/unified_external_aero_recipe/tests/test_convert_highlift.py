@@ -67,10 +67,18 @@ CENTER = np.array([0.5, 0.5, 0.5])
 K = 10  # cells drawn per sample, of 21
 REF = {"uRef": 2679.5, "qRef": 4.9, "chordRef": 275.8}
 
+### The release's scalar surface fields, which the converter must keep.
+SCALARS = (
+    "PROJ(AVG(P))",
+    "PROJ(AVG(T))",
+    "PROJ(AVG(RHO))",
+    "PROJ(RMS(P))",
+    "PROJ(RMS(T))",
+)
 ### Linear fields, so that each triangle's vertex mean is the field at its centroid.
 G = np.random.default_rng(0).normal(size=(11, 4))
 COMPONENTS = {
-    **{name: G[i : i + 1] for i, name in enumerate(convert_highlift.SCALARS)},
+    **{name: G[i : i + 1] for i, name in enumerate(SCALARS)},
     "PROJ(AVG(U))": G[5:8],
     **{f"AVG(TAU_WALL({i}))": G[8 + i : 9 + i] for i in range(3)},
 }
@@ -176,12 +184,8 @@ def test_case_round_trip(converted, case):
 
     x = vehicle.cell_centroids.double().numpy()
     cd = vehicle.cell_data
-    assert set(cd.keys()) == {
-        *convert_highlift.SCALARS,
-        "PROJ(AVG(U))",
-        "AVG(TAU_WALL)",
-    }
-    for name in (*convert_highlift.SCALARS, "PROJ(AVG(U))"):
+    assert set(cd.keys()) == {*SCALARS, "PROJ(AVG(U))", "AVG(TAU_WALL)"}
+    for name in (*SCALARS, "PROJ(AVG(U))"):
         np.testing.assert_allclose(cd[name].numpy(), _linear(name, x), atol=1e-5)
     tau = np.stack([_linear(f"AVG(TAU_WALL({i}))", x) for i in range(3)], 1)
     np.testing.assert_allclose(cd["AVG(TAU_WALL)"].numpy(), tau, atol=1e-5)
