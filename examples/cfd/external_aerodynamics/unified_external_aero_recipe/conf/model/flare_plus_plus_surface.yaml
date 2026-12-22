@@ -50,3 +50,9 @@ model:
   use_te: false
   activation_checkpointing: false
   checkpointing_ratio: 1.0
+
+training:
+  scheduler:
+    pct_start: 0.05
+    div_factor: 5
+    final_div_factor: 75
