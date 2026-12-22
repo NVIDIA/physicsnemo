@@ -974,3 +974,59 @@ def test_a_resume_continues_the_ema_exactly(monkeypatch, tmp_path):
     train.save_checkpoint(path=path, models=plain, optimizer=opt2, epoch=2)
     with pytest.raises(FileNotFoundError, match="ExponentialMovingAverage"):
         train.load_checkpoint(path=path, models=[plain, ema2])
+
+
+# =============================================================================
+# _resolve_val_epochs
+# =============================================================================
+
+
+def test_resolve_val_epochs_defaults_and_interval():
+    """Defaults validate every epoch; interval + start_fraction defer validation
+    and always include the final epoch."""
+    assert train._resolve_val_epochs(5) == {0, 1, 2, 3, 4}
+    assert train._resolve_val_epochs(10, val_interval=2, val_start_fraction=0.5) == {
+        5,
+        7,
+        9,
+    }
+    assert train._resolve_val_epochs(10, val_interval=3, val_start_fraction=0.5) == {
+        5,
+        8,
+        9,
+    }
+    assert train._resolve_val_epochs(5, val_interval=10, val_start_fraction=1.0) == {4}
+    assert train._resolve_val_epochs(0) == set()
+
+
+def test_resolve_val_epochs_fractions():
+    """``val_fractions`` picks exact 1-indexed percentage checkpoints."""
+    fracs = [0.6, 0.7, 0.8, 0.9, 1.0]
+    assert sorted(train._resolve_val_epochs(500, val_fractions=fracs)) == [
+        299,
+        349,
+        399,
+        449,
+        499,
+    ]
+    assert sorted(train._resolve_val_epochs(100, val_fractions=fracs)) == [
+        59,
+        69,
+        79,
+        89,
+        99,
+    ]
+    assert train._resolve_val_epochs(2, val_fractions=fracs) == {0, 1}
+
+
+def test_resolve_val_epochs_invalid_inputs():
+    """Invalid cadence values raise ``ValueError``."""
+    for bad_interval in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="val_interval"):
+            train._resolve_val_epochs(10, val_interval=bad_interval)
+    for bad_start in (-0.1, 1.1, float("nan"), True):
+        with pytest.raises(ValueError, match="val_start_fraction"):
+            train._resolve_val_epochs(10, val_start_fraction=bad_start)
+    for bad_fracs in ([], "0.5", [0.0], [1.2], [True], [float("nan")]):
+        with pytest.raises(ValueError, match="val_fractions"):
+            train._resolve_val_epochs(10, val_fractions=bad_fracs)

@@ -654,6 +654,75 @@ def _run_epoch(
     return avg_loss, {**avg_losses, **avg_metrics}
 
 
+def _resolve_val_epochs(
+    num_epochs: int,
+    *,
+    val_interval: Any = 1,
+    val_start_fraction: Any = 0.0,
+    val_fractions: Any = None,
+) -> set[int]:
+    """Return the 0-indexed set of epochs on which validation should run.
+
+    Either ``val_fractions`` (e.g. ``[0.6, 0.7, 0.8, 0.9, 1.0]``) picks exact
+    fractions of ``num_epochs``, or ``val_interval`` + ``val_start_fraction``
+    runs validation every ``val_interval`` epochs once ``epoch + 1`` reaches
+    ``ceil(val_start_fraction * num_epochs)`` (plus always on the final epoch).
+    """
+    if num_epochs <= 0:
+        return set()
+
+    if val_fractions is not None:
+        if isinstance(val_fractions, (str, bytes)) or not hasattr(
+            val_fractions, "__iter__"
+        ):
+            raise ValueError(
+                f"training.val_fractions must be a sequence of floats in (0, 1], "
+                f"got {val_fractions!r}"
+            )
+        fracs = list(val_fractions)
+        if not fracs:
+            raise ValueError("training.val_fractions must not be empty")
+        epochs: set[int] = set()
+        for f in fracs:
+            if (
+                isinstance(f, bool)
+                or not isinstance(f, (int, float))
+                or not math.isfinite(float(f))
+                or not (0.0 < float(f) <= 1.0)
+            ):
+                raise ValueError(
+                    f"training.val_fractions entries must be in (0, 1], got {f!r}"
+                )
+            epochs.add(min(num_epochs - 1, max(0, round(float(f) * num_epochs) - 1)))
+        return epochs
+
+    if (
+        isinstance(val_interval, bool)
+        or not isinstance(val_interval, int)
+        or val_interval < 1
+    ):
+        raise ValueError(
+            f"training.val_interval must be an int >= 1, got {val_interval!r}"
+        )
+    if (
+        isinstance(val_start_fraction, bool)
+        or not isinstance(val_start_fraction, (int, float))
+        or not math.isfinite(float(val_start_fraction))
+        or not (0.0 <= float(val_start_fraction) <= 1.0)
+    ):
+        raise ValueError(
+            f"training.val_start_fraction must be in [0, 1], got {val_start_fraction!r}"
+        )
+
+    start_ep = math.ceil(float(val_start_fraction) * num_epochs)
+    return {
+        e
+        for e in range(num_epochs)
+        if (e == num_epochs - 1)
+        or ((e + 1) >= start_ep and (e + 1) % val_interval == 0)
+    }
+
+
 @profile
 def train_epoch(
     dataloader: DataLoader,
@@ -1093,6 +1162,12 @@ def main(cfg: DictConfig) -> None:
         model = torch.compile(model)
 
     num_epochs = cfg.training.num_epochs
+    val_epochs = _resolve_val_epochs(
+        num_epochs,
+        val_interval=cfg.training.get("val_interval", 1),
+        val_start_fraction=cfg.training.get("val_start_fraction", 0.0),
+        val_fractions=cfg.training.get("val_fractions", None),
+    )
     logger.info(f"Starting training for {num_epochs} epochs...")
 
     # Unless profiling is enabled, this is a null context:
@@ -1120,21 +1195,24 @@ def main(cfg: DictConfig) -> None:
                 ema=ema,
             )
 
-            val_loss, val_metrics = val_epoch(
-                val_loader,
-                model,
-                loss_calculator,
-                metric_calculator,
-                logger,
-                epoch,
-                cfg,
-                dist_manager,
-                output_type=output_type,
-                target_config=target_config,
-                val_writer=val_writer,
-                log_jsonl=log_jsonl,
-                ema=ema,
-            )
+            if epoch in val_epochs:
+                val_loss, val_metrics = val_epoch(
+                    val_loader,
+                    model,
+                    loss_calculator,
+                    metric_calculator,
+                    logger,
+                    epoch,
+                    cfg,
+                    dist_manager,
+                    output_type=output_type,
+                    target_config=target_config,
+                    val_writer=val_writer,
+                    log_jsonl=log_jsonl,
+                    ema=ema,
+                )
+            else:
+                val_loss, val_metrics = None, {}
 
             ### A training process can hold over a million long-lived Python
             ### objects, and every full collection scans them all, stalling
@@ -1146,25 +1224,39 @@ def main(cfg: DictConfig) -> None:
                 gc.freeze()
 
             if is_rank0:
-                all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))
-
-                rows = [
-                    [
-                        k,
-                        f"{train_metrics.get(k, float('nan')):.6f}",
-                        f"{val_metrics.get(k, float('nan')):.6f}",
+                if val_loss is not None:
+                    all_keys = list(
+                        dict.fromkeys(list(train_metrics) + list(val_metrics))
+                    )
+                    rows = [
+                        [
+                            k,
+                            f"{train_metrics.get(k, float('nan')):.6f}",
+                            f"{val_metrics.get(k, float('nan')):.6f}",
+                        ]
+                        for k in all_keys
                     ]
-                    for k in all_keys
-                ]
-
-                table = tabulate(
-                    rows, headers=["Metric", "Train", "Val"], tablefmt="pretty"
-                )
-                logger.info(
-                    f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
-                    f"Train Loss: {train_loss:.6f}  Val Loss: {val_loss:.6f}\n"
-                    f"{table}\n"
-                )
+                    table = tabulate(
+                        rows, headers=["Metric", "Train", "Val"], tablefmt="pretty"
+                    )
+                    logger.info(
+                        f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
+                        f"Train Loss: {train_loss:.6f}  Val Loss: {val_loss:.6f}\n"
+                        f"{table}\n"
+                    )
+                else:
+                    rows = [
+                        [k, f"{train_metrics.get(k, float('nan')):.6f}"]
+                        for k in train_metrics
+                    ]
+                    table = tabulate(
+                        rows, headers=["Metric", "Train"], tablefmt="pretty"
+                    )
+                    logger.info(
+                        f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
+                        f"Train Loss: {train_loss:.6f}\n"
+                        f"{table}\n"
+                    )
 
             ### Step first so a checkpoint holds the schedule its resume uses.
             if cfg.training.get("scheduler_update_mode", "epoch") == "epoch":

@@ -41,6 +41,13 @@ measure_weighted: true
 training:
   seed: 42
   save_interval: 25
+  # Validation cadence: run validation every `val_interval` epochs once
+  # training passes `val_start_fraction` of `num_epochs` (plus the final epoch),
+  # or set `val_fractions` (e.g. [0.6, 0.7, 0.8, 0.9, 1.0]) to validate only at
+  # those fractions of `num_epochs`. Defaults validate every epoch.
+  val_interval: 1
+  val_start_fraction: 0.0
+  val_fractions: null
   loss_type: "huber"
   # Leave non-finite target elements (points of a set that lack a field)
   # out of the loss and metrics.

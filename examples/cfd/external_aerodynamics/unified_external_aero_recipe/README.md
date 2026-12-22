@@ -215,6 +215,7 @@ geometric embeddings.
 | Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
 | Precision | bfloat16 (float16/float32 also supported) |
 | Batch size | 1 |
+| Validation | Every epoch by default; configurable via `training.val_interval`, `training.val_start_fraction`, or `training.val_fractions` |
 
 ### DomainMesh contract and the data-to-model mapping
 
