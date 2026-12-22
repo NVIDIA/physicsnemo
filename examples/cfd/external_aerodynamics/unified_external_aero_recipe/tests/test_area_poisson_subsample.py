@@ -265,14 +265,14 @@ def test_an_empty_draw_is_refused():
     assert _draw(plate, 1, seed=2).n_cells == 1
 
 
-def _readme_overrides() -> list[str]:
-    """The overrides of the README's ``drivaer_ml_surface_by_area`` command."""
+def _readme_overrides(dataset: str = "drivaer_ml_surface_by_area") -> list[str]:
+    """The overrides of the README's area-draw command on ``dataset``."""
     readme = (_RECIPE_ROOT / "README.md").read_text()
     match = re.search(
-        r"python src/infer\.py [^\n]*drivaer_ml_surface_by_area(?:[^\n]*\\\n)*[^\n]*",
+        rf"python src/infer\.py [^\n]*dataset={dataset}(?!\w)(?:[^\n]*\\\n)*[^\n]*",
         readme,
     )
-    assert match, "README has no drivaer_ml_surface_by_area command"
+    assert match, f"README has no {dataset} command"
     command = match.group(0).replace("<the trained run_id>", "area")
     return shlex.split(command.replace("\\\n", " "))[2:]
 
@@ -304,26 +304,9 @@ def test_the_area_dataset_is_drivaer_ml_surface_with_the_area_draw():
     assert ours == base
 
 
-def test_the_readme_command_scores_a_synthetic_case(tmp_path):
-    """The README's infer command composes. On a synthetic case its dataset
-    keeps a varying share of the cells, scored at their centroids, and the
-    batch collates and runs one forward of the model."""
-    with initialize_config_dir(
-        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
-    ):
-        cfg = compose(config_name="infer", overrides=_readme_overrides())
-    assert (
-        cfg.dataset == "drivaer_ml_surface_by_area"
-        and cfg.sampling_resolution == 200000
-    )
-    ds_cfg = load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml")
-    draw = OmegaConf.merge(ds_cfg, {"sampling_resolution": cfg.sampling_resolution})
-    assert [
-        t["n_cells_expected"]
-        for t in OmegaConf.to_container(draw.pipeline.transforms, resolve=True)
-        if t["_target_"].endswith(".AreaPoissonSubsampleMesh")
-    ] == [200000]
-
+def _save_case(root: Path) -> int:
+    """Save a synthetic DrivAerML case, a graded plate as its vehicle, as
+    ``root/run_1/case.pdmsh``, and return the plate's cell count."""
     vehicle = _graded_plate(n=20)
     n = vehicle.n_cells
     g = torch.Generator().manual_seed(0)
@@ -347,9 +330,33 @@ def test_the_readme_command_scores_a_synthetic_case(tmp_path):
             "L_ref": torch.tensor(5.0),
         },
     )
-    path = tmp_path / "run_1" / "case.pdmsh"
+    path = root / "run_1" / "case.pdmsh"
     path.parent.mkdir()
     case.save(path)
+    return n
+
+
+def test_the_readme_command_scores_a_synthetic_case(tmp_path):
+    """The README's infer command composes. On a synthetic case its dataset
+    keeps a varying share of the cells, scored at their centroids, and the
+    batch collates and runs one forward of the model."""
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(config_name="infer", overrides=_readme_overrides())
+    assert (
+        cfg.dataset == "drivaer_ml_surface_by_area"
+        and cfg.sampling_resolution == 200000
+    )
+    ds_cfg = load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml")
+    draw = OmegaConf.merge(ds_cfg, {"sampling_resolution": cfg.sampling_resolution})
+    assert [
+        t["n_cells_expected"]
+        for t in OmegaConf.to_container(draw.pipeline.transforms, resolve=True)
+        if t["_target_"].endswith(".AreaPoissonSubsampleMesh")
+    ] == [200000]
+
+    n = _save_case(tmp_path)
     ### The same command at a count the synthetic case can hold.
     small = OmegaConf.merge(
         ds_cfg,
@@ -397,3 +404,45 @@ def test_the_readme_command_scores_a_synthetic_case(tmp_path):
     for name in targets:
         assert pred[name].shape == batch["targets"][name].shape
         assert bool(torch.isfinite(pred[name]).all())
+
+
+def test_the_readme_baseline_reads_and_centers_the_whole_surface(tmp_path):
+    """The README's baseline command is the area command on drivaer_ml_surface
+    with a reader that reads the whole surface. So on a synthetic case both
+    datasets center the surface at the same point, and only the draw differs.
+    Without the override the reader keeps a block of cells, centered elsewhere."""
+    area, baseline = _readme_overrides(), _readme_overrides("drivaer_ml_surface")
+    whole = "+dataset_reader_overrides.subsample_n_cells=null"
+    assert baseline == [
+        o.replace("=drivaer_ml_surface_by_area", "=drivaer_ml_surface") for o in area
+    ] + [whole]
+    _save_case(tmp_path)
+    centers, counts = {}, {}
+    for name, overrides in (
+        ("area", area),
+        ("baseline", baseline),
+        ("block", baseline[:-1]),
+    ):
+        with initialize_config_dir(
+            config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+        ):
+            cfg = compose(config_name="infer", overrides=overrides)
+        ds_cfg = OmegaConf.merge(
+            load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml"),
+            {
+                "dataset_paths": {"drivaer_ml": str(tmp_path)},
+                "sampling_resolution": 200,
+            },
+        )
+        dataset = build_dataset(
+            apply_model_config(ds_cfg, cfg), augment=False, device=None, num_workers=1
+        )
+        try:
+            domain, _ = dataset[0]
+        finally:
+            DatasetBase.close(dataset)
+        centers[name] = domain.global_data["center"]
+        counts[name] = domain.interior.n_points
+    torch.testing.assert_close(centers["baseline"], centers["area"])
+    assert not torch.allclose(centers["block"], centers["area"])
+    assert counts["baseline"] == counts["block"] == 200

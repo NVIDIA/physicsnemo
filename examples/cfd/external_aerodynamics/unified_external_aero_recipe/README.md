@@ -518,11 +518,17 @@ ${output_dir}/${run_id}/
   probability. The metrics are measure-weighted on both dataset files. So
   comparing the error with that on `drivaer_ml_surface` at the same
   `sampling_resolution` shows how much the model depends on the point
-  density it is given.
+  density it is given. The second command below is that baseline. Its
+  override makes the reader read the whole surface too, so both files center
+  it the same way and only the draw differs. The two draws still score
+  different cells, so part of the difference is sampling noise.
 
   ```bash
   python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_by_area \
       run_id=<the trained run_id> sampling_resolution=200000
+  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface \
+      run_id=<the trained run_id> sampling_resolution=200000 \
+      +dataset_reader_overrides.subsample_n_cells=null
   ```
 
   The kept count varies per sample. At infer's default `sampling_resolution`
