@@ -412,6 +412,58 @@ def test_the_volume_keeps_float64_precision_far_from_the_origin():
     assert far == pytest.approx(near, rel=1e-12)
 
 
+def _flared_tube() -> Mesh:
+    """A square tube flared at both ends, wound outward and open at both ends."""
+    square = torch.tensor([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+    rings = [(3, -2.0), (1, -1.75), (1, 1.75), (3, 2.0)]
+    points = torch.cat(
+        [torch.column_stack((r * square, torch.full((4,), z))) for r, z in rings]
+    )
+    a = torch.arange(12)
+    b = a // 4 * 4 + (a + 1) % 4
+    cells = torch.cat(
+        [torch.stack([a, b, b + 4], 1), torch.stack([a, b + 4, a + 4], 1)]
+    )
+    wall = Mesh(points=points, cells=cells)
+    assert (wall.cell_normals[:, :2].mul(wall.cell_centroids[:, :2]).sum(1) > 0).all()
+    return wall
+
+
+def _fan_capped(wall: Mesh) -> Mesh:
+    """The flared tube closed at each end by a smaller square and a fan of four
+    triangles."""
+    inner = torch.cat(
+        [
+            torch.column_stack((2 * wall.points[4:8, :2], torch.full((4,), z)))
+            for z in (-2.0, 2.0)
+        ]
+    )
+    centers = torch.tensor([[0.0, 0.0, -2.0], [0.0, 0.0, 2.0]])
+    caps = []
+    for start, mid, center in [(0, 16, 24), (12, 20, 25)]:
+        for i in range(4):
+            j = (i + 1) % 4
+            faces = [[start + i, start + j, mid + j], [start + i, mid + j, mid + i]]
+            faces.append([mid + i, mid + j, center])
+            caps.extend([t[::-1] if start == 0 else t for t in faces])
+    return Mesh(
+        points=torch.cat([wall.points, inner, centers]),
+        cells=torch.cat([wall.cells, torch.tensor(caps)]),
+    )
+
+
+def test_a_half_precision_vehicle_is_measured_in_float32():
+    """In float16 most of this small tube's cell areas round to zero, which reverses
+    its volume. The check promotes it to float32 first, so it reads outward."""
+    tube = _fan_capped(_flared_tube())
+    tube = Mesh(points=(tube.points * 7.5e-5).half(), cells=tube.cells)
+    assert tube.is_watertight()
+    assert (tube.cell_areas == 0).any()  # also caches the float16 geometry
+    volume, margin = forces.enclosed_volume_evidence(tube).tolist()
+    assert volume > margin
+    forces.check_surface_normals_point(volume, margin, "outward")
+
+
 def test_force_context_checks_the_samples_orientation():
     """A correct declaration gives the same coefficients as integrating without the
     check, bit for bit, and a wrong one raises."""

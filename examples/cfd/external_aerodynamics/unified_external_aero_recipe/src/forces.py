@@ -213,7 +213,9 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
 
     The check reuses the vehicle's cached cell geometry and leaves its caches as
     they were, so the force integral that follows computes the same values as
-    without this check.
+    without this check. A vehicle stored in half precision is first promoted to
+    float32, as the force integral does, so that small cells' areas are not
+    rounded away.
     """
     dtype = torch.float64
     device = vehicle.points.device
@@ -222,10 +224,14 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
             [torch.zeros((), dtype=dtype, device=device)]
             + [torch.full((), math.inf, dtype=dtype, device=device)]
         )
-    ### What the check computes stays in the copy's own cache containers.
-    vehicle = vehicle.strip_caches(
-        keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
-    )
+    geometry_dtype = torch.promote_types(vehicle.points.dtype, torch.float32)
+    if vehicle.points.dtype != geometry_dtype:
+        vehicle = vehicle.strip_caches().to(geometry_dtype)
+    else:
+        ### What the check computes stays in the copy's own cache containers.
+        vehicle = vehicle.strip_caches(
+            keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
+        )
     ### Each op promotes the normals and centroids to float64 rather than casting
     ### them first, and the product reuses the offsets' buffer.
     area_vectors = vehicle.cell_normals * vehicle.cell_areas.to(dtype).unsqueeze(-1)
