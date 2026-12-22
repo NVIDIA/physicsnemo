@@ -509,8 +509,10 @@ ${output_dir}/${run_id}/
   such samples.
   See `src/forces.py` for the sign conventions, and
   `physicsnemo.metrics.cae.surface_forces` for the integration.
-- Inference runs at full mesh resolution by default (a large
-  `sampling_resolution` makes the reader's subsample a no-op).
+- Inference reads up to `sampling_resolution` cells or points per
+  sample, 100 million by default. A larger mesh is subsampled, so its
+  coefficients are estimates. Set `sampling_resolution` above the mesh's
+  cell count to integrate the whole surface, if memory allows.
 
 ### Benchmark datapipe throughput
 
@@ -1036,9 +1038,9 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 The manifest's splits come in families (`full`, `medium`, `scarce`,
 `geometry`, `aoa`, `stall`, ...), each with `_train`, `_val` and `_test`
 lists. To score a run on the test split, set the reference area to each
-case's `areaRef`, and the moment center to its `forcesCoR`, the point
-HiLiftAeroML gives its moments about. Both are the same in every case, so
-CD, CL and CMP read as the published values:
+case's `areaRef`, and the moment center to its `forcesCoR`. These are the
+reference area and moment point of the coefficients in HiLiftAeroML's
+`force_mom_<case>.csv` files, and both are the same in every case:
 
 ```bash
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
@@ -1046,6 +1048,15 @@ python src/infer.py model=geotransolver_surface dataset=highlift_surface \
     force_coefficients.reference_area=297360 \
     'force_coefficients.moment_center=[1325.9,0,177.95]'
 ```
+
+The wall of `geo_LHC001_AoA_4` has about 276 million triangles. The default
+`sampling_resolution` reads 100 million of them, so CD, CL and CMP are
+estimates from a subsample. To integrate the whole wall, set
+`sampling_resolution` above its cell count, such as 300000000. Reading one
+whole wall and integrating it, without a model, took about 76 GB of memory.
+Most published coefficients are means of the solver's force monitors. For six
+cases, listed on the dataset card, HiLiftAeroML replaced them with integrals
+of the released surface fields.
 
 ### Dataset config anatomy
 

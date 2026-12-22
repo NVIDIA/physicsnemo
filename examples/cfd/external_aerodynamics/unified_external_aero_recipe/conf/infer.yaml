@@ -96,9 +96,10 @@ compile: false
 training:
   scheduler: null
 
-# Run inference at full mesh resolution.  A large cap turns the reader's
+# Run inference at full mesh resolution up to this cap.  It turns the reader's
 # subsample and the SubsampleMesh transform into no-ops (both resolve
-# `${sampling_resolution}`).  Lower it if a full volume mesh does not fit.
+# `${sampling_resolution}`) for a smaller mesh.  A larger one, such as a
+# HiLiftAeroML wall, is subsampled.  Lower it if a full volume mesh does not fit.
 sampling_resolution: 100000000
 
 # Metrics to report (training space, identical to validation).
