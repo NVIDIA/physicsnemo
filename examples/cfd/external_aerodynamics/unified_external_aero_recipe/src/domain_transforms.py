@@ -211,8 +211,13 @@ class AreaPoissonSubsampleMesh(MeshTransform):
     model on this draw shows how much its error depends on the mesh that
     samples the surface. The kept count varies per sample around
     ``n_cells_expected``. A mesh with ``n_cells_expected`` cells or fewer
-    passes unchanged. Otherwise, cells of zero or non-finite area are never
-    kept. Points that no kept cell uses are removed.
+    passes unchanged, apart from the cast below. Otherwise, cells of zero or
+    non-finite area are never kept. Points that no kept cell uses are removed.
+
+    A mesh in half precision is cast to float32 and comes back so, since a
+    kept cell's measure, about the surface's area over ``n_cells_expected``,
+    can exceed float16's range. The uniforms are float64 for every dtype, so a
+    seed keeps the same cells of a float16 mesh and of its float32 copy.
 
     Parameters
     ----------
@@ -235,6 +240,13 @@ class AreaPoissonSubsampleMesh(MeshTransform):
 
     def __call__(self, mesh: Mesh) -> Mesh:
         """Draw the cells and divide each kept cell's measure by its probability."""
+        ### In half precision the areas' sum overflows and small cells' areas
+        ### round to zero, so read them in at least float32, as
+        ### surface_force_moment_coefficients does. Strip the caches first: a
+        ### cast keeps cached half-precision geometry.
+        dtype = torch.promote_types(mesh.points.dtype, torch.float32)
+        if mesh.points.dtype != dtype:
+            mesh = mesh.strip_caches().to(dtype)
         n = mesh.n_cells
         if n <= self.n_cells_expected:
             return mesh

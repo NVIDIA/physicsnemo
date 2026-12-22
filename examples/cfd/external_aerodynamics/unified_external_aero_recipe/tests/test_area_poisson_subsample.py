@@ -166,6 +166,31 @@ def test_the_mean_kept_count_is_the_budget_when_rescaling_caps_more_cells():
     assert abs(sum(counts) / len(counts) - 1000) < 4 * std_error
 
 
+def test_a_half_precision_mesh_is_drawn_in_float32():
+    """On a 257 x 257 grid of 131,072 triangles of area 0.5, the float16 area
+    sum overflows. The draw reads the areas in float32 instead, so it keeps
+    the same cells as from the float32 copy on the same seed, returns float32,
+    and its measures sum to the area within four standard deviations of the
+    Horvitz-Thompson estimate."""
+    x, y = torch.meshgrid(torch.arange(257), torch.arange(257), indexing="ij")
+    points = torch.stack((x, y, torch.zeros_like(x)), -1).reshape(-1, 3)
+    i = torch.arange(len(points)).reshape(257, 257)[:-1, :-1].flatten()
+    cells = torch.cat(
+        [torch.stack((i, i + 257, i + 258), 1), torch.stack((i, i + 258, i + 1), 1)]
+    )
+    half = Mesh(points=points.half(), cells=cells)
+    assert torch.isinf(half.cell_areas.sum())
+    single = Mesh(points=points.float(), cells=cells)
+    a, b = _draw(half, 1024, seed=0), _draw(single, 1024, seed=0)
+    assert a.points.dtype == torch.float32 and cell_measures(a).dtype == torch.float32
+    assert torch.equal(a.points, b.points) and torch.equal(a.cells, b.cells)
+    torch.testing.assert_close(cell_measures(a), cell_measures(b))
+    areas = single.cell_areas.double()
+    pi = _pps_inclusion_probabilities(areas, 1024.0)
+    std = float((areas**2 * (1 - pi) / pi).sum()) ** 0.5
+    assert abs(float(cell_measures(a).sum()) - float(areas.sum())) < 4 * std
+
+
 @pytest.mark.parametrize(
     "device",
     [
