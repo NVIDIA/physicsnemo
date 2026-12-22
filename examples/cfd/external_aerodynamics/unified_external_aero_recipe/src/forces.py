@@ -36,10 +36,11 @@ Conventions and assumptions:
   With the wrong orientation the pressure force has the wrong sign. The
   surface must be wound consistently. :meth:`ForceContext.coefficients`
   checks the declaration against the sign of the vehicle's enclosed volume
-  (:func:`enclosed_volume_evidence`) and raises when the measurement is
-  conclusive and disagrees. HiLift's wing, a half model open at its symmetry
-  plane, draws no conclusion, so its declaration stands. Nor does a
-  vehicle that carries effective cell measures: any subsample, and any
+  (:func:`enclosed_volume_evidence`). When the measurement is conclusive and
+  disagrees, it raises for a watertight vehicle and warns for an open one,
+  whose openings can reverse the sign of its volume. HiLift's wing, a half
+  model open at its symmetry plane, draws no conclusion, so its declaration
+  stands. Nor does a vehicle that carries effective cell measures: any subsample, and any
   ``point_sets`` read with ``retain_cells_as``, even one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
@@ -200,11 +201,12 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
     point outward if :math:`V > B` and inward if :math:`V < -B`. An open surface
     draws a conclusion only when the net vector area of its holes is small next
     to its enclosed volume. Openings that face opposite ways, such as an inlet
-    and an outlet, cancel in it, so they are not caught.
+    and an outlet, cancel in it, so its conclusion can be wrong. A conclusion
+    that contradicts the declaration therefore raises only for a watertight
+    vehicle, and warns for an open one (:func:`check_surface_normals_point`).
 
-    A half model is open at its symmetry plane. That is one planar hole, so any
-    conclusion it draws is right. HiLift's wing draws none, so its declaration
-    stands.
+    A half model is open at its symmetry plane, so a contradiction there warns.
+    HiLift's wing draws no conclusion, so its declaration stands.
 
     A subsampled vehicle, one that carries effective cell measures, draws no
     conclusion (:math:`V = 0`, :math:`B = \infty`): a patch of a surface, such as
@@ -243,24 +245,39 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
 
 
 def check_surface_normals_point(
-    volume: float, margin: float, declared: NormalsOrientation
+    volume: float, margin: float, declared: NormalsOrientation, vehicle: Mesh
 ) -> None:
     """Raise if :func:`enclosed_volume_evidence` is conclusive and disagrees.
 
+    Only a conclusive contradiction reads the vehicle's topology. A watertight
+    vehicle then raises. An open one warns, with the same text for every sample,
+    so the warning shows once per run.
+
     Raises:
-        ValueError: If ``abs(volume) > margin`` and the sign of ``volume``
-            contradicts ``declared``.
+        ValueError: If ``abs(volume) > margin``, the sign of ``volume``
+            contradicts ``declared``, and ``vehicle`` is watertight.
     """
     if not abs(volume) > margin:  # also inconclusive for NaN
         return
     measured = "outward" if volume > 0 else "inward"
-    if measured != declared:
-        raise ValueError(
+    if measured == declared:
+        return
+    if not vehicle.is_watertight():
+        warnings.warn(
             f"The dataset declares surface_normals_point: {declared}, but the "
-            f"vehicle's enclosed volume says {measured} (signed volume {volume:.4g}, "
-            f"beyond its margin {margin:.4g}). Correct the dataset YAML's "
-            "surface_normals_point, or the model config's dataset_overrides."
+            f"vehicle's enclosed volume says {measured}. The vehicle is open, so "
+            "the sign of its volume can mislead. Check the declaration on one "
+            "stored case with force_moment_coefficients and zero shear: CD must be "
+            "positive for a car, and CL for a wing at a positive angle of attack.",
+            stacklevel=2,
         )
+        return
+    raise ValueError(
+        f"The dataset declares surface_normals_point: {declared}, but the "
+        f"vehicle's enclosed volume says {measured} (signed volume {volume:.4g}, "
+        f"beyond its margin {margin:.4g}). Correct the dataset YAML's "
+        "surface_normals_point, or the model config's dataset_overrides."
+    )
 
 
 def surface_force_fields(
@@ -403,7 +420,8 @@ class ForceContext:
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
         A conclusive enclosed volume that contradicts ``surface_normals_point``
-        raises (see :func:`check_surface_normals_point`).
+        raises for a watertight vehicle and warns for an open one (see
+        :func:`check_surface_normals_point`).
         """
         if "vehicle" not in domain.boundary_names:
             return None
@@ -442,7 +460,7 @@ class ForceContext:
             [gd["L_ref"].reshape(1).to(evidence)] if "L_ref" in gd else []
         )
         volume, margin, *l_ref = torch.cat(reads).tolist()
-        check_surface_normals_point(volume, margin, self.surface_normals_point)
+        check_surface_normals_point(volume, margin, self.surface_normals_point, vehicle)
         length_scale = l_ref[0] if l_ref else 1.0
         ref_len = (
             self.reference_length if self.reference_length is not None else length_scale

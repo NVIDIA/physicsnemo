@@ -24,6 +24,7 @@ dataset YAML conventions and their mapping to signs, `surface_force_fields`,
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import forces
@@ -298,10 +299,10 @@ def _check_both_declarations(vehicle, measured):
     volume, margin = forces.enclosed_volume_evidence(vehicle).tolist()
     for declared in ("outward", "inward"):
         if measured is None or declared == measured:
-            forces.check_surface_normals_point(volume, margin, declared)
+            forces.check_surface_normals_point(volume, margin, declared, vehicle)
         else:
             with pytest.raises(ValueError, match=f"surface_normals_point: {declared}"):
-                forces.check_surface_normals_point(volume, margin, declared)
+                forces.check_surface_normals_point(volume, margin, declared, vehicle)
 
 
 def _sphere() -> Mesh:
@@ -385,7 +386,7 @@ def test_a_subsampled_cavity_does_not_raise_on_a_correct_declaration():
     assert volume < -margin  # what the cavity alone would conclude: inward
     block = _subsampled(cup, torch.arange(cup.n_cells))
     volume, margin = forces.enclosed_volume_evidence(block).tolist()
-    forces.check_surface_normals_point(volume, margin, "outward")
+    forces.check_surface_normals_point(volume, margin, "outward", block)
 
 
 def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
@@ -429,6 +430,12 @@ def _flared_tube() -> Mesh:
     return wall
 
 
+def _capped(wall: Mesh) -> Mesh:
+    """The flared tube closed by two triangles at each end."""
+    caps = torch.tensor([[0, 2, 1], [0, 3, 2], [12, 13, 14], [12, 14, 15]])
+    return Mesh(points=wall.points, cells=torch.cat([wall.cells, caps]))
+
+
 def _fan_capped(wall: Mesh) -> Mesh:
     """The flared tube closed at each end by a smaller square and a fan of four
     triangles."""
@@ -452,6 +459,34 @@ def _fan_capped(wall: Mesh) -> Mesh:
     )
 
 
+def test_an_open_vehicle_that_contradicts_warns_once():
+    """Openings that face opposite ways can reverse an open surface's volume beyond
+    its margin. The correct declaration then warns, once per run, and does not raise."""
+    wall = _flared_tube()
+    assert not wall.is_watertight()
+    assert _conclusion(wall) == "inward"  # though the wall is wound outward
+    volume, margin = forces.enclosed_volume_evidence(wall).tolist()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for scale in (1.0, 2.0):  # two samples with different volumes
+            forces.check_surface_normals_point(volume * scale, margin, "outward", wall)
+    assert len(caught) == 1
+    assert "The vehicle is open" in str(caught[0].message)
+
+
+def test_a_closed_vehicle_that_contradicts_raises():
+    """The closed flared tube concludes outward: inward raises, and outward is silent."""
+    tube = _capped(_flared_tube())
+    assert tube.is_watertight()
+    assert _conclusion(tube) == "outward"
+    volume, margin = forces.enclosed_volume_evidence(tube).tolist()
+    with pytest.raises(ValueError, match="surface_normals_point: inward"):
+        forces.check_surface_normals_point(volume, margin, "inward", tube)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        forces.check_surface_normals_point(volume, margin, "outward", tube)
+
+
 def test_a_half_precision_vehicle_is_measured_in_float32():
     """In float16 most of this small tube's cell areas round to zero, which reverses
     its volume. The check promotes it to float32 first, so it reads outward."""
@@ -461,7 +496,9 @@ def test_a_half_precision_vehicle_is_measured_in_float32():
     assert (tube.cell_areas == 0).any()  # also caches the float16 geometry
     volume, margin = forces.enclosed_volume_evidence(tube).tolist()
     assert volume > margin
-    forces.check_surface_normals_point(volume, margin, "outward")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        forces.check_surface_normals_point(volume, margin, "outward", tube)
 
 
 def test_force_context_checks_the_samples_orientation():

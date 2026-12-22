@@ -87,9 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
-- Unified external aero recipe: `infer.py` now raises when a vehicle's enclosed
-  volume shows that the dataset's `surface_normals_point` is wrong, since a wrong
-  declaration reverses the pressure force without changing any field error.
+- Unified external aero recipe: `infer.py` now checks the dataset's
+  `surface_normals_point` against the sign of the vehicle's enclosed volume, since
+  a wrong declaration reverses the pressure force without changing any field error.
+  It raises for a watertight vehicle and warns for an open one.
 
 ### Changed
 

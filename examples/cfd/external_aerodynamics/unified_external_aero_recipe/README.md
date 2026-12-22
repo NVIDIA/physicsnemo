@@ -1151,8 +1151,9 @@ dataset indices and handles distributed sampling across ranks.
    set `fluid`.
 
    `infer.py` checks `surface_normals_point` against the sign of the
-   vehicle's enclosed volume, and raises when the measurement is conclusive
-   and disagrees. Three kinds of vehicle draw no conclusion: a subsampled
+   vehicle's enclosed volume. When the measurement is conclusive and
+   disagrees, it raises for a watertight vehicle and warns for an open one,
+   whose openings can reverse the sign. Three kinds of vehicle draw no conclusion: a subsampled
    one, one read through `point_sets`, and HiLift's wing, which is open at
    its symmetry plane. See `src/forces.py`.
 9. Run `python src/train.py model=<some_model> dataset=<your_new_dataset>`.
