@@ -250,6 +250,30 @@ def test_a_killed_run_leaves_nothing_a_rerun_does_not_clear(download, tmp_path):
     assert {p.name for p in unpack.parent.iterdir()} == {f"{case}.pdmsh"}
 
 
+def test_an_overwrite_stopped_while_removing_the_old_case_leaves_a_whole_case(
+    download, tmp_path, monkeypatch
+):
+    """``--overwrite`` stopped while it deletes the old case leaves a complete
+    case, and a rerun without the flag removes what the stop left."""
+    case = next(c for c, archive in CASES.items() if archive)
+    argv = [str(download), str(tmp_path), "--limit", "1"]
+    convert_highlift.main(argv)
+    unlink = os.unlink
+
+    def interrupt(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if Path(path).name == "cells.memmap":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(os, "unlink", interrupt)
+        convert_highlift.main([*argv, "--overwrite"])
+    convert_highlift.main(argv)
+    vehicle = DomainMesh.load(tmp_path / case / f"{case}.pdmsh").boundaries["vehicle"]
+    assert vehicle.n_cells == 21
+    assert {p.name for p in (tmp_path / case).iterdir()} == {f"{case}.pdmsh"}
+
+
 def test_an_error_removes_the_unpacked_surface(download, tmp_path, monkeypatch):
     """A conversion that raises, as on a corrupt surface, removes the surface
     it unpacked."""

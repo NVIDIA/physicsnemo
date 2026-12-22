@@ -172,23 +172,29 @@ def main(argv: list[str] | None = None) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     for i, case_dir in enumerate(cases, 1):
         dst = args.out / case_dir.name / f"{case_dir.name}.pdmsh"
+        ### Unpack and save beside dst, then rename, so that a stopped run
+        ### leaves no case that a later run would take as finished. These
+        ### folders have fixed names, so the next run clears what a stopped one
+        ### left, also beside a case it skips.
+        partial = dst.with_name(dst.name + ".partial")
+        unpack = dst.with_name("unpack.partial")
+        backup = dst.with_name(dst.name + ".old")
+        for folder in (partial, unpack, backup):
+            shutil.rmtree(folder, ignore_errors=True)
         if dst.exists() and not args.overwrite:
             continue
         dst.parent.mkdir(exist_ok=True)
-        ### Unpack and save beside dst, then rename, so that a stopped run
-        ### leaves no case that a later run would take as finished. Both folders
-        ### have fixed names, so the next run clears what a stopped one left.
-        partial = dst.with_name(dst.name + ".partial")
-        unpack = dst.with_name("unpack.partial")
-        for folder in (partial, unpack):
-            shutil.rmtree(folder, ignore_errors=True)
         unpack.mkdir()
         try:
             convert_case(case_dir, unpack).save(partial)
         finally:
             shutil.rmtree(unpack, ignore_errors=True)
-        shutil.rmtree(dst, ignore_errors=True)
+        ### Move an old case aside before deleting it, so that a stop during the
+        ### deletion leaves the new case in place, or no case to skip.
+        if dst.exists():
+            dst.rename(backup)
         partial.rename(dst)
+        shutil.rmtree(backup, ignore_errors=True)
         print(f"[{i}/{len(cases)}] {dst}", flush=True)
     names = {case_dir.name for case_dir in cases}
     manifest = {k: [c for c in v if c in names] for k, v in manifest.items()}
