@@ -31,8 +31,10 @@ wing as ``.../boundaries/symmetry``:
   every edge with both, and its normals point into the fluid (``+y``).
 
 A model config reads it with ``dataset_reader_overrides: {domain_boundaries:
-[symmetry]}``. A case whose open edges on ``y = 0`` do not form closed loops
-is refused by name. After a change to ``domain_hemisphere``, rerun with
+[symmetry]}``. An empty case, a case whose open edges on ``y = 0`` do not
+form closed loops, and a case whose root is not inside the far field's equator
+are refused by name. An odd ``theta_resolution`` stops the tool before it
+writes anything. After a change to ``domain_hemisphere``, rerun with
 ``--overwrite``.
 
 Usage::

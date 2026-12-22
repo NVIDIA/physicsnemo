@@ -949,8 +949,10 @@ the dataset files and the other models' samples stay as they are.
   where its root meets `y = 0`. It meshes the plane between them and the far
   field's equator with no point of its own, so the plane shares every edge
   with both, and writes it beside the wing as `boundaries/symmetry`. It
-  refuses, by name, any case whose open edges on `y = 0` do not form closed
-  loops. After a change to `domain_hemisphere`, rerun it with `--overwrite`.
+  refuses, by name, an empty case, a case whose open edges on `y = 0` do not
+  form closed loops, and a case whose root is not inside the far field's
+  equator. An odd `theta_resolution` stops it before it writes anything.
+  After a change to `domain_hemisphere`, rerun it with `--overwrite`.
   The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
