@@ -402,6 +402,16 @@ def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
     assert all(after[key] is value for key, value in cached.items())
 
 
+def test_the_volume_keeps_float64_precision_far_from_the_origin():
+    """Far from the origin, the same body encloses the same volume to float64
+    rounding, so the offsets from the box center are taken before the sum."""
+    body = sphere_icosahedral.load(radius=2.0, subdivisions=5).to(torch.float64)
+    near, _ = forces.enclosed_volume_evidence(body).tolist()
+    shift = torch.full((3,), 1e5, dtype=torch.float64)  # adds exactly to float32 values
+    far, _ = forces.enclosed_volume_evidence(body.translate(shift)).tolist()
+    assert far == pytest.approx(near, rel=1e-12)
+
+
 def test_force_context_checks_the_samples_orientation():
     """A correct declaration gives the same coefficients as integrating without the
     check, bit for bit, and a wrong one raises."""

@@ -226,14 +226,13 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
     vehicle = vehicle.strip_caches(
         keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
     )
-    area_vectors = vehicle.cell_normals.to(dtype) * vehicle.cell_areas.to(
-        dtype
-    ).unsqueeze(-1)  # (C, 3)
+    ### Each op promotes its float32 operand to float64, so nothing is cast to a
+    ### copy, and the product reuses the offsets' buffer: two (C, 3) temporaries.
+    area_vectors = vehicle.cell_normals * vehicle.cell_areas.to(dtype).unsqueeze(-1)
     net = area_vectors.sum(0)  # (3,)
     lower, upper = torch.aminmax(vehicle.points.to(dtype), dim=0)
     x0 = (lower + upper) / 2
-    centroids = vehicle.cell_centroids.to(dtype)
-    volume = ((centroids - x0) * area_vectors).sum() / 3
+    volume = (vehicle.cell_centroids - x0).mul_(area_vectors).sum() / 3
     return torch.stack([volume, (upper - lower).norm() * net.norm() / 3])
 
 
