@@ -41,6 +41,7 @@ from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import scale_measures
 from physicsnemo.mesh.primitives.planar import structured_grid
 from physicsnemo.mesh.repair import remove_isolated_points
+from physicsnemo.mesh.sampling.systematic_sampling import _pps_inclusion_probabilities
 
 _BOX_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
 
@@ -194,18 +195,18 @@ class AreaPoissonSubsampleMesh(MeshTransform):
     r"""Keep each cell independently with probability proportional to its area.
 
     Cell :math:`i`, of area :math:`a_i`, is kept with probability
-    :math:`\pi_i = \min(1, c\, a_i)`. One pass sets :math:`c`: it starts from
-    an expected count of ``n_cells_expected`` without the cap, then spreads
-    the deficit that the capped cells leave over the others. The expected
-    count is ``n_cells_expected`` unless that pass caps more cells, when it
-    falls short. Each kept cell's measure is divided by its
+    :math:`\pi_i = \min(1, c\, a_i)`, with :math:`c` the one constant for
+    which the :math:`\pi_i` sum to ``n_cells_expected`` (or to the count of
+    cells of positive area, if that is smaller). This is the exact fixed point
+    of capping and rescaling, computed in float64 as the library's systematic
+    sampler computes it. Each kept cell's measure is divided by its
     :math:`\pi_i`, so a measure-weighted sum over the kept cells is an
     unbiased (Horvitz-Thompson) estimate of the integral over the surface.
 
     The kept cells sample the surface uniformly by area, whatever the mesher's
     refinement, except in the cells that are always kept. These are the cells
     of area at least the surface's area over ``n_cells_expected``, and perhaps
-    some smaller ones that the pass caps. :class:`SubsampleMesh` samples
+    some smaller ones that the rescaling caps. :class:`SubsampleMesh` samples
     uniformly over cells instead, and so follows the refinement. Scoring a
     model on this draw shows how much its error depends on the mesh that
     samples the surface. The kept count varies per sample around
@@ -237,22 +238,21 @@ class AreaPoissonSubsampleMesh(MeshTransform):
         n = mesh.n_cells
         if n <= self.n_cells_expected:
             return mesh
-        areas = mesh.cell_areas
+        areas = mesh.cell_areas.double()
         areas = torch.where(torch.isfinite(areas), areas, torch.zeros_like(areas))
-        total = areas.sum()
-        ### No host sync until the draw. With a zero total every pi is NaN, so
-        ### no cell is kept, and the check below refuses the mesh.
-        pi = (self.n_cells_expected * areas / total).clamp(max=1.0)
-        free = (pi > 0) & (pi < 1)
-        deficit = (self.n_cells_expected - pi.sum()).clamp(min=0.0)
-        boost = 1.0 + deficit / torch.where(free, pi, 0.0).sum()
-        pi = torch.where(free, (pi * boost).clamp(max=1.0), pi)
+        ### No host sync until the draw: the budget is filled on the device,
+        ### not copied there, and the library's helper reads nothing on the
+        ### host. The helper is private, but it is the exact capped fixed point
+        ### the library's own draws use, so the recipe shares it rather than
+        ### copy it. All-zero areas give every pi 0.
+        budget = areas.new_full((), self.n_cells_expected)
+        pi = _pps_inclusion_probabilities(areas, budget)
         u = torch.rand(n, device=pi.device, dtype=pi.dtype, generator=self._generator)
         ### The kept count is data-dependent: this nonzero, and the point
         ### compaction after it (as in SubsampleMesh), are the draw's host syncs.
         kept = (u < pi).nonzero(as_tuple=True)[0]
         if kept.numel() == 0:
-            if not bool(total > 0):
+            if not bool((areas > 0).any()):
                 raise ValueError(
                     "AreaPoissonSubsampleMesh: no cell has a positive, finite area"
                 )
@@ -263,7 +263,7 @@ class AreaPoissonSubsampleMesh(MeshTransform):
             )
         kept_pi = pi[kept]
         mesh, _ = remove_isolated_points(mesh.slice_cells(kept))
-        scale_measures(mesh, 1.0 / kept_pi)
+        scale_measures(mesh, (1.0 / kept_pi).to(mesh.points.dtype))
         return mesh
 
     def extra_repr(self) -> str:

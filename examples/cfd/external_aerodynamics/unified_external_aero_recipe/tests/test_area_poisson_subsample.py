@@ -35,6 +35,7 @@ from output_normalize import normalize_output_to_tensordict, resolve_output_layo
 from physicsnemo.datapipes.protocols import DatasetBase
 from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import cell_measures, scale_measures
+from physicsnemo.mesh.sampling.systematic_sampling import _pps_inclusion_probabilities
 
 _RECIPE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -120,6 +121,49 @@ def test_the_probability_is_capped_at_one():
         assert rest.numel() > 0 and bool((rest > kept[~at_one]).all())
         torch.testing.assert_close(rest, rest[0].expand_as(rest), rtol=1e-5, atol=0.0)
     assert sum(counts) / len(counts) == pytest.approx(n_expected, rel=0.01)
+
+
+def _three_size_plate(dtype=torch.float32) -> Mesh:
+    """A strip of 5,000 triangles of areas 10000, 100 and 1, 100, 100 and 4800
+    of each. A budget of 1,000 caps the first two sizes only after rescaling."""
+    widths = torch.tensor([10000.0] * 50 + [100.0] * 50 + [1.0] * 2400)
+    x = torch.cat([torch.zeros(1), widths.cumsum(0)]).repeat_interleave(2)
+    y = torch.tensor([0.0, 2.0]).repeat(2501)
+    points = torch.stack([x, y, torch.zeros_like(x)], 1).to(dtype)
+    a = torch.arange(0, 5000, 2)
+    cells = torch.cat(
+        [torch.stack([a, a + 2, a + 3], 1), torch.stack([a, a + 3, a + 1], 1)]
+    )
+    return Mesh(points=points, cells=cells)
+
+
+def test_the_probabilities_sum_to_the_budget_when_rescaling_caps_more_cells():
+    """On the plate with three cell sizes, capping the largest leaves a budget
+    that caps the middle size too. Each kept cell's measure is its area over
+    its probability, so the probabilities read back from a float64 draw sum to
+    the budget within float64 rounding, with both larger sizes at exactly 1."""
+    mesh = _three_size_plate(torch.float64)
+    sub = _draw(mesh, 1000, seed=0)
+    pi = sub.cell_areas / cell_measures(sub)
+    total = 0.0
+    for area, count in ((10000.0, 100), (100.0, 100), (1.0, 4800)):
+        of_size = pi[torch.isclose(sub.cell_areas, torch.tensor(area, dtype=pi.dtype))]
+        assert of_size.numel() > 0
+        torch.testing.assert_close(of_size, of_size[0].expand_as(of_size))
+        if area > 1.0:
+            assert sub.cell_areas.eq(area).sum() == count and bool(of_size.eq(1).all())
+        total += count * float(of_size[0])
+    assert total == pytest.approx(1000.0, rel=1e-12)
+
+
+def test_the_mean_kept_count_is_the_budget_when_rescaling_caps_more_cells():
+    """Over 100 seeds the mean kept count on the plate with three cell sizes
+    is the budget, within four standard errors of the binomial spread."""
+    mesh = _three_size_plate()
+    counts = [_draw(mesh, 1000, seed).n_cells for seed in range(100)]
+    pi = _pps_inclusion_probabilities(mesh.cell_areas.double(), 1000.0)
+    std_error = float((pi * (1 - pi)).sum() / len(counts)) ** 0.5
+    assert abs(sum(counts) / len(counts) - 1000) < 4 * std_error
 
 
 @pytest.mark.parametrize(
