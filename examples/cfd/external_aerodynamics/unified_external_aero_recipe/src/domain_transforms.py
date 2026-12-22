@@ -203,7 +203,18 @@ def far_field_hemisphere(
     The library's hemisphere primitive of ``radius`` about the origin, turned
     so that its pole is on ``+y`` and its equator exactly on the plane
     ``y = 0``, with every normal toward the origin (into the fluid).
+
+    Raises
+    ------
+    ValueError
+        If ``theta_resolution`` is odd, since :class:`AddHemisphereBoundaries`
+        splits the cells by a half turn about the pole.
     """
+    if int(theta_resolution) % 2:
+        raise ValueError(
+            "far_field_hemisphere: theta_resolution must be even, got "
+            f"{theta_resolution!r}"
+        )
     mesh = hemisphere.load(
         radius=radius,
         theta_resolution=theta_resolution,
@@ -288,11 +299,6 @@ class AddHemisphereBoundaries(MeshTransform):
             raise ValueError(
                 "AddHemisphereBoundaries: radius must be finite and > 0, got "
                 f"{radius!r}"
-            )
-        if int(theta_resolution) % 2:
-            raise ValueError(
-                "AddHemisphereBoundaries: theta_resolution must be even, got "
-                f"{theta_resolution!r}"
             )
         self.radius = float(radius)
         self.theta_resolution = int(theta_resolution)

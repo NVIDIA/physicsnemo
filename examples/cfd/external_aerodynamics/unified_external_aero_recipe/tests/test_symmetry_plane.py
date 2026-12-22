@@ -23,7 +23,12 @@ from pathlib import Path
 
 import pytest
 import torch
-from domain_transforms import far_field_hemisphere, root_outline, symmetry_plane
+from domain_transforms import (
+    AddHemisphereBoundaries,
+    far_field_hemisphere,
+    root_outline,
+    symmetry_plane,
+)
 from merge_global_data import MeshReaderWithGlobalData
 from omegaconf import OmegaConf
 
@@ -177,3 +182,20 @@ def test_the_tool_writes_the_plane_and_the_reader_loads_it(tmp_path, capsys):
         Mesh.load(good / "_tensordict" / "boundaries" / "symmetry").cells,
         expected.cells,
     )
+
+
+def test_an_odd_grid_is_refused_and_keeps_the_plane(tmp_path, monkeypatch):
+    """The tool refuses the odd grids that the training transform refuses,
+    with the same message, and a refused rebuild keeps the stored plane."""
+    case = _store(tmp_path, "geo_LHC001_AoA_10", _wing())
+    plane = case / "_tensordict" / "boundaries" / "symmetry"
+    build_symmetry_plane.main([str(tmp_path)])
+    cells = Mesh.load(plane).cells
+    dataset = OmegaConf.load(build_symmetry_plane._DATASET)
+    dataset.domain_hemisphere.theta_resolution = 63
+    monkeypatch.setattr(OmegaConf, "load", lambda _: dataset)
+    with pytest.raises(ValueError, match="theta_resolution must be even, got 63"):
+        build_symmetry_plane.main([str(tmp_path), "--overwrite"])
+    assert torch.equal(Mesh.load(plane).cells, cells)
+    with pytest.raises(ValueError, match="theta_resolution must be even, got 63"):
+        AddHemisphereBoundaries(**dataset.domain_hemisphere)
