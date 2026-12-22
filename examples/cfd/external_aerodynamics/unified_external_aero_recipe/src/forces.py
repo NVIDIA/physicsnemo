@@ -62,10 +62,12 @@ Conventions and assumptions:
   L_ref`` to integrate on a physical-scale surface; areas and moment
   arms are translation-invariant, so the lost ``CenterMesh`` offset does
   not affect forces. ``ForceContext`` takes moments about the origin of
-  this centered frame by default. An explicit ``moment_center`` is in the
-  case files' coordinates: the stored ``global_data.center`` is subtracted
-  from it, so centering does not move it. A transform that rotates or moves
-  the geometry after reading, such as an augmentation, does not move it.
+  this frame by default: the ``CenterMesh`` center, or the files' origin
+  for a dataset that does not center. An explicit ``moment_center`` is in
+  the case files' coordinates: the stored ``global_data.center`` is
+  subtracted from it, so centering does not move it. The point stays fixed
+  in the files' frame, so a transform that rotates or moves the geometry
+  after reading, such as an augmentation, moves the surface relative to it.
 - **Subsampled surfaces.** Cell subsampling, by the reader's
   ``subsample_n_cells`` or by ``SubsampleMesh``, multiplies each retained
   cell's effective measure by ``n_before / n_kept``. ``Mesh.integrate`` uses

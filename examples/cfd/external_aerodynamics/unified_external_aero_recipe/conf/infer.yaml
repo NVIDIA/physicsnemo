@@ -128,11 +128,13 @@ force_coefficients:
   # global_data.L_ref (the same length used to non-dimensionalize geometry).
   reference_length: null
   # Moment reference point. null -> the origin of the centered body frame
-  # (the CenterMesh area/point centroid). An explicit [x, y, z] is in the
-  # case files' coordinates and units: each sample's stored
-  # global_data.center is subtracted from it. A transform that rotates or
-  # moves the geometry after reading, such as an augmentation, does not move
-  # it. Predicted and reference moments use the same point.
+  # (the CenterMesh area/point centroid), or the files' origin for a dataset
+  # that does not center. An explicit [x, y, z] is in the case files'
+  # coordinates and units: each sample's stored global_data.center is
+  # subtracted from it. The point stays fixed in the files' frame, so a
+  # transform that rotates or moves the geometry after reading, such as an
+  # augmentation, moves the surface relative to it. Predicted and reference
+  # moments use the same point.
   moment_center: null
   # Global "up" axis; the drag axis is taken from each sample's U_inf and
   # the lift axis is `up` orthogonalized against drag.
