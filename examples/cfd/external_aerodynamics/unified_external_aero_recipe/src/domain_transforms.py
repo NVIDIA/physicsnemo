@@ -445,8 +445,27 @@ def symmetry_plane(far_field: Mesh[2, 3], outline: Mesh[1, 3]) -> Mesh[2, 3]:
     added (``fill_interior`` at ``min_angle_degrees=0``), so each of its points
     is one of theirs, copied exactly, and each of their edges is one of its
     edges. Its normals point to ``+y``, into the fluid.
+
+    Raises
+    ------
+    ValueError
+        If a root point is not strictly inside the rim, which must be a convex
+        polygon about the origin, as :func:`far_field_hemisphere`'s is.
     """
     rim = far_field.get_boundary_mesh()
+    ### Inside a convex rim about the origin means strictly on the origin's
+    ### side of each rim edge: the 2D cross products have the same sign.
+    start = rim.points[rim.cells[:, 0]][:, [0, 2]]
+    edge = rim.points[rim.cells[:, 1]][:, [0, 2]] - start
+    to_root = outline.points[:, None, [0, 2]] - start
+    root_side = edge[:, 0] * to_root[..., 1] - edge[:, 1] * to_root[..., 0]
+    origin_side = edge[:, 1] * start[:, 0] - edge[:, 0] * start[:, 1]
+    n_outside = int((root_side.sign() != origin_side.sign()).any(dim=1).sum())
+    if n_outside:
+        raise ValueError(
+            f"symmetry_plane: {n_outside} of the root's {outline.n_points} points "
+            "are not strictly inside the far field's rim"
+        )
     boundary = Mesh.merge(
         [Mesh(points=m.points, cells=m.cells) for m in (rim, outline)]
     )

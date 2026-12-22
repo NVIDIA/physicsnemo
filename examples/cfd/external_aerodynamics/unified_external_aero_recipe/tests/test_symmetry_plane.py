@@ -128,6 +128,18 @@ def test_symmetry_plane_fits_the_root_and_the_rim():
     assert area == pytest.approx(disk - holes, rel=1e-9)
 
 
+def test_symmetry_plane_refuses_a_root_outside_the_rim():
+    """A root inside the far field's radius but outside its rim polygon is
+    refused, and one inside the polygon still builds."""
+    far_field = far_field_hemisphere(500.0, theta_resolution=4)
+    outside = _wing([(300.0, 300.0, 60.0, 16)])
+    assert float(outside.points.norm(dim=1).max()) < 500.0
+    with pytest.raises(ValueError, match="16 of the root's 16 points are not"):
+        symmetry_plane(far_field, root_outline(outside))
+    inside = root_outline(_wing([(150.0, 150.0, 60.0, 16)]))
+    assert symmetry_plane(far_field, inside).n_points == 4 + 16
+
+
 def _store(root: Path, case: str, wing: Mesh) -> Path:
     path = root / case / f"domain_{case}.pdmsh"
     path.parent.mkdir(parents=True)
