@@ -997,9 +997,14 @@ variants of the NASA CRM-HL high-lift aircraft, each at 10 angles of attack,
 under the Creative Commons Attribution 4.0 International license (CC BY 4.0).
 The recipe ships no HiLiftAeroML data. `tools/convert_highlift.py` turns your
 download into the case files that `highlift_surface.yaml` reads. It needs
-each case's surface archive and reference values, and the split file:
+each case's surface archive and reference values, and the split file. It also
+needs PyVista, from PhysicsNeMo's `mesh-extras`
+(`pip install "nvidia-physicsnemo[mesh-extras]"`), which the recipe's
+`requirements.txt` does not list. The first command below fails without it,
+before the download starts:
 
 ```bash
+python tools/convert_highlift.py --help  # fails at once without PyVista
 hf download nvidia/HiLiftAeroML --repo-type dataset --local-dir <download> \
     --include "geo_LHC*_AoA_*/boundary_*.vtu.tgz" \
     --include "geo_LHC*_AoA_*/ref_values_*.csv" \
