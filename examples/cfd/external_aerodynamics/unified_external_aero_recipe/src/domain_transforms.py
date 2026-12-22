@@ -31,6 +31,7 @@ YAML configs. Import this module before Hydra instantiation
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -236,9 +237,9 @@ class AddHemisphereBoundaries(MeshTransform):
     ------
     ValueError
         If ``radius`` is unset (a dataset file without ``domain_hemisphere``)
-        or not positive, if ``theta_resolution`` is odd, if the sample has no
-        ``U_inf`` of shape ``(3,)``, or, on a ``DomainMesh``, if it has a
-        boundary named ``inlet`` or ``outlet`` already.
+        or not finite and positive, if ``theta_resolution`` is odd, if the
+        sample has no ``U_inf`` of shape ``(3,)``, or, on a ``DomainMesh``, if
+        it has a boundary named ``inlet`` or ``outlet`` already.
     RuntimeError
         If ``U_inf`` is zero, not finite, or has a ``y`` component beyond
         rounding. The check runs on the sample's device without a host sync,
@@ -257,9 +258,10 @@ class AddHemisphereBoundaries(MeshTransform):
                 "AddHemisphereBoundaries: radius is unset; the dataset file must "
                 "define domain_hemisphere"
             )
-        if not radius > 0:
+        if not (math.isfinite(radius) and radius > 0):
             raise ValueError(
-                f"AddHemisphereBoundaries: radius must be > 0, got {radius!r}"
+                "AddHemisphereBoundaries: radius must be finite and > 0, got "
+                f"{radius!r}"
             )
         if int(theta_resolution) % 2:
             raise ValueError(

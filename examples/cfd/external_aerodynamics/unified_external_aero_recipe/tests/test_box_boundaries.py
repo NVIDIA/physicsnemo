@@ -347,7 +347,7 @@ def test_add_hemisphere_boundaries_builds_the_far_field_into_the_fluid():
 def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():
     """On a DomainMesh the far field joins its boundaries, read from the
     domain's U_inf, on the sample's dtype and built once per dtype. A name it
-    has, an unset or non-positive radius, an odd theta_resolution, and a
+    has, an unset, non-positive or infinite radius, an odd theta_resolution, and a
     missing, misshapen, zero, non-finite or sideslipping U_inf are refused."""
     t = AddHemisphereBoundaries(radius=10.0, theta_resolution=8, phi_resolution=4)
     wing = _hl_wing().to(torch.float64)
@@ -367,8 +367,8 @@ def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():
         t.apply_to_domain(both)
     with pytest.raises(ValueError, match="must define domain_hemisphere"):
         AddHemisphereBoundaries(radius=None)
-    for radius in (0.0, -1.0, float("nan")):
-        with pytest.raises(ValueError, match="must be > 0"):
+    for radius in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="must be finite and > 0"):
             AddHemisphereBoundaries(radius=radius)
     with pytest.raises(ValueError, match="must be even"):
         AddHemisphereBoundaries(radius=10.0, theta_resolution=9)
