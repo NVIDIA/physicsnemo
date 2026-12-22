@@ -192,7 +192,7 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
     a host sync. :math:`V = \tfrac13 \sum_c (\mathbf{x}_c - \mathbf{x}_0) \cdot
     \mathbf{n}_c A_c`, with :math:`A_c` the cell areas. :math:`V > 0` on a closed
     surface with outward normals. Moving :math:`\mathbf{x}_0` changes :math:`V` by
-    :math:`\tfrac13 \Delta\mathbf{x} \cdot \mathbf{S}`, with :math:`\mathbf{S} =
+    :math:`-\tfrac13 \Delta\mathbf{x} \cdot \mathbf{S}`, with :math:`\mathbf{S} =
     \sum_c \mathbf{n}_c A_c` the net vector area, which is zero on a closed
     surface. :math:`B = \tfrac13 L |\mathbf{S}|`, with :math:`L` the diagonal of
     the vehicle's bounding box, so :math:`|V| > B` gives one sign for every
@@ -226,8 +226,8 @@ def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
     vehicle = vehicle.strip_caches(
         keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
     )
-    ### Each op promotes its float32 operand to float64, so nothing is cast to a
-    ### copy, and the product reuses the offsets' buffer: two (C, 3) temporaries.
+    ### Each op promotes the normals and centroids to float64 rather than casting
+    ### them first, and the product reuses the offsets' buffer.
     area_vectors = vehicle.cell_normals * vehicle.cell_areas.to(dtype).unsqueeze(-1)
     net = area_vectors.sum(0)  # (3,)
     lower, upper = torch.aminmax(vehicle.points.to(dtype), dim=0)
