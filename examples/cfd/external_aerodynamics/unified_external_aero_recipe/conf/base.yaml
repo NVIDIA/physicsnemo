@@ -73,10 +73,10 @@ training:
 
 # -- DataLoader / Dataset Performance Tuning --------------------------------
 dataloader:
-  prefetch_factor: 4
+  prefetch_factor: 8
   num_streams: 4
   use_streams: true
-  num_workers: 4
+  num_workers: 8
   pin_memory: true
 
 # -- Domain parallelism -------------------------------------------------------
