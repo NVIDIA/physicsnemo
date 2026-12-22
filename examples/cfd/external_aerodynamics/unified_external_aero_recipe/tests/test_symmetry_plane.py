@@ -211,3 +211,15 @@ def test_an_odd_grid_is_refused_and_keeps_the_plane(tmp_path, monkeypatch):
     assert torch.equal(Mesh.load(plane).cells, cells)
     with pytest.raises(ValueError, match="theta_resolution must be even, got 63"):
         AddHemisphereBoundaries(**dataset.domain_hemisphere)
+
+
+def test_the_tool_refuses_an_empty_wing_and_builds_the_next(tmp_path, capsys):
+    """An empty wing is refused by name, and the next case gets its plane."""
+    empty = Mesh(points=torch.empty(0, 3), cells=torch.empty(0, 3, dtype=torch.long))
+    _store(tmp_path, "geo_LHC001_AoA_10", empty)
+    good = _store(tmp_path, "geo_LHC002_AoA_10", _wing())
+    with pytest.raises(SystemExit, match="1 of 2 cases refused"):
+        build_symmetry_plane.main([str(tmp_path)])
+    refused = capsys.readouterr().out.split("refused")[1]
+    assert "geo_LHC001_AoA_10" in refused and "has no points" in refused
+    assert (good / "_tensordict" / "boundaries" / "symmetry").exists()

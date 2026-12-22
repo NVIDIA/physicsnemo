@@ -408,10 +408,12 @@ def root_outline(surface: Mesh[2, 3]) -> Mesh[1, 3]:
     Raises
     ------
     ValueError
-        If the surface has no such edges, or if they do not form closed loops
-        (every point on exactly two edges), as on a surface that is open
-        elsewhere at the plane.
+        If the surface has no points, if it has no such edges, or if they do
+        not form closed loops (every point on exactly two edges), as on a
+        surface that is open elsewhere at the plane.
     """
+    if surface.n_points == 0:
+        raise ValueError("root_outline: the surface has no points")
     points = surface.points
     tolerance = 4 * torch.finfo(points.dtype).eps * points.abs().amax()
     on_plane = points[:, 1].abs() <= tolerance
