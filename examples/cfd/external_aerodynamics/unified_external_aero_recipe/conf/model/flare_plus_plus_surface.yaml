@@ -25,6 +25,7 @@
 # backbone).
 input_type: tensors
 output_type: tensors
+precision: "float16"
 
 forward_kwargs:
   embedding:
@@ -44,7 +45,7 @@ model:
   n_hidden: 256
   dropout: 0.0
   n_head: 8
-  act: "gelu"
+  act: "gelu_tanh"
   mlp_ratio: 4
   slice_num: 256          # n_global_queries for FLARE++ attention
   use_te: false
@@ -52,6 +53,7 @@ model:
   checkpointing_ratio: 1.0
 
 training:
+  grad_clip_norm: 1.0
   val_fractions: [0.6, 0.7, 0.8, 0.9, 1.0]
   scheduler:
     pct_start: 0.05

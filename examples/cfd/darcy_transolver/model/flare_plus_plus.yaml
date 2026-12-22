@@ -31,7 +31,7 @@ n_layers: 4
 n_hidden: 128
 dropout: 0.0
 n_head: 4
-act: gelu
+act: gelu_tanh
 mlp_ratio: 4
 slice_num: 64
 use_te: False
