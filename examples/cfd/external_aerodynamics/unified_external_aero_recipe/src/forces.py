@@ -61,7 +61,11 @@ Conventions and assumptions:
   ``L_ref`` (coordinates divided by ``L_ref``). Pass ``length_scale =
   L_ref`` to integrate on a physical-scale surface; areas and moment
   arms are translation-invariant, so the lost ``CenterMesh`` offset does
-  not affect forces (and only shifts the moment reference for moments).
+  not affect forces. ``ForceContext`` takes moments about the origin of
+  this centered frame by default. An explicit ``moment_center`` is in the
+  case files' coordinates: the stored ``global_data.center`` is subtracted
+  from it, so centering does not move it. A transform that rotates or moves
+  the geometry after reading, such as an augmentation, does not move it.
 - **Subsampled surfaces.** Cell subsampling, by the reader's
   ``subsample_n_cells`` or by ``SubsampleMesh``, multiplies each retained
   cell's effective measure by ``n_before / n_kept``. ``Mesh.integrate`` uses
@@ -74,6 +78,7 @@ Conventions and assumptions:
   that depend on the sampled geometry can introduce additional bias.
   Likewise, centering after reader-level subsampling changes the physical
   moment origin between samples; reweighting cannot correct that frame change.
+  An explicit ``moment_center`` stays at one physical point instead.
   The reader keeps one contiguous (cyclic) block of cells in storage order.
   Storage order is often spatially coherent, so reader-subsampled estimates
   can be much noisier than those from ``SubsampleMesh``'s uniform random
@@ -222,7 +227,7 @@ class ForceContext:
     shear_field: str
     reference_area: float
     reference_length: float | None
-    moment_center: torch.Tensor
+    moment_center: torch.Tensor | None
     up_direction: torch.Tensor
     surface_normals_point: NormalsOrientation = "outward"
     wall_shear_acts_on: WallShearSide = "body"
@@ -276,6 +281,7 @@ class ForceContext:
             )
         }
         ref_len = force_cfg.get("reference_length", None)
+        center = force_cfg.get("moment_center", None)
         ### `list()` resolves a ListConfig (iteration resolves any
         ### interpolations) and passes a plain-list default through
         ### unchanged, so absent keys genuinely fall back to the defaults.
@@ -284,11 +290,9 @@ class ForceContext:
             shear_field=shear_field,
             reference_area=float(force_cfg.get("reference_area", 1.0)),
             reference_length=float(ref_len) if ref_len is not None else None,
-            moment_center=torch.tensor(
-                list(force_cfg.get("moment_center", [0.0, 0.0, 0.0])),
-                dtype=torch.float32,
-                device=device,
-            ),
+            moment_center=None
+            if center is None
+            else torch.tensor(list(center), dtype=torch.float32, device=device),
             up_direction=torch.tensor(
                 list(force_cfg.get("up_direction", [0.0, 0.0, 1.0])),
                 dtype=torch.float32,
@@ -317,6 +321,13 @@ class ForceContext:
         *target_sources*, the pressure and shear targets are integrated on
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
+
+        Moments are taken about the origin of the centered integration frame
+        when ``moment_center`` is ``None``. Otherwise ``moment_center`` is in
+        the case files' coordinates, and the sample's stored
+        ``global_data.center`` is subtracted from it when present. A transform
+        that rotates or moves the geometry after reading, such as an
+        augmentation, does not move that point.
         """
         if "vehicle" not in domain.boundary_names:
             return None
@@ -353,10 +364,16 @@ class ForceContext:
         ref_len = (
             self.reference_length if self.reference_length is not None else length_scale
         )
+        if self.moment_center is None:
+            moment_center = torch.zeros_like(self.up_direction)
+        elif "center" in gd:
+            moment_center = self.moment_center - gd["center"]
+        else:
+            moment_center = self.moment_center
         common = dict(
             flow_direction=gd["U_inf"],
             up_direction=self.up_direction,
-            moment_center=self.moment_center,
+            moment_center=moment_center,
             reference_area=self.reference_area,
             reference_length=ref_len,
             length_scale=length_scale,

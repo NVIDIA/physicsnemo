@@ -262,6 +262,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- Unified external aero recipe: an explicit `force_coefficients.moment_center` is now a
+  point in the case files' coordinates, which each sample's centering moved before. The
+  default, `null`, keeps moments about the centered origin.
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.

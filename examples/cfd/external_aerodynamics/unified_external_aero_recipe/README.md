@@ -499,7 +499,9 @@ ${output_dir}/${run_id}/
   conventions. Set `force_coefficients.reference_area` (and
   optionally `reference_length` / `moment_center`) for physically
   meaningful magnitudes; the predicted-vs-reference comparison is
-  independent of the reference area. Volume runs (no Cp/Cf) auto-skip.
+  independent of the reference area. Moments are taken about each
+  sample's `CenterMesh` center unless `moment_center` gives a point in
+  the case files' coordinates. Volume runs (no Cp/Cf) auto-skip.
   A sample with a non-finite coefficient, such as from a NaN cell, keeps
   NaN in its `infer_step` row and is left out of the table, as the field
   metrics leave out NaN. `num_skipped` in `infer_forces_summary` counts
@@ -1033,13 +1035,15 @@ python src/train.py model=geotransolver_surface dataset=highlift_surface \
 The manifest's splits come in families (`full`, `medium`, `scarce`,
 `geometry`, `aoa`, `stall`, ...), each with `_train`, `_val` and `_test`
 lists. To score a run on the test split, set the reference area to each
-case's `areaRef`. It is 297360 in every case, so CD and CL read as the
-published values:
+case's `areaRef`, and the moment center to its `forcesCoR`, the point
+HiLiftAeroML gives its moments about. Both are the same in every case, so
+CD, CL and CMP read as the published values:
 
 ```bash
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
     run_id=<run_id> train_split=full_train infer_split=full_test \
-    force_coefficients.reference_area=297360
+    force_coefficients.reference_area=297360 \
+    'force_coefficients.moment_center=[1325.9,0,177.95]'
 ```
 
 ### Dataset config anatomy

@@ -127,11 +127,16 @@ force_coefficients:
   # L_ref for the moment coefficient. null -> use each sample's
   # global_data.L_ref (the same length used to non-dimensionalize geometry).
   reference_length: null
-  # Moment reference point, in the centered + physical-scale body frame
-  # (origin = the CenterMesh area/point centroid). This integration setting
-  # is not shifted when attach_and_save restores output geometry translation.
-  # Predicted and reference moments use the same frame.
-  moment_center: [0.0, 0.0, 0.0]
+  # Moment reference point. null -> the origin of the centered +
+  # physical-scale body frame (the CenterMesh area/point centroid). An
+  # explicit [x, y, z] is in the coordinates and units of the dataset's case
+  # files: each sample's stored global_data.center is subtracted from it, so
+  # centering does not move it. A transform that rotates or moves the
+  # geometry after reading, such as an augmentation, does not move it either.
+  # This integration setting is not shifted when attach_and_save restores
+  # output geometry translation. Predicted and reference moments use the
+  # same point.
+  moment_center: null
   # Global "up" axis; the drag axis is taken from each sample's U_inf and
   # the lift axis is `up` orthogonalized against drag.
   up_direction: [0.0, 0.0, 1.0]
