@@ -56,6 +56,7 @@ model:
   checkpointing_ratio: 1.0
 
 training:
+  val_fractions: [0.6, 0.7, 0.8, 0.9, 1.0]
   scheduler:
     pct_start: 0.05
     div_factor: 5
