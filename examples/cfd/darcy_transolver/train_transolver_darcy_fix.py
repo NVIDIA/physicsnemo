@@ -14,45 +14,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Configuration imports:
-import hydra
-from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
 import json
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from math import ceil
 
-# Base PyTorch imports:
-import torchinfo
+import hydra
 import torch
 import torch.distributed as dist
-
-
-from torch.optim import lr_scheduler, AdamW
-from torch.nn.parallel import DistributedDataParallel as DDP
-
-# PyTorch Data tools
-from torch.utils.data import DataLoader, DistributedSampler
-
-from torch.utils.tensorboard import SummaryWriter
-
-from utils.testloss import TestLoss
-
-# Model imports from PhysicsNeMo
-from physicsnemo.distributed import DistributedManager
-from physicsnemo.optim import CombinedOptimizer
-
-from physicsnemo.utils import load_checkpoint, save_checkpoint
-from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
-
+import torchinfo
 from darcy_datapipe_fix import Darcy2D_fix
+from hydra.utils import instantiate
+from omegaconf import DictConfig, OmegaConf
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.optim import AdamW, lr_scheduler
+from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.tensorboard import SummaryWriter
+from utils.testloss import TestLoss
 from validator_fix import GridValidator
 
+from physicsnemo.distributed import DistributedManager
+from physicsnemo.optim import CombinedOptimizer
+from physicsnemo.utils import load_checkpoint, save_checkpoint
+from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
 from physicsnemo.utils.profiling import Profiler
-from contextlib import nullcontext
-
 
 prof = Profiler()
 
@@ -208,7 +195,6 @@ def forward_train_full_loop(
     Returns:
         torch.Tensor: The computed loss for this minibatch.
     """
-    dm = DistributedManager()
     with precision_context:
         pred = model_forward(model, pos, x)
         pred = y_normalizer.decode(pred)

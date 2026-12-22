@@ -16,10 +16,11 @@
 
 r"""FLARE and FLARE++ models.
 
-``v2`` (default ``False``) selects the architecture:
+``v2`` (keyword-only, default ``False``) selects the architecture:
 
-- ``v2=False``: the previous models, a Transolver whose physics-attention
-  blocks are replaced with ``v2=False`` FLARE or FLARE++ attention blocks.
+- ``v2=False``: the Transolver-based models, a Transolver whose
+  physics-attention blocks are replaced with ``v2=False`` FLARE or FLARE++
+  attention blocks.
 - ``v2=True``: a standalone pre-norm transformer whose token mixers are the
   v2 :class:`~physicsnemo.nn.FLARE` or :class:`~physicsnemo.nn.FLAREPlusPlus`
   attention layers:
@@ -41,6 +42,7 @@ r"""FLARE and FLARE++ models.
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Literal
 
 import torch
@@ -233,16 +235,20 @@ class FLARE(CoreTransolver):
 
     ``v2`` selects the architecture:
 
-    - ``v2=False`` (default): the previous FLARE model, a Transolver whose
-      physics attention blocks are replaced with ``v2=False`` FLARE attention
-      blocks. It supports structured inputs, unified position embeddings and
-      time inputs. Checkpoints saved before the ``v2`` option existed load
-      with ``v2=False``.
+    - ``v2=False`` (default): the Transolver-based FLARE model, a Transolver
+      whose physics attention blocks are replaced with ``v2=False`` FLARE
+      attention blocks. It supports structured inputs, unified position
+      embeddings and time inputs. Checkpoints saved before the ``v2`` option
+      existed load with ``v2=False``.
     - ``v2=True``: a standalone pre-norm transformer. Each block applies v2
       :class:`~physicsnemo.nn.FLARE` attention and an MLP, both as pre-norm
       residual branches. The input projection is a two-layer MLP (width
       :math:`2C`) and the output head is a norm plus a linear layer. Inputs
       are flattened to :math:`(B, N, C)`.
+
+    .. deprecated:: 2.4.0
+        ``v2=False`` (the Transolver-based architecture) is deprecated and will
+        be removed in a future release. Pass ``v2=True`` instead.
 
     See the `FLARE paper <https://arxiv.org/abs/2508.12594>`_.
 
@@ -260,8 +266,9 @@ class FLARE(CoreTransolver):
         ``unified_pos=True``.
     n_layers : int, optional, default=4
         Number of blocks.
-    n_hidden : int, optional, default=128
-        Hidden width :math:`C`.
+    n_hidden : int | None, optional, default=None
+        Hidden width :math:`C`. ``None`` uses 128 with ``v2=True`` and 256
+        with ``v2=False``.
     dropout : float, optional, default=0.0
         Dropout rate.
     n_head : int, optional, default=8
@@ -274,8 +281,9 @@ class FLARE(CoreTransolver):
         ``"gelu"`` with ``v2=False``.
     mlp_ratio : int, optional, default=4
         Block MLP hidden width is ``mlp_ratio * n_hidden``.
-    slice_num : int, optional, default=128
-        Number of latent (global) queries per head.
+    slice_num : int | None, optional, default=None
+        Number of latent (global) queries per head. ``None`` uses 128 with
+        ``v2=True`` and 32 with ``v2=False``.
     unified_pos : bool, optional, default=False
         ``v2=False`` only. Use unified positional embeddings.
     ref : int, optional, default=8
@@ -296,13 +304,16 @@ class FLARE(CoreTransolver):
         Fraction of blocks to checkpoint, spread evenly across the stack, when
         ``activation_checkpointing=True``.
     v2 : bool, optional, default=False
-        Build the v2 architecture; ``False`` builds the previous one.
-    use_rmsnorm : bool, optional, default=True
-        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every norm (block,
-        output and the mixers' per-head norms); ``False`` uses LayerNorm.
-    qk_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize latent queries and keys per head in each
-        mixer (see :class:`~physicsnemo.nn.FLARE`).
+        Keyword-only. Build the v2 architecture; ``False`` builds the
+        Transolver-based architecture (deprecated).
+    use_rmsnorm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every
+        norm (block, output and the mixers' per-head norms); ``False`` uses
+        LayerNorm. ``None`` resolves to ``True`` with ``v2=True``.
+    qk_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize latent queries and keys per
+        head in each mixer (see :class:`~physicsnemo.nn.FLARE`). ``None``
+        resolves to ``True`` with ``v2=True``.
 
     Forward
     -------
@@ -354,14 +365,14 @@ class FLARE(CoreTransolver):
     :class:`~physicsnemo.nn.module.flare_attention.FLARE` : FLARE attention layer.
     """
 
-    # 0.2.0 added ``v2``; 0.1.0 checkpoints are the previous architecture.
+    # 0.2.0 added ``v2``; 0.1.0 checkpoints are the Transolver-based architecture.
     __model_checkpoint_version__ = "0.2.0"
     __supported_model_checkpoint_version__ = {"0.1.0": _CHECKPOINT_UPGRADE_WARNING}
 
     _attention_type: Literal["FLARE", "FLARE++"] = "FLARE"
 
-    # Instances pickled before the ``v2`` option existed are previous-version
-    # models; ``_init_v1`` / ``_init_v2`` set the instance attribute.
+    # Instances pickled before the ``v2`` option existed are Transolver-based
+    # (``v2=False``) models; ``_init_v1`` / ``_init_v2`` set the instance attribute.
     v2: bool = False
 
     @classmethod
@@ -393,12 +404,12 @@ class FLARE(CoreTransolver):
         out_dim: int,
         embedding_dim: int | None = None,
         n_layers: int = 4,
-        n_hidden: int = 128,
+        n_hidden: int | None = None,
         dropout: float = 0.0,
         n_head: int = 8,
         act: str | None = None,
         mlp_ratio: int = 4,
-        slice_num: int = 128,
+        slice_num: int | None = None,
         unified_pos: bool = False,
         ref: int = 8,
         structured_shape: None | tuple[int, ...] = None,
@@ -406,9 +417,10 @@ class FLARE(CoreTransolver):
         use_te: bool = False,
         activation_checkpointing: bool = False,
         checkpointing_ratio: float = 1.0,
+        *,
         v2: bool = False,
-        use_rmsnorm: bool = True,
-        qk_norm: bool = True,
+        use_rmsnorm: bool | None = None,
+        qk_norm: bool | None = None,
     ) -> None:
         common = dict(
             functional_dim=functional_dim,
@@ -440,6 +452,13 @@ class FLARE(CoreTransolver):
             _reject_variant_options(
                 FLARE, v2, {"use_rmsnorm": use_rmsnorm, "qk_norm": qk_norm}
             )
+            warnings.warn(
+                f"{type(self).__name__}(v2=False) is deprecated and will be "
+                "removed in a future release; pass v2=True for the pre-norm "
+                "architecture.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             self._init_v1(**common, **v1_options, attn_scale=None)
 
     def _init_v1(
@@ -449,12 +468,12 @@ class FLARE(CoreTransolver):
         out_dim: int,
         embedding_dim: int | None,
         n_layers: int,
-        n_hidden: int,
+        n_hidden: int | None,
         dropout: float,
         n_head: int,
         act: str | None,
         mlp_ratio: int,
-        slice_num: int,
+        slice_num: int | None,
         unified_pos: bool,
         ref: int,
         structured_shape: None | tuple[int, ...],
@@ -464,7 +483,9 @@ class FLARE(CoreTransolver):
         checkpointing_ratio: float,
         attn_scale: float | None,
     ) -> None:
-        r"""Build the previous architecture (``v2=False``)."""
+        r"""Build the Transolver-based architecture (``v2=False``)."""
+        n_hidden = 256 if n_hidden is None else n_hidden
+        slice_num = 32 if slice_num is None else slice_num
         act = "gelu" if act is None else act
         CoreTransolver.__init__(
             self,
@@ -517,16 +538,16 @@ class FLARE(CoreTransolver):
         out_dim: int,
         embedding_dim: int | None,
         n_layers: int,
-        n_hidden: int,
+        n_hidden: int | None,
         dropout: float,
         n_head: int,
         act: str | None,
         mlp_ratio: int,
-        slice_num: int,
+        slice_num: int | None,
         use_te: bool,
         activation_checkpointing: bool,
         checkpointing_ratio: float,
-        use_rmsnorm: bool,
+        use_rmsnorm: bool | None,
         mixer_kwargs: dict[str, Any],
     ) -> None:
         r"""Build the v2 pre-norm backbone (``v2=True``).
@@ -536,7 +557,10 @@ class FLARE(CoreTransolver):
         """
         Module.__init__(self, meta=MetaData())
         self.v2 = True
+        n_hidden = 128 if n_hidden is None else n_hidden
+        slice_num = 128 if slice_num is None else slice_num
         act = "gelu_tanh" if act is None else act
+        use_rmsnorm = True if use_rmsnorm is None else use_rmsnorm
         if use_te and not te.available:
             raise ImportError(
                 f"{type(self).__name__}(use_te=True) requires Transformer Engine. "
@@ -766,12 +790,16 @@ class FLAREPlusPlus(FLARE):
     Same architectures as :class:`FLARE`, with FLARE++ token mixers, whose
     routing queries are synthesized from each block's input:
 
-    - ``v2=False`` (default): the previous FLARE++ model, a Transolver
+    - ``v2=False`` (default): the Transolver-based FLARE++ model, a Transolver
       backbone with ``v2=False`` FLARE++ attention blocks. Checkpoints saved
       before the ``v2`` option existed load with ``v2=False``.
     - ``v2=True``: the pre-norm backbone of :class:`FLARE` with v2
       :class:`~physicsnemo.nn.FLAREPlusPlus` mixers (seeds, gated fixed
       queries, identity-initialized K/V projections).
+
+    .. deprecated:: 2.4.0
+        ``v2=False`` (the Transolver-based architecture) is deprecated and will
+        be removed in a future release. Pass ``v2=True`` instead.
 
     See the `FLARE++ paper <https://arxiv.org/abs/2608.11519>`_.
 
@@ -788,8 +816,9 @@ class FLAREPlusPlus(FLARE):
         unless ``unified_pos=True``.
     n_layers : int, optional, default=4
         Number of blocks.
-    n_hidden : int, optional, default=128
-        Hidden width :math:`C`.
+    n_hidden : int | None, optional, default=None
+        Hidden width :math:`C`. ``None`` uses 128 with ``v2=True`` and 256
+        with ``v2=False``.
     dropout : float, optional, default=0.0
         Dropout rate.
     n_head : int, optional, default=8
@@ -800,8 +829,9 @@ class FLAREPlusPlus(FLARE):
         ``"gelu_tanh"`` with ``v2=True`` and ``"gelu"`` with ``v2=False``.
     mlp_ratio : int, optional, default=4
         Block MLP hidden width is ``mlp_ratio * n_hidden``.
-    slice_num : int, optional, default=128
-        Number of routing queries per head.
+    slice_num : int | None, optional, default=None
+        Number of routing queries per head. ``None`` uses 128 with ``v2=True``
+        and 32 with ``v2=False``.
     unified_pos : bool, optional, default=False
         ``v2=False`` only. Use unified positional embeddings.
     ref : int, optional, default=8
@@ -824,18 +854,24 @@ class FLAREPlusPlus(FLARE):
         ``v2=False`` only. Scale applied to attention scores; ``None`` uses
         ``1 / sqrt(head dimension)``.
     v2 : bool, optional, default=False
-        Build the v2 architecture; ``False`` builds the previous one.
-    use_rmsnorm : bool, optional, default=True
-        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every norm;
-        ``False`` uses LayerNorm.
-    k_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize routing keys per head.
-    share_k0_v0 : bool, optional, default=True
-        ``v2=True`` only. Share keys and values of the query-synthesis pass.
-    q_fixed_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize the fixed anchor queries.
-    gate_logit_init : float, optional, default=0.25
-        ``v2=True`` only. Initial per-head gate logit of the dynamic queries.
+        Keyword-only. Build the v2 architecture; ``False`` builds the
+        Transolver-based architecture (deprecated).
+    use_rmsnorm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for every
+        norm; ``False`` uses LayerNorm. ``None`` resolves to ``True`` with
+        ``v2=True``.
+    k_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize routing keys per head.
+        ``None`` resolves to ``True`` with ``v2=True``.
+    share_k0_v0 : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Share keys and values of the
+        query-synthesis pass. ``None`` resolves to ``True`` with ``v2=True``.
+    q_fixed_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize the fixed anchor queries.
+        ``None`` resolves to ``True`` with ``v2=True``.
+    gate_logit_init : float | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Initial per-head gate logit of the
+        dynamic queries. ``None`` resolves to ``0.25`` with ``v2=True``.
 
     Forward
     -------
@@ -877,12 +913,12 @@ class FLAREPlusPlus(FLARE):
         out_dim: int,
         embedding_dim: int | None = None,
         n_layers: int = 4,
-        n_hidden: int = 128,
+        n_hidden: int | None = None,
         dropout: float = 0.0,
         n_head: int = 8,
         act: str | None = None,
         mlp_ratio: int = 4,
-        slice_num: int = 128,
+        slice_num: int | None = None,
         unified_pos: bool = False,
         ref: int = 8,
         structured_shape: None | tuple[int, ...] = None,
@@ -891,12 +927,13 @@ class FLAREPlusPlus(FLARE):
         activation_checkpointing: bool = False,
         checkpointing_ratio: float = 1.0,
         attn_scale: float | None = None,
+        *,
         v2: bool = False,
-        use_rmsnorm: bool = True,
-        k_norm: bool = True,
-        share_k0_v0: bool = True,
-        q_fixed_norm: bool = True,
-        gate_logit_init: float = 0.25,
+        use_rmsnorm: bool | None = None,
+        k_norm: bool | None = None,
+        share_k0_v0: bool | None = None,
+        q_fixed_norm: bool | None = None,
+        gate_logit_init: float | None = None,
     ) -> None:
         common = dict(
             functional_dim=functional_dim,
@@ -938,4 +975,11 @@ class FLAREPlusPlus(FLARE):
                     "FLAREPlusPlus(v2=False) does not support Transformer Engine; "
                     "set use_te=False."
                 )
+            warnings.warn(
+                f"{type(self).__name__}(v2=False) is deprecated and will be "
+                "removed in a future release; pass v2=True for the pre-norm "
+                "architecture.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             self._init_v1(**common, **v1_options)

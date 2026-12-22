@@ -1453,19 +1453,37 @@ def test_v1_reset_parameters_redraws_queries(cls):
     "cls, kwargs, other",
     [
         (FLARE, {"v2": False, "qk_norm": False}, True),
+        (FLARE, {"v2": False, "qk_norm": True}, True),
         (FLARE, {"v2": False, "use_rmsnorm": False}, True),
+        (FLARE, {"v2": False, "use_rmsnorm": True}, True),
         (FLAREPlusPlus, {"v2": False, "k_norm": False}, True),
+        (FLAREPlusPlus, {"v2": False, "k_norm": True}, True),
         (FLAREPlusPlus, {"v2": False, "share_k0_v0": False}, True),
+        (FLAREPlusPlus, {"v2": False, "share_k0_v0": True}, True),
         (FLAREPlusPlus, {"v2": False, "q_fixed_norm": False}, True),
+        (FLAREPlusPlus, {"v2": False, "q_fixed_norm": True}, True),
+        (FLAREPlusPlus, {"v2": False, "gate_logit_init": 0.25}, True),
         (FLAREPlusPlus, {"v2": False, "gate_logit_init": 1.0}, True),
         (FLAREPlusPlus, {"v2": False, "use_rmsnorm": False}, True),
+        (FLAREPlusPlus, {"v2": False, "use_rmsnorm": True}, True),
         (FLAREPlusPlus, {"v2": True, "attn_scale": 0.5}, False),
     ],
 )
 def test_variant_only_options_rejected(cls, kwargs, other):
     """Options of one variant raise when set to a non-default value with the other."""
-    with pytest.raises(ValueError, match=f"only apply with v2={other}"):
+    with pytest.raises(ValueError, match=f"these options only apply with v2={other}"):
         cls(dim=32, heads=4, **kwargs)
+
+
+@pytest.mark.parametrize("cls", [FLARE, FLAREPlusPlus])
+def test_nn_v1_does_not_emit_deprecation_warning(cls):
+    """nn.FLARE / nn.FLAREPlusPlus do not warn on v2=False (used by GeoTransolver)."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        cls(dim=32, heads=4, v2=False)
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
 
 
 # v2=True layers.
@@ -1625,6 +1643,42 @@ def test_v2_flare_matches_reference():
     torch.testing.assert_close(flare(x), expected)
 
 
+@pytest.mark.parametrize("share_k0_v0", [True, False])
+def test_v2_flare_plus_plus_matches_reference(share_k0_v0):
+    """v2 FLARE++ matches an explicit reference pass with uneven per-head gates."""
+    torch.manual_seed(0)
+    mixer = FLAREPlusPlus(
+        dim=32,
+        heads=4,
+        n_global_queries=5,
+        v2=True,
+        share_k0_v0=share_k0_v0,
+    ).eval()
+    with torch.no_grad():
+        mixer.gate_logit.copy_(torch.tensor([-3.0, -1.0, 1.0, 3.0]))
+    x = torch.randn(2, 11, 32)
+
+    def heads(t):
+        return t.reshape(2, 11, 4, 8).transpose(1, 2)
+
+    scale = 8**-0.5
+    k0 = mixer.k0_norm(heads(mixer.k0_proj(x)))
+    v0 = k0 if share_k0_v0 else mixer.v0_norm(heads(mixer.v0_proj(x)))
+    k = mixer.k_norm(heads(mixer.k_proj(x)))
+    v = heads(mixer.v_proj(x))
+
+    q0 = mixer.q0_norm(mixer.latent_q0).expand(2, -1, -1, -1)
+    q_dyn = F.scaled_dot_product_attention(q0, k0, v0, scale=scale)
+    q_fix = mixer.q_fixed_norm(mixer.latent_q_fixed).unsqueeze(0)
+    gate = torch.sigmoid(mixer.gate_logit).view(1, 4, 1, 1)
+    q = q_fix + gate * q_dyn
+
+    z = F.scaled_dot_product_attention(q, k, v, scale=scale)
+    y = F.scaled_dot_product_attention(k, q, z, scale=scale)
+    expected = mixer.out_proj(y.transpose(1, 2).reshape(2, 11, 32))
+    torch.testing.assert_close(mixer(x), expected)
+
+
 def test_v2_flare_plus_plus_gate_mixes_dynamic_queries():
     """A very negative gate logit reduces FLARE++ to fixed-query FLARE routing."""
     torch.manual_seed(0)
@@ -1778,6 +1832,9 @@ def test_v2_use_te_matches_pytorch(device, name, use_rmsnorm):
     torch.manual_seed(0)
     common = dict(dim=64, heads=4, n_global_queries=7, use_rmsnorm=use_rmsnorm)
     ref = cls(**common, **kwargs).to(device)
+    if hasattr(ref, "gate_logit"):
+        with torch.no_grad():
+            ref.gate_logit.copy_(torch.tensor([-3.0, -1.0, 1.0, 3.0], device=device))
     mixer = cls(**common, use_te=True, **kwargs).to(device)
     assert mixer.use_te and isinstance(mixer.attn_fn, te.DotProductAttention)
     for proj in _projections(mixer):

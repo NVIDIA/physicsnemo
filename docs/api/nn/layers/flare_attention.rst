@@ -12,11 +12,11 @@ For details of the method, see the `FLARE paper
 <https://arxiv.org/abs/2508.12594>`__.
 
 :class:`~physicsnemo.nn.module.flare_attention.FLARE` and
-:class:`~physicsnemo.nn.module.flare_attention.FLAREPlusPlus` take ``v2``
-(default ``False``):
+:class:`~physicsnemo.nn.module.flare_attention.FLAREPlusPlus` take keyword-only
+``v2`` (default ``False``):
 
-- ``v2=False`` (default): the previous layers. The input is projected to
-  ``heads * dim_head`` channels (``dim_head`` defaults to 64) and keys and
+- ``v2=False`` (default): the Transolver-based layers. The input is projected
+  to ``heads * dim_head`` channels (``dim_head`` defaults to 64) and keys and
   values come from ``dim_head x dim_head`` projections shared by all heads.
 - ``v2=True``: keys and values come from ``dim x dim`` projections initialized
   to identity plus small noise (``heads * dim_head`` must equal ``dim``), and

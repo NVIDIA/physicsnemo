@@ -91,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
+- `FLARE` and `FLAREPlusPlus` (`physicsnemo.models.flare` and `physicsnemo.nn`)
+  accept keyword-only `v2=True`, adding pre-norm v2 architectures and attention
+  layers (per-head QK-norm, identity-initialized K/V projections, gated FLARE++
+  queries; model defaults `n_hidden=128` and `slice_num=128`).
+  `physicsnemo.nn.get_activation` now accepts `"gelu_tanh"`, and the unified
+  external aero recipe and Darcy example add `flare_plus_plus` model configs.
 
 ### Changed
 
@@ -175,16 +181,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: a NaN in any surface cell now gives that
   sample NaN force coefficients, where it used to skip the cell. The force
   summary leaves such samples out, as the field metrics do, and counts them.
-- `FLARE` / `FLAREPlusPlus` (`physicsnemo.models.flare` and `physicsnemo.nn`)
-  take `v2` (default `False`), which selects new attention layers (QK-norm,
-  identity-initialized K/V projections, gated FLARE++ queries) and, for the
-  models, a pre-norm backbone when `v2=True`; `v2=False` keeps the previous
-  architecture. `.mdlus` checkpoints saved before this release load as
-  `v2=False`. The `FLARE` / `FLAREPlusPlus` models now default to
-  `n_hidden=128` and `slice_num=128` (was 256 and 32; head dim 16 with
-  `n_head=8`), for both values of `v2`. The recipe and darcy FLARE configs (and
-  new `flare_plus_plus` configs) set `v2: true`, and `get_activation` accepts
-  `"gelu_tanh"`.
+- Unified external aero recipe and Darcy example: the `flare` model configs now
+  set `v2: true`. Pass `model.v2=false` to resume a Transolver-based
+  (`v2=False`) run; `v2=False` keeps the `n_hidden=256` and `slice_num=32`
+  defaults, and `.mdlus` checkpoints saved before this release still load as
+  `v2=False`.
 
 ### Deprecated
 
@@ -200,6 +201,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
   which also gives moments and runs on a `physicsnemo.mesh` surface on any
   device. It still works and warns.
+- `physicsnemo.models.flare.FLARE` and `FLAREPlusPlus` with `v2=False` (the
+  Transolver-based models) are deprecated in favor of `v2=True` and emit a
+  `DeprecationWarning`. The `physicsnemo.nn` attention layers do not warn.
 
 ### Removed
 

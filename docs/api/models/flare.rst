@@ -10,15 +10,17 @@ each block's current input. See the `FLARE paper
 <https://arxiv.org/abs/2508.12594>`__ and the `FLARE++ paper
 <https://arxiv.org/abs/2608.11519>`__.
 
-Both models take ``v2`` (default ``False``), which selects the architecture
-(the example recipe configs set ``v2: true``):
+Both models take keyword-only ``v2`` (default ``False``), which selects the
+architecture (the example recipe configs set ``v2: true``):
 
-- ``v2=False`` (default): the previous architecture, a Transolver whose
-  physics-attention blocks are replaced with ``v2=False`` FLARE or FLARE++
-  attention blocks. It supports structured and unstructured data, unified
-  position embeddings and time inputs.
-- ``v2=True``: a standalone pre-norm transformer. Each block applies a token
-  mixer and an MLP as residual branches:
+- ``v2=False`` (default, deprecated): the Transolver-based architecture, a
+  Transolver whose physics-attention blocks are replaced with ``v2=False``
+  FLARE or FLARE++ attention blocks. It supports structured and unstructured
+  data, unified position embeddings and time inputs, and keeps the original
+  defaults ``n_hidden=256`` and ``slice_num=32``.
+- ``v2=True``: a standalone pre-norm transformer (defaults ``n_hidden=128`` and
+  ``slice_num=128``). Each block applies a token mixer and an MLP as residual
+  branches:
 
   .. code-block:: text
 
@@ -45,10 +47,11 @@ a non-default value with the other: ``unified_pos``, ``ref``,
 Checkpoints (``.mdlus``) saved before the ``v2`` option existed load with
 ``v2=False`` through :meth:`~physicsnemo.core.module.Module.from_checkpoint`,
 the architecture they were trained with (they store every constructor
-argument). To load such weights with ``load_state_dict``, build the model with
-``v2=False`` and the sizes it was trained with: the defaults are now
-``n_hidden=128`` and ``slice_num=128`` (head dimension 16 with ``n_head=8``),
-previously 256 and 32.
+argument). Because ``v2=False`` retains the original defaults
+``n_hidden=256`` and ``slice_num=32``, weights saved from default-constructed
+pre-``v2`` models also load directly with ``load_state_dict`` under
+``v2=False``. With ``v2=True``, ``n_hidden`` and ``slice_num`` default to 128
+(head dimension 16 with ``n_head=8``).
 
 The FLARE++ attention mechanism is also available to GeoTransolver through its
 ``"GALE_FPP"`` backend, which uses the ``v2=False`` layer.

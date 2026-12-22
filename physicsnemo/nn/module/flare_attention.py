@@ -18,12 +18,13 @@
 
 This module provides the FLARE and FLARE++ attention mechanisms, linear-cost
 alternatives to the PhysicsAttention attention mechanism of the Transolver.
-:class:`FLARE` and :class:`FLAREPlusPlus` take ``v2`` (default ``False``): the
-previous layers by default, or ``v2=True`` for the v2 layers. The attention passes run
-on ``F.scaled_dot_product_attention`` on ``(B, H, S, D)`` tensors, which also
-dispatches to :class:`~physicsnemo.domain_parallel.ShardTensor` for
-token-sharded inputs, or a Transformer Engine ``DotProductAttention`` module on
-``(B, S, H, D)`` tensors when ``use_te=True``.
+:class:`FLARE` and :class:`FLAREPlusPlus` take keyword-only ``v2`` (default
+``False``): the Transolver-based layers by default, or ``v2=True`` for the v2
+layers. The attention passes run on ``F.scaled_dot_product_attention`` on
+``(B, H, S, D)`` tensors, which also dispatches to
+:class:`~physicsnemo.domain_parallel.ShardTensor` for token-sharded inputs, or
+a Transformer Engine ``DotProductAttention`` module on ``(B, S, H, D)`` tensors
+when ``use_te=True``.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
 
@@ -100,6 +102,7 @@ def _flare_gather_scatter_te(
     heads: int,
 ) -> Float[torch.Tensor, "B N H D"]:
     r"""Same as :func:`_flare_gather_scatter` on the Transformer Engine backend."""
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     z = _flare_attention_te(q, k, v, attn_fn, heads)
     return _flare_attention_te(k, q, z, attn_fn, heads)
 
@@ -199,8 +202,11 @@ def _flare_self_attention_te(
     """
     G = q_global.to(dtype=x_mid.dtype).expand(x_mid.shape[0], -1, -1, -1)
     G = rearrange(G, "b h s d -> b s h d")
-    k = rearrange(self_k(x_mid), "b h n d -> b n h d")
-    v = rearrange(self_v(x_mid), "b h n d -> b n h d")
+    # Transpose to bshd before projecting so k and v are already contiguous in
+    # bshd layout (zero-copy when x_mid came from (B, N, H, D) via permute).
+    x_bshd = rearrange(x_mid, "b h n d -> b n h d").contiguous()
+    k = self_k(x_bshd)
+    v = self_v(x_bshd)
     y = _flare_gather_scatter_te(G, k, v, attn_fn, heads)
     return rearrange(y, "b n h d -> b h n d")
 
@@ -231,8 +237,8 @@ def _reject_variant_options(owner: type, v2: bool, options: dict[str, Any]) -> N
     changed = [f"{n}={v!r}" for n, v in options.items() if v != params[n].default]
     if changed:
         raise ValueError(
-            f"{owner.__name__}(v2={v2}) got {', '.join(changed)}, which only "
-            f"apply with v2={not v2}."
+            f"{owner.__name__}(v2={v2}) got {', '.join(changed)}; "
+            f"these options only apply with v2={not v2}."
         )
 
 
@@ -331,14 +337,39 @@ class _FLARELayerBase(nn.Module):
     scale: float
     use_te: bool
 
-    # Instances pickled before the ``v2`` option existed are previous-version
-    # layers.
+    # Instances pickled before the ``v2`` option existed are Transolver-based
+    # (``v2=False``) layers.
     v2: bool = False
 
     def _tokens(self, x: torch.Tensor, proj: nn.Module) -> torch.Tensor:
         r"""Project ``(B, N, C)`` tokens and split heads into the backend layout."""
         x = _project_input(x, proj, self.heads, self.dim_head, "B N (H D) -> B N H D")
         return x if self.use_te else x.permute(0, 2, 1, 3)
+
+    def _project_tokens(
+        self, x: torch.Tensor, *projs: nn.Module
+    ) -> tuple[torch.Tensor, ...]:
+        r"""Project ``(B, N, C)`` tokens through ``projs`` into the backend layout.
+
+        For plain ``nn.Linear`` layers (``use_te=False``), concatenates the
+        weights and biases into one ``F.linear`` call while preserving each
+        projection's separate ``state_dict`` parameters.
+        """
+        if not self.use_te and len(projs) > 1:
+            weight = torch.cat([p.weight for p in projs], dim=0)
+            bias = (
+                torch.cat([p.bias for p in projs], dim=0)
+                if projs[0].bias is not None
+                else None
+            )
+            chunks = F.linear(x, weight, bias).chunk(len(projs), dim=-1)
+            return tuple(
+                rearrange(
+                    c, "b n (h d) -> b n h d", h=self.heads, d=self.dim_head
+                ).permute(0, 2, 1, 3)
+                for c in chunks
+            )
+        return tuple(self._tokens(x, p) for p in projs)
 
     def _latents(self, q: torch.Tensor, batch: int) -> torch.Tensor:
         r"""Broadcast ``(H, M, D)`` latent queries over the batch in the backend layout."""
@@ -394,8 +425,8 @@ class FLARE(_FLARELayerBase):
 
     ``v2`` selects one of two layers:
 
-    - ``v2=False`` (default): the previous FLARE layer. The input is projected
-      to ``heads * dim_head`` channels, keys and values come from
+    - ``v2=False`` (default): the Transolver-based FLARE layer. The input is
+      projected to ``heads * dim_head`` channels, keys and values come from
       ``dim_head x dim_head`` projections shared by all heads, the global
       queries are drawn from :math:`\mathcal{N}(0, 1)` and :math:`s = 1`.
     - ``v2=True``: per-head latent queries
@@ -424,14 +455,15 @@ class FLARE(_FLARELayerBase):
         Use Transformer Engine layers and ``DotProductAttention`` (CUDA only).
         With ``v2=True`` the per-head norms are Transformer Engine norms too.
     v2 : bool, optional, default=False
-        Build the v2 layer; ``False`` builds the previous FLARE layer.
-    qk_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize latent queries and keys per head (affine).
-        On DrivAerML, FLARE with QK-norm beat the previous FLARE layer in all
-        4 tested settings, and without it was worse in 3 of 4.
-    use_rmsnorm : bool, optional, default=True
-        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the per-head norms;
-        ``False`` uses LayerNorm.
+        Keyword-only. Build the v2 layer; ``False`` builds the
+        Transolver-based FLARE layer.
+    qk_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize latent queries and keys per
+        head (affine). ``None`` resolves to ``True`` with ``v2=True``.
+    use_rmsnorm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the
+        per-head norms; ``False`` uses LayerNorm. ``None`` resolves to
+        ``True`` with ``v2=True``.
 
     Forward
     -------
@@ -480,38 +512,40 @@ class FLARE(_FLARELayerBase):
         dropout: float = 0.0,
         n_global_queries: int = 64,
         use_te: bool = False,
+        *,
         v2: bool = False,
-        qk_norm: bool = True,
-        use_rmsnorm: bool = True,
+        qk_norm: bool | None = None,
+        use_rmsnorm: bool | None = None,
     ) -> None:
         super().__init__()
         self.v2 = v2
         if v2:
             self._init_v2(
-                dim,
-                heads,
-                dim_head,
-                dropout,
-                n_global_queries,
-                use_te,
-                qk_norm,
-                use_rmsnorm,
+                dim=dim,
+                heads=heads,
+                dim_head=dim_head,
+                dropout=dropout,
+                n_global_queries=n_global_queries,
+                use_te=use_te,
+                qk_norm=qk_norm,
+                use_rmsnorm=use_rmsnorm,
             )
         else:
             _reject_variant_options(
                 FLARE, v2, {"qk_norm": qk_norm, "use_rmsnorm": use_rmsnorm}
             )
             self._init_v1(
-                dim,
-                heads,
-                64 if dim_head is None else dim_head,
-                dropout,
-                n_global_queries,
-                use_te,
+                dim=dim,
+                heads=heads,
+                dim_head=64 if dim_head is None else dim_head,
+                dropout=dropout,
+                n_global_queries=n_global_queries,
+                use_te=use_te,
             )
 
     def _init_v1(
         self,
+        *,
         dim: int,
         heads: int,
         dim_head: int,
@@ -519,7 +553,7 @@ class FLARE(_FLARELayerBase):
         n_global_queries: int,
         use_te: bool,
     ) -> None:
-        r"""Build the previous FLARE layer (``v2=False``)."""
+        r"""Build the Transolver-based FLARE layer (``v2=False``)."""
         self.use_te = use_te
         self.heads = heads
         self.dim_head = dim_head
@@ -550,14 +584,15 @@ class FLARE(_FLARELayerBase):
 
     def _init_v2(
         self,
+        *,
         dim: int,
         heads: int,
         dim_head: int | None,
         dropout: float,
         n_global_queries: int,
         use_te: bool,
-        qk_norm: bool,
-        use_rmsnorm: bool,
+        qk_norm: bool | None,
+        use_rmsnorm: bool | None,
     ) -> None:
         r"""Build the v2 FLARE layer (``v2=True``)."""
         _check_te(use_te, "FLARE")
@@ -566,6 +601,8 @@ class FLARE(_FLARELayerBase):
             raise ValueError(
                 f"n_global_queries must be positive, got {n_global_queries}"
             )
+        qk_norm = True if qk_norm is None else qk_norm
+        use_rmsnorm = True if use_rmsnorm is None else use_rmsnorm
         self.dim = dim
         self.heads = heads
         self.dim_head = dim_head
@@ -691,8 +728,8 @@ class FLARE(_FLARELayerBase):
         self, x: Float[torch.Tensor, "B N C"]
     ) -> Float[torch.Tensor, "B N C"]:
         self._check_input(x)
-        k = self.k_norm(self._tokens(x, self.k_proj))
-        v = self._tokens(x, self.v_proj)
+        k, v = self._project_tokens(x, self.k_proj, self.v_proj)
+        k = self.k_norm(k).to(k.dtype)
         q = self._latents(self.q_norm(self.latent_q).to(dtype=k.dtype), x.shape[0])
 
         y = self._merge_heads(self._gather_scatter(q, k, v))
@@ -710,10 +747,10 @@ class FLAREPlusPlus(_FLARELayerBase):
 
     ``v2`` selects one of two layers:
 
-    - ``v2=False`` (default): the previous FLARE++ layer. One fused projection
-      gives the query-synthesis and routing keys and values, the seeds are
-      drawn from :math:`\mathcal{N}(0, 1)`, and the synthesized queries are
-      used directly.
+    - ``v2=False`` (default): the Transolver-based FLARE++ layer. One fused
+      projection gives the query-synthesis and routing keys and values, the
+      seeds are drawn from :math:`\mathcal{N}(0, 1)`, and the synthesized
+      queries are used directly.
     - ``v2=True``:
 
       1. Dynamic queries: learned seeds :math:`Q_0` attend over the tokens,
@@ -754,18 +791,24 @@ class FLAREPlusPlus(_FLARELayerBase):
         ``v2=False`` only. Scale applied to attention scores; ``None`` uses
         ``1 / sqrt(dim_head)``.
     v2 : bool, optional, default=False
-        Build the v2 layer; ``False`` builds the previous FLARE++ layer.
-    k_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize routing keys :math:`K` per head (affine).
-    share_k0_v0 : bool, optional, default=True
-        ``v2=True`` only. Use the query-synthesis keys as its values.
-    q_fixed_norm : bool, optional, default=True
-        ``v2=True`` only. Normalize the fixed queries (no affine).
-    gate_logit_init : float, optional, default=0.25
-        ``v2=True`` only. Initial gate logit for every head.
-    use_rmsnorm : bool, optional, default=True
-        ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the per-head norms;
-        ``False`` uses LayerNorm.
+        Keyword-only. Build the v2 layer; ``False`` builds the
+        Transolver-based FLARE++ layer.
+    k_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize routing keys :math:`K` per
+        head (affine). ``None`` resolves to ``True`` with ``v2=True``.
+    share_k0_v0 : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Use the query-synthesis keys as its
+        values. ``None`` resolves to ``True`` with ``v2=True``.
+    q_fixed_norm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Normalize the fixed queries (no
+        affine). ``None`` resolves to ``True`` with ``v2=True``.
+    gate_logit_init : float | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Initial gate logit for every head.
+        ``None`` resolves to ``0.25`` with ``v2=True``.
+    use_rmsnorm : bool | None, optional, default=None
+        Keyword-only, ``v2=True`` only. Use RMSNorm (``eps=1e-6``) for the
+        per-head norms; ``False`` uses LayerNorm. ``None`` resolves to
+        ``True`` with ``v2=True``.
 
     Forward
     -------
@@ -815,29 +858,30 @@ class FLAREPlusPlus(_FLARELayerBase):
         n_global_queries: int = 64,
         use_te: bool = False,
         attn_scale: float | None = None,
+        *,
         v2: bool = False,
-        k_norm: bool = True,
-        share_k0_v0: bool = True,
-        q_fixed_norm: bool = True,
-        gate_logit_init: float = 0.25,
-        use_rmsnorm: bool = True,
+        k_norm: bool | None = None,
+        share_k0_v0: bool | None = None,
+        q_fixed_norm: bool | None = None,
+        gate_logit_init: float | None = None,
+        use_rmsnorm: bool | None = None,
     ) -> None:
         super().__init__()
         self.v2 = v2
         if v2:
             _reject_variant_options(FLAREPlusPlus, v2, {"attn_scale": attn_scale})
             self._init_v2(
-                dim,
-                heads,
-                dim_head,
-                dropout,
-                n_global_queries,
-                use_te,
-                k_norm,
-                share_k0_v0,
-                q_fixed_norm,
-                gate_logit_init,
-                use_rmsnorm,
+                dim=dim,
+                heads=heads,
+                dim_head=dim_head,
+                dropout=dropout,
+                n_global_queries=n_global_queries,
+                use_te=use_te,
+                k_norm=k_norm,
+                share_k0_v0=share_k0_v0,
+                q_fixed_norm=q_fixed_norm,
+                gate_logit_init=gate_logit_init,
+                use_rmsnorm=use_rmsnorm,
             )
         else:
             _reject_variant_options(
@@ -852,17 +896,18 @@ class FLAREPlusPlus(_FLARELayerBase):
                 },
             )
             self._init_v1(
-                dim,
-                heads,
-                64 if dim_head is None else dim_head,
-                dropout,
-                n_global_queries,
-                use_te,
-                attn_scale,
+                dim=dim,
+                heads=heads,
+                dim_head=64 if dim_head is None else dim_head,
+                dropout=dropout,
+                n_global_queries=n_global_queries,
+                use_te=use_te,
+                attn_scale=attn_scale,
             )
 
     def _init_v1(
         self,
+        *,
         dim: int,
         heads: int,
         dim_head: int,
@@ -871,7 +916,7 @@ class FLAREPlusPlus(_FLARELayerBase):
         use_te: bool,
         attn_scale: float | None,
     ) -> None:
-        r"""Build the previous FLARE++ layer (``v2=False``)."""
+        r"""Build the Transolver-based FLARE++ layer (``v2=False``)."""
         if use_te:
             raise ValueError(
                 "FLAREPlusPlus(v2=False) does not support Transformer Engine; "
@@ -912,17 +957,18 @@ class FLAREPlusPlus(_FLARELayerBase):
 
     def _init_v2(
         self,
+        *,
         dim: int,
         heads: int,
         dim_head: int | None,
         dropout: float,
         n_global_queries: int,
         use_te: bool,
-        k_norm: bool,
-        share_k0_v0: bool,
-        q_fixed_norm: bool,
-        gate_logit_init: float,
-        use_rmsnorm: bool,
+        k_norm: bool | None,
+        share_k0_v0: bool | None,
+        q_fixed_norm: bool | None,
+        gate_logit_init: float | None,
+        use_rmsnorm: bool | None,
     ) -> None:
         r"""Build the v2 FLARE++ layer (``v2=True``)."""
         _check_te(use_te, "FLAREPlusPlus")
@@ -931,6 +977,11 @@ class FLAREPlusPlus(_FLARELayerBase):
             raise ValueError(
                 f"n_global_queries must be positive, got {n_global_queries}"
             )
+        k_norm = True if k_norm is None else k_norm
+        share_k0_v0 = True if share_k0_v0 is None else share_k0_v0
+        q_fixed_norm = True if q_fixed_norm is None else q_fixed_norm
+        gate_logit_init = 0.25 if gate_logit_init is None else gate_logit_init
+        use_rmsnorm = True if use_rmsnorm is None else use_rmsnorm
         if not math.isfinite(gate_logit_init):
             raise ValueError(f"gate_logit_init must be finite, got {gate_logit_init}")
         self.dim = dim
@@ -1101,13 +1152,17 @@ class FLAREPlusPlus(_FLARELayerBase):
         self._check_input(x)
         batch = x.shape[0]
 
-        k0 = self.k0_norm(self._tokens(x, self.k0_proj))
         if self.v0_proj is None:
+            k0, k, v = self._project_tokens(x, self.k0_proj, self.k_proj, self.v_proj)
+            k0 = self.k0_norm(k0).to(k0.dtype)
             v0 = k0
         else:
-            v0 = self.v0_norm(self._tokens(x, self.v0_proj))
-        k = self.k_norm(self._tokens(x, self.k_proj))
-        v = self._tokens(x, self.v_proj)
+            k0, v0, k, v = self._project_tokens(
+                x, self.k0_proj, self.v0_proj, self.k_proj, self.v_proj
+            )
+            k0 = self.k0_norm(k0).to(k0.dtype)
+            v0 = self.v0_norm(v0).to(v0.dtype)
+        k = self.k_norm(k).to(k.dtype)
 
         # Query synthesis: normalized seeds attend over the tokens.
         q0 = self._latents(self.q0_norm(self.latent_q0).to(dtype=k0.dtype), batch)

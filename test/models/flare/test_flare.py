@@ -106,8 +106,8 @@ def test_flare_constructor(config):
             structured_shape=(64, 64),
             unified_pos=True,
         )
-        assert model.n_hidden == 128, "Default n_hidden should be 128"
-        assert model.blocks[0].Attn.q_global.shape[2] == 128  # default slice_num
+        assert model.n_hidden == 256, "Default n_hidden should be 256"
+        assert model.blocks[0].Attn.q_global.shape[2] == 32  # default slice_num
         assert model.time_input is False, "Default time_input should be False"
         assert model.unified_pos is True
         assert model.structured_shape == (64, 64)
@@ -153,7 +153,7 @@ def test_flare_constructor(config):
                 "structured_shape": (8, 8),
                 "unified_pos": True,
             },
-            (4, 128, 8, 128),
+            (4, 256, 8, 32),
         ),
         (
             {
@@ -820,18 +820,39 @@ def test_v2_selects_architecture(cls):
         (FLARE, {"v2": True, "time_input": True}),
         (FLAREPlusPlus, {"v2": True, "attn_scale": 0.5}),
         (FLARE, {"v2": False, "qk_norm": False}),
+        (FLARE, {"v2": False, "qk_norm": True}),
         (FLARE, {"v2": False, "use_rmsnorm": False}),
+        (FLARE, {"v2": False, "use_rmsnorm": True}),
         (FLAREPlusPlus, {"v2": False, "k_norm": False}),
+        (FLAREPlusPlus, {"v2": False, "k_norm": True}),
         (FLAREPlusPlus, {"v2": False, "share_k0_v0": False}),
+        (FLAREPlusPlus, {"v2": False, "share_k0_v0": True}),
         (FLAREPlusPlus, {"v2": False, "q_fixed_norm": False}),
+        (FLAREPlusPlus, {"v2": False, "q_fixed_norm": True}),
+        (FLAREPlusPlus, {"v2": False, "gate_logit_init": 0.25}),
         (FLAREPlusPlus, {"v2": False, "gate_logit_init": 1.0}),
     ],
 )
 def test_variant_only_options_rejected(cls, kwargs):
     """Options of one variant raise when set to a non-default value with the other."""
     other = "False" if kwargs.get("v2", False) else "True"
-    with pytest.raises(ValueError, match=f"only apply with v2={other}"):
+    with pytest.raises(ValueError, match=f"these options only apply with v2={other}"):
         cls(functional_dim=2, embedding_dim=3, out_dim=1, **kwargs)
+
+
+@pytest.mark.parametrize("cls", [FLARE, FLAREPlusPlus])
+def test_v1_emits_deprecation_warning(cls):
+    """models.FLARE / FLAREPlusPlus emit DeprecationWarning only for v2=False."""
+    import warnings
+
+    kwargs = dict(functional_dim=2, embedding_dim=3, out_dim=1, n_hidden=16, n_head=4)
+    with pytest.warns(DeprecationWarning, match="v2=False"):
+        cls(**kwargs, v2=False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        cls(**kwargs, v2=True)
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
 
 
 def test_flare_plus_plus_v1_rejects_te():
@@ -968,6 +989,11 @@ def test_v2_constructor_defaults():
     # Norm + Linear head.
     assert isinstance(model.head[0], nn.RMSNorm)
     assert model.head[1].out_features == 1
+
+    # FLAREPlusPlus also defaults to n_hidden=128 and slice_num=128 with v2=True.
+    model_pp = FLAREPlusPlus(functional_dim=3, out_dim=1, v2=True)
+    assert model_pp.n_hidden == 128
+    assert model_pp.blocks[0].mixer.n_global_queries == 128
 
 
 @pytest.mark.parametrize("name", list(_MODELS))
