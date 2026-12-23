@@ -1062,6 +1062,71 @@ def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
     assert not torch.equal(model.weight, w_before)
 
 
+@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
+def test_run_epoch_uses_explicit_scaler_regardless_of_precision(monkeypatch, precision):
+    """``_run_epoch`` calls ``scale``, ``step``, and ``update`` whenever an
+    explicit ``scaler`` is provided, even when ``precision != 'float16'``."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    calls: list[str] = []
+
+    class _RecordingScaler:
+        def scale(self, loss):
+            calls.append("scale")
+            return loss
+
+        def step(self, opt):
+            calls.append("step")
+            opt.step()
+
+        def update(self):
+            calls.append("update")
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        loss = m(batch["x"]).pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": precision,
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(
+        rank=0, world_size=1, device=torch.device("cpu"), distributed=False
+    )
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    train._run_epoch(
+        [{"x": torch.randn(2, 4)}],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=_RecordingScaler(),  # type: ignore[arg-type]
+    )
+    assert calls == ["scale", "step", "update"]
+
+
 # =============================================================================
 # _resolve_grad_clip_norm & gradient clipping in _run_epoch
 # =============================================================================
@@ -1222,6 +1287,44 @@ def test_run_epoch_grad_clip_norm_fp16_grad_scaler_and_combined_optimizer(monkey
         .norm()
         .item()
     )
-    assert grad_norm <= 0.5 + 1e-4
+    # Unscaling must run before clipping: clipping scaled grads (scale=256) to
+    # 0.5 and then unscaling would leave norm ~0.5 / 256 instead of 0.5.
+    assert grad_norm == pytest.approx(0.5, rel=1e-2)
     assert torch.isfinite(model.weight).all()
     assert not torch.equal(model.weight, w_before)
+
+    # Overflow batch: GradScaler must skip the step and leave weights and
+    # optimizer state bitwise unchanged.
+    w_snap = model.weight.detach().clone()
+    b_snap = model.bias.detach().clone()
+    muon_buf = optimizer.optimizers[0].state[model.weight]["momentum_buffer"].clone()
+    adam_exp = optimizer.optimizers[1].state[model.bias]["exp_avg"].clone()
+    train._run_epoch(
+        [
+            {
+                "x": torch.randn(2, 8, device=device),
+                "y": torch.randn(2, 4, device=device),
+                "gain": 1e6,
+            }
+        ],
+        model,
+        lc,
+        mc,
+        logger,
+        1,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+        grad_clip_norm=0.5,
+    )
+    assert torch.equal(model.weight, w_snap)
+    assert torch.equal(model.bias, b_snap)
+    assert torch.equal(
+        optimizer.optimizers[0].state[model.weight]["momentum_buffer"], muon_buf
+    )
+    assert torch.equal(optimizer.optimizers[1].state[model.bias]["exp_avg"], adam_exp)
