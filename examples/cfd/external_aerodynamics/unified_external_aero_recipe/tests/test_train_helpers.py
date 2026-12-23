@@ -1060,3 +1060,68 @@ def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
     assert avg_loss > 0.0
     assert torch.isfinite(model.weight).all()
     assert not torch.equal(model.weight, w_before)
+
+
+@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
+def test_run_epoch_uses_explicit_scaler_regardless_of_precision(monkeypatch, precision):
+    """``_run_epoch`` calls ``scale``, ``step``, and ``update`` whenever an
+    explicit ``scaler`` is provided, even when ``precision != 'float16'``."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    calls: list[str] = []
+
+    class _RecordingScaler:
+        def scale(self, loss):
+            calls.append("scale")
+            return loss
+
+        def step(self, opt):
+            calls.append("step")
+            opt.step()
+
+        def update(self):
+            calls.append("update")
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        loss = m(batch["x"]).pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": precision,
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(
+        rank=0, world_size=1, device=torch.device("cpu"), distributed=False
+    )
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    train._run_epoch(
+        [{"x": torch.randn(2, 4)}],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=_RecordingScaler(),  # type: ignore[arg-type]
+    )
+    assert calls == ["scale", "step", "update"]
