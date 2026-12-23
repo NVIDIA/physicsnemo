@@ -882,6 +882,7 @@ python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume 
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
 python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
+python tools/build_symmetry_plane.py <highlift_aero_ml dir>   # once, before isla_surface_highlift
 python src/train.py model=isla_surface_highlift dataset=highlift_surface train_split=full_train val_split=full_val
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
@@ -995,7 +996,28 @@ the dataset files and the other models' samples stay as they are.
   hemisphere as `domain_hemisphere` constants, and the config's
   `dataset_prepend_transforms: [AddHemisphereBoundaries]` builds it in the
   files' raw inches, split into `inlet` and `outlet` by each case's
-  `U_inf`. The model does not read the symmetry plane `y = 0`.
+  `U_inf`. The config also reads the symmetry plane `y = 0` as `symmetry`
+  (`dataset_reader_overrides: {domain_boundaries: [symmetry]}`), which the
+  case files do not store either. Build it into each case once:
+
+  ```bash
+  python tools/build_symmetry_plane.py <highlift_aero_ml dir> [--jobs N]
+  ```
+
+  Each case takes about 30 s and up to 11 GB of memory, so choose `--jobs`
+  by memory.
+
+  For each case the tool reads the whole stored wing and takes the loops
+  where its root meets `y = 0`. It meshes the plane between them and the far
+  field's equator with no point of its own, so the plane shares every edge
+  with both, and writes it beside the wing as `boundaries/symmetry`. It
+  refuses, by name, an empty case, a case whose open edges on `y = 0` do not
+  form closed loops, and a case whose root is not inside the far field's
+  equator. A `radius` that is not finite and positive, or an odd
+  `theta_resolution`, stops it before it writes anything.
+  After a change to `domain_hemisphere`, rerun it with `--overwrite`. Rerun it
+  too after `tools/convert_highlift.py --overwrite`, which writes the case
+  again without its plane. The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
 DrivAerML and HiLift files wind the vehicle with its normals into the body,

@@ -103,7 +103,10 @@ pipeline:
 # that reads the far field adds it with AddHemisphereBoundaries in
 # dataset_prepend_transforms, in the files' raw coordinates (see
 # conf/model/isla_surface_highlift.yaml). The other models' samples hold the
-# wing alone.
+# wing alone. The symmetry plane y = 0 that tools/build_symmetry_plane.py
+# stores in each case is meshed to fit this far field's equator, which the
+# radius and the grid set together. After a change to any of the three keys,
+# rerun the tool with --overwrite.
 domain_hemisphere:
   radius: 24533.41796875
   theta_resolution: 64   # points around the equator
