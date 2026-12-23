@@ -33,9 +33,9 @@ wing as ``.../boundaries/symmetry``:
 A model config reads it with ``dataset_reader_overrides: {domain_boundaries:
 [symmetry]}``. An empty case, a case whose open edges on ``y = 0`` do not
 form closed loops, and a case whose root is not inside the far field's equator
-are refused by name. An odd ``theta_resolution`` stops the tool before it
-writes anything. After a change to ``domain_hemisphere``, rerun with
-``--overwrite``.
+are refused by name. A ``radius`` that is not finite and positive, or an odd
+``theta_resolution``, stops the tool before it writes anything. After a change
+to ``domain_hemisphere``, rerun with ``--overwrite``.
 
 Usage::
 
