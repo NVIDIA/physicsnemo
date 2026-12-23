@@ -1057,11 +1057,10 @@ python src/infer.py model=geotransolver_surface dataset=highlift_surface \
 The wall of `geo_LHC001_AoA_4` has about 276 million triangles. The default
 `sampling_resolution` reads 100 million of them, so CD, CL and CMP are
 estimates from a subsample. To integrate the whole wall, set
-`sampling_resolution` above its cell count, such as 300000000. Reading one
-whole wall and integrating it, without a model, took about 76 GB of memory.
-Most published coefficients are means of the solver's force monitors. For six
-cases, listed on the dataset card, HiLiftAeroML replaced them with integrals
-of the released surface fields.
+`sampling_resolution` above its cell count, such as 300000000, if the model
+and the wall fit in memory. Most published coefficients are means of the
+solver's force monitors. For six cases, listed on the dataset card,
+HiLiftAeroML replaced them with integrals of the released surface fields.
 
 ### Dataset config anatomy
 

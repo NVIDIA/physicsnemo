@@ -57,11 +57,11 @@ Caveats:
   multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
   center stored in ``global_data.center``. A dataset that does not store
   the center stays centered at the origin.  Field values are unaffected.
-- Inference runs at whatever ``sampling_resolution`` allows (default:
-  effectively the full mesh).  Very large volume meshes may need a
-  smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
-  deliberately out of scope for this recipe -- use ``physicsnemo-cfd``
-  for that.
+- Inference reads up to ``sampling_resolution`` cells or points per sample
+  (default: 100 million) and subsamples a larger mesh.  Very large volume
+  meshes may need a smaller cap, or ``dataloader.prefetch_factor=0``, to fit
+  in memory.  Chunked / windowed inference is deliberately out of scope for
+  this recipe -- use ``physicsnemo-cfd`` for that.
 - Under ``torchrun`` each rank runs its own sampler shard, writes that
   shard's predictions, and the metrics / force coefficients are
   all-reduced across ranks, so the full split is covered.  Per-sample
