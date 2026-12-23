@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ISLA on HiLift with its hemisphere far field as `inlet` and `outlet`, built
   from constants and split by each case's freestream. Other models' HiLift
   samples are unchanged.
+- Unified external aero recipe: `isla_surface_highlift` also reads HiLift's
+  symmetry plane `y = 0`, so ISLA sees the flow domain's whole boundary. Build
+  the plane into each case once with `tools/build_symmetry_plane.py`.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights over a fixed number of steps (`decay`) or a fixed fraction of the run
   so far (`relative_std`), that checkpoints as a file of its own next to the
@@ -89,16 +92,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: `tools/convert_highlift.py` converts a user's
+  HiLiftAeroML download into the surface case files that `dataset=highlift_surface`
+  reads. Before, the public release gave that dataset no files to read.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
+- Unified external aero recipe: `FixedRandomPose` scores any model on cases
+  turned to poses it was not trained in, each drawn from the case's name so
+  that every run sees the same poses. The new run key
+  `dataset_protocol_transforms` adds it, and the README's "Posed evaluation"
+  gives the command.
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- Unified external aero recipe: a dataset file's `metric_spatial_dims` caps the
+  per-axis metric keys. AirfRANS sets it to 2, since a relative error of its zero
+  z velocity is meaningless.
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
+- Unified external aero recipe: `infer.py` now checks the dataset's
+  `surface_normals_point` against the sign of the vehicle's enclosed volume, since
+  a wrong declaration reverses the pressure force without changing any field error.
+  It raises for a watertight vehicle and warns for an open one.
 
 ### Changed
 
@@ -301,6 +319,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- Unified external aero recipe: an explicit `force_coefficients.moment_center` is now a
+  point in the case files' coordinates, so each sample's centering no longer moves it.
+  The default, `null`, keeps moments about the centered origin.
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.

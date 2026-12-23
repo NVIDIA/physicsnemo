@@ -110,7 +110,10 @@ def apply_model_config(dataset_cfg: DictConfig, recipe_cfg: DictConfig) -> DictC
     and appends its ``dataset_append_transforms`` and, last, its
     ``extra_task.transforms`` (so steps one model needs leave the dataset
     files and the other models' samples as they are). Prepended steps see
-    the sample as read, before every augmentation.
+    the sample as read, before every augmentation. A run's own
+    ``dataset_protocol_transforms`` (an evaluation protocol such as
+    ``FixedRandomPose``) follow the model's prepended steps, so a command
+    line adds them without replacing the model config's list.
     ``extra_task.targets`` and ``extra_task.target_sources`` join the
     dataset's; ``train.py`` reads ``extra_task.field_weights``. Without these
     keys the config is unchanged.
@@ -122,6 +125,8 @@ def apply_model_config(dataset_cfg: DictConfig, recipe_cfg: DictConfig) -> DictC
     task = OmegaConf.select(recipe_cfg, "extra_task", default=None) or {}
     prepends = OmegaConf.select(recipe_cfg, "dataset_prepend_transforms", default=None)
     appends = OmegaConf.select(recipe_cfg, "dataset_append_transforms", default=None)
+    protocol = OmegaConf.select(recipe_cfg, "dataset_protocol_transforms", default=None)
+    prepends = [*(prepends or []), *(protocol or [])]
     shared = (
         _share_normalizer_constants(t, dataset_cfg) for t in task.get("transforms", [])
     )
@@ -129,7 +134,7 @@ def apply_model_config(dataset_cfg: DictConfig, recipe_cfg: DictConfig) -> DictC
     updates = {k: task[k] for k in ("targets", "target_sources") if k in task}
     if prepends or extra:
         own = dataset_cfg.pipeline.get("transforms") or []
-        updates["pipeline"] = {"transforms": [*(prepends or []), *own, *extra]}
+        updates["pipeline"] = {"transforms": [*prepends, *own, *extra]}
     return OmegaConf.merge(dataset_cfg, updates) if updates else dataset_cfg
 
 
@@ -1036,6 +1041,7 @@ def build_dataloaders(
     first_target_sources: dict[str, str] | None = None
     first_targets: dict[str, str] | None = None
     first_metrics: list[str] | None = None
+    first_metric_dims: int | None = None
 
     for ds_name in dataset_names:
         config_path = recipe_root / "datasets" / f"{ds_name}.yaml"
@@ -1089,9 +1095,19 @@ def build_dataloaders(
             ds_sources = {
                 n: ds_sources.get(n, f"interior.point_data.{n}") for n in ds_targets
             }
+        ### A dataset embedded in a lower-dimensional space (AirfRANS: the
+        ### plane z = 0) caps the per-component metrics at its axes.
+        ds_metric_dims = OmegaConf.select(ds_yaml, "metric_spatial_dims", default=3)
+        n_axes = field_dim("vector")
+        if type(ds_metric_dims) is not int or not 1 <= ds_metric_dims <= n_axes:
+            raise ValueError(
+                f"Dataset {ds_name!r} declares metric_spatial_dims="
+                f"{ds_metric_dims!r}, which must be an integer from 1 to {n_axes}."
+            )
         if first_targets is None:
             first_targets, first_metrics = ds_targets, ds_metrics
             first_target_sources = ds_sources
+            first_metric_dims = ds_metric_dims
         else:
             if ds_sources != first_target_sources:
                 raise ValueError(
@@ -1106,6 +1122,12 @@ def build_dataloaders(
                 first_targets,
                 first_metrics,
             )
+            if ds_metric_dims != first_metric_dims:
+                raise ValueError(
+                    f"Dataset {ds_name!r} declares metric_spatial_dims="
+                    f"{ds_metric_dims}, which does not match the first "
+                    f"dataset's {first_metric_dims}."
+                )
 
         ### resolve_manifest_spec expects a single "block" carrying both
         ### the manifest paths (which live in the dataset YAML when set)
@@ -1294,5 +1316,6 @@ def build_dataloaders(
     dataset_info = {
         "targets": first_targets or {},
         "target_sources": first_target_sources,
+        "metric_spatial_dims": first_metric_dims,
     }
     return train_loader, val_loader, normalizer, dataset_info
