@@ -714,7 +714,7 @@ def _resolve_val_epochs(
             f"training.val_start_fraction must be in [0, 1], got {val_start_fraction!r}"
         )
 
-    start_ep = math.ceil(float(val_start_fraction) * num_epochs)
+    start_ep = math.ceil(round(float(val_start_fraction) * num_epochs, 12))
     return {
         e
         for e in range(num_epochs)

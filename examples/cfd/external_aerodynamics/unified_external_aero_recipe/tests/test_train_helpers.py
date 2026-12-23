@@ -999,6 +999,12 @@ def test_resolve_val_epochs_defaults_and_interval():
     assert train._resolve_val_epochs(0) == set()
 
 
+def test_resolve_val_epochs_start_fraction_float_rounding():
+    """Floating-point representation error (e.g. ``0.14 * 100 == 14.000000000000002``)
+    must not push ``ceil`` up to the next epoch."""
+    assert 13 in train._resolve_val_epochs(100, val_interval=7, val_start_fraction=0.14)
+
+
 def test_resolve_val_epochs_fractions():
     """``val_fractions`` picks exact 1-indexed percentage checkpoints."""
     fracs = [0.6, 0.7, 0.8, 0.9, 1.0]
