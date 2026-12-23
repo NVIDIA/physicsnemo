@@ -1,0 +1,33 @@
+# @package _global_
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+arch:
+  kind: deeponet_sensors
+  dimension: 3
+  width: 32
+  input_window: 1
+  output_window: 1
+  branch1:
+    # Declare ordered zero-based IJK triplets from the user-supplied grid.
+    sensors: {domain: active_cells, locations: []}
+    inputs: ['forcing:*', 'state:*']
+    num_layers: 2  # Hidden layers plus the branch output projection.
+    hidden_width: 32
+    activation_fn: gelu
+  trunk: {input_type: grid, query_layout: independent, hidden_width: 32, num_layers: 2, activation_fn: tanh, output_activation: false}
+  decoder: {type: mlp, width: 32, layers: 2, activation_fn: relu}
