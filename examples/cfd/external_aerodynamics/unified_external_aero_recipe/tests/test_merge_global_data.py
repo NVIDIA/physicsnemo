@@ -286,7 +286,7 @@ def test_merge_global_data_caches_memmap_handles_and_clears_on_close(
         return orig_mesh_load(path, *args, **kwargs)
 
     def counting_td_load(cls, path, *args, **kwargs):
-        if Path(path).name == "global_data":
+        if Path(path).name == "global_data" and "boundaries" not in str(path):
             td_calls.append(str(path))
         return orig_td_load(path, *args, **kwargs)
 
@@ -318,3 +318,44 @@ def test_merge_global_data_caches_memmap_handles_and_clears_on_close(
     _ = reader[0]
     assert len(mesh_calls) == 2
     assert len(td_calls) == 2
+
+
+def test_merge_global_data_inplace_edits_do_not_mutate_cache(tmp_path):
+    """In-place edits on unpinned MeshReaderWithGlobalData samples never mutate cached handles."""
+    source = write_surface_case(tmp_path)
+    expected_p = source.boundaries["vehicle"].cell_data["pMeanTrim"].clone()
+    expected_u_inf = source.global_data["U_inf"].clone()
+
+    # Bare MeshReaderWithGlobalData (no subsampling, pin_memory=False)
+    reader = MeshReaderWithGlobalData(
+        tmp_path,
+        pattern="run_*/*.pdmsh/_tensordict/boundaries/vehicle",
+        merge_global_data_from="../../global_data",
+        pin_memory=False,
+    )
+    sample1, _ = reader[0]
+    sample1.cell_data["pMeanTrim"].zero_()
+    sample1.cell_data["injected"] = torch.zeros_like(expected_p)
+    sample1.global_data["U_inf"].zero_()
+
+    sample2, _ = reader[0]
+    assert "injected" not in sample2.cell_data.keys()
+    torch.testing.assert_close(sample2.cell_data["pMeanTrim"], expected_p)
+    torch.testing.assert_close(sample2.global_data["U_inf"], expected_u_inf)
+
+    # With domain_boundaries (no subsampling, pin_memory=False)
+    expected_inlet_pts = source.boundaries["inlet"].points.clone()
+    whole = MeshReaderWithGlobalData(
+        tmp_path,
+        pattern="run_*/*.pdmsh/_tensordict/boundaries/vehicle",
+        merge_global_data_from="../../global_data",
+        domain_boundaries=["inlet"],
+        pin_memory=False,
+    )
+    dom1, _ = whole[0]
+    dom1.boundaries["inlet"].points.zero_()
+    dom1.global_data["U_inf"].zero_()
+
+    dom2, _ = whole[0]
+    torch.testing.assert_close(dom2.boundaries["inlet"].points, expected_inlet_pts)
+    torch.testing.assert_close(dom2.global_data["U_inf"], expected_u_inf)

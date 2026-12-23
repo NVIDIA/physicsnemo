@@ -205,7 +205,7 @@ class MeshReaderWithGlobalData(MeshReader):
                 f"definition, so an overlapping key is ambiguous and "
                 f"indicates inconsistent metadata at the data layer."
             )
-        merged.update(ext_td)
+        merged.update(ext_td.clone())
 
         return mesh.with_data(global_data=merged)
 
@@ -234,6 +234,8 @@ class MeshReaderWithGlobalData(MeshReader):
         }
         if self.pin_memory:
             boundaries = {name: b.pin_memory() for name, b in boundaries.items()}
+        else:
+            boundaries = {name: b.clone() for name, b in boundaries.items()}
         domain = DomainMesh(
             interior=mesh, boundaries=boundaries, global_data=mesh.global_data
         )

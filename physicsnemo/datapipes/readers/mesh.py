@@ -224,14 +224,20 @@ def _slice_cyclic(tensor: torch.Tensor, start: int, count: int) -> torch.Tensor:
 def _iter_selected_leaves(
     td: TensorDict,
     fields: Sequence[str] | None,
+    *,
+    preserve_measure: bool = True,
 ) -> Iterator[tuple[str | tuple[str, ...], torch.Tensor]]:
     """Yield ``(key, leaf_tensor)`` pairs for all or selected *fields* of *td*.
 
     Raises ``KeyError`` if any requested field is absent from *td*.
+    When *preserve_measure* is ``True`` and *fields* is not ``None``, any
+    existing ``_effective_measure`` entry is also yielded so saved
+    integration weights survive field filtering.
     """
     if fields is None:
         yield from td.items(include_nested=True, leaves_only=True)
         return
+    saw_measure = False
     for name in fields:
         key = as_nested_key(name)
         try:
@@ -241,6 +247,8 @@ def _iter_selected_leaves(
             raise KeyError(
                 f"Field {name!r} not found in TensorDict; available fields: {available}"
             ) from e
+        if key == EFFECTIVE_MEASURE_KEY:
+            saw_measure = True
         if isinstance(value, TensorDict):
             prefix = (key,) if isinstance(key, str) else key
             for sub_key, leaf in value.items(include_nested=True, leaves_only=True):
@@ -248,6 +256,8 @@ def _iter_selected_leaves(
                 yield (*prefix, *sub_parts), leaf
         else:
             yield key, value
+    if preserve_measure and not saw_measure and EFFECTIVE_MEASURE_KEY in td.keys():
+        yield EFFECTIVE_MEASURE_KEY, td[EFFECTIVE_MEASURE_KEY]
 
 
 def _slice_tensordict_cyclic(
@@ -256,10 +266,13 @@ def _slice_tensordict_cyclic(
     count: int,
     *,
     fields: Sequence[str] | None = None,
+    preserve_measure: bool = True,
 ) -> TensorDict:
     """Contiguously cyclic-slice leaves of *td*, optionally filtering to *fields*."""
     out = TensorDict({}, batch_size=[count], device=td.device)
-    for key, value in _iter_selected_leaves(td, fields):
+    for key, value in _iter_selected_leaves(
+        td, fields, preserve_measure=preserve_measure
+    ):
         out.set(key, _slice_cyclic(value, start, count))
     return out
 
@@ -269,10 +282,13 @@ def _gather_tensordict(
     indices: torch.Tensor,
     *,
     fields: Sequence[str] | None = None,
+    preserve_measure: bool = True,
 ) -> TensorDict:
     """Gather dim-0 *indices* from leaves of *td*, optionally filtering to *fields*."""
     out = TensorDict({}, batch_size=[indices.numel()], device=td.device)
-    for key, value in _iter_selected_leaves(td, fields):
+    for key, value in _iter_selected_leaves(
+        td, fields, preserve_measure=preserve_measure
+    ):
         out.set(key, value[indices])
     return out
 
@@ -282,20 +298,14 @@ def _filter_tensordict(
     *,
     fields: Sequence[str] | None = None,
     materialize: bool = True,
-    preserve_measure: bool = False,
+    preserve_measure: bool = True,
 ) -> TensorDict:
     """Select *fields* from *td* (or all leaves when *fields* is ``None``)."""
     out = TensorDict({}, batch_size=td.batch_size, device=td.device)
-    for key, value in _iter_selected_leaves(td, fields):
-        out.set(key, _read(value) if materialize else value)
-    if (
-        preserve_measure
-        and fields is not None
-        and EFFECTIVE_MEASURE_KEY in td.keys()
-        and EFFECTIVE_MEASURE_KEY not in out.keys()
+    for key, value in _iter_selected_leaves(
+        td, fields, preserve_measure=preserve_measure
     ):
-        val = td[EFFECTIVE_MEASURE_KEY]
-        out.set(EFFECTIVE_MEASURE_KEY, _read(val) if materialize else val)
+        out.set(key, _read(value) if materialize else value)
     return out
 
 
@@ -305,7 +315,7 @@ def _filter_mesh_fields(
     cell_data_fields: Sequence[str] | None = None,
     point_data_fields: Sequence[str] | None = None,
     materialize: bool = False,
-    preserve_measure: bool = False,
+    preserve_measure: bool = True,
 ) -> Mesh:
     """Return a Mesh keeping only the requested ``cell_data`` / ``point_data`` fields."""
     if cell_data_fields is None and point_data_fields is None:
@@ -331,6 +341,93 @@ def _filter_mesh_fields(
         else mesh.point_data
     )
     return mesh.with_data(cell_data=new_cell_data, point_data=new_point_data)
+
+
+def _clone_mesh_if_aliased(mesh: Mesh, cached: Mesh | None) -> Mesh:
+    """Clone *mesh* (or its shared ``global_data``) if it aliases *cached*.
+
+    Ensures callers receiving unpinned samples from cached read-only memmap
+    handles can mutate tensors or containers in place without corrupting
+    subsequent reads.
+    """
+    if cached is None:
+        return mesh
+    if mesh is cached or mesh.points is cached.points:
+        return mesh.clone()
+    if mesh.global_data is cached.global_data:
+        return mesh.with_data(global_data=mesh.global_data.clone())
+    return mesh
+
+
+def _available_zarr_leaves(grp: Any, prefix: tuple[str, ...] = ()) -> list[str]:
+    """Return sorted stringified leaf keys under a zarr group (for error messages)."""
+    keys: list[str] = []
+    for k, _ in grp.arrays():
+        keys.append(str((*prefix, k)) if prefix else k)
+    for k, sub in grp.groups():
+        keys.extend(_available_zarr_leaves(sub, (*prefix, k)))
+    return sorted(keys)
+
+
+def _zarr_read_tree_filtered(
+    group: Any,
+    name: str,
+    fields: Sequence[str] | None,
+    *,
+    leaf_reader: Any = None,
+    preserve_measure: bool = True,
+) -> TensorDict:
+    """Read all or selected *fields* from zarr subgroup *name* as a TensorDict.
+
+    Raises ``KeyError`` if any requested field is absent. When
+    *preserve_measure* is ``True`` and *fields* is not ``None``, any existing
+    ``_effective_measure`` array in the subgroup is retained automatically.
+    """
+    if fields is None:
+        return io_zarr._read_tree(group, name, leaf_reader=leaf_reader)
+
+    reader = leaf_reader or io_zarr._read_full
+    out = TensorDict({}, batch_size=[])
+    if name not in group:
+        if len(fields) > 0:
+            raise KeyError(
+                f"Field {fields[0]!r} not found in zarr group {name!r}; "
+                "available fields: []"
+            )
+        return out
+
+    sub_root = group[name]
+    saw_measure = False
+
+    def _read_subtree(grp: Any, prefix: tuple[str, ...]) -> None:
+        for k, arr in grp.arrays():
+            out.set((*prefix, k), reader(arr))
+        for k, sub in grp.groups():
+            _read_subtree(sub, (*prefix, k))
+
+    for field_name in fields:
+        key = as_nested_key(field_name)
+        parts = (key,) if isinstance(key, str) else key
+        cur = sub_root
+        for part in parts:
+            if part not in cur:
+                available = _available_zarr_leaves(sub_root)
+                raise KeyError(
+                    f"Field {field_name!r} not found in zarr group {name!r}; "
+                    f"available fields: {available}"
+                )
+            cur = cur[part]
+        if key == EFFECTIVE_MEASURE_KEY:
+            saw_measure = True
+        if hasattr(cur, "arrays"):
+            _read_subtree(cur, parts)
+        else:
+            out.set(key, reader(cur))
+
+    if preserve_measure and not saw_measure and EFFECTIVE_MEASURE_KEY in sub_root:
+        out.set(EFFECTIVE_MEASURE_KEY, reader(sub_root[EFFECTIVE_MEASURE_KEY]))
+
+    return out
 
 
 def _subsample_mesh_points(
@@ -371,18 +468,25 @@ def _subsample_mesh_points(
         )
         result = Mesh(
             points=_slice_cyclic(mesh.points, start, n_points),
-            cells=mesh.cells,
+            cells=_read(mesh.cells),
             point_data=_slice_tensordict_cyclic(
-                mesh.point_data, start, n_points, fields=point_data_fields
+                mesh.point_data,
+                start,
+                n_points,
+                fields=point_data_fields,
+                preserve_measure=True,
             ),
             cell_data=(
                 _filter_tensordict(
-                    mesh.cell_data, fields=cell_data_fields, materialize=False
+                    mesh.cell_data,
+                    fields=cell_data_fields,
+                    materialize=True,
+                    preserve_measure=True,
                 )
                 if cell_data_fields is not None
-                else mesh.cell_data
+                else mesh.cell_data.clone()
             ),
-            global_data=mesh.global_data,
+            global_data=mesh.global_data.clone(),
         )
     else:
         if cell_data_fields is not None or point_data_fields is not None:
@@ -400,6 +504,7 @@ def _subsample_mesh_points(
             device=mesh.points.device,
         )
         result = mesh.slice_points(indices)
+        result = result.with_data(global_data=result.global_data.clone())
     if EFFECTIVE_MEASURE_KEY in result.point_data:
         scale_measures(result, mesh.n_points / n_points, association="points")
     return result
@@ -449,17 +554,8 @@ def _subsample_mesh_cells(
     )
     cells = _slice_cyclic(mesh.cells, start, n_cells)
     cell_data = _slice_tensordict_cyclic(
-        mesh.cell_data, start, n_cells, fields=cell_data_fields
+        mesh.cell_data, start, n_cells, fields=cell_data_fields, preserve_measure=True
     )
-    if (
-        cell_data_fields is not None
-        and EFFECTIVE_MEASURE_KEY in mesh.cell_data.keys()
-        and EFFECTIVE_MEASURE_KEY not in cell_data.keys()
-    ):
-        cell_data.set(
-            EFFECTIVE_MEASURE_KEY,
-            _slice_cyclic(mesh.cell_data[EFFECTIVE_MEASURE_KEY], start, n_cells),
-        )
     # Compact: gather only vertices referenced by surviving cells and remap
     # connectivity via return_inverse=True, avoiding an n_points old_to_new
     # lookup table and redundant cell_data re-slicing.
@@ -467,20 +563,26 @@ def _subsample_mesh_cells(
     if referenced.numel() < mesh.n_points:
         points = mesh.points[referenced]
         point_data = _gather_tensordict(
-            mesh.point_data, referenced, fields=point_data_fields
+            mesh.point_data,
+            referenced,
+            fields=point_data_fields,
+            preserve_measure=True,
         )
         cells = inverse.reshape(cells.shape)
     else:
         points = _read(mesh.points)
         point_data = _filter_tensordict(
-            mesh.point_data, fields=point_data_fields, materialize=True
+            mesh.point_data,
+            fields=point_data_fields,
+            materialize=True,
+            preserve_measure=True,
         )
     result = Mesh(
         points=points,
         cells=cells,
         point_data=point_data,
         cell_data=cell_data,
-        global_data=mesh.global_data,
+        global_data=mesh.global_data.clone(),
     )
     ### Compose the Horvitz-Thompson weight for this sampling stage.
     ### cell_data is a fresh TensorDict, so the in-place update cannot
@@ -504,6 +606,8 @@ def _zarr_mesh_subsampled(
     generator: torch.Generator | None,
     *,
     drop_cells: bool = False,
+    cell_data_fields: Sequence[str] | None = None,
+    point_data_fields: Sequence[str] | None = None,
 ) -> Mesh:
     """Partial-read a zarr mesh group: fetch only the subsample window.
 
@@ -532,11 +636,17 @@ def _zarr_mesh_subsampled(
         mesh = Mesh(
             points=_ioz._read_index(group["points"], ref_np),
             cells=cells,
-            point_data=_ioz._read_tree(
-                group, "point_data", leaf_reader=lambda a: _ioz._read_index(a, ref_np)
+            point_data=_zarr_read_tree_filtered(
+                group,
+                "point_data",
+                point_data_fields,
+                leaf_reader=lambda a: _ioz._read_index(a, ref_np),
             ),
-            cell_data=_ioz._read_tree(
-                group, "cell_data", leaf_reader=lambda a: _ioz._read_rows(a, runs)
+            cell_data=_zarr_read_tree_filtered(
+                group,
+                "cell_data",
+                cell_data_fields,
+                leaf_reader=lambda a: _ioz._read_rows(a, runs),
             ),
             global_data=_ioz._read_tree(group, "global_data"),
         )
@@ -548,15 +658,23 @@ def _zarr_mesh_subsampled(
     if total_cells == 0 and n_points is not None and total_points > n_points:
         indices = _cyclic_block_indices(total_points, n_points, generator=generator)
         runs = _indices_to_runs(indices)
+        cell_data = (
+            None
+            if drop_cells
+            else _zarr_read_tree_filtered(group, "cell_data", cell_data_fields)
+        )
         mesh = Mesh(
             points=_ioz._read_rows(group["points"], runs),
             cells=None
             if drop_cells or "cells" not in group
             else _ioz._read_full(group["cells"]),
-            point_data=_ioz._read_tree(
-                group, "point_data", leaf_reader=lambda a: _ioz._read_rows(a, runs)
+            point_data=_zarr_read_tree_filtered(
+                group,
+                "point_data",
+                point_data_fields,
+                leaf_reader=lambda a: _ioz._read_rows(a, runs),
             ),
-            cell_data=None if drop_cells else _ioz._read_tree(group, "cell_data"),
+            cell_data=cell_data,
             global_data=_ioz._read_tree(group, "global_data"),
         )
         if EFFECTIVE_MEASURE_KEY in mesh.point_data:
@@ -567,13 +685,23 @@ def _zarr_mesh_subsampled(
     # cells): read in full and subsample in memory, as the memmap path does.
     # Subsampling here, not in __getitem__, keeps the generator's draws in
     # sub-mesh order, so later sub-meshes also select the memmap path's rows.
-    mesh = _ioz._mesh_from_group(group, None)
-    if drop_cells:
-        mesh = Mesh(
-            points=mesh.points,
-            point_data=mesh.point_data,
-            global_data=mesh.global_data,
-        )
+    cells = (
+        None
+        if drop_cells or "cells" not in group
+        else _ioz._read_full(group["cells"], None)
+    )
+    cell_data = (
+        None
+        if drop_cells
+        else _zarr_read_tree_filtered(group, "cell_data", cell_data_fields)
+    )
+    mesh = Mesh(
+        points=_ioz._read_full(group["points"], None),
+        cells=cells,
+        point_data=_zarr_read_tree_filtered(group, "point_data", point_data_fields),
+        cell_data=cell_data,
+        global_data=_ioz._read_tree(group, "global_data", None),
+    )
     return _subsample_mesh(mesh, n_cells, n_points, generator=generator)
 
 
@@ -705,6 +833,8 @@ def _read_mesh_selection(
     cell_selection: IndexSelection,
     *,
     drop_cells: bool = False,
+    cell_data_fields: Sequence[str] | None = None,
+    point_data_fields: Sequence[str] | None = None,
 ) -> Mesh:
     """Read a selection of points and cells of a mesh into memory.
 
@@ -717,6 +847,8 @@ def _read_mesh_selection(
         ``cell_data`` leaves follow their axis).
     drop_cells : bool, default=False
         Read the mesh as a point cloud: no cells or cell data.
+    cell_data_fields, point_data_fields : sequence of str, optional
+        Optional field subsets to read from ``cell_data`` / ``point_data``.
 
     Returns
     -------
@@ -728,18 +860,22 @@ def _read_mesh_selection(
     if _is_zarr(src):
         n_points, n_cells = _mesh_counts(src)
         points = _zarr_selection(src["points"], point_selection, n_points)
-        point_data = io_zarr._read_tree(
+        point_data = _zarr_read_tree_filtered(
             src,
             "point_data",
+            point_data_fields,
             leaf_reader=lambda a: _zarr_selection(a, point_selection, n_points),
         )
         if drop_cells or "cells" not in src:
+            if cell_data_fields:
+                _zarr_read_tree_filtered(src, "cell_data", cell_data_fields)
             cells, cell_data = None, empty
         else:
             cells = _zarr_selection(src["cells"], cell_selection, n_cells)
-            cell_data = io_zarr._read_tree(
+            cell_data = _zarr_read_tree_filtered(
                 src,
                 "cell_data",
+                cell_data_fields,
                 leaf_reader=lambda a: _zarr_selection(a, cell_selection, n_cells),
             )
         global_data = io_zarr._read_tree(src, "global_data")
@@ -937,7 +1073,12 @@ def _select(window: torch.Tensor | None, share: slice) -> IndexSelection:
 
 
 def mesh_selection_to_proto(
-    src: MeshSource, plan: MeshSelectionPlan, prefix: tuple[str, ...] = ()
+    src: MeshSource,
+    plan: MeshSelectionPlan,
+    prefix: tuple[str, ...] = (),
+    *,
+    cell_data_fields: Sequence[str] | None = None,
+    point_data_fields: Sequence[str] | None = None,
 ) -> tuple[TensorDict, ShardedMap]:
     r"""Execute a :class:`MeshSelectionPlan` against a lazy mesh or zarr group.
 
@@ -958,6 +1099,10 @@ def mesh_selection_to_proto(
     vertex space; ``points[cells]`` on the assembled mesh is the routed gather.
     """
     device_mesh = plan.device_mesh
+    field_kw = dict(
+        cell_data_fields=cell_data_fields,
+        point_data_fields=point_data_fields,
+    )
     if plan.n_cells_src == 0:
         n_points = (
             len(plan.point_window)
@@ -968,13 +1113,15 @@ def mesh_selection_to_proto(
         # A source with cells had them dropped. One with zero cells keeps
         # their shape and its (empty) cell data, as the eager reader does.
         cells_dropped = _mesh_counts(src)[1] > 0
-        local = _read_mesh_selection(src, p, slice(0, 0), drop_cells=cells_dropped)
+        local = _read_mesh_selection(
+            src, p, slice(0, 0), drop_cells=cells_dropped, **field_kw
+        )
         cells = local.cells
     elif plan.cell_window is None:
         n_points = plan.n_points_src
         c = _chunk(plan.n_cells_src, plan.shard_cells, device_mesh)
         p = _chunk(n_points, plan.shard_points, device_mesh)
-        local = _read_mesh_selection(src, p, c)
+        local = _read_mesh_selection(src, p, c, **field_kw)
         cells = local.cells
     else:
         window = plan.cell_window
@@ -988,7 +1135,7 @@ def mesh_selection_to_proto(
             )
         c = _chunk(len(window), plan.shard_cells, device_mesh)
         p_ids = referenced[_chunk(n_points, plan.shard_points, device_mesh)]
-        local = _read_mesh_selection(src, p_ids, window[c])
+        local = _read_mesh_selection(src, p_ids, window[c], **field_kw)
         cells = remapped[c]
 
     cell_data = local.cell_data
@@ -1106,6 +1253,9 @@ def _read_prepared(
     shard_cells: bool,
     device_mesh: DeviceMesh,
     prefix: tuple[str, ...] = (),
+    *,
+    cell_data_fields: Sequence[str] | None = None,
+    point_data_fields: Sequence[str] | None = None,
 ) -> tuple[TensorDict, ShardedMap]:
     """Phase B: plan this rank's selection and read it into proto tensors."""
     plan = plan_mesh_selection(
@@ -1116,7 +1266,13 @@ def _read_prepared(
         point_window=prep.point_window,
         cell_window=prep.cell_window,
     )
-    return mesh_selection_to_proto(prep.src, plan, prefix)
+    return mesh_selection_to_proto(
+        prep.src,
+        plan,
+        prefix,
+        cell_data_fields=cell_data_fields,
+        point_data_fields=point_data_fields,
+    )
 
 
 # ---- rebuild (device side, after the ShardTensor wrap) --------------------------
@@ -1386,6 +1542,22 @@ class MeshReader(_MeshReaderBase):
                     self.subsample_n_cells,
                     self.subsample_n_points,
                     self._index_generator(index),
+                    cell_data_fields=self.cell_data_fields,
+                    point_data_fields=self.point_data_fields,
+                )
+            if self.cell_data_fields is not None or self.point_data_fields is not None:
+                group = self._zarr_group(mesh_path)
+                cells = io_zarr._read_full(group["cells"]) if "cells" in group else None
+                return Mesh(
+                    points=io_zarr._read_full(group["points"]),
+                    cells=cells,
+                    point_data=_zarr_read_tree_filtered(
+                        group, "point_data", self.point_data_fields
+                    ),
+                    cell_data=_zarr_read_tree_filtered(
+                        group, "cell_data", self.cell_data_fields
+                    ),
+                    global_data=io_zarr._read_tree(group, "global_data"),
                 )
             return from_zarr(mesh_path)
         return self._memmap_mesh(mesh_path)
@@ -1398,7 +1570,8 @@ class MeshReader(_MeshReaderBase):
             n_points_sub=self.subsample_n_points,
             generator=self._index_generator(index),
         )
-        if (mesh_path / "zarr.json").exists():
+        is_zarr = (mesh_path / "zarr.json").exists()
+        if is_zarr:
             prep = _prepare_submesh(self._zarr_group(mesh_path), **sub_kw)
         else:
             # Through ``_load_sample`` (a lazy memmap load) so subclass hooks
@@ -1411,6 +1584,7 @@ class MeshReader(_MeshReaderBase):
                     cell_data_fields=self.cell_data_fields,
                     point_data_fields=self.point_data_fields,
                     materialize=False,
+                    preserve_measure=True,
                 )
             prep = _prepare_submesh(sample, **sub_kw)
 
@@ -1418,7 +1592,14 @@ class MeshReader(_MeshReaderBase):
         (shard_points, shard_cells) = resolve_mesh_placements(
             {"": (prep.n_points, prep.n_cells)}, self._domain_parallel
         )[""]
-        tensors, sharded = _read_prepared(prep, shard_points, shard_cells, device_mesh)
+        tensors, sharded = _read_prepared(
+            prep,
+            shard_points,
+            shard_cells,
+            device_mesh,
+            cell_data_fields=self.cell_data_fields if is_zarr else None,
+            point_data_fields=self.point_data_fields if is_zarr else None,
+        )
         return ShardedProto(
             tensors=tensors, sharded=sharded, device_mesh=device_mesh, kind="mesh"
         )
@@ -1453,10 +1634,10 @@ class MeshReader(_MeshReaderBase):
         )
         if self.pin_memory:
             mesh = mesh.pin_memory()
-        elif mesh is self._memmap_handles.get(self._paths[index]):
-            # Shallow-copy the TensorDict containers so downstream in-place
-            # field additions/removals never mutate the cached handle.
-            mesh = mesh.with_data()
+        else:
+            cached = self._memmap_handles.get(self._paths[index])
+            if isinstance(cached, Mesh):
+                mesh = _clone_mesh_if_aliased(mesh, cached)
         return mesh, metadata
 
     def __iter__(self) -> Iterator[tuple[Mesh, dict[str, Any]]]:
@@ -1948,7 +2129,9 @@ class DomainMeshReader(_MeshReaderBase):
             )
 
         # Load extra boundary meshes (full resolution, no subsampling).
+        extra_names: set[str] = set()
         if self._extra_boundaries:
+            extra_names = set(self._extra_boundaries.keys())
             dm = self._load_extra_boundaries(dm, index)
 
         metadata: dict[str, Any] = {
@@ -1960,6 +2143,41 @@ class DomainMeshReader(_MeshReaderBase):
 
         if self.pin_memory:
             dm = dm.pin_memory()
+        else:
+            cached_dm = self._memmap_handles.get(self._paths[index])
+            if isinstance(cached_dm, DomainMesh) and dm is cached_dm:
+                dm = dm.clone()
+            elif isinstance(cached_dm, DomainMesh) or extra_names:
+                cached_interior = (
+                    cached_dm.interior if isinstance(cached_dm, DomainMesh) else None
+                )
+                cached_bnds = (
+                    cached_dm.boundaries if isinstance(cached_dm, DomainMesh) else {}
+                )
+                interior = _clone_mesh_if_aliased(dm.interior, cached_interior)
+                boundaries = {}
+                for name in dm.boundary_names:
+                    bnd = dm.boundaries[name]
+                    if name in extra_names:
+                        # Extra boundaries loaded from memmap are cached in
+                        # ``_memmap_handles``; clone so caller edits cannot
+                        # mutate the cached handle.
+                        if any(bnd is h for h in self._memmap_handles.values()):
+                            bnd = bnd.clone()
+                    elif name in cached_bnds:
+                        bnd = _clone_mesh_if_aliased(bnd, cached_bnds[name])
+                    boundaries[name] = bnd
+                global_data = (
+                    dm.global_data.clone()
+                    if isinstance(cached_dm, DomainMesh)
+                    and dm.global_data is cached_dm.global_data
+                    else dm.global_data
+                )
+                dm = DomainMesh(
+                    interior=interior,
+                    boundaries=boundaries,
+                    global_data=global_data,
+                )
 
         return dm, metadata
 
