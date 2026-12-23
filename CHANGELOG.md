@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinates of the query and its hit face, so the recipe's normals change
   for queries closer to the wall than its former fixed band of `1.5e-5` where
   those coordinates are below one unit.
+- `MeshReader` and `DomainMeshReader` take `allow_pickle` and pass it to
+  `Mesh.load()` and `DomainMesh.load()`. With TensorDict 0.16, which refuses
+  pickled values by default, `allow_pickle=True` lets them read trusted mesh
+  files whose non-tensor values JSON cannot store, such as bytes.
 - Adds `physicsnemo.utils.logging.NonBlockingLogger`, which logs scalars from
   the GPU without making the host wait for the GPU, so a training loop can log
   every step without stalling the next one. It packs each call's scalars into
@@ -73,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
   the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
   samples are unchanged.
+- Unified external aero recipe: the new `isla_surface_highlift` config trains
+  ISLA on HiLift with its hemisphere far field as `inlet` and `outlet`, built
+  from constants and split by each case's freestream. Other models' HiLift
+  samples are unchanged.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights over a fixed number of steps (`decay`) or a fixed fraction of the run
   so far (`relative_std`), that checkpoints as a file of its own next to the
@@ -81,20 +89,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: `tools/convert_highlift.py` converts a user's
+  HiLiftAeroML download into the surface case files that `dataset=highlift_surface`
+  reads. Before, the public release gave that dataset no files to read.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- Unified external aero recipe: a dataset file's `metric_spatial_dims` caps the
+  per-axis metric keys. AirfRANS sets it to 2, since a relative error of its zero
+  z velocity is meaningless.
 - `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
   integrates surface pressure and skin-friction coefficients into drag, lift,
   side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
   The unified external aero recipe now computes its force coefficients with it.
-- `MeshReader` and `DomainMeshReader` take `allow_pickle` and pass it to
-  `Mesh.load()` and `DomainMesh.load()`. With TensorDict 0.16, which refuses
-  pickled values by default, `allow_pickle=True` lets them read trusted mesh
-  files whose non-tensor values JSON cannot store, such as bytes.
+- Unified external aero recipe: `infer.py` now checks the dataset's
+  `surface_normals_point` against the sign of the vehicle's enclosed volume, since
+  a wrong declaration reverses the pressure force without changing any field error.
+  It raises for a watertight vehicle and warns for an open one.
 
 ### Changed
 
@@ -297,6 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- Unified external aero recipe: an explicit `force_coefficients.moment_center` is now a
+  point in the case files' coordinates, so each sample's centering no longer moves it.
+  The default, `null`, keeps moments about the centered origin.
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.

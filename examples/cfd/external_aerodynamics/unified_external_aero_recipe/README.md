@@ -24,12 +24,14 @@ We currently support the following datasets:
 - [AirfRANS](https://airfrans.readthedocs.io), from your own download, which
   `tools/convert_airfrans.py` converts (see [AirfRANS](#airfrans))
 - DrivaerML
+- [HiLiftAeroML](https://huggingface.co/datasets/nvidia/HiLiftAeroML) surfaces,
+  from your own download, which `tools/convert_highlift.py` converts (see
+  [HiLiftAeroML](#hiliftaeroml))
 - ShiftSUV Estate
 - ShiftSUV Fastback
 
 Support for these datasets is coming imminently:
 - ShiftWING
-- HiftliftAeroML
 
 ## Dataset Handling
 
@@ -64,7 +66,7 @@ python src/train.py precision=bfloat16 training.num_epochs=100
 # 3. Run inference on a trained checkpoint
 #    (writes physical-unit .pdmsh predictions + CD/CL/CM for surface cases)
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=<the trained run_id> infer_split=test
+    run_id=<the trained run_id> train_split=full_train infer_split=full_test
 ```
 
 For the canonical CLI invocations of every named recipe (FA variants,
@@ -307,7 +309,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_highlift,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -455,11 +457,12 @@ either key set.
 ```bash
 # Run a trained checkpoint over a split, writing physical-unit predictions
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=<the trained run_id> infer_split=test
+    run_id=<the trained run_id> train_split=full_train infer_split=full_test
 
 # Point at an explicit checkpoints directory instead of deriving from run_id
 python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-    run_id=eval checkpoint_path=/path/to/run/checkpoints
+    run_id=eval checkpoint_path=/path/to/run/checkpoints \
+    train_split=full_train infer_split=full_test
 ```
 
 `infer.py` is the inference companion to `train.py`: it shares
@@ -496,15 +499,20 @@ ${output_dir}/${run_id}/
   conventions. Set `force_coefficients.reference_area` (and
   optionally `reference_length` / `moment_center`) for physically
   meaningful magnitudes; the predicted-vs-reference comparison is
-  independent of the reference area. Volume runs (no Cp/Cf) auto-skip.
+  independent of the reference area. Moments are taken about each
+  sample's `CenterMesh` center, or the file origin for a dataset that
+  does not center, unless `moment_center` gives a point in the case
+  files' coordinates. Volume runs (no Cp/Cf) auto-skip.
   A sample with a non-finite coefficient, such as from a NaN cell, keeps
   NaN in its `infer_step` row and is left out of the table, as the field
   metrics leave out NaN. `num_skipped` in `infer_forces_summary` counts
   such samples.
   See `src/forces.py` for the sign conventions, and
   `physicsnemo.metrics.cae.surface_forces` for the integration.
-- Inference runs at full mesh resolution by default (a large
-  `sampling_resolution` makes the reader's subsample a no-op).
+- Inference reads up to `sampling_resolution` cells or points per
+  sample, 100 million by default. A larger mesh is subsampled, so its
+  coefficients are estimates. Set `sampling_resolution` above the mesh's
+  cell count to integrate the whole surface, if memory allows.
 
 ### Benchmark datapipe throughput
 
@@ -567,7 +575,7 @@ unified_external_aero_recipe/
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
-      isla_{surface,surface_shift_suv,volume,volume_joint}.yaml
+      isla_{surface,surface_highlift,surface_shift_suv,volume,volume_joint}.yaml
       domino_{surface,volume}.yaml
   datasets/                    # one file per dataset (loaded at runtime
                                #  by load_dataset_config, NOT by Hydra)
@@ -760,6 +768,7 @@ python src/train.py model=geotransolver_volume dataset=drivaer_ml_volume \
 
 # GeoTransolver + GALE_FA, HiLift surface
 python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val \
     +model.attention_type=GALE_FA training.num_epochs=200 \
     sampling_resolution=100000
 
@@ -802,13 +811,16 @@ python src/train.py model=globe_surface dataset=drivaer_ml_surface \
 python src/train.py model=globe_volume dataset=drivaer_ml_volume \
     training.num_epochs=10000 sampling_resolution=50000
 
-# HiLift surface (vanilla GeoTransolver)
+# HiLift surface (vanilla GeoTransolver; convert the download first, see the
+# HiLiftAeroML section below)
 python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val \
     training.num_epochs=200 sampling_resolution=100000 \
     dataloader.prefetch_factor=4 dataloader.num_workers=4
 
 # HiLift volume
 python src/train.py model=geotransolver_volume_highlift dataset=highlift_volume \
+    train_split=full_train val_split=full_val \
     compile=false training.num_epochs=200 sampling_resolution=100000
 
 # AirfRANS (convert the download first; see the AirfRANS section below)
@@ -820,6 +832,7 @@ python src/train.py model=geotransolver_volume_airfrans dataset=airfrans_volume 
 # ISLA (mesh-native, experimental; see the ISLA section below)
 python src/train.py model=isla_surface dataset=drivaer_ml_surface
 python src/train.py model=isla_surface_shift_suv dataset=shift_suv_estate_surface
+python src/train.py model=isla_surface_highlift dataset=highlift_surface train_split=full_train val_split=full_val
 python src/train.py model=isla_volume dataset=drivaer_ml_volume
 python src/train.py model=isla_volume_joint dataset=drivaer_ml_volume
 
@@ -926,10 +939,18 @@ the dataset files and the other models' samples stay as they are.
   `outlet`, `floor`, `side_walls` and `roof` in the files' raw metres,
   before any augmentation, so every transform moves the box with the
   vehicle.
+- `isla_surface_highlift` predicts HiLift's five wing fields at the wing's
+  cells. HiLift's case files store the wing alone, while the CFD domain is
+  the half space `y >= 0` inside a hemisphere. The dataset file holds the
+  hemisphere as `domain_hemisphere` constants, and the config's
+  `dataset_prepend_transforms: [AddHemisphereBoundaries]` builds it in the
+  files' raw inches, split into `inlet` and `outlet` by each case's
+  `U_inf`. The model does not read the symmetry plane `y = 0`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
-DrivAerML files wind the vehicle with its normals into the body, so the
-three DrivAerML configs append `FlipBoundaryOrientation` for the vehicle.
+DrivAerML and HiLift files wind the vehicle with its normals into the body,
+so the three DrivAerML configs and the HiLift config append
+`FlipBoundaryOrientation` for the vehicle.
 They then declare `dataset_overrides: {surface_normals_point: outward}`, so
 the force coefficients keep their sign. The SHIFT-SUV files wind the vehicle
 into the fluid already. All ISLA configs use the `warmup_cosine` schedule,
@@ -969,13 +990,91 @@ varies per case, so `geotransolver_volume_airfrans` and
 `transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
 and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
 speed in place. Inference writes this standardized `U_inf_mag` with its
-predictions, and `U_inf` keeps the physical speed. To score a run on the test
-split:
+predictions, and `U_inf` keeps the physical speed. The dataset file sets
+`metric_spatial_dims: 2`, so the per-component metrics cover x and y only.
+Metrics of the whole vector, such as `velocity_l2`, still count all three
+components. To score a run on
+the test split:
 
 ```bash
 python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
     run_id=<run_id> train_split=full_train infer_split=full_test
 ```
+
+### HiLiftAeroML
+
+[HiLiftAeroML](https://huggingface.co/datasets/nvidia/HiLiftAeroML)
+(Ashton et al., 2026) holds 1,800 wall-modeled LES solutions around 180
+variants of the NASA CRM-HL high-lift aircraft, each at 10 angles of attack,
+under the Creative Commons Attribution 4.0 International license (CC BY 4.0).
+The recipe ships no HiLiftAeroML data. `tools/convert_highlift.py` turns your
+download into the case files that `highlift_surface.yaml` reads. It needs
+each case's surface archive and reference values, and the split file. It also
+needs PyVista, from PhysicsNeMo's `mesh-extras`
+(`pip install "nvidia-physicsnemo[mesh-extras]"`), which the recipe's
+`requirements.txt` does not list. The first command below fails without it,
+before the download starts:
+
+```bash
+python tools/convert_highlift.py --help  # fails at once without PyVista
+hf download nvidia/HiLiftAeroML --repo-type dataset --local-dir <download> \
+    --include "geo_LHC*_AoA_*/boundary_*.vtu.tgz" \
+    --include "geo_LHC*_AoA_*/ref_values_*.csv" \
+    --include "splits/manifest.json"
+python tools/convert_highlift.py <download> <out_dir>
+```
+
+The patterns above fetch all 1,800 cases, about 22 TB. To fetch fewer,
+narrow both `geo_LHC*_AoA_*` patterns, for example to `geo_LHC001_AoA_*`
+for one geometry at its ten angles. Each surface archive is about 12 GB,
+and 21 GB unpacked. The converter unpacks one archive at a time into
+`<out_dir>/<case>/unpack.partial`, and removes it once the case is saved
+or fails. A rerun clears what a killed run left there. Converting
+`geo_LHC001_AoA_4` took 8 minutes and about 80 GB of memory on a CPU node,
+and gives a 20 GB case file.
+Each case becomes `<out_dir>/<case>/<case>.pdmsh`, a `DomainMesh`:
+
+- `vehicle`, the half model's wall as triangles, with the release's seven
+  surface fields as cell data. It is closed except at the symmetry plane
+  `y = 0`, and its normals point into the aircraft.
+- `global_data`, the case's freestream (`U_inf`, `rho_inf`, `p_inf`,
+  `T_inf`, `L_ref`) in slug-inch-second-Rankine units.
+- An empty interior: the volume solutions are not converted, so
+  `highlift_volume.yaml` cannot read these files. The converter writes no
+  far field or symmetry plane either.
+
+The converter writes `manifest.json` beside the cases, listing only the
+cases it converted. Set `highlift_aero_ml: <out_dir>` in
+`datasets/dataset_paths.yaml` and train:
+
+```bash
+python src/train.py model=geotransolver_surface dataset=highlift_surface \
+    train_split=full_train val_split=full_val
+```
+
+The manifest's splits come in families (`full`, `medium`, `scarce`,
+`geometry`, `aoa`, `stall`, ...), each with `_train`, `_val` and `_test`
+lists. To score a run on the test split, set the reference area to each
+case's `areaRef`, and the moment center to its `forcesCoR`. These are the
+reference area and moment point of the coefficients in HiLiftAeroML's
+`force_mom_<case>.csv` files, and both are the same in every case:
+
+```bash
+python src/infer.py model=geotransolver_surface dataset=highlift_surface \
+    run_id=<run_id> train_split=full_train infer_split=full_test \
+    force_coefficients.reference_area=297360 \
+    'force_coefficients.moment_center=[1325.9,0,177.95]'
+```
+
+The wall of `geo_LHC001_AoA_4` has about 276 million triangles. The default
+`sampling_resolution` reads 100 million of them, so CD, CL and CMP are
+estimates from a subsample. To integrate the whole wall, set
+`sampling_resolution` above its cell count, such as 300000000, if the model
+and the wall fit in memory.
+
+Most published coefficients are means of the solver's force monitors. For six
+cases, listed on the dataset card, HiLiftAeroML replaced them with integrals
+of the released surface fields.
 
 ### Dataset config anatomy
 
@@ -1149,6 +1248,13 @@ dataset indices and handles distributed sampling across ranks.
    for a wing at a positive angle of attack. If it is negative, set
    `inward`. With zero pressure, `CD` must be positive. If it is negative,
    set `fluid`.
+
+   `infer.py` checks `surface_normals_point` against the sign of the
+   vehicle's enclosed volume. When the measurement is conclusive and
+   disagrees, it raises for a watertight vehicle and warns for an open one,
+   whose openings can reverse the sign. Three kinds of vehicle draw no
+   conclusion: a subsampled one, one read through `point_sets`, and HiLift's
+   wing, which is open at its symmetry plane. See `src/forces.py`.
 9. Run `python src/train.py model=<some_model> dataset=<your_new_dataset>`.
 
 No Python code changes are needed.
@@ -1196,7 +1302,7 @@ adds no host sync. Off GPU it equals `step_time_s`. Compare speed by
 | `src/loss.py` | `LossCalculator` — TensorDict-based loss for mixed scalar/vector fields. Supports Huber, MSE, relative MSE. Optional `field_weights` per-field multiplicative weights. Normalizes total loss by number of output channels. |
 | `src/metrics.py` | `MetricCalculator` — TensorDict-based metrics (relative L1, relative L2, MAE) with optional distributed all-reduce; reports per-field and per-component (x/y/z) metrics for vector fields. `resolve_metrics(cfg)` reads the recipe-side `cfg.metrics`. |
 | `src/output_normalize.py` | `normalize_output_to_tensordict` (Mesh -> `point_data.select`, tensor -> per-target slicing via `split_concat_by_target`) and `require_output_type(cfg)`. Tensorboard-free so the unit tests can import it directly. |
-| `src/forces.py` | Integrated aerodynamic force/moment coefficients from surface predictions. `force_moment_coefficients` integrates the traction on the body over the vehicle with `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients` (`-Cp*n + Cf`, with the signs set by the dataset YAML's `surface_normals_point` and `wall_shear_acts_on`), projected onto drag/lift/side + roll/pitch/yaw axes; `ForceContext` / `ForceAccumulator` wrap the per-run config + accumulation. |
+| `src/forces.py` | Integrated aerodynamic force/moment coefficients from surface predictions. `force_moment_coefficients` integrates the traction on the body over the vehicle with `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients` (`-Cp*n + Cf`, with the signs set by the dataset YAML's `surface_normals_point` and `wall_shear_acts_on`), projected onto drag/lift/side + roll/pitch/yaw axes; `ForceContext.coefficients` first checks the declared orientation with `enclosed_volume_evidence`; `ForceContext` / `ForceAccumulator` wrap the per-run config + accumulation. |
 | `src/utils.py` | Shared helpers: `build_muon_optimizer` (Muon+AdamW via `CombinedOptimizer`), `field_dim`, `align_scalar_shapes`, `validate_field_coverage`, `set_seed`, plus the cross-cutting runtime helpers `get_autocast_context` (+ `Precision`), `recursive_to_device`, `resolve_dict`, and `make_jsonl_logger`. |
 | `src/train.py` | Training loop with DDP, mixed precision, checkpointing, TensorBoard + JSONL logging, I/O benchmarking (`benchmark_io=true`), and profiling. (Dataloader assembly now lives in `datasets.build_dataloaders`.) |
 | `src/infer.py` | Inference companion: loads a checkpoint, runs a split, writes physical-unit predictions back as native `.pdmsh` `DomainMesh`es, reports training-space metrics, and (surface cases) integrated CD/CL/CM force coefficients. Imports nothing from `train.py`. |
