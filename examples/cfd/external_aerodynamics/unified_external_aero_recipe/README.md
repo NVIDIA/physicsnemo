@@ -953,8 +953,9 @@ the dataset files and the other models' samples stay as they are.
   form closed loops, and a case whose root is not inside the far field's
   equator. A `radius` that is not finite and positive, or an odd
   `theta_resolution`, stops it before it writes anything.
-  After a change to `domain_hemisphere`, rerun it with `--overwrite`.
-  The other models never read `symmetry`.
+  After a change to `domain_hemisphere`, rerun it with `--overwrite`. Rerun it
+  too after `tools/convert_highlift.py --overwrite`, which writes the case
+  again without its plane. The other models never read `symmetry`.
 
 ISLA needs every boundary's normals to point into the fluid. The curated
 DrivAerML and HiLift files wind the vehicle with its normals into the body,
