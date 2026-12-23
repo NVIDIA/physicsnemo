@@ -545,6 +545,9 @@ python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
   per-component metrics keep x, y and z. So a posed case's lift, side and
   component axes are not its own. The predicted and reference values still
   share them.
+- Leave `force_coefficients.moment_center` at `null`. An explicit point does
+  not turn with the case, so each case's moments would be about another point
+  of its body.
 - There is no translation. The dataset files that run `CenterMesh` would
   remove it. AirfRANS, `highlift_volume` and the point-set files do not
   center, so a posed translation there would need a `RandomTranslateMesh`
