@@ -1,0 +1,45 @@
+# nvidia-physicsnemo-mesh: physicsnemo.mesh, with its tests, API docs and tutorials.
+library = "mesh"
+owns_namespace_init = false
+
+[[map]]
+from = "physicsnemo/mesh/"
+to = "src/physicsnemo/mesh/"
+
+[[map]]
+from = "test/mesh/"
+to = "test/mesh/"
+
+[[map]]
+from = "docs/api/mesh/"
+to = "docs/api/mesh/"
+
+[[map]]
+from = "docs/img/mesh/"
+to = "docs/img/mesh/"
+
+# Figures of the functionals that moved from nn.functional into mesh; only
+# docs/api/mesh/functional.rst uses them.
+[[map]]
+from = "docs/img/nn/functional/derivatives/mesh_green_gauss_gradient.png"
+to = "docs/img/nn/functional/derivatives/mesh_green_gauss_gradient.png"
+
+[[map]]
+from = "docs/img/nn/functional/derivatives/mesh_lsq_gradient.png"
+to = "docs/img/nn/functional/derivatives/mesh_lsq_gradient.png"
+
+[[map]]
+from = "docs/img/nn/functional/geometry/mesh_poisson_disk_sample/"
+to = "docs/img/nn/functional/geometry/mesh_poisson_disk_sample/"
+
+[[map]]
+from = "docs/img/nn/functional/geometry/mesh_to_voxel_fraction/"
+to = "docs/img/nn/functional/geometry/mesh_to_voxel_fraction/"
+
+[[map]]
+from = "docs/img/nn/functional/geometry/ray_mesh_intersect/"
+to = "docs/img/nn/functional/geometry/ray_mesh_intersect/"
+
+[[map]]
+from = "examples/minimal/mesh/"
+to = "examples/minimal/mesh/"
