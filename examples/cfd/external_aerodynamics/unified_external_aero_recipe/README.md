@@ -537,8 +537,8 @@ python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
 - The `transform_*` flags select the fields that turn with the points:
   copy those of the dataset file's `RandomRotateMesh`. AirfRANS, which has
   none, takes `axis: z, transform_point_data: true, transform_global_data:
-  true`, to turn each case in its plane. The point-set files, which have
-  none either, take the same flags without `axis`.
+  true`, to turn each case in its plane. `highlift_volume` and the point-set
+  files, which have none either, take the same flags without `axis`.
 - The rotation is uniform over all 3-D rotations, or about `axis` when it
   is given. `salt: <int>` draws another set of poses.
 - The force coefficients keep `force_coefficients.up_direction`, and the

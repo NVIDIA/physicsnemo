@@ -341,7 +341,7 @@ class ForceContext:
         ### Twice that covers the stored centroids' own rounding. A shuffled
         ### query is off by a cell's size, far more. The relative tolerance is
         ### `torch.allclose`'s default, and the check reads the host once.
-        if target_sources is not None:
+        if target_sources is not None and vehicle.n_cells:
             centroids = vehicle.cell_centroids
             atol = 16 * torch.finfo(centroids.dtype).eps * vehicle.points.abs().amax()
             gap = (surface.points - centroids).abs()
