@@ -90,13 +90,14 @@ def test_constructor_uses_model_specific_backend():
 
 
 def test_attention_without_context_matches_standalone(device):
-    """The context-free adapter is exactly the standalone FLARE++ layer."""
+    """The context-free adapter is exactly the standalone v2=False FLARE++ layer."""
     torch.manual_seed(42)
     standalone = FLAREPlusPlus(
         dim=32,
         heads=4,
         dim_head=8,
         n_global_queries=6,
+        v2=False,
     ).to(device)
     backend = _FLAREPlusPlusAttention(
         dim=32,

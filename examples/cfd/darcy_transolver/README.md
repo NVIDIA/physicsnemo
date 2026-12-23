@@ -94,8 +94,10 @@ solver.
 
 You can also use GeoTransolver, Flare, or GeoTransolver with flare attention
 for the darcy example with the "fixed" usage.  Change the `model` parameter
-to update it!  Note that the inputs to geotransolver here uses the positions
-and the `x` diffusivity to both the model trunk and encoder paths.  For these
+to update it!  `model=flare` and `model=flare_plus_plus` build FLARE and
+FLARE++ with `v2: True`; set `model.v2=False` for the previous architecture.
+Note that the inputs to geotransolver here uses the positions and the `x`
+diffusivity to both the model trunk and encoder paths.  For these
 problems, GeoTransolver is not yet extensively tested, and your results
 may vary.
 

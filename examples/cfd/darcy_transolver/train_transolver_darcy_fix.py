@@ -14,45 +14,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Configuration imports:
-import hydra
-from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
 import json
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from math import ceil
 
-# Base PyTorch imports:
-import torchinfo
+import hydra
 import torch
 import torch.distributed as dist
-
-
-from torch.optim import lr_scheduler, AdamW
-from torch.nn.parallel import DistributedDataParallel as DDP
-
-# PyTorch Data tools
-from torch.utils.data import DataLoader, DistributedSampler
-
-from torch.utils.tensorboard import SummaryWriter
-
-from utils.testloss import TestLoss
-
-# Model imports from PhysicsNeMo
-from physicsnemo.distributed import DistributedManager
-from physicsnemo.optim import CombinedOptimizer
-
-from physicsnemo.utils import load_checkpoint, save_checkpoint
-from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
-
+import torchinfo
 from darcy_datapipe_fix import Darcy2D_fix
+from hydra.utils import instantiate
+from omegaconf import DictConfig, OmegaConf
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.optim import AdamW, lr_scheduler
+from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.tensorboard import SummaryWriter
+from utils.testloss import TestLoss
 from validator_fix import GridValidator
 
+from physicsnemo.distributed import DistributedManager
+from physicsnemo.optim import CombinedOptimizer
+from physicsnemo.utils import load_checkpoint, save_checkpoint
+from physicsnemo.utils.logging import PythonLogger, RankZeroLoggingWrapper
 from physicsnemo.utils.profiling import Profiler
-from contextlib import nullcontext
-
 
 prof = Profiler()
 
@@ -102,7 +89,9 @@ def build_optimizer(
 
     Muon is applied to 2D weight matrices; remaining parameters (biases, norms,
     embeddings) are handled by AdamW.  When both groups exist they are wrapped in
-    ``CombinedOptimizer``.
+    ``CombinedOptimizer``.  If the model defines ``no_weight_decay()`` (fully
+    qualified parameter names, e.g. the FLARE / FLARE++ latent queries), those
+    parameters go to AdamW in their own group with ``weight_decay=0``.
 
     Args:
         model (torch.nn.Module): The model (possibly DDP-wrapped).
@@ -116,8 +105,23 @@ def build_optimizer(
     lr = cfg.scheduler.initial_lr
     weight_decay = cfg.scheduler.weight_decay
 
+    base_model = model.module if hasattr(model, "module") else model
+    no_decay_fn = getattr(base_model, "no_weight_decay", None)
+    no_decay = set(no_decay_fn()) if callable(no_decay_fn) else set()
+    no_decay_params = [p for n, p in base_model.named_parameters() if n in no_decay]
+    decay_params = [p for n, p in base_model.named_parameters() if n not in no_decay]
+
+    def adamw_params(params):
+        # Add a weight-decay-free group for the no_weight_decay() parameters.
+        if not no_decay_params:
+            return params
+        groups = [{"params": params}] if params else []
+        return groups + [{"params": no_decay_params, "weight_decay": 0.0}]
+
     if opt_type == "adamw":
-        return AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        if not no_decay_params:
+            return AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        return AdamW(adamw_params(decay_params), lr=lr, weight_decay=weight_decay)
 
     if opt_type == "muon":
         if not hasattr(torch.optim, "Muon"):
@@ -125,9 +129,8 @@ def build_optimizer(
                 "Muon optimizer requires PyTorch >= 2.9. "
                 "Install a newer PyTorch or use optimizer.type=adamw."
             )
-        base_model = model.module if hasattr(model, "module") else model
-        muon_params = [p for p in base_model.parameters() if p.ndim == 2]
-        other_params = [p for p in base_model.parameters() if p.ndim != 2]
+        muon_params = [p for p in decay_params if p.ndim == 2]
+        other_params = adamw_params([p for p in decay_params if p.ndim != 2])
 
         if muon_params and other_params:
             return CombinedOptimizer(
@@ -192,7 +195,6 @@ def forward_train_full_loop(
     Returns:
         torch.Tensor: The computed loss for this minibatch.
     """
-    dm = DistributedManager()
     with precision_context:
         pred = model_forward(model, pos, x)
         pred = y_normalizer.decode(pred)

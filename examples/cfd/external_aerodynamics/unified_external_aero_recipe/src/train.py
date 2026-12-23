@@ -372,6 +372,7 @@ def _run_epoch(
     writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
     ema: ExponentialMovingAverage | None = None,
+    grad_clip_norm: float | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training-or-validation epoch.
 
@@ -403,7 +404,7 @@ def _run_epoch(
     Args:
         mode: ``"train"`` or ``"val"``. ``"train"`` requires *optimizer*
             and *scheduler*; ``"val"`` ignores them.
-        scaler: GradScaler for fp16 (train mode only).
+        scaler: Optional ``GradScaler`` for loss scaling (train mode only).
         writer: TensorBoard writer for the matching split. Per-epoch
             metrics are written to it on rank 0; per-step metrics are
             written only in train mode.
@@ -543,12 +544,21 @@ def _run_epoch(
 
             if is_train:
                 optimizer.zero_grad()
-                if precision == "float16" and scaler is not None:
+                if scaler is not None:
                     scaler.scale(loss).backward()
+                    if grad_clip_norm is not None:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), grad_clip_norm
+                        )
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
+                    if grad_clip_norm is not None:
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), grad_clip_norm
+                        )
                     optimizer.step()
                 if ema is not None:
                     ema.update()
@@ -654,6 +664,111 @@ def _run_epoch(
     return avg_loss, {**avg_losses, **avg_metrics}
 
 
+def _resolve_val_epochs(
+    num_epochs: int,
+    *,
+    val_interval: Any = 1,
+    val_start_fraction: Any = 0.0,
+    val_fractions: Any = None,
+) -> set[int]:
+    """Return the 0-indexed set of epochs on which validation should run.
+
+    Either ``val_fractions`` (e.g. ``[0.6, 0.7, 0.8, 0.9, 1.0]``) picks exact
+    fractions of ``num_epochs``, or ``val_interval`` + ``val_start_fraction``
+    runs validation every ``val_interval`` epochs once ``epoch + 1`` reaches
+    ``ceil(val_start_fraction * num_epochs)`` (plus always on the final epoch).
+    """
+    if num_epochs <= 0:
+        return set()
+
+    if val_fractions is not None:
+        if isinstance(val_fractions, (str, bytes)) or not hasattr(
+            val_fractions, "__iter__"
+        ):
+            raise ValueError(
+                f"training.val_fractions must be a sequence of floats in (0, 1], "
+                f"got {val_fractions!r}"
+            )
+        fracs = list(val_fractions)
+        if not fracs:
+            raise ValueError("training.val_fractions must not be empty")
+        epochs: set[int] = set()
+        for f in fracs:
+            if (
+                isinstance(f, bool)
+                or not isinstance(f, (int, float))
+                or not math.isfinite(float(f))
+                or not (0.0 < float(f) <= 1.0)
+            ):
+                raise ValueError(
+                    f"training.val_fractions entries must be in (0, 1], got {f!r}"
+                )
+            epochs.add(min(num_epochs - 1, max(0, round(float(f) * num_epochs) - 1)))
+        return epochs
+
+    if (
+        isinstance(val_interval, bool)
+        or not isinstance(val_interval, int)
+        or val_interval < 1
+    ):
+        raise ValueError(
+            f"training.val_interval must be an int >= 1, got {val_interval!r}"
+        )
+    if (
+        isinstance(val_start_fraction, bool)
+        or not isinstance(val_start_fraction, (int, float))
+        or not math.isfinite(float(val_start_fraction))
+        or not (0.0 <= float(val_start_fraction) <= 1.0)
+    ):
+        raise ValueError(
+            f"training.val_start_fraction must be in [0, 1], got {val_start_fraction!r}"
+        )
+
+    start_ep = math.ceil(round(float(val_start_fraction) * num_epochs, 12))
+    return {
+        e
+        for e in range(num_epochs)
+        if (e == num_epochs - 1)
+        or ((e + 1) >= start_ep and (e + 1) % val_interval == 0)
+    }
+
+
+def _build_grad_scaler(
+    precision: Precision,
+    grad_scaler: bool | None = None,
+) -> GradScaler | None:
+    """Return a :class:`torch.amp.GradScaler` or ``None``.
+
+    ``grad_scaler=None`` enables scaling for ``"float16"`` and disables it
+    for ``"bfloat16"`` and ``"float32"``. Explicit ``True`` / ``False``
+    overrides that default.
+    """
+    if grad_scaler is not None and not isinstance(grad_scaler, bool):
+        raise ValueError(
+            f"training.grad_scaler must be null or bool, got {grad_scaler!r} "
+            f"({type(grad_scaler).__name__})"
+        )
+    use_scaler = precision == "float16" if grad_scaler is None else grad_scaler
+    return GradScaler() if use_scaler else None
+
+
+def _resolve_grad_clip_norm(value: Any) -> float | None:
+    """Validate ``training.grad_clip_norm`` (``None`` or positive finite float)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"training.grad_clip_norm must be null or a positive number, "
+            f"got {value!r} ({type(value).__name__})"
+        )
+    max_norm = float(value)
+    if not math.isfinite(max_norm) or max_norm <= 0.0:
+        raise ValueError(
+            f"training.grad_clip_norm must be finite and > 0, got {value!r}"
+        )
+    return max_norm
+
+
 @profile
 def train_epoch(
     dataloader: DataLoader,
@@ -673,6 +788,7 @@ def train_epoch(
     train_writer: SummaryWriter | None = None,
     log_jsonl: Callable[[dict[str, Any]], None] | None = None,
     ema: ExponentialMovingAverage | None = None,
+    grad_clip_norm: float | None = None,
 ) -> tuple[float, dict[str, float]]:
     """Run one training epoch (delegates to :func:`_run_epoch` in train mode)."""
     return _run_epoch(
@@ -693,6 +809,7 @@ def train_epoch(
         writer=train_writer,
         log_jsonl=log_jsonl,
         ema=ema,
+        grad_clip_norm=grad_clip_norm,
     )
 
 
@@ -1010,7 +1127,8 @@ def main(cfg: DictConfig) -> None:
     scheduler = hydra.utils.instantiate(cfg.training.scheduler, optimizer=optimizer)
 
     precision = cfg.precision
-    scaler = GradScaler() if precision == "float16" else None
+    scaler = _build_grad_scaler(precision, cfg.training.get("grad_scaler", None))
+    grad_clip_norm = _resolve_grad_clip_norm(cfg.training.get("grad_clip_norm", None))
 
     # -- Log full config + model params (rank 0) ---------------------------------
     if is_rank0:
@@ -1093,6 +1211,12 @@ def main(cfg: DictConfig) -> None:
         model = torch.compile(model)
 
     num_epochs = cfg.training.num_epochs
+    val_epochs = _resolve_val_epochs(
+        num_epochs,
+        val_interval=cfg.training.get("val_interval", 1),
+        val_start_fraction=cfg.training.get("val_start_fraction", 0.0),
+        val_fractions=cfg.training.get("val_fractions", None),
+    )
     logger.info(f"Starting training for {num_epochs} epochs...")
 
     # Unless profiling is enabled, this is a null context:
@@ -1118,23 +1242,27 @@ def main(cfg: DictConfig) -> None:
                 train_writer=train_writer,
                 log_jsonl=log_jsonl,
                 ema=ema,
+                grad_clip_norm=grad_clip_norm,
             )
 
-            val_loss, val_metrics = val_epoch(
-                val_loader,
-                model,
-                loss_calculator,
-                metric_calculator,
-                logger,
-                epoch,
-                cfg,
-                dist_manager,
-                output_type=output_type,
-                target_config=target_config,
-                val_writer=val_writer,
-                log_jsonl=log_jsonl,
-                ema=ema,
-            )
+            if epoch in val_epochs:
+                val_loss, val_metrics = val_epoch(
+                    val_loader,
+                    model,
+                    loss_calculator,
+                    metric_calculator,
+                    logger,
+                    epoch,
+                    cfg,
+                    dist_manager,
+                    output_type=output_type,
+                    target_config=target_config,
+                    val_writer=val_writer,
+                    log_jsonl=log_jsonl,
+                    ema=ema,
+                )
+            else:
+                val_loss, val_metrics = None, {}
 
             ### A training process can hold over a million long-lived Python
             ### objects, and every full collection scans them all, stalling
@@ -1146,25 +1274,39 @@ def main(cfg: DictConfig) -> None:
                 gc.freeze()
 
             if is_rank0:
-                all_keys = list(dict.fromkeys(list(train_metrics) + list(val_metrics)))
-
-                rows = [
-                    [
-                        k,
-                        f"{train_metrics.get(k, float('nan')):.6f}",
-                        f"{val_metrics.get(k, float('nan')):.6f}",
+                if val_loss is not None:
+                    all_keys = list(
+                        dict.fromkeys(list(train_metrics) + list(val_metrics))
+                    )
+                    rows = [
+                        [
+                            k,
+                            f"{train_metrics.get(k, float('nan')):.6f}",
+                            f"{val_metrics.get(k, float('nan')):.6f}",
+                        ]
+                        for k in all_keys
                     ]
-                    for k in all_keys
-                ]
-
-                table = tabulate(
-                    rows, headers=["Metric", "Train", "Val"], tablefmt="pretty"
-                )
-                logger.info(
-                    f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
-                    f"Train Loss: {train_loss:.6f}  Val Loss: {val_loss:.6f}\n"
-                    f"{table}\n"
-                )
+                    table = tabulate(
+                        rows, headers=["Metric", "Train", "Val"], tablefmt="pretty"
+                    )
+                    logger.info(
+                        f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
+                        f"Train Loss: {train_loss:.6f}  Val Loss: {val_loss:.6f}\n"
+                        f"{table}\n"
+                    )
+                else:
+                    rows = [
+                        [k, f"{train_metrics.get(k, float('nan')):.6f}"]
+                        for k in train_metrics
+                    ]
+                    table = tabulate(
+                        rows, headers=["Metric", "Train"], tablefmt="pretty"
+                    )
+                    logger.info(
+                        f"\nEpoch [{epoch}/{cfg.training.num_epochs}] "
+                        f"Train Loss: {train_loss:.6f}\n"
+                        f"{table}\n"
+                    )
 
             ### Step first so a checkpoint holds the schedule its resume uses.
             if cfg.training.get("scheduler_update_mode", "epoch") == "epoch":

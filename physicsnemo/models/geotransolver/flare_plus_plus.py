@@ -32,7 +32,7 @@ class _FLAREPlusPlusAttention(FLAREPlusPlus):
     r"""Add GeoTransolver context attention to the standalone FLARE++ mixer.
 
     Without context, this adapter has the same parameters and output as
-    :class:`physicsnemo.nn.FLAREPlusPlus`. Geometry or global context is mixed
+    :class:`physicsnemo.nn.FLAREPlusPlus` with ``v2=False``. Geometry or global context is mixed
     in through a model-specific cross-attention path.
     """
 
@@ -61,6 +61,7 @@ class _FLAREPlusPlusAttention(FLAREPlusPlus):
             dropout=dropout,
             n_global_queries=n_global_queries,
             use_te=False,
+            v2=False,
         )
         self.context_dim = context_dim
         self.state_mixing_mode = state_mixing_mode

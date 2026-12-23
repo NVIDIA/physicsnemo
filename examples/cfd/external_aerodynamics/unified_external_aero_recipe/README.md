@@ -213,8 +213,9 @@ geometric embeddings.
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
 | Scheduler | OneCycleLR: warmup over the first 1% of updates, then cosine to lr / 375 (`warmup_cosine`, see [Learning-rate schedules](#learning-rate-schedules)) |
-| Precision | bfloat16 (float16/float32 also supported) |
+| Precision | bfloat16 (`float16` / `float32` also supported; `training.grad_scaler` defaults to on for `float16`, off otherwise; optional `training.grad_clip_norm`) |
 | Batch size | 1 |
+| Validation | Every epoch by default; configurable via `training.val_interval`, `training.val_start_fraction`, or `training.val_fractions` |
 
 ### DomainMesh contract and the data-to-model mapping
 
@@ -307,7 +308,7 @@ Available models and datasets:
 
 | Group | Files |
 |---|---|
-| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
+| `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `flare_plus_plus_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
 | `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
@@ -564,6 +565,7 @@ unified_external_aero_recipe/
       geotransolver_{surface,volume,volume_highlift}.yaml
       transolver_{surface,volume}.yaml
       flare_{surface,volume}.yaml
+      flare_plus_plus_{surface,volume}.yaml
       ab_upt_{surface,volume,joint}.yaml
       smart_{surface,volume}.yaml
       globe_{surface,volume}.yaml
@@ -784,6 +786,16 @@ python src/train.py model=flare_surface dataset=drivaer_ml_surface \
 python src/train.py model=flare_volume dataset=drivaer_ml_volume \
     training.optimizer.lr=1e-3 \
     scheduler@training.scheduler=step_lr training.scheduler.gamma=0.5
+
+# FLARE++
+python src/train.py model=flare_plus_plus_surface dataset=drivaer_ml_surface \
+    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+python src/train.py model=flare_plus_plus_volume dataset=drivaer_ml_volume \
+    training.optimizer.lr=1e-3 training.scheduler.gamma=0.5
+
+# The FLARE / FLARE++ configs build the v2 models (`v2: true`). Add
+# `model.v2=false` to build the previous architecture, e.g. to resume
+# from or fine-tune a checkpoint trained before FLARE / FLARE++ took `v2`.
 
 # SMART (experimental, separate surface and volume models)
 python src/train.py model=smart_surface dataset=drivaer_ml_surface

@@ -19,13 +19,16 @@
 # FLARE template -- VOLUME recipes.
 # ---------------------------------------------------------------------------
 # Same volume forward signature as Transolver volume; only the
-# attention backbone differs.
+# attention backbone differs. v2: true builds the pre-norm FLARE; v2: false
+# builds the previous FLARE (Transolver with FLARE attention blocks; it also
+# takes unified_pos / structured_shape).
 dataset_reader_overrides:
   # This point-based model consumes only the volume interior.
   drop_in_file_boundaries: true
 
 input_type: tensors
 output_type: tensors
+precision: "float16"
 
 forward_kwargs:
   embedding:
@@ -38,6 +41,7 @@ forward_kwargs:
 
 model:
   _target_: physicsnemo.models.flare.FLARE
+  v2: true
   out_dim: ${out_dim}     # auto-set from the chosen dataset's `targets:` block
   functional_dim: 3       # fx = freestream velocity U_inf (3)
   embedding_dim: 7        # embedding = points (3) + SDF (1) + SDF normals (3)
@@ -45,11 +49,17 @@ model:
   n_hidden: 256
   dropout: 0.0
   n_head: 8
-  act: "gelu"
+  act: "gelu_tanh"
   mlp_ratio: 4
   slice_num: 256          # n_global_queries for FLARE attention
-  unified_pos: false
-  structured_shape: null  # unstructured mesh
   use_te: false
   activation_checkpointing: false
   checkpointing_ratio: 1.0
+
+training:
+  grad_clip_norm: 1.0
+  val_fractions: [0.6, 0.7, 0.8, 0.9, 1.0]
+  scheduler:
+    pct_start: 0.05
+    div_factor: 5
+    final_div_factor: 75

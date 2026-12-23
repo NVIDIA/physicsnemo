@@ -114,6 +114,24 @@ def build_distributed_meshes(
     return domain_parallel_mesh, data_parallel_mesh
 
 
+def _no_weight_decay_names(model: torch.nn.Module) -> set[str]:
+    """Return the parameter names ``model.no_weight_decay()`` excludes from decay.
+
+    Models without a ``no_weight_decay`` method return an empty set. Names
+    must be fully qualified names from ``model.named_parameters()``.
+    """
+    fn = getattr(model, "no_weight_decay", None)
+    if not callable(fn):
+        return set()
+    names = set(fn())
+    unknown = names - {n for n, _ in model.named_parameters()}
+    if unknown:
+        raise ValueError(
+            f"no_weight_decay() names unknown parameters: {sorted(unknown)}"
+        )
+    return names
+
+
 def _can_fuse(params: list[torch.Tensor]) -> bool | None:
     """``True`` if fused AdamW applies to *params* (all CUDA floating point).
 
@@ -140,7 +158,10 @@ def build_muon_optimizer(
     """Build Muon + AdamW combined optimizer.
 
     Muon handles 2-D parameters (linear/attention weight matrices) while AdamW
-    handles everything else (biases, layer-norm, embeddings, etc.).
+    handles everything else (biases, layer-norm, embeddings, etc.). If the
+    model defines ``no_weight_decay()`` (fully qualified parameter names, e.g.
+    the FLARE / FLARE++ latent queries), those parameters go to AdamW in their own
+    parameter group with ``weight_decay=0``, whatever their shape.
 
     Args:
         model: The model (may be DDP-wrapped).
@@ -150,8 +171,11 @@ def build_muon_optimizer(
             with ``torch.compile``.
     """
     base_model = model.module if hasattr(model, "module") else model
-    muon_params = [p for p in base_model.parameters() if p.ndim == 2]
-    other_params = [p for p in base_model.parameters() if p.ndim != 2]
+    no_decay = _no_weight_decay_names(base_model)
+    decay_params = [p for n, p in base_model.named_parameters() if n not in no_decay]
+    no_decay_params = [p for n, p in base_model.named_parameters() if n in no_decay]
+    muon_params = [p for p in decay_params if p.ndim == 2]
+    other_params = [p for p in decay_params if p.ndim != 2]
 
     opt_cfg = cfg.training.optimizer
     lr = opt_cfg.lr
@@ -159,6 +183,13 @@ def build_muon_optimizer(
     betas = tuple(opt_cfg.get("betas", [0.9, 0.999]))
     eps = opt_cfg.get("eps", 1e-8)
     cuda_graph = opt_cfg.get("muon_cuda_graph", False)
+
+    adamw_fused = _can_fuse([*other_params, *no_decay_params])
+    if no_decay_params:
+        # AdamW gets the decayed non-2-D parameters (if any) plus a group
+        # with weight decay disabled.
+        other_params = [{"params": other_params}] if other_params else []
+        other_params.append({"params": no_decay_params, "weight_decay": 0.0})
 
     compile_kwargs = {} if compile_optimizer else None
 
@@ -169,7 +200,7 @@ def build_muon_optimizer(
             weight_decay=weight_decay,
             betas=betas,
             eps=eps,
-            fused=_can_fuse(other_params),
+            fused=adamw_fused,
         )
         if adamw.defaults["fused"]:
             adamw.register_load_state_dict_pre_hook(_keep_fused)
@@ -204,7 +235,7 @@ def build_muon_optimizer(
             weight_decay=weight_decay,
             betas=betas,
             eps=eps,
-            fused=_can_fuse(other_params),
+            fused=adamw_fused,
         )
         if opt.defaults["fused"]:
             opt.register_load_state_dict_pre_hook(_keep_fused)
