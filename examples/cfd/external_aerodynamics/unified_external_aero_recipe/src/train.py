@@ -664,42 +664,6 @@ def _run_epoch(
     return avg_loss, {**avg_losses, **avg_metrics}
 
 
-def _build_grad_scaler(
-    precision: Precision,
-    grad_scaler: bool | None = None,
-) -> GradScaler | None:
-    """Return a :class:`torch.amp.GradScaler` or ``None``.
-
-    ``grad_scaler=None`` enables scaling for ``"float16"`` and disables it
-    for ``"bfloat16"`` and ``"float32"``. Explicit ``True`` / ``False``
-    overrides that default.
-    """
-    if grad_scaler is not None and not isinstance(grad_scaler, bool):
-        raise ValueError(
-            f"training.grad_scaler must be null or bool, got {grad_scaler!r} "
-            f"({type(grad_scaler).__name__})"
-        )
-    use_scaler = precision == "float16" if grad_scaler is None else grad_scaler
-    return GradScaler() if use_scaler else None
-
-
-def _resolve_grad_clip_norm(value: Any) -> float | None:
-    """Validate ``training.grad_clip_norm`` (``None`` or positive finite float)."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
-            f"training.grad_clip_norm must be null or a positive number, "
-            f"got {value!r} ({type(value).__name__})"
-        )
-    max_norm = float(value)
-    if not math.isfinite(max_norm) or max_norm <= 0.0:
-        raise ValueError(
-            f"training.grad_clip_norm must be finite and > 0, got {value!r}"
-        )
-    return max_norm
-
-
 def _resolve_val_epochs(
     num_epochs: int,
     *,
@@ -760,13 +724,49 @@ def _resolve_val_epochs(
             f"training.val_start_fraction must be in [0, 1], got {val_start_fraction!r}"
         )
 
-    start_ep = math.ceil(float(val_start_fraction) * num_epochs)
+    start_ep = math.ceil(round(float(val_start_fraction) * num_epochs, 12))
     return {
         e
         for e in range(num_epochs)
         if (e == num_epochs - 1)
         or ((e + 1) >= start_ep and (e + 1) % val_interval == 0)
     }
+
+
+def _build_grad_scaler(
+    precision: Precision,
+    grad_scaler: bool | None = None,
+) -> GradScaler | None:
+    """Return a :class:`torch.amp.GradScaler` or ``None``.
+
+    ``grad_scaler=None`` enables scaling for ``"float16"`` and disables it
+    for ``"bfloat16"`` and ``"float32"``. Explicit ``True`` / ``False``
+    overrides that default.
+    """
+    if grad_scaler is not None and not isinstance(grad_scaler, bool):
+        raise ValueError(
+            f"training.grad_scaler must be null or bool, got {grad_scaler!r} "
+            f"({type(grad_scaler).__name__})"
+        )
+    use_scaler = precision == "float16" if grad_scaler is None else grad_scaler
+    return GradScaler() if use_scaler else None
+
+
+def _resolve_grad_clip_norm(value: Any) -> float | None:
+    """Validate ``training.grad_clip_norm`` (``None`` or positive finite float)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"training.grad_clip_norm must be null or a positive number, "
+            f"got {value!r} ({type(value).__name__})"
+        )
+    max_norm = float(value)
+    if not math.isfinite(max_norm) or max_norm <= 0.0:
+        raise ValueError(
+            f"training.grad_clip_norm must be finite and > 0, got {value!r}"
+        )
+    return max_norm
 
 
 @profile
