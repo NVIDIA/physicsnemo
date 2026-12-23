@@ -40,9 +40,9 @@ Conventions and assumptions:
   disagrees, it raises for a watertight vehicle and warns for an open one,
   whose openings can reverse the sign of its volume. HiLift's wing, a half
   model open at its symmetry plane, draws no conclusion, so its declaration
-  stands. Nor does a vehicle that carries effective cell measures: any
-  subsample, and any ``point_sets`` read with ``retain_cells_as``, even one
-  that keeps every cell.
+  stands. The same holds for a vehicle that carries effective cell measures:
+  any subsample, and any ``point_sets`` read with ``retain_cells_as``, even
+  one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
   exerts on the fluid, so the friction force on the body is its negative.
@@ -267,9 +267,12 @@ def check_surface_normals_point(
         warnings.warn(
             f"The dataset declares surface_normals_point: {declared}, but the "
             f"vehicle's enclosed volume says {measured}. The vehicle is open, so "
-            "the sign of its volume can mislead. Check the declaration on one "
-            "stored case with force_moment_coefficients and zero shear: CD must be "
-            "positive for a car, and CL for a wing at a positive angle of attack.",
+            "the sign of its volume can mislead. Check one vehicle as the model "
+            "reads it, after the model config's transforms, with "
+            "force_moment_coefficients and zero shear: CD must be positive for a "
+            "car, and CL for a wing at a positive angle of attack. If it is "
+            "negative, correct the dataset YAML's surface_normals_point, or the "
+            "model config's dataset_overrides.",
             stacklevel=2,
         )
         return
