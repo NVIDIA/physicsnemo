@@ -120,6 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `physicsnemo.core`, `physicsnemo.distributed` and `physicsnemo.utils` now come
+  from the `nvidia-physicsnemo-core` package
+  ([NVIDIA/physicsnemo-core](https://github.com/NVIDIA/physicsnemo-core)), which
+  `nvidia-physicsnemo` depends on. Import paths are unchanged.
+  `physicsnemo.__version__` is now the version of `nvidia-physicsnemo-core`;
+  use `importlib.metadata.version("nvidia-physicsnemo")` for this package's.
+  `CONTRIBUTING.md` describes how to work on both together.
 - Mesh LSQ point gradients, and the derivative, divergence, and curl functions
   built on them, run on Warp by default for volumes and planar meshes that are
   not `float64`, where it is faster and gives the same answer.

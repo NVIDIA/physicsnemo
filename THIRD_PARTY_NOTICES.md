@@ -63,9 +63,7 @@ the code was added, so it is not listed here.
 - Copyright (c) 2016, Rodrigo Caballero
 - License: BSD-3-Clause (full text in the file headers)
 - Files:
-  - `physicsnemo/utils/zenith_angle.py`
   - `physicsnemo/datapipes/climate/utils/zenith_angle.py`
-  - `test/utils/test_zenith_angle.py` (not in the package)
 
 ### a-PyTorch-Tutorial-to-Super-Resolution
 

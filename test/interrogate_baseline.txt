@@ -516,8 +516,6 @@ examples/weather/unified_recipe/download_era5.py:main
 physicsnemo/active_learning/logger.py:ContextFormatter.format
 physicsnemo/active_learning/logger.py:ContextInjectingFilter.filter
 physicsnemo/active_learning/loop.py:DefaultTrainingLoop.amp_type
-physicsnemo/core/module.py:Module.from_torch.PhysicsNeMoModel
-physicsnemo/core/registry.py:ModelRegistry
 physicsnemo/datapipes/cae/cae_dataset.py:CAEDataset.idx_to_index
 physicsnemo/datapipes/cae/cae_dataset.py:NpyFileReader.read_file_sharded
 physicsnemo/datapipes/cae/cae_dataset.py:NpzFileReader.read_file_sharded
@@ -542,11 +540,6 @@ physicsnemo/datapipes/healpix/couplers.py:ConstantCoupler.setup_coupling
 physicsnemo/datapipes/healpix/couplers.py:TrailingAverageCoupler.reset_coupler
 physicsnemo/datapipes/healpix/couplers.py:TrailingAverageCoupler.set_scaling
 physicsnemo/datapipes/healpix/couplers.py:TrailingAverageCoupler.setup_coupling
-physicsnemo/distributed/fft.py:conj_pad_helper_2d
-physicsnemo/distributed/manager.py:DistributedManager.create_group_from_node
-physicsnemo/distributed/manager.py:DistributedManager.create_groups_from_config
-physicsnemo/distributed/utils.py:compute_split_shapes
-physicsnemo/distributed/utils.py:split_tensor_along_dim
 physicsnemo/domain_parallel/__init__.py:register_custom_ops
 physicsnemo/mesh/mesh.py:Mesh.n_cells
 physicsnemo/mesh/mesh.py:Mesh.n_manifold_dims
@@ -699,13 +692,3 @@ physicsnemo/nn/module/gnn_layers/mesh_graph_mlp.py:raise_missing_nvfuser
 physicsnemo/nn/module/gnn_layers/utils.py:agg_concat_pyg
 physicsnemo/nn/module/hpx/tokenizer.py:HEALPixPatchDetokenizer.initialize_weights
 physicsnemo/nn/module/hpx/tokenizer.py:HEALPixPatchTokenizer.initialize_weights
-physicsnemo/utils/logging/wandb.py:alert
-physicsnemo/utils/logging/wandb.py:initialize_wandb
-physicsnemo/utils/logging/wandb.py:is_wandb_initialized
-physicsnemo/utils/memory.py:srt2bool
-physicsnemo/utils/mesh/combine_vtp_files.py:combine_vtp_files
-physicsnemo/utils/mesh/convert_file_formats.py:convert_obj_to_vtp
-physicsnemo/utils/mesh/convert_file_formats.py:convert_tesselated_files_in_directory
-physicsnemo/utils/mesh/convert_file_formats.py:convert_vtp_to_stl
-physicsnemo/utils/mesh/convert_file_formats.py:raise_vtk_not_available
-physicsnemo/utils/mesh/generate_stl.py:sdf_to_stl
