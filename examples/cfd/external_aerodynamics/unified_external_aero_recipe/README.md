@@ -532,7 +532,7 @@ ${output_dir}/${run_id}/
   ```
 
   The kept count varies per sample. At infer's default `sampling_resolution`
-  the draw keeps every cell, so the command sets it.
+  the draw keeps every cell, so both commands set it.
 
 ### Benchmark datapipe throughput
 
