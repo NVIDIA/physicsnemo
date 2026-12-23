@@ -28,6 +28,7 @@ from collate import build_collate_fn
 from datasets import apply_model_config, build_dataset, load_dataset_config
 from domain_transforms import FixedRandomPose
 from hydra import compose, initialize_config_dir
+from infer import resolve_checkpoint_path
 from merge_global_data import (
     CASE_NAME,
     CaseNameDomainMeshReader,
@@ -354,6 +355,17 @@ def test_the_domain_mesh_reader_path_turns_an_airfrans_case_in_its_plane(tmp_pat
     for key in ("U_inf_mag", "rho_inf", "nu", "Re"):
         assert torch.equal(posed.global_data[key], plain.global_data[key])
     assert CASE_NAME not in posed.global_data.keys()
+
+
+def test_the_readme_command_writes_apart_from_the_baseline():
+    """The posed command writes its predictions and metrics.jsonl under an
+    output_dir of its own, so the unposed run's stay, and it loads the same
+    checkpoint."""
+    posed = _readme_overrides()
+    baseline = [o for o in posed if not o.startswith(("+", "output_dir="))]
+    posed, baseline = _compose(posed), _compose(baseline)
+    assert posed.output_dir != baseline.output_dir
+    assert resolve_checkpoint_path(posed) == resolve_checkpoint_path(baseline)
 
 
 #: Sizes at which each model's forward runs in seconds on CPU.

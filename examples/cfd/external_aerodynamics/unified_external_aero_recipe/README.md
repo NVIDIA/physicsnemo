@@ -518,11 +518,13 @@ every model, shuffle order and number of GPUs:
 
 ```bash
 python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
-    run_id=<the trained run_id> \
+    run_id=<the trained run_id> output_dir=inference_posed \
     ++dataset_reader_overrides.store_case_name=true \
     '+dataset_protocol_transforms=[{_target_: "${dp:FixedRandomPose}", transform_cell_data: true, transform_global_data: true}]'
 ```
 
+- `output_dir=inference_posed` keeps the predictions and `metrics.jsonl`
+  apart from the unposed run's. The checkpoint still loads from `run_id`.
 - `store_case_name` makes the reader store the case's name (its directory,
   such as `run_1`) in `global_data`. The files that `DomainMeshReader`
   reads (the volume, point-set and AirfRANS files) take
