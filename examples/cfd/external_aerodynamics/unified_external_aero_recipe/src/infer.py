@@ -745,8 +745,9 @@ def main(cfg: DictConfig) -> None:
                         f"integrated force/moment coefficients are estimates "
                         f"from weighted kept cells and may have sampling "
                         f"noise or bias, including from a sample-dependent "
-                        f"moment origin. Check convergence by increasing "
-                        f"`sampling_resolution`; see forces.py for assumptions."
+                        f"moment origin if `moment_center` is null. Check "
+                        f"convergence by increasing `sampling_resolution`; see "
+                        f"forces.py for assumptions."
                     )
                     subsampling_warned = True
 
