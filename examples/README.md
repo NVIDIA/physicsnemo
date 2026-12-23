@@ -112,6 +112,7 @@ The several examples inside PhysicsNeMo can be classified based on their domains
 | --- | --- |
 |[Diffusion model for full-waveform inversion](./geophysics/diffusion_fwi/)|UNet, Global Filter Net|
 |[Reservoir Simulation using X-MeshGraphNet](./reservoir_simulation/)|MeshGraphNet|
+|[Norne reservoir field and well forecasting](./reservoir_simulation/neural_operator_factory/)|Neural Operator Factory (temporal neural operator)|
 
 ### Generative
 
