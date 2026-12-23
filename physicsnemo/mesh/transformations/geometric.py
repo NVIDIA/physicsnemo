@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from jaxtyping import Float
 from tensordict import TensorDict
 
+from physicsnemo.mesh.fields import FieldSchema
 from physicsnemo.mesh.utilities._device import to_device
 from physicsnemo.mesh.utilities._normalization import safe_normalize
 from physicsnemo.mesh.utilities._thin_matmul import thin_matmul
@@ -411,9 +412,72 @@ def _normalize_transform_mask(
     raise TypeError(f"Expected bool, dict, or TensorDict, got {type(spec)!r}")
 
 
+def _transform_by_schema(
+    data: TensorDict,
+    matrix: Float[torch.Tensor, "new_n_spatial_dims n_spatial_dims"],
+    n_spatial_dims: int,
+    field_type: str,
+    schema: FieldSchema,
+) -> TensorDict:
+    r"""Apply each declared field's transformation law, in place.
+
+    A field declared with ``parity="odd"`` (a pseudotensor) gets the factor
+    :math:`\mathrm{sign}(\det M)` on top of the true-tensor law, at any rank.
+    Fields that the schema does not declare, and declared fields that ``data``
+    does not hold, are left unchanged.
+
+    Raises
+    ------
+    ValueError
+        If a field's shape does not match its declared rank, if an odd field is
+        not floating-point or complex, or if an odd field is transformed by a
+        non-square matrix, which has no determinant.
+    """
+    mask = TensorDict({}, batch_size=[])
+    odd_keys = []
+    for name, spec in schema.items():
+        key = schema.key(name)
+        value = data.get(key, None)
+        if value is None:
+            continue
+        expected = spec.shape(n_spatial_dims)
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.shape[data.batch_dims :] != expected
+        ):
+            raise ValueError(
+                f"Cannot transform {field_type} field {name!r}: rank {spec.rank} "
+                f"needs the trailing shape {expected}, got {tuple(value.shape)}."
+            )
+        mask[key] = torch.tensor(True)
+        if spec.parity == "odd":
+            odd_keys.append((name, key))
+
+    _transform_tensordict(data, matrix, n_spatial_dims, field_type, mask=mask)
+
+    if odd_keys:
+        if matrix.shape[0] != matrix.shape[1]:
+            raise ValueError(
+                f"Cannot transform {field_type} fields with parity='odd' by a "
+                f"matrix of shape {tuple(matrix.shape)}: only a square matrix has "
+                f"a determinant."
+            )
+        # det has no float16/bfloat16 kernels
+        sign = matrix.to(torch.promote_types(matrix.dtype, torch.float32)).det().sign()
+        for name, key in odd_keys:
+            value = data[key]
+            if not (value.is_floating_point() or value.is_complex()):
+                raise ValueError(
+                    f"Cannot transform {field_type} field {name!r} of dtype "
+                    f"{value.dtype}. Only floating-point and complex fields transform."
+                )
+            data[key] = value * sign.to(value.real.dtype)
+    return data
+
+
 def _maybe_transform_data(
     data: TensorDict,
-    spec: bool | TensorDict,
+    spec: bool | TensorDict | FieldSchema,
     matrix: torch.Tensor,
     n_spatial_dims: int,
     label: str,
@@ -422,6 +486,9 @@ def _maybe_transform_data(
     if spec is False:
         return data
     cloned = data.clone()
+    # A FieldSchema is a dict subclass, so it must be told apart from a mask first.
+    if isinstance(spec, FieldSchema):
+        return _transform_by_schema(cloned, matrix, n_spatial_dims, label, spec)
     _transform_tensordict(
         cloned,
         matrix,
@@ -527,9 +594,9 @@ def _scale_assumptions(
 def transform(
     mesh: "Mesh",
     matrix: Float[torch.Tensor, "new_n_spatial_dims n_spatial_dims"],
-    transform_point_data: bool | TensorDict = False,
-    transform_cell_data: bool | TensorDict = False,
-    transform_global_data: bool | TensorDict = False,
+    transform_point_data: bool | TensorDict | FieldSchema = False,
+    transform_cell_data: bool | TensorDict | FieldSchema = False,
+    transform_global_data: bool | TensorDict | FieldSchema = False,
     assume_invertible: bool | None = None,
     assume_similarity: bool | None = None,
 ) -> "Mesh":
@@ -544,14 +611,18 @@ def transform(
         Input mesh to transform.
     matrix : Float[torch.Tensor, "new_n_spatial_dims n_spatial_dims"]
         Transformation matrix, shape :math:`(S', S)`.
-    transform_point_data : bool or TensorDict
+    transform_point_data : bool, TensorDict or FieldSchema
         Controls transformation of ``point_data`` fields. ``True``
         transforms all compatible fields; ``False`` transforms none;
         a ``TensorDict`` (or ``dict``) with scalar bool leaves
-        selectively transforms only the named fields.
-    transform_cell_data : bool or TensorDict
+        selectively transforms only the named fields. A
+        :class:`~physicsnemo.mesh.fields.FieldSchema` transforms the fields it
+        declares, and gives those with ``parity="odd"`` (pseudotensors such
+        as vorticity) the extra factor ``sign(det(matrix))``. Booleans and
+        masks treat every field as a true tensor.
+    transform_cell_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``cell_data``.
-    transform_global_data : bool or TensorDict
+    transform_global_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``global_data``.
     assume_invertible : bool or None
         Controls cache propagation for square matrices:
@@ -839,9 +910,9 @@ def rotate(
     | Literal["x", "y", "z"]
     | None = None,
     center: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
-    transform_point_data: bool | TensorDict = False,
-    transform_cell_data: bool | TensorDict = False,
-    transform_global_data: bool | TensorDict = False,
+    transform_point_data: bool | TensorDict | FieldSchema = False,
+    transform_cell_data: bool | TensorDict | FieldSchema = False,
+    transform_global_data: bool | TensorDict | FieldSchema = False,
     assume_valid_axis: bool = False,
 ) -> "Mesh":
     """Rotate the mesh about an axis by a specified angle.
@@ -861,12 +932,12 @@ def rotate(
         vectors ``(1,0,0)``, ``(0,1,0)``, ``(0,0,1)`` respectively.
     center : Float[torch.Tensor, " n_spatial_dims"] or Sequence[float] or None
         Center point for rotation. If ``None``, rotates about the origin.
-    transform_point_data : bool or TensorDict
+    transform_point_data : bool, TensorDict or FieldSchema
         Controls transformation of ``point_data`` fields. See
         :func:`transform` for full semantics.
-    transform_cell_data : bool or TensorDict
+    transform_cell_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``cell_data``.
-    transform_global_data : bool or TensorDict
+    transform_global_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``global_data``.
     assume_valid_axis : bool
         Skip the check that ``axis`` has non-zero length (compile-safe). Only
@@ -929,9 +1000,9 @@ def scale(
     mesh: "Mesh",
     factor: float | Float[torch.Tensor, " n_spatial_dims"] | Sequence[float],
     center: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
-    transform_point_data: bool | TensorDict = False,
-    transform_cell_data: bool | TensorDict = False,
-    transform_global_data: bool | TensorDict = False,
+    transform_point_data: bool | TensorDict | FieldSchema = False,
+    transform_cell_data: bool | TensorDict | FieldSchema = False,
+    transform_global_data: bool | TensorDict | FieldSchema = False,
     assume_invertible: bool | None = None,
 ) -> "Mesh":
     """Scale the mesh by specified factor(s).
@@ -947,12 +1018,12 @@ def scale(
         Scale factor(s). Scalar for uniform, vector for non-uniform.
     center : Float[torch.Tensor, " n_spatial_dims"] or Sequence[float] or None
         Center point for scaling. If ``None``, scales about the origin.
-    transform_point_data : bool or TensorDict
+    transform_point_data : bool, TensorDict or FieldSchema
         Controls transformation of ``point_data`` fields. See
         :func:`transform` for full semantics.
-    transform_cell_data : bool or TensorDict
+    transform_cell_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``cell_data``.
-    transform_global_data : bool or TensorDict
+    transform_global_data : bool, TensorDict or FieldSchema
         Same semantics as ``transform_point_data``, for ``global_data``.
     assume_invertible : bool or None
         Controls cache propagation:

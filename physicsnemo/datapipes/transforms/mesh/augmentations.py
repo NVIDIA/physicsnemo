@@ -36,6 +36,7 @@ from jaxtyping import Float
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.fields import FieldSchema
 
 
 def _sample_distribution(
@@ -100,9 +101,9 @@ class RandomScaleMesh(MeshTransform):
     def __init__(
         self,
         distribution: torch.distributions.Distribution | None = None,
-        transform_point_data: bool = False,
-        transform_cell_data: bool = False,
-        transform_global_data: bool = False,
+        transform_point_data: bool | FieldSchema = False,
+        transform_cell_data: bool | FieldSchema = False,
+        transform_global_data: bool | FieldSchema = False,
     ) -> None:
         """
         Parameters
@@ -110,11 +111,11 @@ class RandomScaleMesh(MeshTransform):
         distribution : torch.distributions.Distribution or None
             Distribution from which the scale factor is sampled.
             Defaults to ``Uniform(0.9, 1.1)``.
-        transform_point_data : bool
+        transform_point_data : bool or FieldSchema
             If ``True``, transform point-data fields under scaling.
-        transform_cell_data : bool
+        transform_cell_data : bool or FieldSchema
             If ``True``, transform cell-data fields under scaling.
-        transform_global_data : bool
+        transform_global_data : bool or FieldSchema
             If ``True``, transform global-data fields under scaling.
         """
         super().__init__()
@@ -299,9 +300,9 @@ class RandomRotateMesh(MeshTransform):
         axes: list[Literal["x", "y", "z"]] | None = None,
         distribution: torch.distributions.Distribution | None = None,
         mode: Literal["axis_aligned", "uniform"] | None = None,
-        transform_point_data: bool = False,
-        transform_cell_data: bool = False,
-        transform_global_data: bool = False,
+        transform_point_data: bool | FieldSchema = False,
+        transform_cell_data: bool | FieldSchema = False,
+        transform_global_data: bool | FieldSchema = False,
     ) -> None:
         """
         Parameters
@@ -321,11 +322,11 @@ class RandomRotateMesh(MeshTransform):
             ``"axis_aligned"`` when *axes* is given, ``"uniform"``
             otherwise.  Passing *axes* together with ``mode="uniform"``
             is contradictory and raises ``ValueError``.
-        transform_point_data : bool
+        transform_point_data : bool or FieldSchema
             If ``True``, transform point-data fields under rotation.
-        transform_cell_data : bool
+        transform_cell_data : bool or FieldSchema
             If ``True``, transform cell-data fields under rotation.
-        transform_global_data : bool
+        transform_global_data : bool or FieldSchema
             If ``True``, transform global-data fields under rotation.
         """
         super().__init__()

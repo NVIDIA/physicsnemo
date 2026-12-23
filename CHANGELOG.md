@@ -211,6 +211,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Mesh.transform`, `scale` and `rotate`, the `DomainMesh` equivalents, and the
+  mesh datapipe transforms accept a `FieldSchema` in `transform_point_data`,
+  `transform_cell_data` and `transform_global_data`. Declared fields with
+  `parity="odd"` (pseudoscalars, pseudovectors) now get the `sign(det M)` factor
+  under reflections and negative scales, which booleans and masks do not apply.
 - Unified external aero recipe: GeoTransolver, Transolver, FLARE and AB-UPT
   read the freestream direction `U_inf / |U_inf|` instead of the raw velocity,
   which was about 2700 times the size of their other inputs on HiLiftAeroML

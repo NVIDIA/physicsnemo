@@ -223,8 +223,18 @@ Use the following guidelines to choose between similar tools:
   :func:`~physicsnemo.mesh.transformations.geometric.rotate`, or
   :func:`~physicsnemo.mesh.transformations.geometric.scale` with
   ``transform_point_data``, ``transform_cell_data``, or
-  ``transform_global_data``. These functions select fields by shape and do
-  not read a schema, so they treat every field as a true tensor.
+  ``transform_global_data``. With ``True`` or a boolean mask, these functions
+  select fields by shape and treat every field as a true tensor. Pass a
+  ``FieldSchema`` instead to transform the fields it declares, with the factor
+  :math:`\mathrm{sign}(\det M)` for those with ``parity="odd"``:
+
+  .. code:: python
+
+      schema = FieldSchema.parse({"omega": {"rank": 0, "parity": "odd"}})
+      mesh.point_data["omega"] = torch.ones(mesh.n_points)  # 2D vorticity
+      mirror = torch.diag(torch.tensor([1.0, -1.0]))
+      mirrored = mesh.transform(mirror, transform_point_data=schema)
+      print(mirrored.point_data["omega"][0])  # -1
 
 Summary
 -------
