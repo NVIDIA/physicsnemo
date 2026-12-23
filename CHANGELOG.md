@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DistributedAFNO` no longer raises `UnboundLocalError` on `scatter_shapes`
+  when its last block gathers an activation that is already sharded. Every
+  block is constructed that way, so a single-process forward (`WORLD_SIZE=1`)
+  failed for any depth.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.
