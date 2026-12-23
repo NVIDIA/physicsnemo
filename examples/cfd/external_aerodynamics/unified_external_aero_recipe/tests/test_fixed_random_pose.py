@@ -224,6 +224,21 @@ def test_vectors_turn_with_the_points_and_scalars_do_not(drivaer_root):
         assert CASE_NAME not in gd.keys()
 
 
+def test_the_two_readers_give_a_case_one_pose(drivaer_root):
+    """The surface reader reads a path below the case file, and the domain reader
+    the file itself: both store the same name, so the vehicle takes one pose."""
+    surface, _ = MeshReaderWithGlobalData(
+        drivaer_root,
+        pattern="run_*/*.pdmsh/_tensordict/boundaries/vehicle",
+        store_case_name=True,
+    )[0]
+    domain, _ = CaseNameDomainMeshReader(drivaer_root, pattern="run_*/*.pdmsh")[0]
+    assert surface.global_data[CASE_NAME] == domain.global_data[CASE_NAME] == "run_1"
+    pose = FixedRandomPose()
+    vehicle = pose.apply_to_domain(domain).boundaries["vehicle"]
+    assert torch.equal(pose(surface).points, vehicle.points)
+
+
 def test_a_sample_without_its_case_name_is_refused(drivaer_root):
     """Without the reader's case name there is no pose to draw: the transform
     refuses the sample, as a Mesh, as a DomainMesh, and through a dataset."""
