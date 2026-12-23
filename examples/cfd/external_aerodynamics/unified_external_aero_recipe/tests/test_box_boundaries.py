@@ -347,7 +347,7 @@ def test_add_hemisphere_boundaries_builds_the_far_field_into_the_fluid():
     flipped = AddHemisphereBoundaries(radius=HL_RADIUS)(
         wing.with_data(global_data={"U_inf": -HL_U_INF})
     )
-    assert flipped.boundaries["inlet"].n_cells == outlet.n_cells
+    assert torch.equal(flipped.boundaries["inlet"].cells, outlet.cells)
 
 
 def test_add_hemisphere_boundaries_on_a_domain_and_what_it_refuses():

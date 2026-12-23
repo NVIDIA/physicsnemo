@@ -22,14 +22,15 @@ Boundaries of the flow domain that a case file does not store.
 - :class:`AddHemisphereBoundaries`: the far field of a half-model domain
   inside a hemisphere (HiLift's), split into inlet and outlet by each case's
   freestream.
-- :func:`root_outline` and :func:`symmetry_plane`: the symmetry plane of such
-  a domain, meshed to fit the body's root and the far field's rim.
-  ``tools/build_symmetry_plane.py`` writes it into each case once.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
 YAML configs. Import this module before Hydra instantiation
 (``src/datasets.py`` does this at import time).
+
+:func:`root_outline` and :func:`symmetry_plane` mesh the symmetry plane of a
+half-model domain to fit the body's root and the far field's rim.
+``tools/build_symmetry_plane.py`` writes it into each case once.
 """
 
 from __future__ import annotations
@@ -234,6 +235,99 @@ def far_field_hemisphere(
     return Mesh(points=points, cells=mesh.cells)
 
 
+def root_outline(surface: Mesh[2, 3]) -> Mesh[1, 3]:
+    """The loops where a surface that is closed except at ``y = 0`` meets that plane.
+
+    These are the surface's edges that lie on the plane and belong to exactly
+    one of its triangles, once identical triangles are merged. A point is on
+    the plane if ``abs(y)`` is at most four float spacings of the surface's
+    largest coordinate. The cells are read in chunks, so a memory-mapped
+    surface's cells (``Mesh.load``) are never read into memory whole. Its
+    points are read once, whole.
+
+    Returns
+    -------
+    Mesh[1, 3]
+        The loops' edges, over their own points (copied from the surface).
+
+    Raises
+    ------
+    ValueError
+        If the surface has no points, if it has no such edges, or if they do
+        not form closed loops (every point on exactly two edges), as on a
+        surface that is open elsewhere at the plane.
+    """
+    if surface.n_points == 0:
+        raise ValueError("root_outline: the surface has no points")
+    points = surface.points
+    tolerance = 4 * torch.finfo(points.dtype).eps * points.abs().amax()
+    on_plane = points[:, 1].abs() <= tolerance
+    ### Only triangles with two points on the plane can hold an edge on it.
+    triangles = torch.cat(
+        [c[on_plane[c].sum(dim=1) >= 2] for c in surface.cells.split(1 << 24)]
+    )
+    triangles = torch.unique(triangles.sort(dim=1).values, dim=0)
+    edges = torch.cat(
+        [triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [0, 2]]]
+    )
+    edges, counts = torch.unique(
+        edges[on_plane[edges].all(dim=1)], dim=0, return_counts=True
+    )
+    ids, local = torch.unique(edges[counts == 1], return_inverse=True)
+    n_bad = int((torch.bincount(local.reshape(-1), minlength=len(ids)) != 2).sum())
+    if len(ids) == 0 or n_bad:
+        raise ValueError(
+            f"root_outline: the surface's open edges on y = 0 do not form closed "
+            f"loops ({len(ids)} points, {n_bad} of them not on exactly two edges)"
+        )
+    return Mesh(points=points[ids], cells=local.reshape(-1, 2))
+
+
+def symmetry_plane(far_field: Mesh[2, 3], outline: Mesh[1, 3]) -> Mesh[2, 3]:
+    """The symmetry plane ``y = 0`` between a far field's rim and a body's root.
+
+    The far field's open edges (its rim, as from :func:`far_field_hemisphere`)
+    and the root's loops (from :func:`root_outline`) bound the plane. It is
+    their constrained Delaunay triangulation in ``(x, z)``, with no point
+    added (``fill_interior`` at ``min_angle_degrees=0``), so each of its points
+    is one of theirs, copied exactly, and each of their edges is one of its
+    edges. Its normals point to ``+y``, into the fluid.
+
+    Raises
+    ------
+    ValueError
+        If a root point is not strictly inside the rim, which must be a convex
+        polygon about the origin, as :func:`far_field_hemisphere`'s is.
+    """
+    rim = far_field.get_boundary_mesh()
+    ### Inside a convex rim about the origin means strictly on the origin's
+    ### side of each rim edge: the 2D cross products have the same sign.
+    start = rim.points[rim.cells[:, 0]][:, [0, 2]]
+    edge = rim.points[rim.cells[:, 1]][:, [0, 2]] - start
+    to_root = outline.points[:, None, [0, 2]] - start
+    root_side = edge[:, 0] * to_root[..., 1] - edge[:, 1] * to_root[..., 0]
+    origin_side = edge[:, 1] * start[:, 0] - edge[:, 0] * start[:, 1]
+    n_outside = int((root_side.sign() != origin_side.sign()).any(dim=1).sum())
+    if n_outside:
+        raise ValueError(
+            f"symmetry_plane: {n_outside} of the root's {outline.n_points} points "
+            "are not strictly inside the far field's rim"
+        )
+    boundary = Mesh.merge(
+        [Mesh(points=m.points, cells=m.cells) for m in (rim, outline)]
+    )
+    filled = fill_interior(
+        Mesh(points=boundary.points[:, [0, 2]], cells=boundary.cells),
+        min_angle_degrees=0.0,
+        provenance=True,
+    )
+    ### Positive in (x, z) means normals to -y: reverse the winding.
+    return Mesh(
+        points=boundary.points[filled.point_data["source_point"]],
+        cells=filled.cells[:, [0, 2, 1]],
+    )
+
+
 @register()
 class AddHemisphereBoundaries(MeshTransform):
     r"""Add the far field of a half-model domain inside a hemisphere.
@@ -388,96 +482,3 @@ class AddHemisphereBoundaries(MeshTransform):
             f"radius={self.radius}, theta_resolution={self.theta_resolution}, "
             f"phi_resolution={self.phi_resolution}"
         )
-
-
-def root_outline(surface: Mesh[2, 3]) -> Mesh[1, 3]:
-    """The loops where a surface that is closed except at ``y = 0`` meets that plane.
-
-    These are the surface's edges that lie on the plane and belong to exactly
-    one of its triangles, once identical triangles are merged. A point is on
-    the plane if ``abs(y)`` is at most four float spacings of the surface's
-    largest coordinate. The cells are read in chunks, so a memory-mapped
-    surface's cells (``Mesh.load``) are never read into memory whole. Its
-    points are read once, whole.
-
-    Returns
-    -------
-    Mesh[1, 3]
-        The loops' edges, over their own points (copied from the surface).
-
-    Raises
-    ------
-    ValueError
-        If the surface has no points, if it has no such edges, or if they do
-        not form closed loops (every point on exactly two edges), as on a
-        surface that is open elsewhere at the plane.
-    """
-    if surface.n_points == 0:
-        raise ValueError("root_outline: the surface has no points")
-    points = surface.points
-    tolerance = 4 * torch.finfo(points.dtype).eps * points.abs().amax()
-    on_plane = points[:, 1].abs() <= tolerance
-    ### Only triangles with two points on the plane can hold an edge on it.
-    triangles = torch.cat(
-        [c[on_plane[c].sum(dim=1) >= 2] for c in surface.cells.split(1 << 24)]
-    )
-    triangles = torch.unique(triangles.sort(dim=1).values, dim=0)
-    edges = torch.cat(
-        [triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [0, 2]]]
-    )
-    edges, counts = torch.unique(
-        edges[on_plane[edges].all(dim=1)], dim=0, return_counts=True
-    )
-    ids, local = torch.unique(edges[counts == 1], return_inverse=True)
-    n_bad = int((torch.bincount(local.reshape(-1), minlength=len(ids)) != 2).sum())
-    if len(ids) == 0 or n_bad:
-        raise ValueError(
-            f"root_outline: the surface's open edges on y = 0 do not form closed "
-            f"loops ({len(ids)} points, {n_bad} of them not on exactly two edges)"
-        )
-    return Mesh(points=points[ids], cells=local.reshape(-1, 2))
-
-
-def symmetry_plane(far_field: Mesh[2, 3], outline: Mesh[1, 3]) -> Mesh[2, 3]:
-    """The symmetry plane ``y = 0`` between a far field's rim and a body's root.
-
-    The far field's open edges (its rim, as from :func:`far_field_hemisphere`)
-    and the root's loops (from :func:`root_outline`) bound the plane. It is
-    their constrained Delaunay triangulation in ``(x, z)``, with no point
-    added (``fill_interior`` at ``min_angle_degrees=0``), so each of its points
-    is one of theirs, copied exactly, and each of their edges is one of its
-    edges. Its normals point to ``+y``, into the fluid.
-
-    Raises
-    ------
-    ValueError
-        If a root point is not strictly inside the rim, which must be a convex
-        polygon about the origin, as :func:`far_field_hemisphere`'s is.
-    """
-    rim = far_field.get_boundary_mesh()
-    ### Inside a convex rim about the origin means strictly on the origin's
-    ### side of each rim edge: the 2D cross products have the same sign.
-    start = rim.points[rim.cells[:, 0]][:, [0, 2]]
-    edge = rim.points[rim.cells[:, 1]][:, [0, 2]] - start
-    to_root = outline.points[:, None, [0, 2]] - start
-    root_side = edge[:, 0] * to_root[..., 1] - edge[:, 1] * to_root[..., 0]
-    origin_side = edge[:, 1] * start[:, 0] - edge[:, 0] * start[:, 1]
-    n_outside = int((root_side.sign() != origin_side.sign()).any(dim=1).sum())
-    if n_outside:
-        raise ValueError(
-            f"symmetry_plane: {n_outside} of the root's {outline.n_points} points "
-            "are not strictly inside the far field's rim"
-        )
-    boundary = Mesh.merge(
-        [Mesh(points=m.points, cells=m.cells) for m in (rim, outline)]
-    )
-    filled = fill_interior(
-        Mesh(points=boundary.points[:, [0, 2]], cells=boundary.cells),
-        min_angle_degrees=0.0,
-        provenance=True,
-    )
-    ### Positive in (x, z) means normals to -y: reverse the winding.
-    return Mesh(
-        points=boundary.points[filled.point_data["source_point"]],
-        cells=filled.cells[:, [0, 2, 1]],
-    )
