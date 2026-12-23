@@ -25,6 +25,8 @@ Mesh transforms of this recipe.
   freestream.
 - :class:`FixedRandomPose`: a random rotation of each case that is the same on
   every read, for scoring a model on cases in poses it was not trained in.
+- :class:`AreaPoissonSubsampleMesh`: a draw of a surface's cells in proportion
+  to their area, for scoring.
 
 Recipe-local module registered into the global datapipe component registry
 so the classes can be referenced via ``${dp:...}`` short names in Hydra
@@ -51,8 +53,11 @@ from tensordict import TensorDict
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.mesh.base import MeshTransform
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus.measure import scale_measures
 from physicsnemo.mesh.primitives.planar import structured_grid
 from physicsnemo.mesh.primitives.surfaces import hemisphere
+from physicsnemo.mesh.repair import remove_isolated_points
+from physicsnemo.mesh.sampling.systematic_sampling import _pps_inclusion_probabilities
 from physicsnemo.mesh.tessellation import fill_interior
 
 _BOX_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
@@ -587,3 +592,96 @@ class FixedRandomPose(MeshTransform):
         """The salt, the axis and the field flags."""
         flags = ", ".join(f"{k}={v}" for k, v in self.flags.items())
         return f"salt={self.salt}, axis={self.axis}, {flags}"
+
+
+@register()
+class AreaPoissonSubsampleMesh(MeshTransform):
+    r"""Keep each cell independently with probability proportional to its area.
+
+    Cell :math:`i`, of area :math:`a_i`, is kept with probability
+    :math:`\pi_i = \min(1, c\, a_i)`, with :math:`c` the one constant for
+    which the :math:`\pi_i` sum to ``n_cells_expected`` (or to the count of
+    cells of positive area, if that is smaller). This is the exact fixed point
+    of capping and rescaling, computed in float64 as the library's systematic
+    sampler computes it. Each kept cell's measure is divided by its
+    :math:`\pi_i`, so a measure-weighted sum over the kept cells is an
+    unbiased (Horvitz-Thompson) estimate of the integral over the surface.
+
+    The kept cells sample the surface uniformly by area, whatever the mesher's
+    refinement, except in the cells that are always kept. These are the cells
+    of area at least the surface's area over ``n_cells_expected``, and perhaps
+    some smaller ones that the rescaling caps. :class:`SubsampleMesh` samples
+    uniformly over cells instead, and so follows the refinement. Scoring a
+    model on this draw shows how much its error depends on the mesh that
+    samples the surface. The kept count varies per sample around
+    ``n_cells_expected``. A mesh with ``n_cells_expected`` cells or fewer
+    passes unchanged, apart from the cast below. Otherwise, cells of zero or
+    non-finite area are never kept. Points that no kept cell uses are removed.
+
+    A mesh in half precision is cast to float32 and comes back so, since a
+    kept cell's measure, about the surface's area over ``n_cells_expected``,
+    can exceed float16's range. The uniforms are float64 for every dtype, so a
+    seed keeps the same cells of a float16 mesh and of its float32 copy.
+
+    Parameters
+    ----------
+    n_cells_expected : int
+        The expected number of kept cells.
+
+    Raises
+    ------
+    ValueError
+        If a mesh to subsample has no cell of positive, finite area, or if the
+        draw keeps no cell. The chance of an empty draw is about
+        :math:`e^{-n}` for ``n_cells_expected`` :math:`= n`, so only tiny
+        budgets meet it.
+    """
+
+    def __init__(self, n_cells_expected: int) -> None:
+        super().__init__()
+        self.n_cells_expected = int(n_cells_expected)
+        self._generator: torch.Generator | None = None
+
+    def __call__(self, mesh: Mesh) -> Mesh:
+        """Draw the cells and divide each kept cell's measure by its probability."""
+        ### In half precision the areas' sum overflows and small cells' areas
+        ### round to zero, so read them in at least float32, as
+        ### surface_force_moment_coefficients does. Strip the caches first: a
+        ### cast keeps cached half-precision geometry.
+        dtype = torch.promote_types(mesh.points.dtype, torch.float32)
+        if mesh.points.dtype != dtype:
+            mesh = mesh.strip_caches().to(dtype)
+        n = mesh.n_cells
+        if n <= self.n_cells_expected:
+            return mesh
+        areas = mesh.cell_areas.double()
+        areas = torch.where(torch.isfinite(areas), areas, torch.zeros_like(areas))
+        ### No host sync until the draw: the budget is filled on the device,
+        ### not copied there, and the library's helper reads nothing on the
+        ### host. The helper is private, but it is the exact capped fixed point
+        ### the library's own draws use, so the recipe shares it rather than
+        ### copy it. All-zero areas give every pi 0.
+        budget = areas.new_full((), self.n_cells_expected)
+        pi = _pps_inclusion_probabilities(areas, budget)
+        u = torch.rand(n, device=pi.device, dtype=pi.dtype, generator=self._generator)
+        ### The kept count is data-dependent: this nonzero, and the point
+        ### compaction after it (as in SubsampleMesh), are the draw's host syncs.
+        kept = (u < pi).nonzero(as_tuple=True)[0]
+        if kept.numel() == 0:
+            if not bool((areas > 0).any()):
+                raise ValueError(
+                    "AreaPoissonSubsampleMesh: no cell has a positive, finite area"
+                )
+            raise ValueError(
+                f"AreaPoissonSubsampleMesh: the draw kept none of {n} cells; raise "
+                f"n_cells_expected ({self.n_cells_expected}), since the chance of "
+                "an empty draw is about exp(-n_cells_expected)"
+            )
+        kept_pi = pi[kept]
+        mesh, _ = remove_isolated_points(mesh.slice_cells(kept))
+        scale_measures(mesh, (1.0 / kept_pi).to(mesh.points.dtype))
+        return mesh
+
+    def extra_repr(self) -> str:
+        """The expected kept count."""
+        return f"n_cells_expected={self.n_cells_expected}"

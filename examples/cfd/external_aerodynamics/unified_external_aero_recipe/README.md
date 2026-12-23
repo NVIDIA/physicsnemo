@@ -310,7 +310,7 @@ Available models and datasets:
 | Group | Files |
 |---|---|
 | `model/` (`conf/model/*.yaml`) | `geotransolver_{surface,volume,volume_highlift}`, `transolver_{surface,volume}`, `flare_{surface,volume}`, `smart_{surface,volume}`, `globe_{surface,volume}`, `isla_{surface,surface_highlift,surface_shift_suv,volume,volume_joint}`, `domino_{surface,volume}`, `ab_upt_{surface,volume,joint}` |
-| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
+| `dataset/` (`datasets/*.yaml`) | `drivaer_ml_{surface,volume}`, `drivaer_ml_surface_by_area`, `highlift_{surface,volume}`, `shift_suv_{estate,fastback}_surface`, `drivaer_ml_{surface,volume,joint}_point_sets` |
 
 Pick one of each on the CLI:
 
@@ -516,6 +516,37 @@ ${output_dir}/${run_id}/
   sample, 100 million by default. A larger mesh is subsampled, so its
   coefficients are estimates. Set `sampling_resolution` above the mesh's
   cell count to integrate the whole surface, if memory allows.
+- **Scoring on cells drawn in proportion to their area** (DrivAerML
+  surface): `drivaer_ml_surface_by_area` feeds the model cells drawn with
+  probability proportional to their area. So its input points spread evenly
+  over the surface, whatever the mesher's refinement. The largest cells are
+  always kept, so the points are sparser there. These are the cells of area
+  at least the surface's area over `sampling_resolution`, and perhaps some
+  smaller ones. Its reader reads each surface whole, as infer's default
+  does, so the file is meant for scoring, not training.
+  `AreaPoissonSubsampleMesh` keeps about `sampling_resolution` cells of the
+  whole surface and divides each kept cell's measure by its inclusion
+  probability. The metrics are measure-weighted on both dataset files. So
+  comparing the error with that on `drivaer_ml_surface` at the same
+  `sampling_resolution` shows how much the model depends on the point
+  density it is given. The second command below is that baseline. Its
+  override makes the reader read the whole surface too, so both files center
+  it the same way and only the draw differs. The two draws still score
+  different cells, so part of the difference is sampling noise.
+
+  ```bash
+  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_by_area \
+      run_id=<the trained run_id> sampling_resolution=200000 \
+      output_dir=inference_by_area
+  python src/infer.py model=transolver_surface dataset=drivaer_ml_surface \
+      run_id=<the trained run_id> sampling_resolution=200000 \
+      +dataset_reader_overrides.subsample_n_cells=null
+  ```
+
+  `output_dir=inference_by_area` keeps the first command's predictions and
+  `metrics.jsonl` apart from the baseline's. Both load the checkpoint of
+  `run_id`. The kept count varies per sample. At infer's default
+  `sampling_resolution` the draw keeps every cell, so both commands set it.
 
 ### Posed evaluation
 
