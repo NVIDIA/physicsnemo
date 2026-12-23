@@ -975,3 +975,357 @@ def test_a_resume_continues_the_ema_exactly(monkeypatch, tmp_path):
     train.save_checkpoint(path=path, models=plain, optimizer=opt2, epoch=2)
     with pytest.raises(FileNotFoundError, match="ExponentialMovingAverage"):
         train.load_checkpoint(path=path, models=[plain, ema2])
+
+
+# =============================================================================
+# _build_grad_scaler
+# =============================================================================
+
+
+def test_build_grad_scaler_defaults_and_overrides():
+    """``grad_scaler=None`` enables GradScaler iff ``precision == 'float16'``;
+    explicit bools override; non-bools raise ``ValueError``."""
+    assert isinstance(train._build_grad_scaler("float16", None), train.GradScaler)
+    assert train._build_grad_scaler("bfloat16", None) is None
+    assert train._build_grad_scaler("float32", None) is None
+
+    assert isinstance(train._build_grad_scaler("bfloat16", True), train.GradScaler)
+    assert train._build_grad_scaler("float16", False) is None
+
+    with pytest.raises(ValueError, match="training.grad_scaler"):
+        train._build_grad_scaler("float16", "yes")  # type: ignore[arg-type]
+
+
+def test_run_epoch_fp16_with_grad_scaler_and_combined_optimizer(monkeypatch):
+    """``_run_epoch`` steps a ``CombinedOptimizer`` (Muon + AdamW) cleanly under
+    ``precision='float16'`` with ``GradScaler``."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for fp16 GradScaler test")
+
+    from physicsnemo.optim import CombinedOptimizer, Muon
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    model = torch.nn.Linear(8, 4, device=device)
+    muon = Muon([model.weight], lr=1e-2, weight_decay=0.0)
+    adamw = torch.optim.AdamW([model.bias], lr=1e-2, weight_decay=0.0)
+    optimizer = CombinedOptimizer([muon, adamw])
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    scaler = train._build_grad_scaler("float16", None)
+    assert scaler is not None
+
+    x = 0.1 * torch.randn(2, 8, device=device)
+    target = 0.1 * torch.randn(2, 4, device=device)
+    w_before = model.weight.detach().clone()
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        with train.get_autocast_context(prec):
+            out = m(batch["x"])
+        loss = (out.float() - batch["y"]).pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": "float16",
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(rank=0, world_size=1, device=device, distributed=False)
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    avg_loss, _ = train._run_epoch(
+        [{"x": x, "y": target}],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+    )
+    assert avg_loss > 0.0
+    assert torch.isfinite(model.weight).all()
+    assert not torch.equal(model.weight, w_before)
+
+
+@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
+def test_run_epoch_uses_explicit_scaler_regardless_of_precision(monkeypatch, precision):
+    """``_run_epoch`` calls ``scale``, ``step``, and ``update`` whenever an
+    explicit ``scaler`` is provided, even when ``precision != 'float16'``."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    calls: list[str] = []
+
+    class _RecordingScaler:
+        def scale(self, loss):
+            calls.append("scale")
+            return loss
+
+        def step(self, opt):
+            calls.append("step")
+            opt.step()
+
+        def update(self):
+            calls.append("update")
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        loss = m(batch["x"]).pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": precision,
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(
+        rank=0, world_size=1, device=torch.device("cpu"), distributed=False
+    )
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    train._run_epoch(
+        [{"x": torch.randn(2, 4)}],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=_RecordingScaler(),  # type: ignore[arg-type]
+    )
+    assert calls == ["scale", "step", "update"]
+
+
+# =============================================================================
+# _resolve_grad_clip_norm & gradient clipping in _run_epoch
+# =============================================================================
+
+
+def test_resolve_grad_clip_norm():
+    """Validates ``training.grad_clip_norm``."""
+    assert train._resolve_grad_clip_norm(None) is None
+    assert train._resolve_grad_clip_norm(1) == 1.0
+    assert train._resolve_grad_clip_norm(0.5) == 0.5
+    for bad in (0, -1.0, float("inf"), float("nan"), True, "1.0"):
+        with pytest.raises(ValueError, match="training.grad_clip_norm"):
+            train._resolve_grad_clip_norm(bad)
+
+
+def test_run_epoch_grad_clip_norm_fp32(monkeypatch):
+    """``grad_clip_norm`` caps the global gradient L2 norm before stepping."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+
+    seen_norms: list[float] = []
+    orig_step = optimizer.step
+
+    def _recording_step(*args, **kwargs):
+        grads = [
+            p.grad.detach().reshape(-1)
+            for p in model.parameters()
+            if p.grad is not None
+        ]
+        seen_norms.append(torch.cat(grads).norm().item())
+        return orig_step(*args, **kwargs)
+
+    optimizer.step = _recording_step
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        out = m(batch["x"]) * 100.0
+        loss = out.pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": "float32",
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(
+        rank=0, world_size=1, device=torch.device("cpu"), distributed=False
+    )
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    train._run_epoch(
+        [{"x": torch.ones(2, 4)}],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        grad_clip_norm=0.25,
+    )
+    assert len(seen_norms) == 1
+    assert seen_norms[0] <= 0.25 + 1e-5
+
+
+def test_run_epoch_grad_clip_norm_fp16_grad_scaler_and_combined_optimizer(monkeypatch):
+    """With ``GradScaler`` + ``CombinedOptimizer``, ``scaler.unscale_`` runs before
+    clipping, norms are capped, and non-finite grads still skip the step."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for fp16 GradScaler + grad_clip_norm test")
+
+    from physicsnemo.optim import CombinedOptimizer, Muon
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    model = torch.nn.Linear(8, 4, device=device)
+    optimizer = CombinedOptimizer(
+        [
+            Muon([model.weight], lr=1e-2, weight_decay=0.0),
+            torch.optim.AdamW([model.bias], lr=1e-2, weight_decay=0.0),
+        ]
+    )
+    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
+    scaler = train.GradScaler(init_scale=256.0)
+
+    def _fake_forward(batch, m, prec, lc, mc, **_):
+        with train.get_autocast_context(prec):
+            out = m(batch["x"]) * batch["gain"]
+        loss = (out.float() - batch["y"]).pow(2).mean()
+        return (
+            loss,
+            TensorDict({"total": loss.detach()}, batch_size=[]),
+            TensorDict({}, batch_size=[]),
+        )
+
+    monkeypatch.setattr(train, "forward_pass", _fake_forward)
+    cfg = OmegaConf.create(
+        {
+            "precision": "float16",
+            "profile": False,
+            "logging": {"log_every_n_steps": 100},
+            "training": {"scheduler_update_mode": "epoch"},
+        }
+    )
+    dm = SimpleNamespace(rank=0, world_size=1, device=device, distributed=False)
+    lc = SimpleNamespace(mask_nonfinite_targets=False)
+    mc = SimpleNamespace(mask_nonfinite_targets=False)
+    logger = SimpleNamespace(info=lambda *a, **k: None)
+
+    w_before = model.weight.detach().clone()
+    train._run_epoch(
+        [
+            {
+                "x": torch.randn(2, 8, device=device),
+                "y": torch.randn(2, 4, device=device),
+                "gain": 10.0,
+            }
+        ],
+        model,
+        lc,
+        mc,
+        logger,
+        0,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+        grad_clip_norm=0.5,
+    )
+    grad_norm = (
+        torch.cat(
+            [
+                p.grad.detach().reshape(-1)
+                for p in model.parameters()
+                if p.grad is not None
+            ]
+        )
+        .norm()
+        .item()
+    )
+    # Unscaling must run before clipping: clipping scaled grads (scale=256) to
+    # 0.5 and then unscaling would leave norm ~0.5 / 256 instead of 0.5.
+    assert grad_norm == pytest.approx(0.5, rel=1e-2)
+    assert torch.isfinite(model.weight).all()
+    assert not torch.equal(model.weight, w_before)
+
+    # Overflow batch: GradScaler must skip the step and leave weights and
+    # optimizer state bitwise unchanged.
+    w_snap = model.weight.detach().clone()
+    b_snap = model.bias.detach().clone()
+    muon_buf = optimizer.optimizers[0].state[model.weight]["momentum_buffer"].clone()
+    adam_exp = optimizer.optimizers[1].state[model.bias]["exp_avg"].clone()
+    train._run_epoch(
+        [
+            {
+                "x": torch.randn(2, 8, device=device),
+                "y": torch.randn(2, 4, device=device),
+                "gain": 1e6,
+            }
+        ],
+        model,
+        lc,
+        mc,
+        logger,
+        1,
+        cfg,
+        dm,
+        mode="train",
+        output_type="tensors",
+        target_config={},
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+        grad_clip_norm=0.5,
+    )
+    assert torch.equal(model.weight, w_snap)
+    assert torch.equal(model.bias, b_snap)
+    assert torch.equal(
+        optimizer.optimizers[0].state[model.weight]["momentum_buffer"], muon_buf
+    )
+    assert torch.equal(optimizer.optimizers[1].state[model.bias]["exp_avg"], adam_exp)
