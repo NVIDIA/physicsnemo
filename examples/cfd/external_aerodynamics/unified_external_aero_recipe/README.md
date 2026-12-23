@@ -978,8 +978,11 @@ varies per case, so `geotransolver_volume_airfrans` and
 `transolver_volume_airfrans` read the unit freestream direction `U_inf_dir`
 and the speed `U_inf_mag` instead of `U_inf`. The dataset standardizes the
 speed in place. Inference writes this standardized `U_inf_mag` with its
-predictions, and `U_inf` keeps the physical speed. To score a run on the test
-split:
+predictions, and `U_inf` keeps the physical speed. The dataset file sets
+`metric_spatial_dims: 2`, so the per-component metrics cover x and y only.
+Metrics of the whole vector, such as `velocity_l2`, still count all three
+components. To score a run on
+the test split:
 
 ```bash
 python src/infer.py model=transolver_volume_airfrans dataset=airfrans_volume \
