@@ -32,11 +32,12 @@ Usage::
 
     # HiLift surface (vanilla GeoTransolver)
     python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-        run_id=<the trained run_id> infer_split=test
+        run_id=<the trained run_id> train_split=full_train infer_split=full_test
 
     # HiLift volume
     python src/infer.py model=geotransolver_volume_highlift \
-        dataset=highlift_volume run_id=<the trained run_id> infer_split=test
+        dataset=highlift_volume run_id=<the trained run_id> \
+        train_split=full_train infer_split=full_test
 
 Output layout::
 
@@ -56,11 +57,11 @@ Caveats:
   multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
   center stored in ``global_data.center``. A dataset that does not store
   the center stays centered at the origin.  Field values are unaffected.
-- Inference runs at whatever ``sampling_resolution`` allows (default:
-  effectively the full mesh).  Very large volume meshes may need a
-  smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
-  deliberately out of scope for this recipe -- use ``physicsnemo-cfd``
-  for that.
+- Inference reads up to ``sampling_resolution`` cells or points per sample
+  (default: 100 million) and subsamples a larger mesh.  Very large volume
+  meshes may need a smaller cap, or ``dataloader.prefetch_factor=0``, to fit
+  in memory.  Chunked / windowed inference is deliberately out of scope for
+  this recipe -- use ``physicsnemo-cfd`` for that.
 - Under ``torchrun`` each rank runs its own sampler shard, writes that
   shard's predictions, and the metrics / force coefficients are
   all-reduced across ranks, so the full split is covered.  Per-sample
@@ -745,8 +746,9 @@ def main(cfg: DictConfig) -> None:
                         f"integrated force/moment coefficients are estimates "
                         f"from weighted kept cells and may have sampling "
                         f"noise or bias, including from a sample-dependent "
-                        f"moment origin. Check convergence by increasing "
-                        f"`sampling_resolution`; see forces.py for assumptions."
+                        f"moment origin if `moment_center` is null. Check "
+                        f"convergence by increasing `sampling_resolution`; see "
+                        f"forces.py for assumptions."
                     )
                     subsampling_warned = True
 

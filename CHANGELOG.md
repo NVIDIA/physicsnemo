@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: `tools/convert_highlift.py` converts a user's
+  HiLiftAeroML download into the surface case files that `dataset=highlift_surface`
+  reads. Before, the public release gave that dataset no files to read.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
@@ -304,6 +307,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- Unified external aero recipe: an explicit `force_coefficients.moment_center` is now a
+  point in the case files' coordinates, so each sample's centering no longer moves it.
+  The default, `null`, keeps moments about the centered origin.
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.

@@ -33,6 +33,7 @@ import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
 from datasets import apply_model_config, load_dataset_config
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
@@ -236,6 +237,61 @@ def test_force_context_coefficients_surface_and_volume():
     vol = make_volume_domain_mesh(n_pts=120)
     vcoeff = vol.interior.point_data.select("velocity", "pressure", "nut")
     assert ctx.coefficients(vol, vcoeff, vcoeff, normalizer=None) is None
+
+
+def test_explicit_moment_center_is_in_the_case_files_frame():
+    """An explicit ``moment_center`` is a point in the case files' coordinates.
+
+    The pipelines center the surface on ``global_data.center`` and divide it by
+    ``L_ref``. The default keeps the origin of that centered frame.
+    """
+    torch.manual_seed(0)
+    L_ref, offset = 2.5, torch.tensor([3.0, -1.0, 2.0])
+    in_files = _closed_tetrahedron().translate(offset)
+    center = in_files.points.mean(0)
+    vehicle = in_files.translate(-center).scale(1.0 / L_ref)
+    n = vehicle.n_cells
+    coeff = TensorDict(
+        {"pressure": torch.randn(n), "wss": torch.randn(n, 3)}, batch_size=[n]
+    )
+    flow = torch.tensor([1.0, 0.2, 0.1])
+
+    def domain(**global_data):
+        return DomainMesh(
+            interior=Mesh(points=vehicle.cell_centroids),
+            boundaries={"vehicle": vehicle},
+            global_data={"U_inf": flow, "L_ref": torch.tensor(L_ref), **global_data},
+        )
+
+    def integrated(sample, cfg):
+        ft = {"pressure": "pressure", "wss": "stress"}
+        ctx = forces.ForceContext.from_config(cfg, ft, "cpu")
+        return ctx.coefficients(sample, coeff, coeff, normalizer=None)[0]
+
+    def about(mesh, point, length_scale=1.0):
+        common = {**_COMMON, "flow_direction": flow, "moment_center": point}
+        common["reference_length"] = L_ref
+        return forces.force_moment_coefficients(
+            mesh, coeff["pressure"], coeff["wss"], **common, length_scale=length_scale
+        )
+
+    centered = domain(center=center)
+    default = about(vehicle, torch.zeros(3), length_scale=L_ref)
+    no_key = _force_cfg()
+    del no_key["moment_center"]
+    assert integrated(centered, no_key) == default
+    assert integrated(centered, _force_cfg(moment_center=None)) == default
+
+    point = [1.0, 0.5, -2.0]
+    explicit = integrated(centered, _force_cfg(moment_center=point))
+    expected = about(in_files, torch.tensor(point))
+    assert explicit == pytest.approx(expected, rel=1e-5, abs=1e-6)
+    assert explicit["CMP"] != pytest.approx(default["CMP"], abs=1e-3)
+
+    uncentered = integrated(domain(), _force_cfg(moment_center=point))
+    assert uncentered == about(vehicle, torch.tensor(point), length_scale=L_ref)
+    for name in ("CD", "CL", "CS"):
+        assert explicit[name] == uncentered[name] == default[name]
 
 
 def test_flip_with_dataset_override_keeps_the_coefficients():
