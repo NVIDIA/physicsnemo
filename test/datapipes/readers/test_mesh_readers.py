@@ -78,6 +78,18 @@ class TestMeshReader:
             assert isinstance(m, Mesh)
             assert isinstance(meta, dict)
 
+    def test_allow_pickle(self, tmp_path):
+        mesh = two_triangles_2d.load()
+        # JSON can't store bytes, so save() pickles them.
+        mesh.global_data.set_non_tensor("tag", b"\x00\x01")
+        mesh.save(tmp_path / "m.pmsh")
+        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=True)
+        loaded, _ = reader[0]
+        assert loaded.global_data.get_non_tensor("tag") == b"\x00\x01"
+        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=False)
+        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
+            reader[0]
+
     def test_subsample_n_points(self, tmp_path):
         mesh = Mesh(points=torch.randn(50, 3))
         mesh.save(tmp_path / "m.pt")
@@ -97,18 +109,6 @@ class TestMeshReader:
             sampled.points.squeeze(-1),
             torch.tensor([8.0, 9.0, 0.0, 1.0]),
         )
-
-    def test_allow_pickle(self, tmp_path):
-        mesh = two_triangles_2d.load()
-        # JSON can't store bytes, so save() pickles them.
-        mesh.global_data.set_non_tensor("tag", b"\x00\x01")
-        mesh.save(tmp_path / "m.pmsh")
-        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=True)
-        loaded, _ = reader[0]
-        assert loaded.global_data.get_non_tensor("tag") == b"\x00\x01"
-        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=False)
-        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
-            reader[0]
 
 
 class TestDomainMeshReader:
