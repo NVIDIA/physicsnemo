@@ -253,7 +253,8 @@ def test_the_readers_refuse_the_case_name_with_domain_parallelism(drivaer_root):
 
 def test_the_pose_reads_no_value_off_the_device():
     """The pose comes from the host string alone: on the ``meta`` device, whose
-    tensors hold no values to read, the transform runs as on the CPU."""
+    tensors hold no values to read, the transform runs as on the CPU. With
+    ``meta`` as the default device, it still draws the CPU pose."""
     gd = {"U_inf": torch.tensor([30.0, 1.0, 0.0])}
     mesh = Mesh(points=torch.randn(9, 3), cells=torch.arange(9).reshape(3, 3))
     mesh = mesh.with_data(global_data=TensorDict(gd, batch_size=[]))
@@ -263,6 +264,13 @@ def test_the_pose_reads_no_value_off_the_device():
         out = (t if isinstance(sample, Mesh) else t.apply_to_domain)(sample.to("meta"))
         assert out.global_data["U_inf"].device.type == "meta"
         assert CASE_NAME not in out.global_data.keys()
+    ### Nor do the draws follow the default device: with ``meta`` as the
+    ### default, a CPU mesh takes its CPU pose in both rotation modes.
+    for axis in (None, "z"):
+        t = FixedRandomPose(axis=axis)
+        expected = t(mesh).points
+        with torch.device("meta"):
+            assert torch.equal(t(mesh).points, expected)
 
 
 def test_the_domain_mesh_reader_path_turns_an_airfrans_case_in_its_plane(tmp_path):

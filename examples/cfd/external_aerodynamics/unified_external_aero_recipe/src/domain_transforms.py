@@ -261,10 +261,10 @@ class FixedRandomPose(MeshTransform):
         if n_spatial_dims == 3 and self.axis is None:
             ### A uniform rotation is a uniform unit quaternion (w, v), here from
             ### an isotropic Gaussian: the angle 2 atan2(|v|, w) about v.
-            q = torch.randn(4, generator=g, dtype=torch.float64)
+            q = torch.randn(4, generator=g, dtype=torch.float64, device="cpu")
             return 2 * math.atan2(float(q[1:].norm()), float(q[0])), q[1:].tolist()
-        angle = 2 * math.pi * float(torch.rand((), generator=g, dtype=torch.float64))
-        return angle, self.axis
+        u = torch.rand((), generator=g, dtype=torch.float64, device="cpu")
+        return 2 * math.pi * float(u), self.axis
 
     def __call__(self, mesh: Mesh) -> Mesh:
         """The mesh in its case's pose, without the case name."""
