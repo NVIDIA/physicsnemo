@@ -588,6 +588,14 @@ def register_halo_scatter_handlers() -> None:
         _torch_function_fallback_via_dtensor,
     )
     from physicsnemo.domain_parallel.shard_utils.patch_core import MissingShardPatch
+    from physicsnemo.domain_parallel.shard_utils.scatter_ops import scatter_add_wrapper
+
+    def _fall_through(f, types, args, kwargs):
+        # These registrations replace the default ``scatter_add`` handlers, so
+        # unrouted ``scatter_add`` calls must still reach them.
+        if f in (torch.Tensor.scatter_add, torch.Tensor.scatter_add_):
+            return scatter_add_wrapper(f, types, args, kwargs)
+        return _torch_function_fallback_via_dtensor(f, args, kwargs)
 
     def _assert_single_mesh_dim(spec) -> None:
         # The routing (owner/ghost row indices) is 1-D; a multi-dim mesh is unsupported and
@@ -663,7 +671,7 @@ def register_halo_scatter_handlers() -> None:
         self = args[0]
         routing = _routing(self)
         if routing is None:
-            return _torch_function_fallback_via_dtensor(f, args, kwargs)
+            return _fall_through(f, types, args, kwargs)
         _assert_single_mesh_dim(self._spec)
         dim, index, src = args[1], args[2], args[3]
         # index/src normally arrive promoted to Replicate; genuinely sharded
@@ -690,7 +698,7 @@ def register_halo_scatter_handlers() -> None:
         self = args[0]
         routing = _routing(self)
         if routing is None:
-            return _torch_function_fallback_via_dtensor(f, args, kwargs)
+            return _fall_through(f, types, args, kwargs)
         _assert_single_mesh_dim(self._spec)
         dim, index, src = args[1], args[2], args[3]
         # Same alignment requirement as the out-of-place handler (issue #1943).

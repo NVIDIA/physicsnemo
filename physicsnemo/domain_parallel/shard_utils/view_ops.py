@@ -59,7 +59,10 @@ from physicsnemo.domain_parallel._shard_tensor_spec import (
     _stride_from_contiguous_shape_C_style,
     compute_sharding_shapes_from_chunking_global_shape,
 )
-from physicsnemo.domain_parallel.shard_tensor import ShardTensor
+from physicsnemo.domain_parallel.shard_tensor import (
+    ShardTensor,
+    _torch_function_fallback_via_dtensor,
+)
 
 aten = torch.ops.aten
 
@@ -796,6 +799,39 @@ def torch_reshape_wrapper(
     return sharded_view(tensor, shape)
 
 
+def flatten_wrapper(
+    func: Callable,
+    types: tuple[Any, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> ShardTensor:
+    r"""``__torch_function__`` handler for ``torch.flatten`` / ``Tensor.flatten``.
+
+    Flattening is a view, so it reuses :func:`sharded_view`, which keeps each
+    rank's elements in place even when the shards are not split like
+    ``torch.chunk``. That is only possible when the sharded dim stays the
+    outermost non-trivial dim of the merged group; other layouts fall back to
+    DTensor.
+    """
+
+    def _flatten_args(input, start_dim=0, end_dim=-1):
+        return input, start_dim, end_dim
+
+    tensor, start_dim, end_dim = _flatten_args(*args, **kwargs)
+    shape = tuple(tensor.shape)
+    ndim = max(len(shape), 1)
+    start, end = start_dim % ndim, end_dim % ndim
+
+    for placement in tensor._spec.placements:
+        if isinstance(placement, Shard) and start < placement.dim <= end:
+            # Ranks would hold interleaved pieces of the flattened dim.
+            if math.prod(shape[start : placement.dim]) != 1:
+                return _torch_function_fallback_via_dtensor(func, args, kwargs)
+
+    new_shape = shape[:start] + (math.prod(shape[start : end + 1]),) + shape[end + 1 :]
+    return sharded_view(tensor, new_shape)
+
+
 # ---------------------------------------------------------------------------
 # __torch_dispatch__ handler
 # ---------------------------------------------------------------------------
@@ -870,6 +906,8 @@ def aten_view_wrapper(
 ShardTensor.register_function_handler(torch.Tensor.view, view_wrapper)
 ShardTensor.register_function_handler(torch.Tensor.reshape, reshape_wrapper)
 ShardTensor.register_function_handler(torch.reshape, torch_reshape_wrapper)
+ShardTensor.register_function_handler(torch.flatten, flatten_wrapper)
+ShardTensor.register_function_handler(torch.Tensor.flatten, flatten_wrapper)
 
 # ATen ops can also arrive at __torch_function__ (not just __torch_dispatch__)
 # when internal PyTorch code calls them directly on a tensor subclass.

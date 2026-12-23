@@ -211,6 +211,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ShardTensor` `expand`, `expand_as`, `broadcast_to`, `flatten`,
+  `repeat_interleave` and `scatter_add` work on shards that are not split like
+  `torch.chunk`. Before, they raised or silently dropped rows, which broke
+  `Mesh.point_normals` and `Mesh.cell_data_to_point_data` on domain-parallel
+  meshes ([#2405](https://github.com/NVIDIA/physicsnemo/issues/2405)). An
+  in-place `scatter_add_` of sharded values into a plain tensor now also
+  records the gradient.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.

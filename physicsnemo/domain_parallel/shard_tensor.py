@@ -1662,7 +1662,15 @@ class ShardTensor(torch.Tensor):
             with torch._C.DisableTorchFunctionSubclass():
                 return func(*args, **kwargs)
         if func in cls._function_registry and cls._enable_shard_patches:
-            args, kwargs = _promote_plain_handler_args(args, kwargs)
+            if func is torch.Tensor.scatter_add_ and not isinstance(
+                args[0], ShardTensor
+            ):
+                # The destination must stay the caller's tensor: autograd does
+                # not record an in-place update made through a promoted copy.
+                rest, kwargs = _promote_plain_handler_args(args[1:], kwargs)
+                args = (args[0], *rest)
+            else:
+                args, kwargs = _promote_plain_handler_args(args, kwargs)
             res = cls._function_registry[func](func, types, args, kwargs)
         elif str(func) in cls._named_function_registry and cls._enable_shard_patches:
             args, kwargs = _promote_plain_handler_args(args, kwargs)

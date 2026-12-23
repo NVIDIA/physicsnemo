@@ -46,6 +46,7 @@ if ST_AVAILABLE:
         from .padding import generic_pad_nd_wrapper
         from .point_cloud_ops import radius_search_wrapper
         from .pooling_patches import generic_avg_pool_nd_wrapper
-        from .unary_ops import unsqueeze_wrapper
+        from .scatter_ops import scatter_add_wrapper
+        from .unary_ops import expand_wrapper, unsqueeze_wrapper
         from .unpooling_patches import generic_interpolate_wrapper
-        from .view_ops import reshape_wrapper, view_wrapper
+        from .view_ops import flatten_wrapper, reshape_wrapper, view_wrapper
