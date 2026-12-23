@@ -46,7 +46,9 @@ module before Hydra instantiation.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from tensordict import TensorDict
@@ -132,6 +134,8 @@ class MeshReaderWithGlobalData(MeshReader):
     ) -> None:
         super().__init__(*args, **kwargs)
         self._merge_rel_path = merge_global_data_from
+        self._ext_global_data: dict[Path, tuple[Path, TensorDict]] = {}
+        self._ext_global_data_lock = threading.Lock()
         self._domain_boundaries = [str(name) for name in domain_boundaries]
         if len(set(self._domain_boundaries)) != len(self._domain_boundaries):
             raise ValueError(
@@ -145,12 +149,11 @@ class MeshReaderWithGlobalData(MeshReader):
                 "domain_parallelism.domain_size=1"
             )
 
-    def _load_sample(self, index: int) -> Mesh:
-        mesh = super()._load_sample(index)
-        if self._merge_rel_path is None:
-            return mesh
-
-        sample_path = self._paths[index]
+    def _load_ext_global_data(self, sample_path: Path) -> tuple[Path, TensorDict]:
+        """Open (and cache) the external read-only ``global_data`` memmap handle."""
+        cached = self._ext_global_data.get(sample_path)
+        if cached is not None:
+            return cached
         ### Resolve ``../...`` against the sample directory itself; the
         ### result must already exist on disk (we don't lazily create).
         ext_path = (sample_path / self._merge_rel_path).resolve()
@@ -160,8 +163,20 @@ class MeshReaderWithGlobalData(MeshReader):
                 f"(resolved from sample {sample_path} + "
                 f"{self._merge_rel_path!r})"
             )
+        loaded = (
+            ext_path,
+            TensorDict.load_memmap(ext_path, mode="r"),  # copy-on-write
+        )
+        with self._ext_global_data_lock:
+            return self._ext_global_data.setdefault(sample_path, loaded)
 
-        ext_td = TensorDict.load_memmap(ext_path, mode="r")  # copy-on-write
+    def _load_sample(self, index: int) -> Mesh:
+        mesh = super()._load_sample(index)
+        if self._merge_rel_path is None:
+            return mesh
+
+        sample_path = self._paths[index]
+        ext_path, ext_td = self._load_ext_global_data(sample_path)
         merged = mesh.global_data.clone()
 
         ### Compare leaf key *paths* (nested included): two groups sharing a
@@ -190,18 +205,24 @@ class MeshReaderWithGlobalData(MeshReader):
                 f"definition, so an overlapping key is ambiguous and "
                 f"indicates inconsistent metadata at the data layer."
             )
-        merged.update(ext_td)
+        merged.update(ext_td.clone())
 
         return mesh.with_data(global_data=merged)
 
     def _load_domain_boundary(self, index: int, name: str) -> Mesh:
         path = self._paths[index].parent / name
-        if not path.exists():
+        if path not in self._memmap_handles and not path.exists():
             raise FileNotFoundError(
                 f"domain boundary {name!r} not found beside {self._paths[index]} "
                 f"(looked for {path})"
             )
-        return Mesh.load(path, mode="r")  # copy-on-write, like the surface
+        return self._memmap_mesh(path)  # copy-on-write, like the surface
+
+    def close(self) -> None:
+        """Release cached memmap handles and external global-data handles."""
+        super().close()
+        with self._ext_global_data_lock:
+            self._ext_global_data.clear()
 
     def __getitem__(self, index: int) -> tuple[Mesh | DomainMesh, dict[str, Any]]:
         mesh, metadata = super().__getitem__(index)
@@ -213,6 +234,8 @@ class MeshReaderWithGlobalData(MeshReader):
         }
         if self.pin_memory:
             boundaries = {name: b.pin_memory() for name, b in boundaries.items()}
+        else:
+            boundaries = {name: b.clone() for name, b in boundaries.items()}
         domain = DomainMesh(
             interior=mesh, boundaries=boundaries, global_data=mesh.global_data
         )

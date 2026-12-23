@@ -19,11 +19,13 @@
 import pytest
 import torch
 
+from physicsnemo.datapipes._indexing import _cyclic_block_indices
 from physicsnemo.datapipes.mesh_dataset import MeshDataset
 from physicsnemo.datapipes.readers.mesh import (
     DomainMeshReader,
     MeshReader,
     _sample_point_sets,
+    _subsample_mesh_cells,
     _subsample_mesh_points,
 )
 from physicsnemo.datapipes.transforms.mesh import (
@@ -36,6 +38,7 @@ from physicsnemo.mesh import DomainMesh, Mesh
 from physicsnemo.mesh.calculus.measure import (
     EFFECTIVE_MEASURE_KEY,
     cell_measures,
+    scale_measures,
 )
 from physicsnemo.mesh.primitives.basic import (
     single_triangle_3d,
@@ -932,3 +935,460 @@ def test_point_sets_full_selection_with_cuda_default(count, output_name):
     )
     torch.testing.assert_close(selected.points, points)
     torch.testing.assert_close(selected.point_data["id"], ids)
+
+
+class TestSubsampleMeshCellsParity:
+    """Contiguous cyclic slicing + return_inverse matches slice_cells + slice_points."""
+
+    @staticmethod
+    def _make_mesh(n_cells: int = 25, n_points: int = 40) -> Mesh:
+        g = torch.Generator().manual_seed(17)
+        points = torch.randn(n_points, 3, generator=g)
+        # Ensure non-trivial vertex sharing and unreferenced vertices.
+        cells = torch.randint(0, n_points - 5, (n_cells, 3), generator=g)
+        return Mesh(
+            points=points,
+            cells=cells,
+            point_data={
+                "p_scalar": torch.randn(n_points, generator=g),
+                "p_vec": torch.randn(n_points, 3, generator=g),
+            },
+            cell_data={
+                "c_scalar": torch.randn(n_cells, generator=g),
+                "c_vec": torch.randn(n_cells, 3, generator=g),
+            },
+            global_data={"Re": torch.tensor(1.5e6)},
+        )
+
+    @staticmethod
+    def _reference_subsample_cells(mesh: Mesh, n_cells: int, seed: int) -> Mesh:
+        n_total = mesh.n_cells
+        indices = _cyclic_block_indices(
+            n_total,
+            n_cells,
+            generator=torch.Generator().manual_seed(seed),
+            device=mesh.cells.device,
+        )
+        sliced = mesh.slice_cells(indices)
+        referenced = torch.unique(sliced.cells)
+        if referenced.numel() < sliced.n_points:
+            sliced = sliced.slice_points(referenced)
+        scale_measures(sliced, n_total / n_cells)
+        return sliced
+
+    def test_non_wrapping_and_wrap_around_parity(self):
+        mesh = self._make_mesh(n_cells=25, n_points=40)
+        n_cells = 10
+        saw_wrap = False
+        saw_no_wrap = False
+
+        for seed in range(20):
+            indices = _cyclic_block_indices(
+                mesh.n_cells, n_cells, generator=torch.Generator().manual_seed(seed)
+            )
+            if int(indices[0]) + n_cells > mesh.n_cells:
+                saw_wrap = True
+            else:
+                saw_no_wrap = True
+
+            actual = _subsample_mesh_cells(
+                mesh, n_cells, generator=torch.Generator().manual_seed(seed)
+            )
+            expected = self._reference_subsample_cells(mesh, n_cells, seed)
+
+            assert torch.equal(actual.points, expected.points)
+            assert torch.equal(actual.cells, expected.cells)
+            assert set(actual.point_data.keys()) == set(expected.point_data.keys())
+            for k in expected.point_data.keys():
+                assert torch.equal(actual.point_data[k], expected.point_data[k])
+            assert set(actual.cell_data.keys()) == set(expected.cell_data.keys())
+            for k in expected.cell_data.keys():
+                torch.testing.assert_close(
+                    actual.cell_data[k], expected.cell_data[k], rtol=0, atol=0
+                )
+            torch.testing.assert_close(
+                cell_measures(actual), cell_measures(expected), rtol=0, atol=0
+            )
+
+        assert saw_wrap and saw_no_wrap
+
+    def test_all_vertices_referenced_and_existing_measure(self):
+        # 4 triangles sharing all 4 vertices of a tetrahedron surface.
+        points = torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        )
+        cells = torch.tensor([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+        mesh = Mesh(
+            points=points,
+            cells=cells,
+            point_data={"p": torch.arange(4, dtype=torch.float32)},
+            cell_data={
+                "c": torch.arange(4, dtype=torch.float32),
+                EFFECTIVE_MEASURE_KEY: torch.tensor([1.0, 2.0, 3.0, 4.0]),
+            },
+        )
+        actual = _subsample_mesh_cells(
+            mesh, 3, generator=torch.Generator().manual_seed(5)
+        )
+        expected = self._reference_subsample_cells(mesh, 3, seed=5)
+        assert torch.equal(actual.points, expected.points)
+        assert torch.equal(actual.cells, expected.cells)
+        assert torch.equal(actual.point_data["p"], expected.point_data["p"])
+        assert torch.equal(actual.cell_data["c"], expected.cell_data["c"])
+        torch.testing.assert_close(
+            cell_measures(actual), cell_measures(expected), rtol=0, atol=0
+        )
+
+
+class TestMeshReaderFieldFiltering:
+    """``cell_data_fields`` / ``point_data_fields`` filtering on MeshReader."""
+
+    def _save_mesh(self, tmp_path) -> Mesh:
+        g = torch.Generator().manual_seed(3)
+        n_cells = 20
+        mesh = Mesh(
+            points=torch.randn(3 * n_cells, 3, generator=g),
+            cells=torch.arange(3 * n_cells).reshape(n_cells, 3),
+            point_data={
+                "p_keep": torch.randn(3 * n_cells, generator=g),
+                "p_drop": torch.randn(3 * n_cells, generator=g),
+            },
+            cell_data={
+                "c_keep": torch.randn(n_cells, generator=g),
+                "c_vec": torch.randn(n_cells, 3, generator=g),
+                "c_drop": torch.randn(n_cells, generator=g),
+            },
+        )
+        mesh.save(tmp_path / "m.pmsh")
+        return mesh
+
+    @pytest.mark.parametrize("subsample_n_cells", [None, 8])
+    def test_filters_requested_fields(self, tmp_path, subsample_n_cells):
+        self._save_mesh(tmp_path)
+        reader = MeshReader(
+            tmp_path,
+            pattern="*.pmsh",
+            subsample_n_cells=subsample_n_cells,
+            cell_data_fields=["c_keep", "c_vec"],
+            point_data_fields=["p_keep"],
+        )
+        reader.set_generator(torch.Generator().manual_seed(0))
+        loaded, _ = reader[0]
+
+        expected_cell_keys = {"c_keep", "c_vec"}
+        if subsample_n_cells is not None:
+            expected_cell_keys.add(EFFECTIVE_MEASURE_KEY)
+        assert set(loaded.cell_data.keys()) == expected_cell_keys
+        assert set(loaded.point_data.keys()) == {"p_keep"}
+
+    def test_empty_field_list_drops_all(self, tmp_path):
+        self._save_mesh(tmp_path)
+        reader = MeshReader(
+            tmp_path,
+            pattern="*.pmsh",
+            cell_data_fields=[],
+            point_data_fields=[],
+        )
+        loaded, _ = reader[0]
+        assert list(loaded.cell_data.keys()) == []
+        assert list(loaded.point_data.keys()) == []
+
+    def test_unknown_field_raises_key_error(self, tmp_path):
+        self._save_mesh(tmp_path)
+        bad_cell = MeshReader(
+            tmp_path, pattern="*.pmsh", cell_data_fields=["nonexistent"]
+        )
+        with pytest.raises(KeyError, match="nonexistent"):
+            _ = bad_cell[0]
+
+        bad_point = MeshReader(
+            tmp_path,
+            pattern="*.pmsh",
+            subsample_n_cells=8,
+            point_data_fields=["missing_pt"],
+        )
+        with pytest.raises(KeyError, match="missing_pt"):
+            _ = bad_point[0]
+
+    def test_string_argument_rejected(self, tmp_path):
+        self._save_mesh(tmp_path)
+        with pytest.raises(TypeError, match="sequence"):
+            MeshReader(tmp_path, pattern="*.pmsh", cell_data_fields="c_keep")
+        with pytest.raises(TypeError, match="sequence"):
+            MeshReader(tmp_path, pattern="*.pmsh", point_data_fields="p_keep")
+
+    def test_weighted_point_cloud_subsample_preserves_effective_measure(self, tmp_path):
+        """Point-cloud subsampling + ``point_data_fields`` keeps and scales ``_effective_measure``."""
+        n_total = 20
+        n_sub = 8
+        weights = torch.arange(1, n_total + 1, dtype=torch.float32)
+        mesh = Mesh(
+            points=torch.arange(n_total * 3, dtype=torch.float32).reshape(n_total, 3),
+            point_data={
+                "p_keep": torch.arange(n_total, dtype=torch.float32),
+                "p_drop": torch.ones(n_total),
+                EFFECTIVE_MEASURE_KEY: weights,
+            },
+        )
+        mesh.save(tmp_path / "pc.pmsh")
+
+        # Subsampled point cloud with field filtering
+        reader = MeshReader(
+            tmp_path,
+            pattern="*.pmsh",
+            subsample_n_points=n_sub,
+            point_data_fields=["p_keep"],
+        )
+        reader.set_generator(torch.Generator().manual_seed(4))
+        loaded, _ = reader[0]
+
+        assert set(loaded.point_data.keys()) == {"p_keep", EFFECTIVE_MEASURE_KEY}
+        idx = loaded.point_data["p_keep"].long()
+        expected_weights = weights[idx] * (n_total / n_sub)
+        torch.testing.assert_close(
+            loaded.point_data[EFFECTIVE_MEASURE_KEY], expected_weights
+        )
+
+        # Unsubsampled filtering also preserves _effective_measure unchanged
+        full_reader = MeshReader(
+            tmp_path,
+            pattern="*.pmsh",
+            point_data_fields=["p_keep"],
+        )
+        full_loaded, _ = full_reader[0]
+        assert set(full_loaded.point_data.keys()) == {"p_keep", EFFECTIVE_MEASURE_KEY}
+        torch.testing.assert_close(
+            full_loaded.point_data[EFFECTIVE_MEASURE_KEY], weights
+        )
+
+    def test_zarr_field_filtering_and_domain_parallel(self, tmp_path):
+        """Zarr eager and domain-parallel reads honor field filters, raise KeyError, and keep measure."""
+        pytest.importorskip("zarr")
+        from physicsnemo.mesh.io import to_zarr
+
+        class _StubMesh:
+            def __init__(self, world_size: int, rank: int = 0):
+                self._world_size = world_size
+                self._rank = rank
+
+            @property
+            def ndim(self) -> int:
+                return 1
+
+            def size(self, dim: int = 0) -> int:
+                return self._world_size
+
+            def get_local_rank(self, dim: int = 0) -> int:
+                return self._rank
+
+        g = torch.Generator().manual_seed(11)
+        n_cells = 16
+        mesh = Mesh(
+            points=torch.randn(3 * n_cells, 3, generator=g),
+            cells=torch.arange(3 * n_cells).reshape(n_cells, 3),
+            point_data={
+                "p_keep": torch.randn(3 * n_cells, generator=g),
+                "p_drop": torch.randn(3 * n_cells, generator=g),
+                EFFECTIVE_MEASURE_KEY: torch.ones(3 * n_cells),
+            },
+            cell_data={
+                "c_keep": torch.randn(n_cells, generator=g),
+                "c_drop": torch.randn(n_cells, generator=g),
+                EFFECTIVE_MEASURE_KEY: torch.full((n_cells,), 2.0),
+            },
+        )
+        to_zarr(mesh, tmp_path / "m.zarr")
+
+        # Eager Zarr read with field filtering
+        eager = MeshReader(
+            tmp_path,
+            pattern="*.zarr",
+            cell_data_fields=["c_keep"],
+            point_data_fields=["p_keep"],
+        )
+        loaded, _ = eager[0]
+        assert set(loaded.cell_data.keys()) == {"c_keep", EFFECTIVE_MEASURE_KEY}
+        assert set(loaded.point_data.keys()) == {"p_keep", EFFECTIVE_MEASURE_KEY}
+
+        # Domain-parallel Zarr read with field filtering
+        dp_reader = MeshReader(
+            tmp_path,
+            pattern="*.zarr",
+            cell_data_fields=["c_keep"],
+            point_data_fields=["p_keep"],
+            domain_parallel={"auto_shard_size": 1},
+            device_mesh=_StubMesh(world_size=2, rank=0),
+        )
+        proto, _ = dp_reader[0]
+        assert set(proto.tensors["cell_data"].keys()) == {
+            "c_keep",
+            EFFECTIVE_MEASURE_KEY,
+        }
+        assert set(proto.tensors["point_data"].keys()) == {
+            "p_keep",
+            EFFECTIVE_MEASURE_KEY,
+        }
+
+        # Missing requested field raises KeyError in Zarr domain-parallel
+        bad_dp = MeshReader(
+            tmp_path,
+            pattern="*.zarr",
+            cell_data_fields=["nonexistent"],
+            domain_parallel={"auto_shard_size": 1},
+            device_mesh=_StubMesh(world_size=2, rank=0),
+        )
+        with pytest.raises(KeyError, match="nonexistent"):
+            _ = bad_dp[0]
+
+
+class TestMeshReaderMemmapCaching:
+    """Read-only memmap handle caching and cleanup in ``close()``."""
+
+    def test_mesh_reader_caches_handles_and_clears_on_close(
+        self, tmp_path, monkeypatch
+    ):
+        two_triangles_2d.load().save(tmp_path / "a.pmsh")
+        two_triangles_2d.load().save(tmp_path / "b.pmsh")
+
+        orig_load = Mesh.load
+        calls: list[str] = []
+
+        def counting_load(path, *args, **kwargs):
+            calls.append(str(path))
+            return orig_load(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            Mesh, "load", classmethod(lambda cls, *a, **kw: counting_load(*a, **kw))
+        )
+
+        reader = MeshReader(tmp_path, pattern="*.pmsh")
+        m0_a, _ = reader[0]
+        m0_b, _ = reader[0]
+        assert len(calls) == 1
+        assert len(reader._memmap_handles) == 1
+
+        # Mutating returned sample's cell_data container must not pollute cache.
+        m0_a.cell_data["injected"] = torch.zeros(m0_a.n_cells)
+        m0_c, _ = reader[0]
+        assert "injected" not in m0_c.cell_data.keys()
+        assert torch.equal(m0_b.points, m0_c.points)
+
+        _ = reader[1]
+        assert len(calls) == 2
+        assert len(reader._memmap_handles) == 2
+
+        reader.close()
+        assert len(reader._memmap_handles) == 0
+
+        _ = reader[0]
+        assert len(calls) == 3
+
+    def test_domain_mesh_reader_caches_handles_and_clears_on_close(
+        self, tmp_path, monkeypatch
+    ):
+        DomainMesh(interior=Mesh(points=torch.randn(5, 3))).save(tmp_path / "d.pdmsh")
+
+        orig_load = DomainMesh.load
+        calls: list[str] = []
+
+        def counting_load(path, *args, **kwargs):
+            calls.append(str(path))
+            return orig_load(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            DomainMesh,
+            "load",
+            classmethod(lambda cls, *a, **kw: counting_load(*a, **kw)),
+        )
+
+        reader = DomainMeshReader(tmp_path, pattern="*.pdmsh")
+        _ = reader[0]
+        _ = reader[0]
+        assert len(calls) == 1
+        assert len(reader._memmap_handles) == 1
+
+        reader.close()
+        assert len(reader._memmap_handles) == 0
+
+        _ = reader[0]
+        assert len(calls) == 2
+
+    def test_mesh_reader_inplace_edits_do_not_mutate_cache(self, tmp_path):
+        """In-place tensor/container edits on unpinned MeshReader samples never affect later reads."""
+        mesh = Mesh(
+            points=torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            point_data={"u": torch.tensor([1.0, 2.0, 3.0])},
+            cell_data={"p": torch.tensor([5.0])},
+            global_data={"Re": torch.tensor(100.0)},
+        )
+        mesh.save(tmp_path / "m.pmsh")
+
+        reader = MeshReader(tmp_path, pattern="*.pmsh", pin_memory=False)
+        sample1, _ = reader[0]
+        sample1.cell_data["p"].zero_()
+        sample1.cell_data["extra"] = torch.tensor([9.0])
+        sample1.point_data["u"].zero_()
+        sample1.points.zero_()
+        sample1.global_data["Re"].zero_()
+
+        sample2, _ = reader[0]
+        assert "extra" not in sample2.cell_data.keys()
+        torch.testing.assert_close(sample2.cell_data["p"], torch.tensor([5.0]))
+        torch.testing.assert_close(
+            sample2.point_data["u"], torch.tensor([1.0, 2.0, 3.0])
+        )
+        torch.testing.assert_close(sample2.points, mesh.points)
+        torch.testing.assert_close(sample2.global_data["Re"], torch.tensor(100.0))
+
+    def test_domain_mesh_reader_inplace_edits_do_not_mutate_cache(self, tmp_path):
+        """In-place edits on unpinned DomainMeshReader samples (incl. extra boundaries) never mutate cache."""
+        case_dir = tmp_path / "case"
+        case_dir.mkdir()
+        interior = Mesh(
+            points=torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]),
+            point_data={"u": torch.tensor([7.0, 8.0])},
+        )
+        wall = Mesh(
+            points=torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            cell_data={"p": torch.tensor([3.0])},
+        )
+        extra = Mesh(
+            points=torch.tensor([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]),
+            cells=torch.tensor([[0, 1, 2]]),
+            cell_data={"q": torch.tensor([4.0])},
+        )
+        dm = DomainMesh(
+            interior=interior,
+            boundaries={"wall": wall},
+            global_data={"Re": torch.tensor(42.0)},
+        )
+        dm.save(case_dir / "domain.pdmsh")
+        extra.save(case_dir / "farfield.pmsh")
+
+        reader = DomainMeshReader(
+            tmp_path,
+            pattern="**/*.pdmsh",
+            extra_boundaries={"farfield": {"pattern": "farfield.pmsh"}},
+            pin_memory=False,
+        )
+        sample1, _ = reader[0]
+        sample1.interior.point_data["u"].zero_()
+        sample1.boundaries["wall"].cell_data["p"].zero_()
+        sample1.boundaries["wall"].cell_data["injected"] = torch.tensor([1.0])
+        sample1.boundaries["farfield"].cell_data["q"].zero_()
+        sample1.global_data["Re"].zero_()
+
+        sample2, _ = reader[0]
+        assert "injected" not in sample2.boundaries["wall"].cell_data.keys()
+        torch.testing.assert_close(
+            sample2.interior.point_data["u"], torch.tensor([7.0, 8.0])
+        )
+        torch.testing.assert_close(
+            sample2.boundaries["wall"].cell_data["p"], torch.tensor([3.0])
+        )
+        torch.testing.assert_close(
+            sample2.boundaries["farfield"].cell_data["q"], torch.tensor([4.0])
+        )
+        torch.testing.assert_close(sample2.global_data["Re"], torch.tensor(42.0))

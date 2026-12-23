@@ -33,6 +33,7 @@ pipeline:
     path: ${train_datadir}
     pattern: "run_*/*.pdmsh/_tensordict/boundaries/vehicle"
     subsample_n_cells: ${sampling_resolution}
+    cell_data_fields: [pMeanTrim, wallShearStressMeanTrim]
     # Walk up two levels from the boundary tensordict to the parent
     # DomainMesh's global_data and merge its keys onto each sample.
     merge_global_data_from: "../../global_data"
