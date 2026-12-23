@@ -29,7 +29,8 @@ from collate import build_collate_fn
 from datasets import apply_model_config, build_dataset, load_dataset_config
 from domain_transforms import AreaPoissonSubsampleMesh
 from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
+from infer import resolve_checkpoint_path
+from omegaconf import DictConfig, OmegaConf
 from output_normalize import normalize_output_to_tensordict, resolve_output_layout
 
 from physicsnemo.datapipes.protocols import DatasetBase
@@ -277,6 +278,13 @@ def _readme_overrides(dataset: str = "drivaer_ml_surface_by_area") -> list[str]:
     return shlex.split(command.replace("\\\n", " "))[2:]
 
 
+def _compose(overrides: list[str]) -> DictConfig:
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        return compose(config_name="infer", overrides=overrides)
+
+
 def test_the_area_dataset_is_drivaer_ml_surface_with_the_area_draw():
     """The file is drivaer_ml_surface.yaml with a reader that reads the whole
     surface and the area draw in SubsampleMesh's place, before
@@ -340,10 +348,7 @@ def test_the_readme_command_scores_a_synthetic_case(tmp_path):
     """The README's infer command composes. On a synthetic case its dataset
     keeps a varying share of the cells, scored at their centroids, and the
     batch collates and runs one forward of the model."""
-    with initialize_config_dir(
-        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
-    ):
-        cfg = compose(config_name="infer", overrides=_readme_overrides())
+    cfg = _compose(_readme_overrides())
     assert (
         cfg.dataset == "drivaer_ml_surface_by_area"
         and cfg.sampling_resolution == 200000
@@ -406,15 +411,27 @@ def test_the_readme_command_scores_a_synthetic_case(tmp_path):
         assert bool(torch.isfinite(pred[name]).all())
 
 
+def test_the_readme_commands_write_apart():
+    """The README's two commands load the same checkpoint, and each writes its
+    predictions and metrics.jsonl under an output_dir of its own."""
+    area = _compose(_readme_overrides())
+    baseline = _compose(_readme_overrides("drivaer_ml_surface"))
+    assert area.output_dir != baseline.output_dir
+    assert resolve_checkpoint_path(area) == resolve_checkpoint_path(baseline)
+
+
 def test_the_readme_baseline_reads_and_centers_the_whole_surface(tmp_path):
-    """The README's baseline command is the area command on drivaer_ml_surface
-    with a reader that reads the whole surface. So on a synthetic case both
-    datasets center the surface at the same point, and only the draw differs.
-    Without the override the reader keeps a block of cells, centered elsewhere."""
+    """The README's baseline command is the area command on drivaer_ml_surface,
+    but for its output_dir, with a reader that reads the whole surface. So on a
+    synthetic case both datasets center the surface at the same point, and only
+    the draw differs. Without the override the reader keeps a block of cells,
+    centered elsewhere."""
     area, baseline = _readme_overrides(), _readme_overrides("drivaer_ml_surface")
     whole = "+dataset_reader_overrides.subsample_n_cells=null"
     assert baseline == [
-        o.replace("=drivaer_ml_surface_by_area", "=drivaer_ml_surface") for o in area
+        o.replace("=drivaer_ml_surface_by_area", "=drivaer_ml_surface")
+        for o in area
+        if not o.startswith("output_dir=")
     ] + [whole]
     _save_case(tmp_path)
     centers, counts = {}, {}
@@ -423,10 +440,7 @@ def test_the_readme_baseline_reads_and_centers_the_whole_surface(tmp_path):
         ("baseline", baseline),
         ("block", baseline[:-1]),
     ):
-        with initialize_config_dir(
-            config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
-        ):
-            cfg = compose(config_name="infer", overrides=overrides)
+        cfg = _compose(overrides)
         ds_cfg = OmegaConf.merge(
             load_dataset_config(_RECIPE_ROOT / "datasets" / f"{cfg.dataset}.yaml"),
             {

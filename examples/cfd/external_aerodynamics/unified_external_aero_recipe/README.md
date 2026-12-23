@@ -525,14 +525,17 @@ ${output_dir}/${run_id}/
 
   ```bash
   python src/infer.py model=transolver_surface dataset=drivaer_ml_surface_by_area \
-      run_id=<the trained run_id> sampling_resolution=200000
+      run_id=<the trained run_id> sampling_resolution=200000 \
+      output_dir=inference_by_area
   python src/infer.py model=transolver_surface dataset=drivaer_ml_surface \
       run_id=<the trained run_id> sampling_resolution=200000 \
       +dataset_reader_overrides.subsample_n_cells=null
   ```
 
-  The kept count varies per sample. At infer's default `sampling_resolution`
-  the draw keeps every cell, so both commands set it.
+  `output_dir=inference_by_area` keeps the first command's predictions and
+  `metrics.jsonl` apart from the baseline's. Both load the checkpoint of
+  `run_id`. The kept count varies per sample. At infer's default
+  `sampling_resolution` the draw keeps every cell, so both commands set it.
 
 ### Benchmark datapipe throughput
 
