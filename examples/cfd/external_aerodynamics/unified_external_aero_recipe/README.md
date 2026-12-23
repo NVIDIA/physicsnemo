@@ -371,6 +371,9 @@ targets, such as the volume interior and a surface point set. The keys:
   chosen dataset's `pipeline.transforms`, for training and validation.
   `dataset_prepend_transforms: [...]` puts them first instead, so they see
   each sample as read, before every augmentation.
+- `dataset_protocol_transforms: [...]` (a run key, set on the command line)
+  runs after the model's prepended steps, for an evaluation protocol such as
+  `FixedRandomPose` (see "Posed evaluation").
 - `extra_task: {transforms, targets, target_sources, field_weights}` (model
   YAML) adds a prediction set to every chosen dataset: its transforms run
   last, and its targets, sources and loss weights join the dataset's. In its
@@ -513,6 +516,53 @@ ${output_dir}/${run_id}/
   sample, 100 million by default. A larger mesh is subsampled, so its
   coefficients are estimates. Set `sampling_resolution` above the mesh's
   cell count to integrate the whole surface, if memory allows.
+
+### Posed evaluation
+
+To score a model on cases in poses it was not trained in, rotate each case
+by a random rotation of its own. `FixedRandomPose` seeds each case's
+rotation by the case's name, so the poses are the same on every read, for
+every model, shuffle order and number of GPUs:
+
+```bash
+python src/infer.py model=geotransolver_surface dataset=drivaer_ml_surface \
+    run_id=<the trained run_id> output_dir=inference_posed \
+    ++dataset_reader_overrides.store_case_name=true \
+    '+dataset_protocol_transforms=[{_target_: "${dp:FixedRandomPose}", transform_cell_data: true, transform_global_data: true}]'
+```
+
+- `output_dir=inference_posed` keeps the predictions and `metrics.jsonl`
+  apart from the unposed run's. The checkpoint still loads from `run_id`.
+- `store_case_name` makes the reader store the case's name (its directory,
+  such as `run_1`) in `global_data`. The files that `DomainMeshReader`
+  reads (the volume, point-set and AirfRANS files) take
+  `++dataset_reader_overrides._target_='${dp:CaseNameDomainMeshReader}'`
+  instead.
+- `dataset_protocol_transforms` runs after the model config's
+  `dataset_prepend_transforms` and before the dataset's own transforms, so
+  a model's own steps (such as SHIFT-SUV's box) are kept and turn with the
+  case.
+- The `transform_*` flags select the fields that turn with the points:
+  copy those of the dataset file's `RandomRotateMesh`. AirfRANS, which has
+  none, takes `axis: z, transform_point_data: true, transform_global_data:
+  true`, to turn each case in its plane. `highlift_volume` and the point-set
+  files, which have none either, take the same flags without `axis`.
+- The rotation is uniform over all 3-D rotations, or about `axis` when it
+  is given. `salt: <int>` draws another set of poses.
+- The force coefficients keep `force_coefficients.up_direction`, and the
+  per-component metrics keep x, y and z. So a posed case's lift, side and
+  component axes are not its own. The predicted and reference values still
+  share them.
+- Leave `force_coefficients.moment_center` at `null`. An explicit point does
+  not turn with the case, so each case's moments would be about another point
+  of its body.
+- There is no translation. The dataset files that run `CenterMesh` would
+  remove it. AirfRANS, `highlift_volume` and the point-set files do not
+  center, so a posed translation there would need a `RandomTranslateMesh`
+  keyed like the rotation.
+- Domain parallelism (`domain_parallelism.domain_size > 1`) reads shards that
+  keep no case name. So a reader built with `store_case_name`, or a
+  `CaseNameDomainMeshReader`, refuses it.
 
 ### Benchmark datapipe throughput
 

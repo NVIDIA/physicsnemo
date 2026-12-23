@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
+- Unified external aero recipe: `FixedRandomPose` scores any model on cases
+  turned to poses it was not trained in, each drawn from the case's name so
+  that every run sees the same poses. The new run key
+  `dataset_protocol_transforms` adds it, and the README's "Posed evaluation"
+  gives the command.
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
