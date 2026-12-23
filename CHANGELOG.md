@@ -211,6 +211,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Unified external aero recipe: GeoTransolver, Transolver, FLARE and AB-UPT
+  read the freestream direction `U_inf / |U_inf|` instead of the raw velocity,
+  which was about 2700 times the size of their other inputs on HiLiftAeroML
+  ([#2378](https://github.com/NVIDIA/physicsnemo/issues/2378)). To use a
+  checkpoint trained before this change, set the `unit_vector` modifier of that
+  input to `false`, as described in the recipe README.
 - `ShardTensor` `expand`, `expand_as`, `broadcast_to`, `flatten`,
   `repeat_interleave` and `scatter_add` work on shards that are not split like
   `torch.chunk`. Before, they raised or silently dropped rows, which broke

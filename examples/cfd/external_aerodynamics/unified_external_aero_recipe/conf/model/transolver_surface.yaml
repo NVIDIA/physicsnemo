@@ -32,12 +32,13 @@ forward_kwargs:
     - boundaries.vehicle.cell_data.normals
   fx:
     source: global_data.U_inf
+    unit_vector: true
     expand_like: embedding
 
 model:
   _target_: physicsnemo.models.transolver.Transolver
   out_dim: ${out_dim}     # auto-set from the chosen dataset's `targets:` block
-  functional_dim: 3       # fx = freestream velocity U_inf (3)
+  functional_dim: 3       # fx = freestream direction, U_inf / |U_inf| (3)
   embedding_dim: 6        # embedding = points (3) + normals (3)
   n_layers: 8
   n_hidden: 256

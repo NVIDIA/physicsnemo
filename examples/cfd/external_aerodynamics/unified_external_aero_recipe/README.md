@@ -286,8 +286,21 @@ forward_kwargs:
     - interior.points
     - boundaries.vehicle.cell_data.normals
   local_positions: interior.points
-  global_embedding: global_data.U_inf
+  global_embedding: {source: global_data.U_inf, unit_vector: true}
 ```
+
+`unit_vector: true` passes the freestream direction `U_inf / |U_inf|` to the
+model, so that this input is of order 1 whatever units the dataset uses.
+`global_data.U_inf` keeps the physical velocity for post-processing. The model
+then does not see the freestream speed. The velocity, pressure and stress
+targets are already scaled by it, but if the speed varies between cases, add a
+standardized speed as a further input, as the AirfRANS configs do.
+
+A checkpoint trained before this change expects the raw vector. To use it,
+set the modifier to `false`, for example
+`forward_kwargs.global_embedding.unit_vector=false` for GeoTransolver,
+`forward_kwargs.fx.unit_vector=false` for Transolver and FLARE, or
+`forward_kwargs.parameters.unit_vector=false` for AB-UPT.
 
 Example (GLOBE surface):
 

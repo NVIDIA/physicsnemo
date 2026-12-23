@@ -51,7 +51,7 @@ forward_kwargs:
   supernodes: boundaries.supernodes.points
   surface_anchors: boundaries.surface_anchors.points
   volume_anchors: boundaries.volume_anchors.points
-  parameters: global_data.U_inf
+  parameters: {source: global_data.U_inf, unit_vector: true}
   surface_queries: boundaries.surface_queries.points
   volume_queries: interior.points
 

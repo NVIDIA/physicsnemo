@@ -24,8 +24,11 @@ handling (`resolve_forward_kwargs`), and target extraction
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
+from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 from physicsnemo.mesh import DomainMesh, Mesh
@@ -449,3 +452,82 @@ class TestExtractTargets:
     def test_native_point_cloud_has_no_target_measure(self, simple_domain):
         """Without a stored measure, every target point counts alike."""
         assert extract_target_measure(simple_domain) is None
+
+
+### ---------------------------------------------------------------------------
+### unit_vector modifier
+### ---------------------------------------------------------------------------
+
+
+def test_unit_vector_scales_to_length_one_and_keeps_the_source(simple_domain):
+    """The model sees the direction; ``global_data`` keeps the physical vector."""
+    ### HiLiftAeroML-sized freestream, in inches per second.
+    simple_domain.global_data["U_inf"] = torch.tensor([2484.0, 0.0, 1004.0])
+    result = resolve_forward_kwargs(
+        {"global_embedding": {"source": "global_data.U_inf", "unit_vector": True}},
+        simple_domain,
+    )["global_embedding"]
+
+    torch.testing.assert_close(result.norm(), torch.tensor(1.0))
+    torch.testing.assert_close(
+        result * torch.tensor([2484.0, 0.0, 1004.0]).norm(),
+        torch.tensor([2484.0, 0.0, 1004.0]),
+    )
+    torch.testing.assert_close(
+        simple_domain.global_data["U_inf"], torch.tensor([2484.0, 0.0, 1004.0])
+    )
+
+
+def test_unit_vector_applies_before_expand_like(simple_domain):
+    """Every expanded row holds the unit freestream direction."""
+    result = resolve_forward_kwargs(
+        {
+            "embedding": "interior.points",
+            "fx": {
+                "source": "global_data.U_inf",
+                "unit_vector": True,
+                "expand_like": "embedding",
+            },
+        },
+        simple_domain,
+    )
+    expected = torch.tensor([1.0, 0.0, 0.0]).expand_as(result["embedding"])
+    torch.testing.assert_close(result["fx"], expected)
+
+
+def test_unit_vector_false_passes_the_raw_vector(simple_domain):
+    """``false`` restores the input that older checkpoints were trained on."""
+    result = resolve_forward_kwargs(
+        {"global_embedding": {"source": "global_data.U_inf", "unit_vector": False}},
+        simple_domain,
+    )["global_embedding"]
+    torch.testing.assert_close(result, simple_domain.global_data["U_inf"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted((Path(__file__).resolve().parents[1] / "conf" / "model").glob("*.yaml")),
+    ids=lambda p: p.stem,
+)
+def test_model_configs_never_pass_raw_freestream(path):
+    """A model reads ``U_inf`` as a direction, never at its size in file units.
+
+    DoMINO is exempt: it divides the value by a reference itself.
+    """
+    if path.stem.startswith("domino"):
+        pytest.skip("DoMINO normalizes global parameters by a reference")
+
+    def check(spec):
+        if isinstance(spec, dict):
+            if spec.get("source") == "global_data.U_inf":
+                assert spec.get("unit_vector") is True, spec
+                return
+            spec = list(spec.values())
+        if isinstance(spec, list):
+            for item in spec:
+                check(item)
+        else:
+            assert spec != "global_data.U_inf"
+
+    cfg = OmegaConf.load(path)
+    check(OmegaConf.to_container(cfg, resolve=False).get("forward_kwargs", {}))

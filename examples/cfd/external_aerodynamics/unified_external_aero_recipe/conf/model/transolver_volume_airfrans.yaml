@@ -32,6 +32,7 @@ forward_kwargs:
     source:
       - global_data.U_inf_dir
       - global_data.U_inf_mag
+    unit_vector: false    # already scaled; the parent config turns it on
 
 model:
   functional_dim: 4       # fx = U_inf_dir (3) + U_inf_mag (1, standardized)

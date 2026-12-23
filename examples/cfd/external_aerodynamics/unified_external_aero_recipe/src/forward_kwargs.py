@@ -34,14 +34,19 @@ Spec value semantics:
 - Dicts recurse and produce dict-valued kwargs (used for mesh-input models
   with dict-valued args like GLOBE's ``boundary_meshes`` and
   ``reference_lengths``).
-- "Modifier" dicts -- dicts containing a ``"source"`` key plus one of the
-  recognized modifier keys (currently only ``"expand_like"``) -- are
+- "Modifier" dicts -- dicts containing a ``"source"`` key plus at least one
+  recognized modifier key (``"expand_like"``, ``"unit_vector"``) -- are
   deferred to a second resolution pass so they may reference other already-
   resolved kwargs. ``{source: <path>, expand_like: <other_kwarg>}``
   extracts ``source`` and expands the result along axis ``-2`` to match
   the resolved value of ``<other_kwarg>``; this is how a per-sample tensor
   (e.g. a freestream vector) gets broadcast across the per-cell axis of a
   per-element kwarg.
+  ``{source: <path>, unit_vector: true}`` scales a vector to length 1 along
+  its last axis, before any ``expand_like``. Models read the freestream
+  ``U_inf`` this way: its raw size depends on the dataset's units (about
+  2700 in/s on HiLiftAeroML), while the other inputs are of order 1. The
+  source itself is unchanged.
 - ``{concat_point_sets: [<mesh path>, ...]}`` merges several point sets, in
   order, into one point-cloud ``Mesh`` (points, plus the ``point_data``
   fields every set holds), the single prediction set of a model that
@@ -131,7 +136,7 @@ def walk_path(source: Any, path: str) -> Any:
 ### ---------------------------------------------------------------------------
 
 
-_MODIFIER_KEYS = frozenset({"expand_like"})
+_MODIFIER_KEYS = frozenset({"expand_like", "unit_vector"})
 
 
 def _is_modifier_spec(spec: Any) -> bool:
@@ -234,10 +239,19 @@ def _apply_modifier(
     """Apply a modifier spec (e.g., ``{source: ..., expand_like: ...}``).
 
     Resolves ``mod_spec["source"]`` and then applies any recognized modifier
-    in turn. ``expand_like`` expands the resolved value's axis ``-2`` to
+    in turn. ``unit_vector`` scales the last axis to length 1 (a zero vector
+    stays zero). ``expand_like`` expands the resolved value's axis ``-2`` to
     match the resolved value of the referenced kwarg.
     """
     src_value = resolve_spec(mod_spec["source"], source)
+
+    if mod_spec.get("unit_vector", False):
+        if not isinstance(src_value, torch.Tensor):
+            raise TypeError(
+                f"unit_vector source must resolve to a tensor, got "
+                f"{type(src_value).__name__}."
+            )
+        src_value = torch.nn.functional.normalize(src_value.float(), dim=-1)
 
     if "expand_like" in mod_spec:
         ref_key = mod_spec["expand_like"]

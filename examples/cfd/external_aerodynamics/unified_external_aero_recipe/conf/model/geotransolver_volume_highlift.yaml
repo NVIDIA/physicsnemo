@@ -37,14 +37,14 @@ forward_kwargs:
     - interior.point_data.sdf
     - interior.point_data.sdf_normals
   local_positions: interior.points
-  global_embedding: global_data.U_inf
+  global_embedding: {source: global_data.U_inf, unit_vector: true}
 
 model:
   _target_: physicsnemo.models.geotransolver.GeoTransolver
   out_dim: ${out_dim}     # auto-set from the chosen dataset's `targets:` block
   functional_dim: 7       # local_embedding = coords (3) + SDF (1) + SDF normals (3)
   geometry_dim: 3         # point coordinates
-  global_dim: 3           # freestream velocity U_inf (3)
+  global_dim: 3           # freestream direction, U_inf / |U_inf| (3)
   n_layers: 12
   n_hidden: 256
   dropout: 0.0
