@@ -334,15 +334,24 @@ class ForceContext:
         ### means this is not a surface case (e.g. a volume interior).
         if surface.n_points != vehicle.n_cells:
             return None
-        if target_sources is not None and not torch.allclose(
-            surface.points, vehicle.cell_centroids
-        ):
-            warnings.warn(
-                "Surface targets are not aligned with vehicle cells; "
-                "skipping force integration",
-                stacklevel=2,
-            )
-            return None
+        ### A pose rotates the queries and the vehicle's vertices apart, so a
+        ### coordinate near zero keeps rounding on the scale of the largest one,
+        ### M. A rotated coordinate is off by at most 3 sqrt(3) u M (u = eps / 2),
+        ### and the centroid's mean adds 3 u M: under 7 eps M between the two.
+        ### Twice that covers the stored centroids' own rounding. A shuffled
+        ### query is off by a cell's size, far more. The relative tolerance is
+        ### `torch.allclose`'s default, and the check reads the host once.
+        if target_sources is not None:
+            centroids = vehicle.cell_centroids
+            atol = 16 * torch.finfo(centroids.dtype).eps * vehicle.points.abs().amax()
+            gap = (surface.points - centroids).abs()
+            if not bool((gap <= atol + 1e-5 * centroids.abs()).all()):
+                warnings.warn(
+                    "Surface targets are not aligned with vehicle cells; "
+                    "skipping force integration",
+                    stacklevel=2,
+                )
+                return None
 
         unnorm = normalizer.inverse_td if normalizer is not None else (lambda td: td)
         pred_coeff = by_source_fields(pred_pts.float(), target_sources, unnorm)
