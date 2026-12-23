@@ -110,7 +110,9 @@ class MeshReaderWithGlobalData(MeshReader):
         chain with :class:`SurfaceMeshToDomainMesh`. When empty, the sample
         is a ``Mesh``, as before.
     **kwargs
-        Forwarded to :class:`MeshReader`.
+        Forwarded to :class:`MeshReader`. Its ``allow_pickle`` also applies
+        to the ``merge_global_data_from`` tensordict and the
+        ``domain_boundaries`` meshes.
 
     Raises
     ------
@@ -161,7 +163,9 @@ class MeshReaderWithGlobalData(MeshReader):
                 f"{self._merge_rel_path!r})"
             )
 
-        ext_td = TensorDict.load_memmap(ext_path, mode="r")  # copy-on-write
+        ext_td = TensorDict.load_memmap(
+            ext_path, mode="r", allow_pickle=self.allow_pickle
+        )  # copy-on-write
         merged = mesh.global_data.clone()
 
         ### Compare leaf key *paths* (nested included): two groups sharing a
@@ -201,7 +205,9 @@ class MeshReaderWithGlobalData(MeshReader):
                 f"domain boundary {name!r} not found beside {self._paths[index]} "
                 f"(looked for {path})"
             )
-        return Mesh.load(path, mode="r")  # copy-on-write, like the surface
+        return Mesh.load(
+            path, mode="r", allow_pickle=self.allow_pickle
+        )  # copy-on-write, like the surface
 
     def __getitem__(self, index: int) -> tuple[Mesh | DomainMesh, dict[str, Any]]:
         mesh, metadata = super().__getitem__(index)

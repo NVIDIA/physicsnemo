@@ -78,6 +78,18 @@ class TestMeshReader:
             assert isinstance(m, Mesh)
             assert isinstance(meta, dict)
 
+    def test_allow_pickle(self, tmp_path):
+        mesh = two_triangles_2d.load()
+        # JSON can't store bytes, so save() pickles them.
+        mesh.global_data.set_non_tensor("tag", b"\x00\x01")
+        mesh.save(tmp_path / "m.pmsh")
+        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=True)
+        loaded, _ = reader[0]
+        assert loaded.global_data.get_non_tensor("tag") == b"\x00\x01"
+        reader = MeshReader(tmp_path, pattern="*.pmsh", allow_pickle=False)
+        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
+            reader[0]
+
     def test_subsample_n_points(self, tmp_path):
         mesh = Mesh(points=torch.randn(50, 3))
         mesh.save(tmp_path / "m.pt")
@@ -158,6 +170,18 @@ class TestDomainMeshReader:
         reader = DomainMeshReader(tmp_path, pattern="*.pdmsh")
         loaded, _ = reader[0]
         assert "Re" in loaded.global_data.keys()
+
+    def test_allow_pickle(self, tmp_path):
+        dm = self._make_domain_mesh()
+        # JSON can't store bytes, so save() pickles them.
+        dm.global_data.set_non_tensor("tag", b"\x00\x01")
+        dm.save(tmp_path / "dm.pdmsh")
+        reader = DomainMeshReader(tmp_path, pattern="*.pdmsh", allow_pickle=True)
+        loaded, _ = reader[0]
+        assert loaded.global_data.get_non_tensor("tag") == b"\x00\x01"
+        reader = DomainMeshReader(tmp_path, pattern="*.pdmsh", allow_pickle=False)
+        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
+            reader[0]
 
     def _save_point_cloud_with_triangulated_wall(self, tmp_path, n_cells, n_interior):
         """Point-cloud interior + disjoint-triangle wall with scattered vertex ids.
@@ -559,6 +583,33 @@ class TestDomainMeshReaderExtraBoundaries:
 
         with pytest.raises(FileNotFoundError, match="nonexistent"):
             _ = reader[0]
+
+    def test_extra_boundaries_allow_pickle(self, tmp_path):
+        """``allow_pickle`` also applies to the extra boundary meshes."""
+        interior = Mesh(points=torch.randn(10, 3))
+        dm = DomainMesh(interior=interior)
+        case_dir = tmp_path / "case"
+        case_dir.mkdir()
+        dm.save(case_dir / "domain.pdmsh")
+
+        farfield = Mesh(points=torch.randn(7, 3))
+        # JSON can't store bytes, so save() pickles them.
+        farfield.global_data.set_non_tensor("tag", b"\x00\x01")
+        farfield.save(case_dir / "farfield_001.pmsh")
+
+        def reader(allow_pickle):
+            return DomainMeshReader(
+                tmp_path,
+                pattern="**/*.pdmsh",
+                extra_boundaries={"farfield": {"pattern": "farfield*.pmsh"}},
+                allow_pickle=allow_pickle,
+            )
+
+        loaded, _ = reader(allow_pickle=True)[0]
+        tag = loaded.boundaries["farfield"].global_data.get_non_tensor("tag")
+        assert tag == b"\x00\x01"
+        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
+            reader(allow_pickle=False)[0]
 
 
 class TestReadersKeepDatasetFilesUnchanged:
