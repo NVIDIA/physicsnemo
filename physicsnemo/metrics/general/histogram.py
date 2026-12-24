@@ -560,10 +560,10 @@ def cdf(
         where N is the number of bins. If counts is passed, then bins is interpreted to
         be the bin edges for the counts tensor, by default 10
     counts : Union[None, Tensor], optional
-        Existing cumulative counts to combine results with. Must have dimensions
-        [N, ...] where N is the number of bins. Passing a tensor may also require
-        recomputing the passed bins to make sure inputs and bins are compatible, by
-        default None
+        Existing cumulative counts, before normalization, to combine results with.
+        Must have dimensions [N, ...] where N is the number of bins. Passing a tensor
+        may also require recomputing the passed bins to make sure inputs and bins are
+        compatible, by default None
     verbose : bool, optional
         Verbose printing, by default False
 
