@@ -306,16 +306,18 @@ def compute_unified_metadata(
         return out
     BLOCK = 256
     grid = ((N + BLOCK - 1) // BLOCK,)
+    # The kernel reads each input with unit stride, so strided or expanded views
+    # must be packed first (a no-op for contiguous inputs).
     _metadata_kernel[grid](
-        lat,
-        lon,
-        time,
-        target_time_sec,
-        height,
-        pressure,
-        scan_angle,
-        sat_zenith_angle,
-        sol_zenith_angle,
+        lat.contiguous(),
+        lon.contiguous(),
+        time.contiguous(),
+        target_time_sec.contiguous(),
+        height.contiguous(),
+        pressure.contiguous(),
+        scan_angle.contiguous(),
+        sat_zenith_angle.contiguous(),
+        sol_zenith_angle.contiguous(),
         out,
         N,
         BLOCK=BLOCK,
