@@ -819,6 +819,8 @@ def flatten_wrapper(
 
     tensor, start_dim, end_dim = _flatten_args(*args, **kwargs)
     shape = tuple(tensor.shape)
+    # PyTorch rejects bad dims here, before they are wrapped into range below.
+    torch.empty(shape, device="meta").flatten(start_dim, end_dim)
     ndim = max(len(shape), 1)
     start, end = start_dim % ndim, end_dim % ndim
 

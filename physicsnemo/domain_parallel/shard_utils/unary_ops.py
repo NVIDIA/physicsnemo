@@ -322,6 +322,8 @@ def repeat_interleave_wrapper(
     ):
         return _torch_function_fallback_via_dtensor(func, args, kwargs)
 
+    # PyTorch rejects a bad dim here, before it is wrapped into range below.
+    torch.empty(tensor.shape, device="meta").repeat_interleave(repeats, dim=dim)
     dim = dim % tensor.ndim
 
     def _repeated(shape: Sequence[int]) -> tuple[int, ...]:

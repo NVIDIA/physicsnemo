@@ -27,6 +27,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
 N_CELLS = 330
@@ -125,6 +126,48 @@ def _check_uneven_ops(rank: int, world_size: int) -> None:
 
     check_scatter()
 
+    ### In place, every kind of destination is updated, with gradients
+    def check_scatter_inplace_destinations():
+        ref_src = values.clone().requires_grad_(True)
+        ref = torch.ones(225, 1, dtype=torch.float64).scatter_add(0, corners, ref_src)
+        (ref * weights).sum().backward()
+
+        def replicated_shard_tensor(t):
+            return ShardTensor.from_local(
+                t, mesh, [Replicate()], sharding_shapes="chunk", global_shape=t.shape
+            )
+
+        def replicated_dtensor(t):
+            return DTensor.from_local(t, mesh, [Replicate()], run_check=False)
+
+        for wrap in (replicated_shard_tensor, replicated_dtensor):
+            for requires_grad in (False, True):
+                per_cell = shard(values.reshape(N_CELLS, 3))
+                per_cell.requires_grad_(requires_grad)
+                accumulator = wrap(torch.ones(225, 1, dtype=torch.float64))
+                returned = accumulator.scatter_add_(
+                    0, sharded_corners, per_cell.reshape(-1, 1)
+                )
+                assert returned is accumulator
+                actual = accumulator.full_tensor()
+                torch.testing.assert_close(actual, ref.detach())
+                if requires_grad:
+                    (actual * weights).sum().backward()
+                    same(per_cell.grad, ref_src.grad.reshape(N_CELLS, 3))
+
+    check_scatter_inplace_destinations()
+
+    ### Out-of-range dims raise as they do for a plain tensor
+    for bad_call, error in (
+        (lambda t: t.flatten(start_dim=2), IndexError),
+        (lambda t: t.flatten(-3), IndexError),
+        (lambda t: t.flatten(1, 0), RuntimeError),
+        (lambda t: t.repeat_interleave(2, dim=2), IndexError),
+        (lambda t: t.repeat_interleave(2, dim=-3), IndexError),
+    ):
+        with pytest.raises(error):
+            bad_call(shard(cells))
+
     ### Mesh operations from the issue, including gradients to the points
     source = plane.load(subdivisions=14)
     mesh_cells = source.cells[:N_CELLS]
@@ -157,6 +200,7 @@ def _check_uneven_ops(rank: int, world_size: int) -> None:
     ### The opt-in halo handlers must not replace the scatter fix
     register_halo_scatter_handlers()
     check_scatter()
+    check_scatter_inplace_destinations()
 
 
 def _worker(rank: int, world_size: int, init_file: str) -> None:

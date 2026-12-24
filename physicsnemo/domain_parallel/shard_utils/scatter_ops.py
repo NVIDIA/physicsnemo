@@ -67,7 +67,7 @@ def scatter_add_wrapper(
     types: tuple[Any, ...],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> ShardTensor:
+) -> ShardTensor | DTensor:
     r"""``__torch_function__`` handler for ``scatter_add`` and ``scatter_add_``.
 
     Handles a replicated accumulator with ``index`` and ``src`` sharded along
@@ -86,8 +86,9 @@ def scatter_add_wrapper(
 
     Returns
     -------
-    ShardTensor
-        The replicated result.
+    ShardTensor or DTensor
+        The replicated result. In place, a ``ShardTensor`` or ``DTensor``
+        destination is returned itself.
     """
 
     def _scatter_args(accumulator, dim, index, src):
@@ -96,14 +97,7 @@ def scatter_add_wrapper(
     accumulator, dim, index, src = _scatter_args(*args, **kwargs)
     inplace = func is torch.Tensor.scatter_add_
 
-    # An in-place update of a ShardTensor accumulator cannot be recorded on the
-    # wrapper by autograd, so leave that case to the fallback.
-    needs_grad = torch.is_grad_enabled() and (
-        accumulator.requires_grad or src.requires_grad
-    )
-    if not _is_supported(accumulator, dim, index, src) or (
-        inplace and needs_grad and isinstance(accumulator, ShardTensor)
-    ):
+    if not _is_supported(accumulator, dim, index, src):
         return _torch_function_fallback_via_dtensor(func, args, kwargs)
 
     mesh = index._spec.mesh
@@ -119,24 +113,39 @@ def scatter_add_wrapper(
         .to(accumulator.dtype)
     )
 
-    if isinstance(accumulator, ShardTensor):
-        if inplace:
-            # No gradient involved (checked above), so write the storage directly.
-            result = accumulator._local_tensor.add_(total)
-        else:
-            result = accumulator.to_local() + total
-    elif isinstance(accumulator, DTensor):
-        result = accumulator.to_local() + total
-    else:
-        # The caller's own tensor (see ``ShardTensor.__torch_function__``).
-        result = accumulator.add_(total) if inplace else accumulator + total
-    return ShardTensor.from_local(
-        result,
-        mesh,
-        [Replicate()],
-        sharding_shapes="chunk",
-        global_shape=tuple(result.shape),
-    )
+    def _replicated(tensor: torch.Tensor) -> ShardTensor:
+        return ShardTensor.from_local(
+            tensor,
+            mesh,
+            [Replicate()],
+            sharding_shapes="chunk",
+            global_shape=tuple(tensor.shape),
+        )
+
+    if inplace:
+        # Update the destination itself, with an operand of its own type, so
+        # that both its values and its autograd history change.
+        match accumulator:
+            case ShardTensor():
+                # Below ``__torch_function__``, autograd records the update on
+                # the wrapper rather than on a temporary DTensor.
+                with torch._C.DisableTorchFunctionSubclass():
+                    accumulator.add_(_replicated(total))
+            case DTensor():
+                accumulator.add_(
+                    DTensor.from_local(total, mesh, [Replicate()], run_check=False)
+                )
+            case _:
+                accumulator.add_(total)
+        # A plain destination holds the replicated result but is not a
+        # ShardTensor, so wrap it for the return value.
+        if isinstance(accumulator, (ShardTensor, DTensor)):
+            return accumulator
+        return _replicated(accumulator)
+
+    if isinstance(accumulator, (ShardTensor, DTensor)):
+        accumulator = accumulator.to_local()
+    return _replicated(accumulator + total)
 
 
 ShardTensor.register_function_handler(torch.Tensor.scatter_add, scatter_add_wrapper)
