@@ -389,6 +389,9 @@ def _update_bins_counts(
         )
 
         new_counts[lk : lk + old_number_of_bins] += counts
+        if cdf:
+            # All samples so far are below the bins added on top.
+            new_counts[lk + old_number_of_bins :] += counts[-1]
         if torch.any(constant):
             total = counts[-1] if cdf else counts.sum(dim=0)
             in_bin = _count_bins(bin_edges[:1], new_bin_edges, cdf=cdf)
@@ -557,7 +560,7 @@ def cdf(
         where N is the number of bins. If counts is passed, then bins is interpreted to
         be the bin edges for the counts tensor, by default 10
     counts : Union[None, Tensor], optional
-        Existing count tensor to combine results with. Must have dimensions
+        Existing cumulative counts to combine results with. Must have dimensions
         [N, ...] where N is the number of bins. Passing a tensor may also require
         recomputing the passed bins to make sure inputs and bins are compatible, by
         default None

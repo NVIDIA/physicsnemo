@@ -243,6 +243,16 @@ def test_histogram_update_after_constant_batch(device):
     ]
 
 
+def test_cdf_update_above_the_range(device):
+    """The cumulative counts of bins added on top include all earlier samples."""
+    first = torch.tensor([[0.0], [1.5], [2.5], [4.0]], device=device)
+    bin_edges, counts = hist.histogram(first, bins=4)
+    second = torch.tensor([[9.0]], device=device)
+    _, cdf = hist.cdf(second, bins=bin_edges, counts=torch.cumsum(counts, dim=0))
+    expected = torch.tensor([0.2, 0.4, 0.6, 0.8, 0.8, 0.8, 0.8, 0.8, 1.0])
+    assert torch.allclose(cdf[:, 0], expected.to(device))
+
+
 def test_histogram_with_one_bin(device):
     x = torch.arange(4.0, device=device)[:, None]
     bin_edges, counts = hist.histogram(x, bins=1)
