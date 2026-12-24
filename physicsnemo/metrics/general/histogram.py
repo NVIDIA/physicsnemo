@@ -129,11 +129,12 @@ def _high_memory_bin_reduction_counts(
     Tensor
         PDF bin count tensor [N, ...]
     """
-    counts[0] += torch.count_nonzero(inputs < bin_edges[1], dim=0)
+    below = torch.count_nonzero(inputs < bin_edges[1], dim=0)
+    counts[0] += below
     for i in range(1, number_of_bins - 1):
-        counts[i] += torch.count_nonzero(
-            inputs < bin_edges[i + 1], dim=0
-        ) - torch.count_nonzero(inputs < bin_edges[i], dim=0)
+        below_next = torch.count_nonzero(inputs < bin_edges[i + 1], dim=0)
+        counts[i] += below_next - below
+        below = below_next
     counts[number_of_bins - 1] += inputs.shape[0] - torch.count_nonzero(
         inputs < bin_edges[number_of_bins - 1], dim=0
     )
