@@ -292,6 +292,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
 - Fix an ONNX export type error in Transolver and GeoTransolver.
+- The CRPS, histogram, calibration, Wasserstein, and extreme forecast index
+  modules of `physicsnemo.metrics` import on PyTorch 2.16, which has no
+  `torch.jit.script`. On GPUs, their results can differ by rounding, and a
+  sample that lies on a bin edge can change bins.
 - `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
   patched function, for example FLARE's learned global queries in
   `scaled_dot_product_attention` against token-sharded keys and values.
