@@ -27,11 +27,7 @@ from .ensemble_metrics import StreamingStatistic
 Tensor = torch.Tensor
 
 
-# Note: Use @torch.jit.script (not @torch.compile) for functions with data-dependent
-# loops like `for i in range(num)`. torch.compile recompiles for each unique loop
-# bound, causing massive CI slowdowns when tests use varying shapes/bin counts.
-@torch.jit.script
-def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:  # pragma: no cover
+def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:
     """Element-wise multi-dimensional linspace
 
     Replicates the bahaviour of numpy.linspace over all elements of multi-dimensional
@@ -64,10 +60,9 @@ def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:  # pragma: no cov
     return out
 
 
-@torch.jit.script
 def _low_memory_bin_reduction_counts(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-):  # pragma: no cover
+):
     """Computes low-memory bin counts
 
     This function calculates a low-memory bin count of the inputs tensor and adding the
@@ -108,10 +103,9 @@ def _low_memory_bin_reduction_counts(
     return counts
 
 
-@torch.jit.script
 def _high_memory_bin_reduction_counts(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes high-memory bin counts
 
     This function calculates a high-memory bin count of the inputs tensor and adding the
@@ -146,10 +140,9 @@ def _high_memory_bin_reduction_counts(
     return counts
 
 
-@torch.jit.script
 def _low_memory_bin_reduction_cdf(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes low-memory cumulative bin counts
 
     This function calculates a low-memory cumulative bin count of the inputs tensor and adding the
@@ -180,13 +173,12 @@ def _low_memory_bin_reduction_cdf(
     return counts
 
 
-@torch.jit.script
 def _high_memory_bin_reduction_cdf(
     inputs: torch.Tensor,
     bin_edges: torch.Tensor,
     counts: torch.Tensor,
     number_of_bins: int,
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes high-memory cumulative bin counts
 
     This function calculates a high-memory cumulative bin countof the inputs tensor and
