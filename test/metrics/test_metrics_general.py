@@ -222,6 +222,37 @@ def test_histogram(device, input_shape, rtol: float = 1e-3, atol: float = 1e-3):
     )
 
 
+def test_histogram_update_after_constant_batch(device):
+    """Bins have zero width at a point whose samples are all equal so far."""
+    first = torch.tensor(
+        [[0.0, 0.0, 5.0], [0.0, 1.5, 5.0], [0.0, 2.5, 5.0], [0.0, 4.0, 5.0]],
+        device=device,
+    )
+    second = torch.tensor([[0.0, 3.5, 1.0], [0.0, 9.0, 9.0]], device=device)
+
+    H = hist.Histogram([4, 3], bins=4, device=device)
+    H(first)
+    bin_edges, counts = H.update(second)
+
+    ends = torch.tensor([[0.0, 0.0, 1.0], [0.0, 9.0, 9.0]], device=device)
+    assert torch.allclose(bin_edges[[0, -1]], ends)
+    assert counts.T.tolist() == [
+        [0, 0, 0, 0, 0, 0, 0, 0, 6],  # still constant
+        [1, 1, 1, 2, 0, 0, 0, 0, 1],  # grows from 4 to 9 bins of width 1
+        [1, 0, 0, 0, 4, 0, 0, 0, 1],  # constant at 5, then from 1 to 9
+    ]
+
+
+def test_histogram_with_one_bin(device):
+    x = torch.arange(4.0, device=device)[:, None]
+    bin_edges, counts = hist.histogram(x, bins=1)
+    assert counts.tolist() == [[4]]
+
+    counts = torch.zeros_like(counts)
+    hist._low_memory_bin_reduction_counts(x, bin_edges, counts, 1)
+    assert counts.tolist() == [[4]]
+
+
 @pytest.mark.parametrize("module", [hist, crps])
 def test_module_loads_without_torchscript(module, monkeypatch):
     """PyTorch 2.16 removed ``torch.jit.script``."""

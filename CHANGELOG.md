@@ -296,6 +296,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   modules of `physicsnemo.metrics` import on PyTorch 2.16, which has no
   `torch.jit.script`. On GPUs, their results can differ by rounding, and a
   sample that lies on a bin edge can change bins.
+- Updating a histogram works when a grid point has been constant so far. It
+  raised a `RuntimeError` on CPUs, and on GPUs the bins could stop growing at
+  every point. A histogram with one bin now counts each sample once.
 - `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
   patched function, for example FLARE's learned global queries in
   `scaled_dot_product_attention` against token-sharded keys and values.
