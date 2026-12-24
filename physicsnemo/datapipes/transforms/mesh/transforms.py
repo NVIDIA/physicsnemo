@@ -54,6 +54,7 @@ from physicsnemo.mesh.calculus.measure import (
     scale_measures,
     set_point_measures,
 )
+from physicsnemo.mesh.fields import FieldSchema
 from physicsnemo.utils import weighted_multinomial
 
 
@@ -64,9 +65,9 @@ class ScaleMesh(MeshTransform):
     def __init__(
         self,
         factor: float | Float[torch.Tensor, ""],
-        transform_point_data: bool = False,
-        transform_cell_data: bool = False,
-        transform_global_data: bool = False,
+        transform_point_data: bool | TensorDict | FieldSchema = False,
+        transform_cell_data: bool | TensorDict | FieldSchema = False,
+        transform_global_data: bool | TensorDict | FieldSchema = False,
     ) -> None:
         super().__init__()
         self.factor = factor
@@ -153,9 +154,9 @@ class RotateMesh(MeshTransform):
         | Literal["x", "y", "z"]
         | None = None,
         center: Float[torch.Tensor, " spatial_dims"] | list | tuple | None = None,
-        transform_point_data: bool = False,
-        transform_cell_data: bool = False,
-        transform_global_data: bool = False,
+        transform_point_data: bool | TensorDict | FieldSchema = False,
+        transform_cell_data: bool | TensorDict | FieldSchema = False,
+        transform_global_data: bool | TensorDict | FieldSchema = False,
     ) -> None:
         super().__init__()
         self.angle = angle

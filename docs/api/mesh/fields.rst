@@ -223,8 +223,10 @@ Use the following guidelines to choose between similar tools:
   :func:`~physicsnemo.mesh.transformations.geometric.rotate`, or
   :func:`~physicsnemo.mesh.transformations.geometric.scale` with
   ``transform_point_data``, ``transform_cell_data``, or
-  ``transform_global_data``. These functions select fields by shape and do
-  not read a schema, so they treat every field as a true tensor.
+  ``transform_global_data``. Pass the schema itself to transform the fields it
+  declares, each by its own law, so a ``parity="odd"`` field also changes sign
+  under a reflection. With ``True`` or a ``dict`` of booleans, these functions
+  read each rank from the shape and treat every field as a true tensor.
 
 Summary
 -------

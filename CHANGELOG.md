@@ -117,6 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `surface_normals_point` against the sign of the vehicle's enclosed volume, since
   a wrong declaration reverses the pressure force without changing any field error.
   It raises for a watertight vehicle and warns for an open one.
+- `transform`, `rotate` and `scale` of `Mesh` and `DomainMesh`, and the mesh
+  datapipe transforms built on them, accept a `FieldSchema` for
+  `transform_point_data`, `transform_cell_data` and `transform_global_data`. It
+  selects the fields to transform, and `parity="odd"` fields such as vorticity
+  change sign under a reflection.
 
 ### Changed
 

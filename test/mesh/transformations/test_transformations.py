@@ -30,6 +30,9 @@ import numpy as np
 import pytest
 import torch
 
+from physicsnemo.datapipes.transforms.mesh import ScaleMesh
+from physicsnemo.mesh import DomainMesh
+from physicsnemo.mesh.fields import FieldSchema
 from physicsnemo.mesh.mesh import Mesh
 from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
 from physicsnemo.mesh.transformations.geometric import (
@@ -2055,3 +2058,144 @@ class TestSelectiveTransform:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestFieldSchemaTransforms:
+    """Fields transformed by the laws that a FieldSchema declares."""
+
+    @staticmethod
+    def _mesh(n_spatial_dims: int = 3, dtype: torch.dtype = torch.float32) -> Mesh:
+        mesh = Mesh(
+            points=torch.eye(3, n_spatial_dims, dtype=dtype),
+            cells=torch.tensor([[0, 1, 2]]),
+        )
+        generator = torch.Generator().manual_seed(0)
+        for name, rank in {"scalar": 0, "vector": 1, "tensor": 2}.items():
+            mesh.point_data[name] = torch.randn(
+                3, *[n_spatial_dims] * rank, dtype=dtype, generator=generator
+            )
+        return mesh
+
+    @pytest.mark.parametrize("n_spatial_dims", [2, 3])
+    @pytest.mark.parametrize("reflect", [False, True])
+    def test_odd_fields_gain_the_orientation_sign(self, n_spatial_dims, reflect):
+        """Odd fields follow the even law times the sign of the determinant."""
+        mesh = self._mesh(n_spatial_dims)
+        matrix = 2.0 * torch.eye(n_spatial_dims)
+        if reflect:
+            matrix[-1, -1] *= -1
+        ranks = {"scalar": 0, "vector": 1, "tensor": 2}
+        even = mesh.transform(matrix, transform_point_data=True).point_data
+        odd = mesh.transform(
+            matrix,
+            transform_point_data=FieldSchema.parse(
+                {k: {"rank": r, "parity": "odd"} for k, r in ranks.items()}
+            ),
+        ).point_data
+        declared_even = mesh.transform(
+            matrix,
+            transform_point_data=FieldSchema.parse(
+                {k: {"rank": r} for k, r in ranks.items()}
+            ),
+        ).point_data
+        for name in ranks:
+            torch.testing.assert_close(odd[name], (-1 if reflect else 1) * even[name])
+            torch.testing.assert_close(declared_even[name], even[name])
+
+    def test_curl_commutes_with_reflection(self):
+        """A cross product of vectors, declared odd, transforms with them."""
+        mesh = self._mesh()
+        a, b = torch.randn(2, 3, 3, generator=torch.Generator().manual_seed(1))
+        mesh.point_data["a"], mesh.point_data["b"] = a, b
+        mesh.point_data["axb"] = torch.linalg.cross(a, b)
+        schema = FieldSchema.parse(
+            {"a": {"rank": 1}, "b": {"rank": 1}, "axb": {"rank": 1, "parity": "odd"}}
+        )
+        out = mesh.scale(-1.0, transform_point_data=schema).point_data
+        torch.testing.assert_close(torch.linalg.cross(out["a"], out["b"]), out["axb"])
+
+    def test_undeclared_and_missing_fields(self):
+        """Undeclared fields stay as they are; absent declared ones are skipped."""
+        mesh = self._mesh()
+        mesh.point_data["features"] = torch.randn(3, 5)
+        schema = FieldSchema.parse({"vector": {"rank": 1}, "absent": {"rank": 1}})
+        out = mesh.scale(-1.0, transform_point_data=schema).point_data
+        torch.testing.assert_close(out["vector"], -mesh.point_data["vector"])
+        for name in ("scalar", "tensor", "features"):
+            assert torch.equal(out[name], mesh.point_data[name])
+        assert "absent" not in out
+
+    def test_nested_fields_match_their_full_name(self):
+        """A nested field is not confused with another of the same leaf name."""
+        mesh = self._mesh()
+        mesh.cell_data["omega"] = torch.ones(1)
+        mesh.cell_data["wake"] = {"omega": torch.ones(1)}
+        schema = FieldSchema.parse({"wake.omega": {"rank": 0, "parity": "odd"}})
+        out = mesh.scale(-1.0, transform_cell_data=schema).cell_data
+        assert out["omega"].item() == 1.0
+        assert out["wake", "omega"].item() == -1.0
+        assert mesh.cell_data["wake", "omega"].item() == 1.0  # input untouched
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_sign_survives_determinant_underflow(self, dtype):
+        """A determinant that underflows to zero still gives its sign."""
+        mesh = self._mesh(dtype=dtype)
+        schema = FieldSchema.parse({"scalar": {"rank": 0, "parity": "odd"}})
+        matrix = torch.diag(torch.tensor([-1e-3] * 3, dtype=dtype))
+        if dtype != torch.float16:
+            matrix = matrix * 1e-15
+            assert matrix.float().det() == 0
+        out = mesh.transform(
+            matrix, transform_point_data=schema, assume_invertible=False
+        )
+        assert torch.equal(out.point_data["scalar"], -mesh.point_data["scalar"])
+
+    def test_errors(self):
+        """Wrong ranks, integer odd fields and non-square matrices raise."""
+        mesh = self._mesh()
+        mesh.point_data["index"] = torch.arange(3)
+        for spec, match in (
+            ({"vector": {"rank": 0}}, "declares rank 0"),
+            ({"index": {"rank": 0, "parity": "odd"}}, "odd parity"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                mesh.scale(-1.0, transform_point_data=FieldSchema.parse(spec))
+        with pytest.raises(ValueError, match="square matrix"):
+            mesh.transform(
+                torch.eye(3)[:2],
+                transform_point_data=FieldSchema.parse(
+                    {"scalar": {"rank": 0, "parity": "odd"}}
+                ),
+            )
+
+    def test_domain_mesh_and_datapipe_transform(self):
+        """DomainMesh and ScaleMesh apply one schema to every component."""
+        interior, wall = self._mesh(), self._mesh()
+        del wall.point_data["scalar"]  # a boundary may lack a declared field
+        domain = DomainMesh(
+            interior=interior,
+            boundaries={"wall": wall},
+            global_data={"spin": torch.tensor([0.0, 0.0, 1.0])},
+        )
+        points = FieldSchema.parse(
+            {"scalar": {"rank": 0, "parity": "odd"}, "vector": {"rank": 1}}
+        )
+        spin = FieldSchema.parse({"spin": {"rank": 1, "parity": "odd"}})
+        transform = ScaleMesh(
+            -1.0, transform_point_data=points, transform_global_data=spin
+        )
+        out = transform.apply_to_domain(domain)
+        torch.testing.assert_close(
+            out.global_data["spin"], torch.tensor([0.0, 0.0, 1.0])
+        )
+        torch.testing.assert_close(
+            out.interior.point_data["scalar"], -interior.point_data["scalar"]
+        )
+        for part, source in (
+            (out.interior, interior),
+            (out.boundaries["wall"], wall),
+            (transform(interior), interior),
+        ):
+            torch.testing.assert_close(
+                part.point_data["vector"], -source.point_data["vector"]
+            )

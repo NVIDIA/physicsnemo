@@ -23,6 +23,7 @@ import torch
 from jaxtyping import Bool, Float
 from tensordict import TensorClass, TensorDict
 
+from physicsnemo.mesh.fields import FieldSchema
 from physicsnemo.mesh.mesh import (
     Mesh,
     _requested_dtype,
@@ -514,9 +515,9 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
         | Literal["x", "y", "z"]
         | None = None,
         center: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
-        transform_point_data: bool | TensorDict = False,
-        transform_cell_data: bool | TensorDict = False,
-        transform_global_data: bool | TensorDict = False,
+        transform_point_data: bool | TensorDict | FieldSchema = False,
+        transform_cell_data: bool | TensorDict | FieldSchema = False,
+        transform_global_data: bool | TensorDict | FieldSchema = False,
         assume_valid_axis: bool = False,
     ) -> "DomainMesh":
         r"""Rotate all meshes in the domain about an axis.
@@ -534,13 +535,15 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
             Rotation axis vector, shape :math:`(D_s,)`. Use ``None`` for 2D.
         center : torch.Tensor or Sequence[float], optional
             Center point for rotation, shape :math:`(D_s,)`.
-        transform_point_data : bool or TensorDict
+        transform_point_data : bool or TensorDict or FieldSchema
             Controls transformation of ``point_data`` fields. ``True``
             transforms all compatible fields; a ``TensorDict`` (or
-            ``dict``) with scalar bool leaves selects specific fields.
-        transform_cell_data : bool or TensorDict
+            ``dict``) with scalar bool leaves selects specific fields, and
+            a ``FieldSchema`` selects the fields it declares and applies
+            their parity.  See :meth:`Mesh.transform`.
+        transform_cell_data : bool or TensorDict or FieldSchema
             Same semantics, for ``cell_data``.
-        transform_global_data : bool or TensorDict
+        transform_global_data : bool or TensorDict or FieldSchema
             Same semantics, for each mesh's ``global_data`` and the
             domain-level :attr:`global_data`.
         assume_valid_axis : bool, optional
@@ -594,9 +597,9 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
         self,
         factor: float | Float[torch.Tensor, " n_spatial_dims"],
         center: Float[torch.Tensor, " n_spatial_dims"] | Sequence[float] | None = None,
-        transform_point_data: bool | TensorDict = False,
-        transform_cell_data: bool | TensorDict = False,
-        transform_global_data: bool | TensorDict = False,
+        transform_point_data: bool | TensorDict | FieldSchema = False,
+        transform_cell_data: bool | TensorDict | FieldSchema = False,
+        transform_global_data: bool | TensorDict | FieldSchema = False,
         assume_invertible: bool | None = None,
     ) -> "DomainMesh":
         r"""Scale all meshes in the domain by specified factor(s).
@@ -611,13 +614,15 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
             Scale factor (scalar) or per-dimension factors, shape :math:`(D_s,)`.
         center : torch.Tensor or Sequence[float], optional
             Center point for scaling, shape :math:`(D_s,)`.
-        transform_point_data : bool or TensorDict
+        transform_point_data : bool or TensorDict or FieldSchema
             Controls transformation of ``point_data`` fields. ``True``
             transforms all compatible fields; a ``TensorDict`` (or
-            ``dict``) with scalar bool leaves selects specific fields.
-        transform_cell_data : bool or TensorDict
+            ``dict``) with scalar bool leaves selects specific fields, and
+            a ``FieldSchema`` selects the fields it declares and applies
+            their parity.  See :meth:`Mesh.transform`.
+        transform_cell_data : bool or TensorDict or FieldSchema
             Same semantics, for ``cell_data``.
-        transform_global_data : bool or TensorDict
+        transform_global_data : bool or TensorDict or FieldSchema
             Same semantics, for each mesh's ``global_data`` and the
             domain-level :attr:`global_data`.
         assume_invertible : bool or None, optional
@@ -680,9 +685,9 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
     def transform(
         self,
         matrix: Float[torch.Tensor, "new_n_spatial_dims n_spatial_dims"],
-        transform_point_data: bool | TensorDict = False,
-        transform_cell_data: bool | TensorDict = False,
-        transform_global_data: bool | TensorDict = False,
+        transform_point_data: bool | TensorDict | FieldSchema = False,
+        transform_cell_data: bool | TensorDict | FieldSchema = False,
+        transform_global_data: bool | TensorDict | FieldSchema = False,
         assume_invertible: bool | None = None,
         assume_similarity: bool | None = None,
     ) -> "DomainMesh":
@@ -697,13 +702,15 @@ class DomainMesh(TensorClass, metaclass=_DomainMeshTensorClassMeta):
         matrix : torch.Tensor
             Transformation matrix, shape :math:`(S', S)`. Each mesh applies
             it in the dtype of its own points.
-        transform_point_data : bool or TensorDict
+        transform_point_data : bool or TensorDict or FieldSchema
             Controls transformation of ``point_data`` fields. ``True``
             transforms all compatible fields; a ``TensorDict`` (or
-            ``dict``) with scalar bool leaves selects specific fields.
-        transform_cell_data : bool or TensorDict
+            ``dict``) with scalar bool leaves selects specific fields, and
+            a ``FieldSchema`` selects the fields it declares and applies
+            their parity.  See :meth:`Mesh.transform`.
+        transform_cell_data : bool or TensorDict or FieldSchema
             Same semantics, for ``cell_data``.
-        transform_global_data : bool or TensorDict
+        transform_global_data : bool or TensorDict or FieldSchema
             Same semantics, for each mesh's ``global_data`` and the
             domain-level :attr:`global_data`.
         assume_invertible : bool or None, optional

@@ -119,7 +119,9 @@ vector and tensor fields with the mesh, pass ``transform_point_data``,
 every field. Scalar fields stay unchanged, and a field whose trailing sizes do
 not all equal the spatial dimension raises ``ValueError``. When the data also
 holds other channels, such as a ``(n_points, 5)`` feature array on a 3D mesh,
-pass a ``dict`` of booleans that selects fields by name. For more information,
+pass a ``dict`` of booleans that selects fields by name. To transform
+pseudotensors such as vorticity correctly under a reflection, pass a
+:class:`~physicsnemo.mesh.fields.FieldSchema` instead. For more information,
 refer to :doc:`fields`. :func:`translate` does not change data.
 
 Topology caches carry over to the new mesh. Cached cell areas, normals, and
