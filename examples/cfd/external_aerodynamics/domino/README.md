@@ -550,6 +550,8 @@ The DoMINO model can be evaluated directly on unknown STLs using the pre-trained
 
 2. Specify the STL paths, velocity inlets, stencil size and model checkpoint
  path in the script.
+ Set `data.volume_sample_from_disk=false`: STL files don't support it, and
+ the script samples the volume points itself.
 
 3. The volume predictions are carried out on points sampled in a bounding box around STL.
 

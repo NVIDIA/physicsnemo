@@ -549,6 +549,14 @@ if PV_AVAILABLE:
 
             return self.fill_optional_keys(return_data)
 
+        def read_file_attributes(
+            self, filename: pathlib.Path
+        ) -> dict[str, torch.Tensor]:
+            """
+            VTK files don't provide attributes. Returning nothing.
+            """
+            return {}
+
         def read_file_sharded(
             self, filename: pathlib.Path, parallel_rank: int, parallel_size: int
         ) -> tuple[dict[str, torch.Tensor], dict[str, ShardTensorSpec]]:
