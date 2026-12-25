@@ -230,6 +230,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The DoMINO example's `inference_on_stl.py` runs again, and it and
+  `benchmark_dataloader.py` now work on a single GPU, where they raised an
+  `AttributeError`. `inference_on_stl.py` also computes the STL triangle centers
+  from the three vertices; it used to average the x, y and z coordinates of each
+  vertex.
+- `CAEDataset` can read directories of STL files again. Creating the reader
+  raised a `TypeError`.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.
