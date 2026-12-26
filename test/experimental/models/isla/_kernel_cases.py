@@ -79,12 +79,14 @@ def _to(x, device, dtype):
     return x
 
 
-def _basis_step(basis, plan, geometry, seed, autocast=False, weights=False):
+def _basis_step(
+    basis, plan, geometry, seed, autocast=False, weights=False, dtype=torch.bfloat16
+):
     """The chunked basis of every pair from the plan, and its MLP's gradients for the
-    basis gradient ``seed``."""
+    basis gradient ``seed`` (under ``dtype`` autocast with ``autocast``)."""
     basis.zero_grad(set_to_none=True)
     dev = geometry["query_r"].device.type
-    with torch.autocast(dev, dtype=torch.bfloat16, enabled=autocast):
+    with torch.autocast(dev, dtype=dtype, enabled=autocast):
         w = tree_read.fused_basis.mlp_weights(basis) if weights else None
         out = tree_read._chunked_basis_from_plan(
             basis, plan, 0, int(plan.qi.shape[0]), 0, 0, geometry, w
@@ -164,11 +166,11 @@ def tree_read_pairs(basis: _KernelBasis, **inputs) -> TreeReadPairs:
     return walk_range_pairs(basis, tree_read_walk(**inputs))
 
 
-def point_pairs(forest, points, walk="auto"):
+def point_pairs(forest, points):
     """Every point's list ``(qi, si, n_node)`` of ``forest`` for points in the case's
     coordinates: :meth:`~physicsnemo.experimental.models.isla._tree_read.BoundaryForest.frame_pairs`
     of :meth:`~physicsnemo.experimental.models.isla._tree_read.BoundaryForest.frame_points`."""
-    return forest.frame_pairs(forest.frame_points(points), walk)
+    return forest.frame_pairs(forest.frame_points(points))
 
 
 def node_cells(forest, nodes):
@@ -192,7 +194,33 @@ if HAS_TRITON:
         inv = _invariants(qi, si, msk, qr_ptr, qn_ptr, qw_ptr, sr_ptr, sn_ptr, sv_ptr, g_ptr, eps, D, K, PB, GP, BLOCK)
         cc = tl.arange(0, GP)
         tl.store(out_ptr + p[:, None] * G + cc[None, :], inv, mask=msk[:, None] & (cc < G)[None, :])
+
+    #: The table load the fused basis kernels use on this platform (``_fused_basis._PTX``).
+    PTX = tl.constexpr(fused_basis._PTX)
+
+    @triton.jit
+    def _gelu_kernel(x_ptr, ftab_ptr, fgtab_ptr, out_ptr, BLOCK: tl.constexpr):
+        """The fused basis's in-kernel GELU of 16-bit ``x``, its backward's GELU and its
+        factor, as float32 triples (:func:`kernel_gelu`)."""
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + i)
+        a, g = fused_basis._gelu_and_grad(x, fgtab_ptr, True, PTX)
+        tl.store(out_ptr + 3 * i, fused_basis._gelu(x, ftab_ptr, True, PTX).to(tl.float32))
+        tl.store(out_ptr + 3 * i + 1, a)
+        tl.store(out_ptr + 3 * i + 2, g)
     # fmt: on
+
+
+def kernel_gelu(dtype):
+    """The fused basis kernels' GELU at every value of the 16-bit ``dtype`` on CUDA,
+    read from its tables as the kernels read them: ``(x, forward GELU, backward GELU,
+    backward factor)``, the last three float32."""
+    dev = torch.device("cuda")
+    f, fg = fused_basis._gelu_tables(dev, dtype)
+    x = torch.arange(1 << 16, dtype=torch.int32, device=dev).to(torch.int16).view(dtype)
+    out = torch.empty(1 << 16, 3, device=dev)
+    _gelu_kernel[(64,)](x, f, fg, out, BLOCK=1024)
+    return (x, *out.unbind(1))
 
 
 def pair_invariants(qi, si, q_off, s_off, geometry):

@@ -14,21 +14,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA (Invariant Slice Attention): an E(d)-equivariant soft-slice transformer
+r"""ISLA (Invariant Slice Attention): an E(d)-equivariant soft-slice transformer
 for steady boundary-value PDE surrogates.
 
 ISLA uses the mesh-native API (boundary Meshes in, a point-cloud Mesh out), with
 named inputs and outputs of declared tensor rank
 (:class:`~physicsnemo.mesh.fields.RankSpec` and
-:class:`~physicsnemo.mesh.fields.FieldSchema`). The network is exactly covariant
-by construction. The full model is exactly covariant, up to roundoff, when the
-boundary's canonical frame is unique and not close to a tie. At a tie a surface
-task stays exact, and an interior task is exact only with every boundary cell a
-token, the exact read and a closed boundary. See
-:mod:`physicsnemo.experimental.models.isla.model`, *Where the covariance is
-exact*."""
+:class:`~physicsnemo.mesh.fields.FieldSchema`). Its outputs follow rotations,
+reflections and translations of the input exactly, up to roundoff, except on some
+symmetric or nearly symmetric boundaries
+(:mod:`physicsnemo.experimental.models.isla.model`, *Where the covariance is
+exact*)."""
 
+from physicsnemo.experimental.models.isla._fallback import (
+    ISLAFallbackWarning,
+    ISLAReferencePathWarning,
+)
 from physicsnemo.experimental.models.isla._scales import case_scales
 from physicsnemo.experimental.models.isla.model import ISLA, QueryChunks
 
-__all__ = ["ISLA", "QueryChunks", "case_scales"]
+__all__ = [
+    "ISLA",
+    "QueryChunks",
+    "case_scales",
+    "ISLAFallbackWarning",
+    "ISLAReferencePathWarning",
+]

@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
+  a neighbor graph to use instead of the mesh's own, such as a
+  k-nearest-neighbor graph on a point cloud. It and
+  `compute_gradient_cells_lsq` take `implementation=` to choose PyTorch or Warp.
 - Migrates HealDA `ZarrLoader` remote reads and `s3://` downloads in
   `physicsnemo.core.filesystem` from fsspec/s3fs to GIL-free obstore.
 - `torch.amp.GradScaler` no longer makes the CPU wait for the GPU at every fp16
@@ -29,6 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every step without stalling the next one. It packs each call's scalars into
   one buffer, can average them across ranks, and copies them to the host in
   one transfer.
+- ISLA can read prior fields (`prior_schema`), a known approximation of the
+  solution at its prediction points, and predict an output as its prior plus
+  a learned correction (`prior_residual`), optionally with a learned gain per
+  case (`prior_affine`), so that the network learns only the difference.
+- ISLA's `query_chunk_pairs="auto"` and `QueryChunks.spans(max_bytes=...)`
+  size the chunks of prediction points by the memory the GPU can still give,
+  so a large case predicts without choosing a chunk size by hand.
+- `ISLA.query_chunks(ready=...)` runs a training step's parameter-free start
+  on a second CUDA stream, and `QueryChunks.for_model` lets the members of an
+  ensemble share one case's preparation.
+- `ISLA.resolved_kernels` reports whether each accelerated region ran its fast
+  path or its reference, and on CUDA a reference path warns once with its
+  reason (`ISLAReferencePathWarning`).
 - Domain-parallel SDPA with replicated queries and sharded keys/values now uses
   flash attention where PyTorch can run it (fp16/bf16 on CUDA), which speeds up
   sharded FLARE training.
@@ -56,17 +73,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trains ISLA on SHIFT-SUV with the faces of its CFD box as boundaries, through
   the new model-config key `dataset_prepend_transforms`. Other models' SHIFT-SUV
   samples are unchanged.
+- Unified external aero recipe: the new `isla_surface_highlift` config trains
+  ISLA on HiLift with its hemisphere far field as `inlet` and `outlet`, built
+  from constants and split by each case's freestream. Other models' HiLift
+  samples are unchanged.
+- Unified external aero recipe: `isla_surface_highlift` also reads HiLift's
+  symmetry plane `y = 0`, so ISLA sees the flow domain's whole boundary. Build
+  the plane into each case once with `tools/build_symmetry_plane.py`.
 - Adds `physicsnemo.optim.ExponentialMovingAverage`, an average of a model's
   weights over a fixed number of steps (`decay`) or a fixed fraction of the run
   so far (`relative_std`), that checkpoints as a file of its own next to the
   model's. The unified external aero recipe uses it for `training.ema_decay` or
   `training.ema_relative_std`, off by default.
+- Unified external aero recipe: the new `drivaer_ml_surface_by_area` dataset
+  scores models that use `drivaer_ml_surface` on cells drawn in proportion to
+  their area. This shows how much a model's error depends on the mesher's point
+  density.
 - Unified external aero recipe: `tools/convert_airfrans.py` converts a user's
   AirfRANS download into `DomainMesh` case files with the airfoil and far
   field as boundaries, the freestream values and the dataset's split manifest.
+- Unified external aero recipe: `tools/convert_highlift.py` converts a user's
+  HiLiftAeroML download into the surface case files that `dataset=highlift_surface`
+  reads. Before, the public release gave that dataset no files to read.
 - Adds the experimental `physicsnemo.experimental.models.s2transformer.S2Transformer`,
   a spherical transformer built on torch-harmonics attention. It needs the
   optional `torch_harmonics>=0.9.3` package, installed separately.
+- Unified external aero recipe: `FixedRandomPose` scores any model on cases
+  turned to poses it was not trained in, each drawn from the case's name so
+  that every run sees the same poses. The new run key
+  `dataset_protocol_transforms` adds it, and the README's "Posed evaluation"
+  gives the command.
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
@@ -74,9 +110,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `physicsnemo.metrics.general.ensemble_metrics`. Like `Mean` and `Variance`,
   they accumulate over ensemble batches via `__call__` / `update` /
   `finalize` and all-reduce across ranks when distributed is initialized.
+- Unified external aero recipe: a dataset file's `metric_spatial_dims` caps the
+  per-axis metric keys. AirfRANS sets it to 2, since a relative error of its zero
+  z velocity is meaningless.
+- `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`
+  integrates surface pressure and skin-friction coefficients into drag, lift,
+  side and moment coefficients on a `physicsnemo.mesh` surface, on the device.
+  The unified external aero recipe now computes its force coefficients with it.
+- Unified external aero recipe: `infer.py` now checks the dataset's
+  `surface_normals_point` against the sign of the vehicle's enclosed volume, since
+  a wrong declaration reverses the pressure force without changing any field error.
+  It raises for a watertight vehicle and warns for an open one.
 
 ### Changed
 
+- Mesh LSQ point gradients, and the derivative, divergence, and curl functions
+  built on them, run on Warp by default for volumes and planar meshes that are
+  not `float64`, where it is faster and gives the same answer.
+  `physicsnemo.mesh.functional.mesh_lsq_gradient` (and its deprecated
+  `physicsnemo.nn.functional` alias) follows the same rule, so
+  `float64` inputs and `weight_power` other than 2 now run on PyTorch.
+- `index_select` and integer-tensor indexing along a `ShardTensor`'s sharded
+  dimension no longer block the host to copy the shard boundaries to the GPU.
 - `physicsnemo.optim.CombinedOptimizer.state_dict()` returns the standard
   `{"state", "param_groups"}` format instead of `{"optimizers": [...]}`, so
   `save_checkpoint` and `load_checkpoint` round-trip it under FSDP2, and a
@@ -88,6 +143,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log their values, so the datapipe's prefetch overlaps compute. The logged
   `step_time_s` now includes waits for the GPU inside the step and reads
   higher, so compare speed by epoch wall time per step.
+- ISLA learns a gain on each output, the exponential of a linear map of the
+  state, so an output's scale can vary by orders of magnitude between cases.
+- ISLA's interior task adds to each even-parity vector output the boundary
+  positions, normals and vector inputs that its boundary read averages, weighted
+  pair by pair, so the boundary's overall symmetry does not fix those outputs'
+  directions.
+- ISLA's interior task reads each slice anchor's distance without a pole at the
+  anchor, so a prediction point at an anchor gets a finite input.
+- ISLA's interior task reads at each prediction point a direction that turns
+  continuously on the convex side of the boundary's edges and vertices and
+  between its separate pieces.
+- ISLA's interior task reads the boundary through trees built from each
+  cluster's own cells' positions and normals, so for the same drawn cells the
+  read does not depend on how the boundary is oriented, up to rounding. At
+  exact ties (symmetric boundaries, uniform grid patches such as a box's faces)
+  the trees, and so the outputs at `tree_read_theta > 0`, can differ between
+  poses and between CPU and CUDA.
+- ISLA's slice blocks use the tanh approximation of GELU in their MLPs.
+- ISLA falls back to each accelerated path's reference, with one
+  `ISLAFallbackWarning`, where the installed packages cannot build it, so a new
+  release leaves ISLA working instead of stopping it.
+- In prediction, a case's chunks of ISLA prediction points build the
+  boundary's search structures once where memory allows, so a chunk no longer
+  repeats that work, with the same outputs.
+- ISLA refuses model files of any other version, PhysicsNeMo 2.3.0's
+  included: read them with the code they were trained with.
 - `physicsnemo.mesh` now finds connected components with a union-find in Warp
   that never waits for the GPU, on CPU too. Point merging, repair and
   validation give the same results, faster on GPU, while dense graphs can run
@@ -102,6 +183,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scheduler@training.scheduler=step_lr` to keep StepLR or to resume a StepLR
   run, and `training.scheduler_update_mode=epoch` to resume an earlier
   `warmup_cosine` run.
+- `FLARE` and `FLARE++` attention and GeoTransolver's `GALE_FA`
+  self-attention run faster on large point clouds, on one GPU and with
+  `ShardTensor`: their encode and decode passes split the points into chunks
+  that run as extra heads, which keeps the GPU busy when there are few latent
+  queries. With `ShardTensor`, SDPA with sharded queries and short replicated
+  keys and values is chunked the same way for all models. Domain-parallel
+  SDPA with replicated queries and sharded
+  keys/values uses the same chunked encode, on cuDNN or flash attention when
+  PyTorch picks them for plain SDPA, and on memory-efficient attention
+  otherwise (even where PyTorch would pick the math backend).
 - Unified external aero recipe: training freezes the garbage collector's
   survivors once, after the first epoch, so later full collections skip the
   long-lived objects and no longer stall every DDP rank.
@@ -111,17 +202,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: the `l2` metrics now use the library's
   `relative_l2`, so `eps` floors the summed squared target. Only logged metrics
   of all-zero or near-zero targets change, not training.
+- Unified external aero recipe: a NaN in any surface cell now gives that
+  sample NaN force coefficients, where it used to skip the cell. The force
+  summary leaves such samples out, as the field metrics do, and counts them.
 
 ### Deprecated
 
+- Mesh functionals moved from `physicsnemo.nn.functional` to
+  `physicsnemo.mesh.functional` (pure `torch.Tensor` interfaces, alongside
+  `Mesh`-level operations in the corresponding `physicsnemo.mesh` submodules),
+  so that `physicsnemo.mesh` can become its own library. Their old names in
+  `physicsnemo.nn.functional` and its `derivatives` and `geometry` subpackages
+  still work but emit `LegacyFeatureWarning`. Deeper module paths, such as
+  `physicsnemo.nn.functional.geometry.deform`, no longer import.
+- `physicsnemo.metrics.cae.cfd.compute_force_coefficients` is deprecated in
+  favor of
+  `physicsnemo.metrics.cae.surface_forces.surface_force_moment_coefficients`,
+  which also gives moments and runs on a `physicsnemo.mesh` surface on any
+  device. It still works and warns.
+
 ### Removed
 
+- The deprecated `physicsnemo.experimental.models.flare` and
+  `physicsnemo.experimental.nn.flare_attention` modules, and the `FLARE` name in
+  `physicsnemo.experimental.nn`. FLARE has been in `physicsnemo.models.flare`
+  and `physicsnemo.nn` since 2.2.0; import it from there. Saved FLARE
+  checkpoints still load.
 - The `transformer_models` external aerodynamics example drops its unused
   `deprecated/` folder and `src/preprocess.py`, which nothing imported.
   `src/inference_on_vtk.py` replaces the old `inference_on_vtp.py`.
 
 ### Fixed
 
+- The Warp backend of the mesh least-squares gradient now works with
+  `torch.compile` through its backward pass, and gives second derivatives that
+  agree with its first derivatives.
+- `physicsnemo.domain_parallel` now registers the `ShardTensor` op handlers
+  without CUDA too. On CPU, ops on uneven shards fell back to `DTensor`, which
+  raised or returned wrong results such as a wrong `mean()`.
+- The Warp backend of `physicsnemo.nn.functional.radius_search` uses less memory when
+  there are more queries than points. It used to reserve hash grid memory for every
+  query.
+- `physicsnemo.nn.functional.radius_search` now supports backward passes through
+  the Warp backend for `bfloat16`, `float16`, and `float64` points. It used to
+  raise a `RuntimeError`.
+- `physicsnemo.mesh.io.from_pyvista` now fans a polygon that VTK splits into no
+  triangle at all, as it already fans the polygons VTK splits wrongly. It used
+  to refuse the whole mesh, as on some public HiLiftAeroML surfaces.
+- `from_pyvista` needs much less time and memory to check VTK's polygon splits on
+  surfaces of millions of polygons, with the same output. The check now runs a few
+  thousand polygons at a time.
 - `load_checkpoint` loads optimizers whose parameters hold different state
   keys, such as a `CombinedOptimizer` of Muon and AdamW, on the FSDP2 and
   DTensor paths that pre-fill the optimizer state. It failed with
@@ -146,6 +276,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On macOS it could split the face's edges instead.
 - `Mesh.cell_normals` and `Mesh.point_normals` compile with `fullgraph=True`
   on Python 3.11.
+- The backward passes of ISLA's fused kernels raise under
+  `create_graph=True`, where they left out second-order terms and so gave
+  wrong second derivatives without a word. With `reference_kernels = True`
+  ISLA gives second derivatives in its prediction points and parameters,
+  through its geometry too.
+- ISLA's routing prototypes read the magnitude of each block's learned gain,
+  so a gain trained negative no longer puts a pole in them.
 - ISLA's tree read at `tree_read_theta > 0` now passes gradients with respect
   to the boundary's vertices through its clusters, which shape sensitivities
   need. Predictions and training are unchanged.
@@ -158,6 +295,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly. `transform` now raises a `ValueError` for a matrix whose
   dtype differs from the points' dtype, and for a vector or tensor field of an
   integer or boolean dtype, where the matrix product raised a `RuntimeError`.
+- Fix an ONNX export type error in Transolver and GeoTransolver.
 - `torch.compile` now works when a plain tensor meets a `ShardTensor` in a
   patched function, for example FLARE's learned global queries in
   `scaled_dot_product_attention` against token-sharded keys and values.
@@ -185,6 +323,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restores physical scale and position, so predictions sit where the input case
   does, not centered at the origin. The dataset configs store each case's
   `CenterMesh` center, and a dataset without it stays centered.
+- Unified external aero recipe: an explicit `force_coefficients.moment_center` is now a
+  point in the case files' coordinates, so each sample's centering no longer moves it.
+  The default, `null`, keeps moments about the centered origin.
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
@@ -216,7 +357,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation with interacting surface/volume anchors, reusable query
   contexts, input scaling and chunked forward decoding, and a finite-difference
   vorticity helper that undoes coordinate and velocity scaling.
-
 - `physicsnemo.mesh.sampling.sample_cells_systematic` draws a fixed number of
   a mesh's cells with probability proportional to their measure, with
   Horvitz-Thompson weights for unbiased sums. The sample is spread over the

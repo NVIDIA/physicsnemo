@@ -16,30 +16,15 @@
 
 """Unit tests for `src/forces.py` (integrated force / moment coefficients).
 
-The physics is pinned on a closed tetrahedron, where the answer is
-analytic:
-
-- A uniform pressure coefficient over a *closed* surface yields zero net
-  pressure force (the closed-surface identity :math:`\\oint \\mathbf{n}\\,dA = 0`),
-  so CD/CL/CS are all ~0 -- this also confirms the normals are
-  consistently oriented. It does not pin the sign of the pressure force:
-  a non-uniform :math:`C_p = [1, 2, 3, 4]` does, with the force
-  :math:`-\\sum C_p\\,\\mathbf{n}\\,A = (-8, -4, 0)`.
-- A uniform skin-friction coefficient :math:`C_f = [c, 0, 0]` integrates
-  to a force :math:`[c \\cdot A_\\text{total}, 0, 0]`, so with the flow
-  along x the drag is :math:`c \\cdot A_\\text{total}` and lift/side are 0.
-  That holds when the wall shear stress acts on the body; when it acts on
-  the fluid, the force on the body has the opposite sign.
-- A surface wound inward, declared as such, gives the same coefficients as
-  the same surface wound outward. Undeclared, its pressure force has the
-  opposite sign.
-
-The rest pins the config/aggregation glue (`build_axis_frame`,
-`surface_force_fields`, `ForceContext`, `ForceAccumulator`).
+The integrals and sign conventions themselves are pinned in
+`test/metrics/test_surface_forces.py`. These tests pin the recipe's glue: the
+dataset YAML conventions and their mapping to signs, `surface_force_fields`,
+`ForceContext` and `ForceAccumulator`.
 """
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import forces
@@ -48,10 +33,13 @@ import torch
 from conftest import make_surface_domain_mesh, make_volume_domain_mesh
 from datasets import apply_model_config, load_dataset_config
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from physicsnemo.datapipes.transforms.mesh import FlipBoundaryOrientation
 from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.mesh.calculus.measure import scale_measures
+from physicsnemo.mesh.calculus import set_cell_measures
+from physicsnemo.mesh.primitives.surfaces import hemisphere, sphere_icosahedral
+from physicsnemo.metrics.cae.surface_forces import surface_force_moment_coefficients
 
 
 def _closed_tetrahedron() -> Mesh:
@@ -62,7 +50,7 @@ def _closed_tetrahedron() -> Mesh:
     faces = torch.tensor([[1, 3, 2], [0, 2, 3], [0, 3, 1], [0, 1, 2]])
     mesh = Mesh(points=verts, cells=faces)
     ### Guard the winding convention: every normal must point away from the
-    ### origin-centered body, or the pressure-force sign tests are invalid.
+    ### origin-centered body, or the orientation tests are invalid.
     assert ((mesh.cell_normals * mesh.cell_centroids).sum(-1) > 0).all()
     return mesh
 
@@ -73,92 +61,12 @@ _COMMON = dict(
     moment_center=torch.zeros(3),
     reference_area=1.0,
     reference_length=1.0,
-    length_scale=1.0,
 )
 
 
 ### ---------------------------------------------------------------------------
-### Physics
+### Conventions
 ### ---------------------------------------------------------------------------
-
-
-def test_uniform_pressure_on_closed_surface_is_zero_force():
-    """Uniform Cp over a closed surface -> ~zero net pressure force and moment."""
-    vehicle = _closed_tetrahedron()
-    n = vehicle.n_cells
-    res = forces.force_moment_coefficients(
-        vehicle, torch.ones(n), torch.zeros(n, 3), **_COMMON
-    )
-    ### The closed-surface identity (integral of n dA = 0) covers the
-    ### moments too, so all six coefficients vanish.
-    for key in forces.COEFFICIENT_NAMES:
-        assert abs(res[key]) < 1e-4, f"{key}={res[key]} should be ~0 for a closed body"
-
-
-def test_uniform_shear_gives_drag_equal_to_c_times_area():
-    """Uniform Cf=[c,0,0] -> CD = c * total_area, zero lift/side."""
-    vehicle = _closed_tetrahedron()
-    n = vehicle.n_cells
-    area_total = float(vehicle.cell_areas.sum())
-    c = 2.0
-    cf = torch.tensor([[c, 0.0, 0.0]]).repeat(n, 1)
-    res = forces.force_moment_coefficients(vehicle, torch.zeros(n), cf, **_COMMON)
-    assert res["CD"] == pytest.approx(c * area_total, abs=1e-3)
-    assert abs(res["CL"]) < 1e-4 and abs(res["CS"]) < 1e-4
-
-
-def test_wall_shear_on_the_fluid_gives_the_opposite_friction_force():
-    """A stress on the fluid along -x (OpenFOAM's sign) is a drag along +x."""
-    vehicle = _closed_tetrahedron()
-    n = vehicle.n_cells
-    area_total = float(vehicle.cell_areas.sum())
-    c = 2.0
-    ### The wall pulls the fluid upstream, so the fluid pulls the body downstream.
-    cf_on_fluid = torch.tensor([[-c, 0.0, 0.0]]).repeat(n, 1)
-    res = forces.force_moment_coefficients(
-        vehicle, torch.zeros(n), cf_on_fluid, **_COMMON, wall_shear_acts_on="fluid"
-    )
-    assert res["CD"] == pytest.approx(c * area_total, abs=1e-3)
-    assert abs(res["CL"]) < 1e-4 and abs(res["CS"]) < 1e-4
-
-    ### The pressure force does not depend on the wall-shear side.
-    cp = torch.arange(n, dtype=torch.float32)
-    on_body = forces.force_moment_coefficients(
-        vehicle, cp, torch.zeros(n, 3), **_COMMON
-    )
-    on_fluid = forces.force_moment_coefficients(
-        vehicle, cp, torch.zeros(n, 3), **_COMMON, wall_shear_acts_on="fluid"
-    )
-    assert on_body == on_fluid
-
-
-def test_inward_normals_declared_give_the_outward_result():
-    """A surface wound inward integrates like its outward twin once declared."""
-    outward = _closed_tetrahedron()
-    ### Swapping two vertices of every face reverses the winding.
-    inward = Mesh(points=outward.points, cells=outward.cells[:, [0, 2, 1]])
-    assert ((inward.cell_normals * inward.cell_centroids).sum(-1) < 0).all()
-
-    n = outward.n_cells
-    cp = torch.arange(1, n + 1, dtype=torch.float32)
-    cf = torch.tensor([[2.0, -1.0, 0.5]]).repeat(n, 1)
-    reference = forces.force_moment_coefficients(outward, cp, cf, **_COMMON)
-    declared = forces.force_moment_coefficients(
-        inward, cp, cf, **_COMMON, surface_normals_point="inward"
-    )
-    undeclared = forces.force_moment_coefficients(inward, cp, cf, **_COMMON)
-    ### The friction part does not depend on the orientation; without the
-    ### declaration only the pressure part changes sign.
-    friction = forces.force_moment_coefficients(outward, torch.zeros(n), cf, **_COMMON)
-    ### This pins the sign of the pressure force itself: for Cp = [1, 2, 3, 4]
-    ### on this tetrahedron, -sum(Cp n A) = (-8, -4, 0).
-    assert reference["CD"] - friction["CD"] == pytest.approx(-8.0, abs=1e-4)
-    assert reference["CS"] - friction["CS"] == pytest.approx(-4.0, abs=1e-4)
-    assert reference["CL"] - friction["CL"] == pytest.approx(0.0, abs=1e-4)
-    for name in forces.COEFFICIENT_NAMES:
-        assert declared[name] == pytest.approx(reference[name], abs=1e-4)
-        pressure = reference[name] - friction[name]
-        assert undeclared[name] == pytest.approx(friction[name] - pressure, abs=1e-4)
 
 
 def test_conventions_must_be_spelled_right():
@@ -177,98 +85,32 @@ def test_conventions_must_be_spelled_right():
             )
 
 
-@pytest.mark.parametrize("length_scale", [1.0, 3.0])
-def test_subsampled_surface_with_effective_measures_recovers_full_surface_drag(
-    length_scale,
-):
-    """Effective measures make the integral over kept cells estimate the full one."""
-    full = _closed_tetrahedron()
-    kept = torch.tensor([0, 1])
-    unweighted = full.slice_cells(kept)
-    weighted = full.slice_cells(kept)
-    scale_measures(weighted, full.n_cells / weighted.n_cells)
-
-    c = 2.0
-    cp = torch.zeros(len(kept))
-    cf = torch.tensor([[c, 0.0, 0.0]]).repeat(len(kept), 1)
-    common = {**_COMMON, "length_scale": length_scale}
-    res = forces.force_moment_coefficients(weighted, cp, cf, **common)
-    res_unweighted = forces.force_moment_coefficients(unweighted, cp, cf, **common)
-
-    ### A regular tetrahedron's faces have equal area, so two of four cells
-    ### weighted by 4/2 reproduce the full-surface value exactly; without
-    ### the weights the integral covers only the kept half.
-    expected = c * float(full.cell_areas.sum()) * length_scale**2
-    assert res["CD"] == pytest.approx(expected, abs=1e-3)
-    assert res_unweighted["CD"] == pytest.approx(expected / 2, abs=1e-3)
-
-
-def test_uniform_shear_moment_about_offset_center():
-    """Uniform traction + offset moment center -> analytic yaw moment.
-
-    For uniform traction ``t`` over a closed surface whose area-weighted
-    centroid is the origin, ``M = -x_ref x (t * A_total)``. With
-    ``t = [c, 0, 0]`` and ``x_ref = [0, 1, 0]`` that is ``[0, 0, c * A]``:
-    the entire moment lands on the lift axis (yaw, CMY), pinning the
-    ``cross(arm, traction)`` order, the moment-center subtraction, and the
-    CMR/CMP/CMY projections at once.
-    """
+@pytest.mark.parametrize("normals", ["outward", "inward"])
+@pytest.mark.parametrize("wall_shear", ["body", "fluid"])
+def test_conventions_and_length_scale_reach_the_library(normals, wall_shear):
+    """The YAML conventions reach the library function, and ``length_scale``
+    scales the vehicle before the integral."""
+    torch.manual_seed(0)
     vehicle = _closed_tetrahedron()
-    n = vehicle.n_cells
-    area_total = float(vehicle.cell_areas.sum())
-    c = 2.0
-    cf = torch.tensor([[c, 0.0, 0.0]]).repeat(n, 1)
-    res = forces.force_moment_coefficients(
+    cp, cf = torch.randn(vehicle.n_cells), torch.randn(vehicle.n_cells, 3)
+    ours = forces.force_moment_coefficients(
         vehicle,
-        torch.zeros(n),
+        cp,
         cf,
-        **{**_COMMON, "moment_center": torch.tensor([0.0, 1.0, 0.0])},
+        **_COMMON,
+        length_scale=3.0,
+        surface_normals_point=normals,
+        wall_shear_acts_on=wall_shear,
     )
-    assert res["CMY"] == pytest.approx(c * area_total, abs=1e-3)
-    assert abs(res["CMR"]) < 1e-4
-    assert abs(res["CMP"]) < 1e-4
-
-
-def test_reference_area_scales_coefficients():
-    """Coefficients scale as 1 / reference_area."""
-    vehicle = _closed_tetrahedron()
-    n = vehicle.n_cells
-    cf = torch.tensor([[1.0, 0.0, 0.0]]).repeat(n, 1)
-    base = forces.force_moment_coefficients(vehicle, torch.zeros(n), cf, **_COMMON)
-    scaled = forces.force_moment_coefficients(
-        vehicle, torch.zeros(n), cf, **{**_COMMON, "reference_area": 4.0}
+    expected = surface_force_moment_coefficients(
+        vehicle.scale(3.0),
+        cp,
+        cf,
+        **_COMMON,
+        surface_normals_point=normals,
+        wall_shear_acts_on=wall_shear,
     )
-    assert scaled["CD"] == pytest.approx(base["CD"] / 4.0, rel=1e-5)
-
-
-### ---------------------------------------------------------------------------
-### Axis frame
-### ---------------------------------------------------------------------------
-
-
-def test_build_axis_frame_orthonormal():
-    """drag/lift/side are unit-length, mutually orthogonal, with drag along flow."""
-    drag, lift, side = forces.build_axis_frame(
-        torch.tensor([2.0, 0.0, 0.0]), torch.tensor([0.0, 0.0, 3.0])
-    )
-    for v in (drag, lift, side):
-        assert v.norm().item() == pytest.approx(1.0, abs=1e-5)
-    assert (drag @ lift).item() == pytest.approx(0.0, abs=1e-5)
-    assert (drag @ side).item() == pytest.approx(0.0, abs=1e-5)
-    assert (lift @ side).item() == pytest.approx(0.0, abs=1e-5)
-    ### drag is along the (normalized) flow direction.
-    assert torch.allclose(drag, torch.tensor([1.0, 0.0, 0.0]), atol=1e-5)
-
-
-def test_build_axis_frame_degenerate_up_parallel_to_flow():
-    """up parallel to flow still yields a valid orthonormal frame."""
-    drag, lift, side = forces.build_axis_frame(
-        torch.tensor([0.0, 0.0, 1.0]), torch.tensor([0.0, 0.0, 1.0])
-    )
-    for v in (drag, lift, side):
-        assert v.norm().item() == pytest.approx(1.0, abs=1e-5)
-    assert (drag @ lift).item() == pytest.approx(0.0, abs=1e-5)
-    assert (lift @ side).item() == pytest.approx(0.0, abs=1e-5)
+    assert ours == {name: expected[name].item() for name in forces.COEFFICIENT_NAMES}
 
 
 ### ---------------------------------------------------------------------------
@@ -397,6 +239,61 @@ def test_force_context_coefficients_surface_and_volume():
     assert ctx.coefficients(vol, vcoeff, vcoeff, normalizer=None) is None
 
 
+def test_explicit_moment_center_is_in_the_case_files_frame():
+    """An explicit ``moment_center`` is a point in the case files' coordinates.
+
+    The pipelines center the surface on ``global_data.center`` and divide it by
+    ``L_ref``. The default keeps the origin of that centered frame.
+    """
+    torch.manual_seed(0)
+    L_ref, offset = 2.5, torch.tensor([3.0, -1.0, 2.0])
+    in_files = _closed_tetrahedron().translate(offset)
+    center = in_files.points.mean(0)
+    vehicle = in_files.translate(-center).scale(1.0 / L_ref)
+    n = vehicle.n_cells
+    coeff = TensorDict(
+        {"pressure": torch.randn(n), "wss": torch.randn(n, 3)}, batch_size=[n]
+    )
+    flow = torch.tensor([1.0, 0.2, 0.1])
+
+    def domain(**global_data):
+        return DomainMesh(
+            interior=Mesh(points=vehicle.cell_centroids),
+            boundaries={"vehicle": vehicle},
+            global_data={"U_inf": flow, "L_ref": torch.tensor(L_ref), **global_data},
+        )
+
+    def integrated(sample, cfg):
+        ft = {"pressure": "pressure", "wss": "stress"}
+        ctx = forces.ForceContext.from_config(cfg, ft, "cpu")
+        return ctx.coefficients(sample, coeff, coeff, normalizer=None)[0]
+
+    def about(mesh, point, length_scale=1.0):
+        common = {**_COMMON, "flow_direction": flow, "moment_center": point}
+        common["reference_length"] = L_ref
+        return forces.force_moment_coefficients(
+            mesh, coeff["pressure"], coeff["wss"], **common, length_scale=length_scale
+        )
+
+    centered = domain(center=center)
+    default = about(vehicle, torch.zeros(3), length_scale=L_ref)
+    no_key = _force_cfg()
+    del no_key["moment_center"]
+    assert integrated(centered, no_key) == default
+    assert integrated(centered, _force_cfg(moment_center=None)) == default
+
+    point = [1.0, 0.5, -2.0]
+    explicit = integrated(centered, _force_cfg(moment_center=point))
+    expected = about(in_files, torch.tensor(point))
+    assert explicit == pytest.approx(expected, rel=1e-5, abs=1e-6)
+    assert explicit["CMP"] != pytest.approx(default["CMP"], abs=1e-3)
+
+    uncentered = integrated(domain(), _force_cfg(moment_center=point))
+    assert uncentered == about(vehicle, torch.tensor(point), length_scale=L_ref)
+    for name in ("CD", "CL", "CS"):
+        assert explicit[name] == uncentered[name] == default[name]
+
+
 def test_flip_with_dataset_override_keeps_the_coefficients():
     """A model config that reverses the vehicle and overrides the dataset's declared
     orientation (isla_surface.yaml) integrates the same CD and CL as the stored one."""
@@ -429,11 +326,276 @@ def test_flip_with_dataset_override_keeps_the_coefficients():
 
     reference = integrated(stored_cfg, stored)
     ours = integrated(flipped_cfg, flipped)
-    undeclared = integrated(stored_cfg, flipped)
     for name in ("CD", "CL"):
         assert ours[name] == pytest.approx(reference[name], abs=1e-5)
-    ### Without the override the pressure part, and so CD, would change.
-    assert undeclared["CD"] != pytest.approx(reference["CD"], abs=1e-3)
+    ### Without the override the pressure part, and so CD, would change sign,
+    ### so the orientation check refuses it.
+    with pytest.raises(ValueError, match="surface_normals_point: inward"):
+        integrated(stored_cfg, flipped)
+
+
+### ---------------------------------------------------------------------------
+### Orientation check
+### ---------------------------------------------------------------------------
+
+
+def _reversed(mesh: Mesh) -> Mesh:
+    return Mesh(points=mesh.points, cells=mesh.cells[:, [0, 2, 1]])
+
+
+def _conclusion(vehicle: Mesh) -> str | None:
+    volume, margin = forces.enclosed_volume_evidence(vehicle).tolist()
+    if not abs(volume) > margin:
+        return None
+    return "outward" if volume > 0 else "inward"
+
+
+def _check_both_declarations(vehicle, measured):
+    """The measured declaration passes, and the other raises only when conclusive."""
+    volume, margin = forces.enclosed_volume_evidence(vehicle).tolist()
+    for declared in ("outward", "inward"):
+        if measured is None or declared == measured:
+            forces.check_surface_normals_point(volume, margin, declared, vehicle)
+        else:
+            with pytest.raises(ValueError, match=f"surface_normals_point: {declared}"):
+                forces.check_surface_normals_point(volume, margin, declared, vehicle)
+
+
+def _sphere() -> Mesh:
+    """A closed sphere wound outward, away from the origin."""
+    return sphere_icosahedral.load(radius=2.0, subdivisions=3).translate(
+        torch.tensor([5.0, -3.0, 1.0])
+    )
+
+
+def _half_model() -> Mesh:
+    """A hemisphere wound outward, open at z = 0."""
+    body = hemisphere.load(radius=2.0, theta_resolution=48, phi_resolution=24)
+    return body.translate(torch.tensor([5.0, -3.0, 0.0]))
+
+
+def test_a_closed_surface_reads_its_winding():
+    """A closed surface concludes its winding, so the wrong declaration raises."""
+    sphere = _sphere()
+    assert _conclusion(sphere) == "outward"
+    assert _conclusion(_reversed(sphere)) == "inward"
+    _check_both_declarations(sphere, "outward")
+    _check_both_declarations(_reversed(sphere), "inward")
+
+
+def test_an_open_surface_is_inconclusive():
+    """This half model, open at its plane, draws no conclusion, so both declarations pass."""
+    body = _half_model()
+    for surface in (body, _reversed(body)):
+        assert _conclusion(surface) is None
+        _check_both_declarations(surface, None)
+
+
+def _subsampled(mesh: Mesh, kept: torch.Tensor) -> Mesh:
+    """The kept cells with Horvitz-Thompson measures n_before / n_kept."""
+    sub = mesh.slice_cells(kept)
+    set_cell_measures(sub, sub.cell_areas * (mesh.n_cells / kept.numel()))
+    return sub
+
+
+def test_a_subsampled_vehicle_is_inconclusive():
+    """A uniform cell subsample draws no conclusion, so neither declaration raises."""
+    generator = torch.Generator().manual_seed(0)
+    for mesh in (_sphere(), _reversed(_sphere()), _half_model()):
+        kept = torch.randperm(mesh.n_cells, generator=generator)[: mesh.n_cells // 4]
+        sub = _subsampled(mesh, kept)
+        assert _conclusion(sub) is None
+        _check_both_declarations(sub, None)
+
+
+def _cavity(radius: float = 1.0, depth: float = 2.0) -> Mesh:
+    """A cup open at z = 0, wound with its normals into the cavity: a wheel well or
+    duct of a body whose normals point outward."""
+    n_theta, n_z = 64, 32
+    theta = torch.linspace(0, 2 * torch.pi, n_theta + 1)[:-1]
+    rings = [
+        torch.stack([radius * theta.cos(), radius * theta.sin(), z.expand(n_theta)], 1)
+        for z in torch.linspace(0, -depth, n_z + 1)
+    ]
+    points = torch.cat(rings + [torch.tensor([[0.0, 0.0, -depth]])])
+    i = torch.arange(n_theta)
+    j = torch.arange(n_z).unsqueeze(-1) * n_theta
+    a, b = j + i, j + (i + 1) % n_theta  # (n_z, n_theta)
+    c, d = a + n_theta, b + n_theta
+    wall = torch.cat([torch.stack([a, b, c], -1), torch.stack([b, d, c], -1)])
+    bottom = torch.stack([c[-1], d[-1], torch.full_like(i, len(points) - 1)], -1)
+    cup = Mesh(points=points, cells=torch.cat([wall.reshape(-1, 3), bottom]))
+    ### Guard the winding: the wall's normals point to the axis, the bottom's up.
+    n, x = cup.cell_normals, cup.cell_centroids
+    on_wall = x[:, 2] > -depth + 1e-4
+    assert ((n[:, :2] * x[:, :2]).sum(-1)[on_wall] < 0).all()
+    assert (n[~on_wall, 2] > 0).all()
+    return cup
+
+
+def test_a_subsampled_cavity_does_not_raise_on_a_correct_declaration():
+    """The reader's subsample keeps one contiguous cell block. A block that is one
+    deep cavity of an outward body encloses the inward sign beyond its margin, so a
+    measured conclusion there would reject the correct declaration."""
+    cup = _cavity()
+    volume, margin = forces.enclosed_volume_evidence(cup).tolist()
+    assert volume < -margin  # what the cavity alone would conclude: inward
+    block = _subsampled(cup, torch.arange(cup.n_cells))
+    volume, margin = forces.enclosed_volume_evidence(block).tolist()
+    forces.check_surface_normals_point(volume, margin, "outward", block)
+
+
+def test_the_check_reuses_cached_geometry_and_leaves_the_caches_alone():
+    """The evidence is the same with the vehicle's geometry cached or not, and the
+    check adds nothing to the vehicle's cache."""
+    vehicle = _sphere()
+    cold = forces.enclosed_volume_evidence(vehicle)
+    assert len(vehicle._cache.keys(include_nested=True, leaves_only=True)) == 0
+    _ = vehicle.cell_normals, vehicle.cell_areas, vehicle.cell_centroids
+    cached = dict(vehicle._cache.items(include_nested=True, leaves_only=True))
+    assert torch.equal(forces.enclosed_volume_evidence(vehicle), cold)
+    after = dict(vehicle._cache.items(include_nested=True, leaves_only=True))
+    assert after.keys() == cached.keys()
+    assert all(after[key] is value for key, value in cached.items())
+
+
+def test_the_volume_keeps_float64_precision_far_from_the_origin():
+    """Far from the origin, the same body encloses the same volume to float64
+    rounding, so the offsets from the box center are taken before the sum."""
+    body = sphere_icosahedral.load(radius=2.0, subdivisions=5).to(torch.float64)
+    near, _ = forces.enclosed_volume_evidence(body).tolist()
+    shift = torch.full((3,), 1e5, dtype=torch.float64)  # adds exactly to float32 values
+    far, _ = forces.enclosed_volume_evidence(body.translate(shift)).tolist()
+    assert far == pytest.approx(near, rel=1e-12)
+
+
+def _flared_tube() -> Mesh:
+    """A square tube flared at both ends, wound outward and open at both ends."""
+    square = torch.tensor([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+    rings = [(3, -2.0), (1, -1.75), (1, 1.75), (3, 2.0)]
+    points = torch.cat(
+        [torch.column_stack((r * square, torch.full((4,), z))) for r, z in rings]
+    )
+    a = torch.arange(12)
+    b = a // 4 * 4 + (a + 1) % 4
+    cells = torch.cat(
+        [torch.stack([a, b, b + 4], 1), torch.stack([a, b + 4, a + 4], 1)]
+    )
+    wall = Mesh(points=points, cells=cells)
+    assert (wall.cell_normals[:, :2].mul(wall.cell_centroids[:, :2]).sum(1) > 0).all()
+    return wall
+
+
+def _capped(wall: Mesh) -> Mesh:
+    """The flared tube closed by two triangles at each end."""
+    caps = torch.tensor([[0, 2, 1], [0, 3, 2], [12, 13, 14], [12, 14, 15]])
+    return Mesh(points=wall.points, cells=torch.cat([wall.cells, caps]))
+
+
+def _fan_capped(wall: Mesh) -> Mesh:
+    """The flared tube closed at each end by a smaller square and a fan of four
+    triangles."""
+    inner = torch.cat(
+        [
+            torch.column_stack((2 * wall.points[4:8, :2], torch.full((4,), z)))
+            for z in (-2.0, 2.0)
+        ]
+    )
+    centers = torch.tensor([[0.0, 0.0, -2.0], [0.0, 0.0, 2.0]])
+    caps = []
+    for start, mid, center in [(0, 16, 24), (12, 20, 25)]:
+        for i in range(4):
+            j = (i + 1) % 4
+            faces = [[start + i, start + j, mid + j], [start + i, mid + j, mid + i]]
+            faces.append([mid + i, mid + j, center])
+            caps.extend([t[::-1] if start == 0 else t for t in faces])
+    return Mesh(
+        points=torch.cat([wall.points, inner, centers]),
+        cells=torch.cat([wall.cells, torch.tensor(caps)]),
+    )
+
+
+def test_an_open_vehicle_that_contradicts_warns_once():
+    """Openings that face opposite ways can reverse an open surface's volume beyond
+    its margin. The correct declaration then warns, once per run, and does not raise."""
+    wall = _flared_tube()
+    assert not wall.is_watertight()
+    assert _conclusion(wall) == "inward"  # though the wall is wound outward
+    volume, margin = forces.enclosed_volume_evidence(wall).tolist()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for scale in (1.0, 2.0):  # two samples with different volumes
+            forces.check_surface_normals_point(volume * scale, margin, "outward", wall)
+    assert len(caught) == 1
+    assert "The vehicle is open" in str(caught[0].message)
+
+
+def test_a_closed_vehicle_that_contradicts_raises():
+    """The closed flared tube concludes outward: inward raises, and outward is silent."""
+    tube = _capped(_flared_tube())
+    assert tube.is_watertight()
+    assert _conclusion(tube) == "outward"
+    volume, margin = forces.enclosed_volume_evidence(tube).tolist()
+    with pytest.raises(ValueError, match="surface_normals_point: inward"):
+        forces.check_surface_normals_point(volume, margin, "inward", tube)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        forces.check_surface_normals_point(volume, margin, "outward", tube)
+
+
+def test_a_half_precision_vehicle_is_measured_in_float32():
+    """In float16 most of this small tube's cell areas round to zero, which reverses
+    its volume. The check promotes it to float32 first, so it reads outward."""
+    tube = _fan_capped(_flared_tube())
+    tube = Mesh(points=(tube.points * 7.5e-5).half(), cells=tube.cells)
+    assert tube.is_watertight()
+    assert (tube.cell_areas == 0).any()  # also caches the float16 geometry
+    volume, margin = forces.enclosed_volume_evidence(tube).tolist()
+    assert volume > margin
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        forces.check_surface_normals_point(volume, margin, "outward", tube)
+
+
+def test_force_context_checks_the_samples_orientation():
+    """A correct declaration gives the same coefficients as integrating without the
+    check, bit for bit, and a wrong one raises."""
+    torch.manual_seed(0)
+    ft = {"pressure": "pressure", "wss": "stress"}
+    for vehicle, declared in ((_reversed(_sphere()), "inward"), (_sphere(), "outward")):
+        domain = make_surface_domain_mesh(n_cells=vehicle.n_cells)
+        domain = DomainMesh(
+            interior=domain.interior,
+            boundaries={"vehicle": vehicle},
+            global_data=domain.global_data,
+        )
+        coeff = domain.interior.point_data.select("pressure", "wss")
+        expected = forces.force_moment_coefficients(
+            vehicle,
+            coeff["pressure"],
+            coeff["wss"],
+            flow_direction=domain.global_data["U_inf"],
+            up_direction=torch.tensor([0.0, 0.0, 1.0]),
+            moment_center=torch.zeros(3),
+            reference_area=1.0,
+            reference_length=5.0,
+            length_scale=float(domain.global_data["L_ref"].item()),
+            surface_normals_point=declared,
+            wall_shear_acts_on="body",
+        )
+        right, wrong = (
+            forces.ForceContext.from_config(
+                _force_cfg(),
+                ft,
+                "cpu",
+                dataset_cfg=OmegaConf.create({"surface_normals_point": point}),
+            )
+            for point in (declared, {"inward": "outward"}.get(declared, "inward"))
+        )
+        pred, true = right.coefficients(domain, coeff, coeff, normalizer=None)
+        assert pred == true == expected
+        with pytest.raises(ValueError, match="surface_normals_point"):
+            wrong.coefficients(domain, coeff, coeff, normalizer=None)
 
 
 ### ---------------------------------------------------------------------------
@@ -458,6 +620,28 @@ def test_force_accumulator_means_and_mae():
     assert cd["pred_mean"] == pytest.approx(2.0)  # (1 + 3) / 2
     assert cd["true_mean"] == pytest.approx(2.0)  # (0 + 4) / 2
     assert cd["mae"] == pytest.approx(1.0)  # (|1-0| + |3-4|) / 2
+
+
+def test_force_accumulator_skips_and_counts_non_finite_samples():
+    """A NaN target cell makes that sample's coefficients NaN, not the run's means.
+
+    ``training.mask_nonfinite_targets`` lets NaN targets reach the integral. The
+    sample is left out, as the field metrics leave out NaN, and counted.
+    """
+    surface = _closed_tetrahedron()
+    n = surface.n_cells
+    torch.manual_seed(0)
+    cp, cf = torch.rand(n), torch.rand(n, 3)
+    cp_true = cp.clone()
+    cp_true[0] = float("nan")
+    acc = forces.ForceAccumulator()
+    pred = forces.force_moment_coefficients(surface, cp, cf, **_COMMON)
+    for true in (cp, cp_true):
+        acc.update(pred, forces.force_moment_coefficients(surface, true, cf, **_COMMON))
+
+    cd = acc.summary()[1]["CD"]
+    assert cd == {"pred_mean": pred["CD"], "true_mean": pred["CD"], "mae": 0.0}
+    assert (acc.count, acc.skipped) == (1, 1)
 
 
 def test_force_accumulator_keys_are_rank_invariant():

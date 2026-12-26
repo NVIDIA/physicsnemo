@@ -34,17 +34,20 @@ import torch
 from physicsnemo.experimental.models.isla import ISLA
 from physicsnemo.experimental.models.isla import _geometry as geometry
 from physicsnemo.experimental.models.isla import model as isla_model
-from physicsnemo.experimental.models.isla._geometry import exact_boundary_geometry
 from physicsnemo.mesh import Mesh
+from physicsnemo.mesh.geometry import compute_cell_normals
 from physicsnemo.mesh.primitives.surfaces import cube_surface, sphere_icosahedral, torus
 from physicsnemo.nn.functional.geometry.sdf import _closest_point_weights
 from test.experimental.models.isla._geometry_cases import (
     KERNEL_DEVICES,
+    PV,
+    WALL,
     _box_ties,
     _box_wall,
     _circle,
     _finned_cube,
     _interior,
+    _interior_wall,
     _naca,
     _near_wall,
     _polygon,
@@ -52,6 +55,7 @@ from test.experimental.models.isla._geometry_cases import (
     _renumbered,
     _sphere,
     _torus,
+    exact_boundary_geometry,
 )
 from test.experimental.models.isla._marks import requires_cuda
 from test.experimental.models.isla._meshes import (
@@ -64,28 +68,6 @@ from test.experimental.models.isla._meshes import (
 )
 
 D = torch.float64
-PV = {"p": {"rank": 0}, "v": {"rank": 1}}
-
-
-WALL = {"wall": {}}
-
-
-def _model(**kw):
-    torch.manual_seed(0)
-    kw.setdefault("boundary_schemas", WALL)
-    return (
-        ISLA(
-            output_schema=PV,
-            global_schema={"g": {"rank": 1}},
-            hidden=32,
-            n_layers=2,
-            n_slices=8,
-            interior=True,
-            **kw,
-        )
-        .double()
-        .eval()
-    )
 
 
 def test_interior_contracts():
@@ -98,7 +80,7 @@ def test_interior_contracts():
     mesh = soup(pts, nrm, w)
     drv = torch.tensor([0.3, 1.0, 0.2], dtype=D)
     q, _, _, _ = cloud(40, seed=1, scale=(4.0, 4.0, 4.0))
-    m = live(_model())
+    m = live(_interior_wall())
 
     def call(R=None, t=None, k=1.0, q=q):
         R = torch.eye(3, dtype=D) if R is None else R
@@ -126,7 +108,7 @@ def test_interior_contracts():
 def test_no_query_normals_argument():
     """The prediction-point direction is never an input."""
     pts, nrm, w, _ = cloud(20)
-    m = _model()
+    m = _interior_wall()
     with pytest.raises(TypeError, match="query_normals"):
         m(
             boundary_meshes={"wall": soup(pts, nrm, w)},
@@ -149,7 +131,7 @@ def test_fused_kernel_stays_available_with_the_built_in_distance():
         interior=True,
     )
     assert m._n_query_features == 2 and m.qt.seed.in_features == 1 + 2
-    assert not (m._n_block_vecs or m._n_block_tens)
+    assert not (m._n_boundary_vecs or m._n_boundary_tens)
 
 
 # ---------------------------------------------------------------------------
@@ -394,8 +376,15 @@ def test_on_wall_queries_take_the_least_norm_normal(dim):
         )
 
 
-@pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("shift", [0.0, 1.0, 100.0])
+@pytest.mark.parametrize(
+    "shift, dim",
+    [
+        # the sphere at shifts 0 and 1: the slow cases
+        *(pytest.param(s, 3, marks=pytest.mark.slow) for s in (0.0, 1.0)),
+        (100.0, 3),
+        *((s, 2) for s in (0.0, 1.0, 100.0)),
+    ],
+)
 def test_exact_near_a_translated_wall_in_float32(dim, shift):
     """Near-wall float32 queries
     1e-5 to 1e-3 off a unit circle / sphere translated by 0, 1 and 100 radii: |d|
@@ -519,7 +508,7 @@ def _captured(m, **kw):
     """The boundary tokens and the built-in geometry the model's batched routine
     receives, and the outputs."""
     seen = {"d": [], "u": []}
-    inner, geometry_of = m._case_inputs, isla_model.exact_boundary_geometry
+    inner, geometry_of = m._case_inputs, isla_model.interpolated_normal_geometry
 
     def spy(*args, **kwargs):
         c = inner(*args, **kwargs)
@@ -534,13 +523,13 @@ def _captured(m, **kw):
         return d, u
 
     m._case_inputs = spy
-    isla_model.exact_boundary_geometry = spy_geometry
+    isla_model.interpolated_normal_geometry = spy_geometry
     try:
         with torch.no_grad():
             out = outputs(m(**kw))
     finally:
         del m._case_inputs
-        isla_model.exact_boundary_geometry = geometry_of
+        isla_model.interpolated_normal_geometry = geometry_of
     return seen["tokens"], torch.cat(seen["d"]), torch.cat(seen["u"]), out
 
 
@@ -559,10 +548,12 @@ def _rel(a, b) -> float:
 
 def test_builtin_geometry_is_the_surface_s_for_every_draw_of_the_tokens():
     """A 798-segment NACA 0012: whatever the token budget, and in training as in
-    evaluation, the distance and direction the model computes are bitwise the exact
-    geometry of the full surface; only the tokens (and so the outputs) change."""
+    evaluation, the distance and direction the model computes are bitwise the
+    geometry of the full surface (the interpolated normals in the smooth direction's
+    blend, here one piece: the interpolated normals alone); only the tokens (and so
+    the outputs) change."""
     surface, q, gd = _airfoil_case()
-    ref = exact_boundary_geometry(q, surface.points, surface.cells)
+    ref = isla_model.interpolated_normal_geometry(q, surface.points, surface.cells)
     seen = {}
     for budget in (50, 200, 10**6):
         m = _interior(2, n_boundary_tokens=budget)
@@ -670,6 +661,8 @@ def test_the_tokens_are_an_exact_count_with_small_conditions_kept_whole():
     surface, q, gd = _airfoil_case()
     t = torch.linspace(0, 2 * math.pi, 13, dtype=D)[:-1]
     far = _polygon(torch.stack([torch.cos(t), torch.sin(t)], -1) * 5)
+    ### the far field's normals into the domain, as the airfoil's are
+    far = Mesh(points=far.points, cells=far.cells.flip(-1))
     kw = dict(
         boundary_meshes={"airfoil": surface, "far": far},
         prediction_points=q,
@@ -965,6 +958,34 @@ def test_tie_direction_is_the_least_norm_gradient_and_independent_of_the_order()
     for shift in range(1, 4):
         d2, u2 = exact_boundary_geometry(q, mesh.points, mesh.cells.roll(shift, 0))
         assert torch.equal(d2, d) and torch.equal(u2, u), shift
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_the_search_s_tie_rows_are_the_tied_cells_closest_points(dim):
+    """The search's tie rows are, for each tied query and for no other, its tied
+    cells (each once, two or more) with the weights of their own closest points, at
+    the query's distance; the least-norm point of those points' directions is the
+    tie's direction."""
+    mesh, q, _ = _box_ties(dim)
+    q = torch.cat([q, torch.tensor([[0.1, 0.25, 0.3][:dim]], dtype=D)])  # untied
+    p = mesh.points
+    cells, parity = geometry._canonical_cells(p, geometry._weld(p)[mesh.cells])
+    s = p[cells]
+    n64 = parity[:, None].double() * compute_cell_normals(s[:, 1:] - s[:, :1])
+    _, tied, tie_u, _, on_wall, _, row, cell, w = geometry._closest_candidates(
+        q, p, cells, parity, n64
+    )
+    assert not bool(on_wall.any()) and bool(tied[:-1].all()) and not bool(tied[-1])
+    count = torch.bincount(row, minlength=q.shape[0])
+    assert bool((count[:-1] >= 2).all()) and int(count[-1]) == 0
+    assert torch.unique(row * cells.shape[0] + cell).numel() == row.numel()
+    off = q[row] - (w[..., None] * p[cells[cell]]).sum(1)
+    distance = 0.5 - q.abs().amax(-1)
+    assert torch.allclose(off.norm(dim=-1), distance[row], atol=1e-15, rtol=0)
+    m = geometry._grouped_min_norm(
+        row, off / off.norm(dim=-1, keepdim=True).clamp_min(1e-300), q.shape[0]
+    )
+    assert torch.allclose(m, tie_u, atol=1e-15, rtol=0)
 
 
 @pytest.mark.parametrize("dim", [2, 3])
@@ -1421,7 +1442,17 @@ def test_active_set_solver_matches_the_enumeration(dim):
             assert torch.equal(padded, x)
 
 
-@pytest.mark.parametrize("eps", [0.0, 1e-12, 1e-9, 1e-6, 1e-3, 0.1])
+@pytest.mark.parametrize(
+    "eps",
+    # on the axis, 1e-12 and 1e-3 off it: the routine cases
+    [
+        0.0,
+        1e-12,
+        *(pytest.param(e, marks=pytest.mark.slow) for e in (1e-9, 1e-6)),
+        1e-3,
+        pytest.param(0.1, marks=pytest.mark.slow),
+    ],
+)
 def test_least_norm_point_on_and_near_the_axis_of_a_ring(eps):
     """A query on the axis of a body of revolution ties with a whole ring of cells.
     On the axis the 192 directions' least-norm point is (0, 0, 0.8) to rounding;
@@ -1552,8 +1583,19 @@ def _counted_steps(monkeypatch):
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize("delta", [1e-12, 1e-9, 1e-7])
-@pytest.mark.parametrize("h", [0.8, 0.3, 1e-4, 1e-6])
+# delta 1e-12 at heights 0.3 and 1e-6 (each bound's regime): the routine cases
+@pytest.mark.parametrize(
+    "delta", [1e-12, *(pytest.param(d, marks=pytest.mark.slow) for d in (1e-9, 1e-7))]
+)
+@pytest.mark.parametrize(
+    "h",
+    [
+        pytest.param(0.8, marks=pytest.mark.slow),
+        0.3,
+        pytest.param(1e-4, marks=pytest.mark.slow),
+        1e-6,
+    ],
+)
 def test_least_norm_point_of_a_nearly_flat_ring(h, delta, device, monkeypatch):
     """Directions to a regular ring from its axis, each moved by about delta (a
     float64 body of revolution with slightly noisy vertices), span a nearly flat
@@ -1773,3 +1815,22 @@ def test_tie_search_on_cuda_matches_cpu(dim):
     assert torch.allclose(d2.cpu(), d, atol=1e-6, rtol=0)
     assert torch.allclose(u2.cpu(), u, atol=1e-5, rtol=0)
     assert torch.equal(u2.cpu().norm(dim=-1) < 1 - 1e-5, u.norm(dim=-1) < 1 - 1e-5)
+
+
+@pytest.mark.filterwarnings("error:The .grad attribute:UserWarning")
+def test_the_search_hands_warp_its_vertices_without_their_graph():
+    """Warp reads the ``.grad`` of a tensor that requires one: the search gives it
+    the vertices detached, so a geometry differentiable in vertices that are not a
+    leaf (of two pieces, whose search runs outside its custom op) reads no ``.grad``
+    of a tensor that is not a leaf, which torch warns of."""
+    s = sphere_icosahedral.load(radius=1.0, subdivisions=1)
+    shift = torch.tensor([3.0, 0.0, 0.0])
+    cells = torch.cat([s.cells, s.cells + s.points.shape[0]])
+    points = torch.cat([s.points, s.points + shift]).double().requires_grad_()
+    q = 1.5 * torch.randn(
+        20, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0)
+    )
+    moved = points + 0.0  # (vertices that are not a leaf, as a model's moved boundary)
+    d, u = geometry._signed_geometry(*geometry._closest_features(q, moved, cells)[0])
+    (d.sum() + u.sum()).backward()
+    assert torch.isfinite(points.grad).all()

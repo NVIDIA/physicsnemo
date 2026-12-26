@@ -32,11 +32,12 @@ Usage::
 
     # HiLift surface (vanilla GeoTransolver)
     python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-        run_id=<the trained run_id> infer_split=test
+        run_id=<the trained run_id> train_split=full_train infer_split=full_test
 
     # HiLift volume
     python src/infer.py model=geotransolver_volume_highlift \
-        dataset=highlift_volume run_id=<the trained run_id> infer_split=test
+        dataset=highlift_volume run_id=<the trained run_id> \
+        train_split=full_train infer_split=full_test
 
 Output layout::
 
@@ -56,11 +57,11 @@ Caveats:
   multiplies coordinates by ``L_ref`` and adds back the ``CenterMesh``
   center stored in ``global_data.center``. A dataset that does not store
   the center stays centered at the origin.  Field values are unaffected.
-- Inference runs at whatever ``sampling_resolution`` allows (default:
-  effectively the full mesh).  Very large volume meshes may need a
-  smaller cap, or ``dataloader.prefetch_factor=0``, to fit in memory.  Chunked / windowed inference is
-  deliberately out of scope for this recipe -- use ``physicsnemo-cfd``
-  for that.
+- Inference reads up to ``sampling_resolution`` cells or points per sample
+  (default: 100 million) and subsamples a larger mesh.  Very large volume
+  meshes may need a smaller cap, or ``dataloader.prefetch_factor=0``, to fit
+  in memory.  Chunked / windowed inference is deliberately out of scope for
+  this recipe -- use ``physicsnemo-cfd`` for that.
 - Under ``torchrun`` each rank runs its own sampler shard, writes that
   shard's predictions, and the metrics / force coefficients are
   all-reduced across ranks, so the full split is covered.  Per-sample
@@ -402,27 +403,30 @@ def attach_and_save(
 
 
 def _allreduce_sums(
-    totals: dict[str, float], count: int, device: torch.device | str
-) -> tuple[dict[str, float], int]:
-    """All-reduce a ``{key: running_sum}`` dict and the sample count.
+    totals: dict[str, float], counts: tuple[int, ...], device: torch.device | str
+) -> tuple[dict[str, float], tuple[int, ...]]:
+    """All-reduce a ``{key: running_sum}`` dict and integer counts.
 
     Sums the per-key running sums across ranks via
     :func:`physicsnemo.distributed.fused_all_reduce` (a detached no-op when not
-    distributed). The integer sample count is reduced in its own ``int64``
-    collective so it stays exact for any magnitude -- no ``int -> float -> int``
-    round-trip. Returns the reduced sums and global count for the caller to
-    divide; ``train._reduce_and_average`` is the analogous reducer that returns
-    means directly.
+    distributed). The integer counts are reduced together in their own ``int64``
+    collective, skipped when there are none, so they stay exact for any
+    magnitude -- no ``int -> float -> int`` round-trip. Returns the reduced sums
+    and global counts for the caller to divide; ``train._reduce_and_average`` is
+    the analogous reducer that returns means directly.
     """
     reduced_sums = fused_all_reduce(
         {key: torch.tensor(value) for key, value in totals.items()}, device=device
     )
-    reduced_count = fused_all_reduce(
-        torch.tensor(count, dtype=torch.int64), device=device
-    )
+    reduced_counts = ()
+    if counts:
+        reduced = fused_all_reduce(
+            torch.tensor(counts, dtype=torch.int64), device=device
+        )
+        reduced_counts = tuple(reduced.tolist())
     return (
         {key: tensor.item() for key, tensor in reduced_sums.items()},
-        int(reduced_count.item()),
+        reduced_counts,
     )
 
 
@@ -645,6 +649,7 @@ def main(cfg: DictConfig) -> None:
     # -- Metrics ----------------------------------------------------------------
     metric_calculator = MetricCalculator(
         target_config=target_config,
+        n_spatial_dims=dataset_info["metric_spatial_dims"],
         metrics=resolve_metrics(cfg),
         measure_weighted=bool(cfg.get("measure_weighted", True)),
         mask_nonfinite_targets=bool(
@@ -741,8 +746,9 @@ def main(cfg: DictConfig) -> None:
                         f"integrated force/moment coefficients are estimates "
                         f"from weighted kept cells and may have sampling "
                         f"noise or bias, including from a sample-dependent "
-                        f"moment origin. Check convergence by increasing "
-                        f"`sampling_resolution`; see forces.py for assumptions."
+                        f"moment origin if `moment_center` is null. Check "
+                        f"convergence by increasing `sampling_resolution`; see "
+                        f"forces.py for assumptions."
                     )
                     subsampling_warned = True
 
@@ -805,10 +811,10 @@ def main(cfg: DictConfig) -> None:
             logger.info(f"  [{i + 1}/{n_samples}] {sample_id}  {metrics_str}")
 
     # -- Aggregate (all-reduce when distributed) --------------------------------
-    totals, count = _allreduce_sums(totals, count, device)
-    valid, _ = _allreduce_sums(valid, 0, device)
-    force_acc.totals, force_acc.count = _allreduce_sums(
-        force_acc.totals, force_acc.count, device
+    totals, (count,) = _allreduce_sums(totals, (count,), device)
+    valid, _ = _allreduce_sums(valid, (), device)
+    force_acc.totals, (force_acc.count, force_acc.skipped) = _allreduce_sums(
+        force_acc.totals, (force_acc.count, force_acc.skipped), device
     )
 
     averages = {
@@ -843,15 +849,22 @@ def main(cfg: DictConfig) -> None:
                 tablefmt="pretty",
             )
             logger.info(
-                f"\nForce / moment coefficients over {force_acc.count} samples:\n"
+                f"\nForce / moment coefficients over {force_acc.count} samples, "
+                f"skipping {force_acc.skipped} with non-finite coefficients:\n"
                 f"{ftable}\n"
             )
             log_jsonl(
                 {
                     "phase": "infer_forces_summary",
                     "num_samples": force_acc.count,
+                    "num_skipped": force_acc.skipped,
                     "coefficients": coeff_summary,
                 }
+            )
+        elif force_acc.skipped:
+            logger.warning(
+                f"All {force_acc.skipped} surface samples have non-finite force "
+                "coefficients, so they have no force summary."
             )
 
     logger.info(f"Inference complete! Predictions written to {pred_dir}")
