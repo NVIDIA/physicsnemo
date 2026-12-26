@@ -106,6 +106,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified external aero recipe: trains Transolver and GeoTransolver on the
   converted AirfRANS cases (`dataset=airfrans_volume`). Since the speed varies
   per case, they read the freestream direction and the standardized speed.
+- Adds `EnsembleMSE` and `EnsembleRMSE` streaming metrics to
+  `physicsnemo.metrics.general.ensemble_metrics`. Like `Mean` and `Variance`,
+  they accumulate over ensemble batches via `__call__` / `update` /
+  `finalize` and all-reduce across ranks when distributed is initialized.
 - Unified external aero recipe: a dataset file's `metric_spatial_dims` caps the
   per-axis metric keys. AirfRANS sets it to 2, since a relative error of its zero
   z velocity is meaningless.
