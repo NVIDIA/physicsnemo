@@ -34,7 +34,15 @@ Conventions and assumptions:
   its surface's normals point with the top-level key
   ``surface_normals_point``: ``outward`` (the default) or ``inward``.
   With the wrong orientation the pressure force has the wrong sign. The
-  surface must be wound consistently.
+  surface must be wound consistently. :meth:`ForceContext.coefficients`
+  checks the declaration against the sign of the vehicle's enclosed volume
+  (:func:`enclosed_volume_evidence`). When the measurement is conclusive and
+  disagrees, it raises for a watertight vehicle and warns for an open one,
+  whose openings can reverse the sign of its volume. HiLift's wing, a half
+  model open at its symmetry plane, draws no conclusion, so its declaration
+  stands. The same holds for a vehicle that carries effective cell measures:
+  any subsample, and any ``point_sets`` read with ``retain_cells_as``, even
+  one that keeps every cell.
 - **Wall shear side.** Solvers do not agree on which side the wall shear
   stress acts on. OpenFOAM's ``wallShearStress`` is the stress the wall
   exerts on the fluid, so the friction force on the body is its negative.
@@ -61,7 +69,13 @@ Conventions and assumptions:
   ``L_ref`` (coordinates divided by ``L_ref``). Pass ``length_scale =
   L_ref`` to integrate on a physical-scale surface; areas and moment
   arms are translation-invariant, so the lost ``CenterMesh`` offset does
-  not affect forces (and only shifts the moment reference for moments).
+  not affect forces. ``ForceContext`` takes moments about the origin of
+  this frame by default: the ``CenterMesh`` center, or the files' origin
+  for a dataset that does not center. An explicit ``moment_center`` is in
+  the case files' coordinates: the stored ``global_data.center`` is
+  subtracted from it, so centering does not move it. The point stays fixed
+  in the files' frame, so a transform that rotates or moves the geometry
+  after reading, such as an augmentation, moves the surface relative to it.
 - **Subsampled surfaces.** Cell subsampling, by the reader's
   ``subsample_n_cells`` or by ``SubsampleMesh``, multiplies each retained
   cell's effective measure by ``n_before / n_kept``. ``Mesh.integrate`` uses
@@ -74,6 +88,7 @@ Conventions and assumptions:
   that depend on the sampled geometry can introduce additional bias.
   Likewise, centering after reader-level subsampling changes the physical
   moment origin between samples; reweighting cannot correct that frame change.
+  An explicit ``moment_center`` stays at one physical point instead.
   The reader keeps one contiguous (cyclic) block of cells in storage order.
   Storage order is often spatially coherent, so reader-subsampled estimates
   can be much noisier than those from ``SubsampleMesh``'s uniform random
@@ -101,6 +116,7 @@ from utils import by_source_fields
 
 from physicsnemo.datapipes.keys import as_nested_key
 from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus import EFFECTIVE_MEASURE_KEY
 from physicsnemo.metrics.cae.surface_forces import (
     NormalsOrientation,
     WallShearSide,
@@ -178,6 +194,103 @@ def force_moment_coefficients(
     return dict(zip(COEFFICIENT_NAMES, values.tolist()))
 
 
+def enclosed_volume_evidence(vehicle: Mesh) -> Float[torch.Tensor, "2"]:
+    r"""The vehicle's signed enclosed volume and the margin its sign must clear.
+
+    Returns :math:`(V, B)` as one float64 tensor on the vehicle's device, without
+    a host sync. :math:`V = \tfrac13 \sum_c (\mathbf{x}_c - \mathbf{x}_0) \cdot
+    \mathbf{n}_c A_c`, with :math:`A_c` the cell areas. :math:`V > 0` on a closed
+    surface with outward normals. Moving :math:`\mathbf{x}_0` changes :math:`V` by
+    :math:`-\tfrac13 \Delta\mathbf{x} \cdot \mathbf{S}`, with :math:`\mathbf{S} =
+    \sum_c \mathbf{n}_c A_c` the net vector area, which is zero on a closed
+    surface. :math:`B = \tfrac13 L |\mathbf{S}|`, with :math:`L` the diagonal of
+    the vehicle's bounding box, so :math:`|V| > B` gives one sign for every
+    :math:`\mathbf{x}_0` in the box. That is the only conclusive case: the normals
+    point outward if :math:`V > B` and inward if :math:`V < -B`. An open surface
+    draws a conclusion only when the net vector area of its holes is small next
+    to its enclosed volume. Openings that face opposite ways, such as an inlet
+    and an outlet, cancel in it, so its conclusion can be wrong. A conclusion
+    that contradicts the declaration therefore raises only for a watertight
+    vehicle, and warns for an open one (:func:`check_surface_normals_point`).
+
+    A half model is open at its symmetry plane, so a contradiction there warns.
+    HiLift's wing draws no conclusion, so its declaration stands.
+
+    A subsampled vehicle, one that carries effective cell measures, draws no
+    conclusion (:math:`V = 0`, :math:`B = \infty`): a patch of a surface, such as
+    one cavity, can enclose the opposite sign. A ``point_sets`` read with
+    ``retain_cells_as`` carries them even when it keeps every cell.
+
+    The check reuses the vehicle's cached cell geometry and leaves its caches as
+    they were, so the force integral that follows computes the same values as
+    without this check. A vehicle stored in half precision is first promoted to
+    float32, as the force integral does, so that small cells' areas are not
+    rounded away.
+    """
+    dtype = torch.float64
+    device = vehicle.points.device
+    if EFFECTIVE_MEASURE_KEY in vehicle.cell_data:
+        return torch.stack(
+            [torch.zeros((), dtype=dtype, device=device)]
+            + [torch.full((), math.inf, dtype=dtype, device=device)]
+        )
+    geometry_dtype = torch.promote_types(vehicle.points.dtype, torch.float32)
+    if vehicle.points.dtype != geometry_dtype:
+        vehicle = vehicle.strip_caches().to(geometry_dtype)
+    else:
+        ### What the check computes stays in the copy's own cache containers.
+        vehicle = vehicle.strip_caches(
+            keep=[("cell", "areas"), ("cell", "normals"), ("cell", "centroids")]
+        )
+    ### Each op promotes the normals and centroids to float64 rather than casting
+    ### them first, and the product reuses the offsets' buffer.
+    area_vectors = vehicle.cell_normals * vehicle.cell_areas.to(dtype).unsqueeze(-1)
+    net = area_vectors.sum(0)  # (3,)
+    lower, upper = torch.aminmax(vehicle.points.to(dtype), dim=0)
+    x0 = (lower + upper) / 2
+    volume = (vehicle.cell_centroids - x0).mul_(area_vectors).sum() / 3
+    return torch.stack([volume, (upper - lower).norm() * net.norm() / 3])
+
+
+def check_surface_normals_point(
+    volume: float, margin: float, declared: NormalsOrientation, vehicle: Mesh
+) -> None:
+    """Raise or warn if :func:`enclosed_volume_evidence` is conclusive and disagrees.
+
+    Only a conclusive contradiction reads the vehicle's topology. A watertight
+    vehicle then raises. An open one warns, with the same text for every sample,
+    so the warning shows once per run.
+
+    Raises:
+        ValueError: If ``abs(volume) > margin``, the sign of ``volume``
+            contradicts ``declared``, and ``vehicle`` is watertight.
+    """
+    if not abs(volume) > margin:  # also inconclusive for NaN
+        return
+    measured = "outward" if volume > 0 else "inward"
+    if measured == declared:
+        return
+    if not vehicle.is_watertight():
+        warnings.warn(
+            f"The dataset declares surface_normals_point: {declared}, but the "
+            f"vehicle's enclosed volume says {measured}. The vehicle is open, so "
+            "the sign of its volume can mislead. Check one vehicle as the model "
+            "reads it, after the model config's transforms, with "
+            "force_moment_coefficients and zero shear: CD must be positive for a "
+            "car, and CL for a wing at a positive angle of attack. If it is "
+            "negative, correct the dataset YAML's surface_normals_point, or the "
+            "model config's dataset_overrides.",
+            stacklevel=2,
+        )
+        return
+    raise ValueError(
+        f"The dataset declares surface_normals_point: {declared}, but the "
+        f"vehicle's enclosed volume says {measured} (signed volume {volume:.4g}, "
+        f"beyond its margin {margin:.4g}). Correct the dataset YAML's "
+        "surface_normals_point, or the model config's dataset_overrides."
+    )
+
+
 def surface_force_fields(
     field_types: dict[str, NondimFieldType],
     target_sources: dict[str, str] | None = None,
@@ -222,7 +335,7 @@ class ForceContext:
     shear_field: str
     reference_area: float
     reference_length: float | None
-    moment_center: torch.Tensor
+    moment_center: torch.Tensor | None
     up_direction: torch.Tensor
     surface_normals_point: NormalsOrientation = "outward"
     wall_shear_acts_on: WallShearSide = "body"
@@ -276,6 +389,7 @@ class ForceContext:
             )
         }
         ref_len = force_cfg.get("reference_length", None)
+        center = force_cfg.get("moment_center", None)
         ### `list()` resolves a ListConfig (iteration resolves any
         ### interpolations) and passes a plain-list default through
         ### unchanged, so absent keys genuinely fall back to the defaults.
@@ -284,11 +398,9 @@ class ForceContext:
             shear_field=shear_field,
             reference_area=float(force_cfg.get("reference_area", 1.0)),
             reference_length=float(ref_len) if ref_len is not None else None,
-            moment_center=torch.tensor(
-                list(force_cfg.get("moment_center", [0.0, 0.0, 0.0])),
-                dtype=torch.float32,
-                device=device,
-            ),
+            moment_center=None
+            if center is None
+            else torch.tensor(list(center), dtype=torch.float32, device=device),
             up_direction=torch.tensor(
                 list(force_cfg.get("up_direction", [0.0, 0.0, 1.0])),
                 dtype=torch.float32,
@@ -317,6 +429,9 @@ class ForceContext:
         *target_sources*, the pressure and shear targets are integrated on
         the point set that holds them both, which must then sit at the
         vehicle cell centroids (else this warns once and returns ``None``).
+        A conclusive enclosed volume that contradicts ``surface_normals_point``
+        raises for a watertight vehicle and warns for an open one (see
+        :func:`check_surface_normals_point`).
         """
         if "vehicle" not in domain.boundary_names:
             return None
@@ -334,29 +449,51 @@ class ForceContext:
         ### means this is not a surface case (e.g. a volume interior).
         if surface.n_points != vehicle.n_cells:
             return None
-        if target_sources is not None and not torch.allclose(
-            surface.points, vehicle.cell_centroids
-        ):
-            warnings.warn(
-                "Surface targets are not aligned with vehicle cells; "
-                "skipping force integration",
-                stacklevel=2,
-            )
-            return None
+        ### A pose rotates the queries and the vehicle's vertices apart, so a
+        ### coordinate near zero keeps rounding on the scale of the largest one,
+        ### M. A rotated coordinate is off by at most 3 sqrt(3) u M (u = eps / 2),
+        ### and the centroid's mean adds 3 u M: under 7 eps M between the two.
+        ### Twice that covers the stored centroids' own rounding. A shuffled
+        ### query is off by a cell's size, far more. The relative tolerance is
+        ### `torch.allclose`'s default, and the check reads the host once.
+        if target_sources is not None and vehicle.n_cells:
+            centroids = vehicle.cell_centroids
+            atol = 16 * torch.finfo(centroids.dtype).eps * vehicle.points.abs().amax()
+            gap = (surface.points - centroids).abs()
+            if not bool((gap <= atol + 1e-5 * centroids.abs()).all()):
+                warnings.warn(
+                    "Surface targets are not aligned with vehicle cells; "
+                    "skipping force integration",
+                    stacklevel=2,
+                )
+                return None
 
         unnorm = normalizer.inverse_td if normalizer is not None else (lambda td: td)
         pred_coeff = by_source_fields(pred_pts.float(), target_sources, unnorm)
         true_coeff = by_source_fields(true_pts.float(), target_sources, unnorm)
 
         gd = domain.global_data
-        length_scale = float(gd["L_ref"].item()) if "L_ref" in gd else 1.0
+        evidence = enclosed_volume_evidence(vehicle)
+        ### One read for the orientation check and the length scale.
+        reads = [evidence] + (
+            [gd["L_ref"].reshape(1).to(evidence)] if "L_ref" in gd else []
+        )
+        volume, margin, *l_ref = torch.cat(reads).tolist()
+        check_surface_normals_point(volume, margin, self.surface_normals_point, vehicle)
+        length_scale = l_ref[0] if l_ref else 1.0
         ref_len = (
             self.reference_length if self.reference_length is not None else length_scale
         )
+        if self.moment_center is None:
+            moment_center = torch.zeros_like(self.up_direction)
+        elif "center" in gd:
+            moment_center = self.moment_center - gd["center"]
+        else:
+            moment_center = self.moment_center
         common = dict(
             flow_direction=gd["U_inf"],
             up_direction=self.up_direction,
-            moment_center=self.moment_center,
+            moment_center=moment_center,
             reference_area=self.reference_area,
             reference_length=ref_len,
             length_scale=length_scale,
