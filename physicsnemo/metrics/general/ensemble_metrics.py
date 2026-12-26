@@ -776,12 +776,12 @@ class EnsembleMSE(StreamingStatistic):
         Tensor
             Running ensemble MSE using samples seen so far.
         """
-        self._check_shape(preds)
+        self._check_shape(preds.movedim(dim, 0))
         if preds.device != self.device:
             raise AssertionError(
                 f"Input device, {preds.device}, and Module device, {self.device}, must be the same."
             )
-        sq_err = (preds - target) ** 2
+        sq_err = (preds - target.unsqueeze(dim)) ** 2
         self.sum_sq_err = torch.sum(sq_err, dim=dim)
         self.n = torch.as_tensor([preds.shape[dim]], device=self.device)
 
@@ -810,12 +810,12 @@ class EnsembleMSE(StreamingStatistic):
         Tensor
             Running ensemble MSE using all samples seen so far.
         """
-        self._check_shape(preds)
+        self._check_shape(preds.movedim(dim, 0))
         if preds.device != self.device:
             raise AssertionError(
                 f"Input device, {preds.device}, and Module device, {self.device}, must be the same."
             )
-        sq_err = (preds - target) ** 2
+        sq_err = (preds - target.unsqueeze(dim)) ** 2
 
         if (
             DistributedManager.is_initialized() and dist.is_initialized()

@@ -1075,6 +1075,27 @@ def test_ensemble_mse_rmse(device, rtol: float = 1e-5, atol: float = 1e-5):
     )
 
 
+@pytest.mark.parametrize("metric_cls", [em.EnsembleMSE, em.EnsembleRMSE])
+@pytest.mark.parametrize("dim", [1, -1])
+def test_ensemble_mse_rmse_dim(device, metric_cls, dim):
+    first = torch.randn((3, 4, 8), device=device)
+    second = torch.randn((2, 4, 8), device=device)
+    target = torch.randn((4, 8), device=device)
+
+    reference = metric_cls((4, 8), device=device)
+    metric = metric_cls((4, 8), device=device)
+
+    # Moving the ensemble axis away from 0 must not change the result
+    torch.testing.assert_close(
+        metric(first.movedim(0, dim), target, dim=dim), reference(first, target)
+    )
+    torch.testing.assert_close(
+        metric.update(second.movedim(0, dim), target, dim=dim),
+        reference.update(second, target),
+    )
+    torch.testing.assert_close(metric.finalize(), reference.finalize())
+
+
 def test_ensemble_mse_rmse_package_exports():
     import physicsnemo.metrics.general as general
 
