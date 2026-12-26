@@ -6371,7 +6371,7 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'model-extras'", specifier = ">=1.17.1" },
     { name = "scipy", marker = "extra == 'nn-extras'", specifier = ">=1.17.1" },
     { name = "sympy", marker = "extra == 'sym'", specifier = ">=1.14.0" },
-    { name = "tensordict", extras = ["zarr"], specifier = ">=0.15.3,<0.16.0" },
+    { name = "tensordict", extras = ["zarr"], specifier = ">=0.15.3" },
     { name = "termcolor", specifier = ">=3.3.0" },
     { name = "tfrecord", marker = "extra == 'datapipes-extras'", specifier = ">=1.14.6" },
     { name = "timm", specifier = ">=1.0.30" },
@@ -8625,7 +8625,7 @@ wheels = [
 
 [[package]]
 name = "tensordict"
-version = "0.15.3"
+version = "0.16.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
@@ -8636,7 +8636,7 @@ dependencies = [
     { name = "torch", version = "2.13.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-18-nvidia-physicsnemo-cu13' or extra == 'extra-18-nvidia-physicsnemo-natten-cu13' or extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu13'" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/a4/f59f44c7923ebd9a177ad9826bcf644cf06c4655cb0a798f6fdc33663c3f/tensordict-0.15.3-py3-none-any.whl", hash = "sha256:a437693bfc103d6ce1a76aa16b18c7324289986a9516c4592f15c0c86bd6ecfb", size = 852373, upload-time = "2026-10-24T15:44:35.415Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/db/8cdc38549916c81af75c148becf9d51f1112d3308460655e6b2889f58675/tensordict-0.16.2-py3-none-any.whl", hash = "sha256:deca432a111760bc149cbc482a2c17f5ec89ad486bffd8b941f3dbe07651d05b", size = 937412, upload-time = "2026-12-25T21:59:16.103Z" },
 ]
 
 [package.optional-dependencies]

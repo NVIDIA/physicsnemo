@@ -330,6 +330,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependencies
 
+- Removes the upper bound on TensorDict (`tensordict[zarr]>=0.15.3`), so new
+  TensorDict releases install without waiting for a PhysicsNeMo release. From
+  TensorDict 0.16 on, `Mesh.load()`, `DomainMesh.load()`, and
+  `TensorDict.load_memmap()` raise for a saved non-tensor value that JSON cannot
+  store, such as bytes or a NumPy array, unless you pass `allow_pickle=True`,
+  and for a truncated tensor file, whose missing part they used to read as zeros.
+
 ## [2.3.0] - 2026-11-19
 
 ### Added
