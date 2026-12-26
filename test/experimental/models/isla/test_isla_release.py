@@ -30,10 +30,11 @@ r"""Release-readiness tests for ISLA (MODELS_IMPLEMENTATION.md MOD-008a/b/c).
   forward), a checkpoint round trip over schemas, and the refusal of another version
   on every loading path.
 
-**Regenerating the data.** Every file in ``data/`` is written by one command, and
-only by it (a missing file fails; nothing is created on the fly)::
+**Regenerating the data.** Every file in ``data/`` but PhysicsNeMo 2.3.0's model file
+(``isla_dtt_physicsnemo_2_3_0.mdlus``, as that release wrote it) is written by one
+command, and only by it (a missing file fails; nothing is created on the fly)::
 
-    python -m test.experimental.models.isla._release_cases FILE ... | all
+    python -m test.experimental.models.isla.goldens.record --regenerate FILE ... | all
 
 with the named files (e.g. ``isla_release_v2.pth``), or ``all`` for every file.
 Regenerate only what a change is meant to move, and say so in the commit: the
@@ -139,6 +140,11 @@ PUBLIC_ATTRIBUTES = (
     "query_chunk_pairs",
     "mlp_ratio",
     "routing_temperature",
+    "head_read_carried",  # None without carried vectors, else a submodule
+    "prior_schema",
+    "prior_residual",
+    "prior_affine",
+    "prior_affine_head",  # None without prior_affine, else a submodule
     "block_activation_budget",
     "hidden",
     "n_layers",
@@ -148,6 +154,7 @@ PUBLIC_ATTRIBUTES = (
     "kernel_basis",
     "kernel_reads",
     "condition_log_shares",  # None with one declared condition, else a submodule
+    "resolved_kernels",  # a read-only report, every region None before a forward pass
 )
 
 #: The head's width (its coefficients) per configuration of ``ATTRIBUTE_CONFIGS``. The
@@ -162,7 +169,8 @@ HEAD_WIDTHS = {"with_defaults": 6, "with_defaults_2d": 6, "with_custom_args": 14
 #: two dimensions (rank-2 boundary inputs are refused there) with three conditions, a
 #: rank-1 field defining the velocity scale, a rank-0 global defining a density, a
 #: dimensionless global, dotted, odd and rank-2 outputs, compiled blocks, a token
-#: budget, the boundary read's and the blocks' knobs and output_stats.
+#: budget, the boundary read's and the blocks' knobs, output_stats and prior fields
+#: (a vector and a scalar, both residual, the scalar affine).
 CUSTOM = dict(
     output_schema={
         "p": {"rank": 0, "units": {"U": 2, "rho": 1}},
@@ -196,6 +204,12 @@ CUSTOM = dict(
     compile_blocks=True,
     n_spatial_dims=2,
     output_stats={"p": {"mean": 0.5, "std": 2.0}},
+    prior_schema={
+        "u_prior": {"rank": 1, "units": {"U": 1}},
+        "p_prior": {"rank": 0, "units": {"U": 2, "rho": 1}},
+    },
+    prior_residual={"u": "u_prior", "p": "p_prior"},
+    prior_affine=["p"],
 )
 
 ATTRIBUTE_CONFIGS = {
@@ -216,6 +230,9 @@ def _expected_attributes(config: str) -> dict:
         meta=ISLA.MetaData(),
         logger=lambda v: isinstance(v, logging.Logger),
         block_activation_budget=1.0,
+        resolved_kernels=dict.fromkeys(
+            ("geometry region", "tree read", "geometry search")
+        ),
     )
     if config != "with_custom_args":
         return dict(
@@ -235,6 +252,11 @@ def _expected_attributes(config: str) -> dict:
             query_chunk_pairs=2**28,
             mlp_ratio=4,
             routing_temperature=10.0,
+            head_read_carried=None,
+            prior_schema={},
+            prior_residual={},
+            prior_affine=[],
+            prior_affine_head=None,
             hidden=512,  # the class defaults
             n_layers=12,
             n_slices=128,
@@ -277,6 +299,11 @@ def _expected_attributes(config: str) -> dict:
         query_chunk_pairs=1 << 20,
         mlp_ratio=2,
         routing_temperature=5.0,
+        prior_schema=lambda v: (
+            _ranks(v) == {"u_prior": (1, False, "even"), "p_prior": (0, False, "even")}
+        ),
+        prior_residual={"u": "u_prior", "p": "p_prior"},
+        prior_affine=["p"],
         hidden=64,
         n_layers=3,
         n_slices=16,
@@ -286,8 +313,11 @@ def _expected_attributes(config: str) -> dict:
 
 def _public_attributes(model) -> dict:
     """``vars`` of the model without its private names, with the knobs it holds as
-    checked properties (``ISLA._overridable_args``)."""
-    knobs = {k: getattr(model, k) for k in ISLA._overridable_args}
+    checked properties (``ISLA._overridable_args``) and its read-only report of the
+    regions' kernels."""
+    knobs = {
+        k: getattr(model, k) for k in (*ISLA._overridable_args, "resolved_kernels")
+    }
     return {**{k: v for k, v in vars(model).items() if not k.startswith("_")}, **knobs}
 
 
@@ -324,10 +354,16 @@ def test_isla_constructor_attributes(config):
     hidden, n_layers = kw.get("hidden", 512), kw.get("n_layers", 12)
     assert len(m.blocks) == n_layers and m.norm_out.normalized_shape == (hidden,)
     assert m.head.out_features == HEAD_WIDTHS[config]
+    assert m.head_log_gain.out_features == len(m.output_schema)
     assert list(m.boundary_conditions) == list(m.boundary_names)
     if m.interior:
         assert m.qt is not None and len(m.kernel_reads) == n_layers
         assert m.kernel_basis is not None
+        ### one even-parity rank-1 output (u), 8 heads, the offset, the mean normal
+        ### and the mean of the inlet's velocity
+        assert m.head_read_carried.out_features == 1 * 8 * 3
+        ### p's gain, the priors' only matrix
+        assert m.prior_affine_head.out_features == 1
 
 
 #: The tunable knobs and their defaults: a checkpoint that stores none of them is the
@@ -391,14 +427,16 @@ def test_isla_forward_knobs_are_checked_on_assignment_and_overridable(tmp_path):
     constructor's checks."""
     m = ISLA(hidden=16, n_layers=1, n_slices=8, interior=True, **IO)
     bad = dict(
-        n_boundary_tokens=(0, 2.5, True),
+        n_boundary_tokens=(0, 2.5, True, float("inf"), float("nan"), None),
         tree_read_theta=(-1.0, float("nan"), True),
-        query_chunk_pairs=(0, 1.5, False),
+        query_chunk_pairs=(0, 1.5, False, "Auto"),
     )
     for name, values in bad.items():
         for value in values:
             with pytest.raises(ValueError, match=f"^{name} must be a"):
                 setattr(m, name, value)
+    m.query_chunk_pairs = "auto"
+    assert m.query_chunk_pairs == "auto"
     m.tree_read_theta, m.query_chunk_pairs, m.n_boundary_tokens = 0, 2**20, 1000.0
     assert (m.tree_read_theta, m.query_chunk_pairs, m.n_boundary_tokens) == (
         0.0,
@@ -413,6 +451,7 @@ def test_isla_forward_knobs_are_checked_on_assignment_and_overridable(tmp_path):
         ("n_boundary_tokens", 5),
         ("tree_read_theta", 0.3),
         ("query_chunk_pairs", 7),
+        ("query_chunk_pairs", "auto"),
     ):
         with pytest.raises(ValueError, match=r"a surface task \(interior=False\)"):
             setattr(s, name, value)
@@ -422,6 +461,11 @@ def test_isla_forward_knobs_are_checked_on_assignment_and_overridable(tmp_path):
     over = dict(n_boundary_tokens=500, tree_read_theta=0.5, query_chunk_pairs=2**10)
     loaded = Module.from_checkpoint(str(path), override_args=over)
     assert {k: getattr(loaded, k) for k in over} == over
+    over = {"query_chunk_pairs": "auto"}
+    assert (
+        Module.from_checkpoint(str(path), override_args=over).query_chunk_pairs
+        == "auto"
+    )
     with pytest.raises(
         ValueError, match="^query_chunk_pairs must be a positive integer"
     ):
@@ -452,11 +496,11 @@ def test_isla_forward_non_regression(device, config):
 
 #: Tolerances relative to each field's largest magnitude. CPU (reference kernels):
 #: float64 1e-12, which holds across BLAS builds, CPU architectures and thread counts
-#: (measured at most 6.2e-16 on Grace against the x86 golden); float32
+#: (measured at most 6.2e-16 between x86 and aarch64 CPUs); float32
 #: 1e-5 (measured 1.4e-6). CUDA, kernels auto (the fused geometry region, the fast
 #: forest, walk and geometry search, the fused read; TF32 off) against the CPU golden:
 #: float64 1e-12 and float32 1e-4, for the reordered sums of the fused kernels and of
-#: CUDA's atomics (measured 7.7e-16 and 1.6e-6 on GB300).
+#: CUDA's atomics (measured 7.7e-16 and 1.6e-6 on a Blackwell GPU).
 V2_TOL = {("cpu", D): 1e-12, ("cpu", F): 1e-5, ("cuda", D): 1e-12, ("cuda", F): 1e-4}
 
 
@@ -708,12 +752,16 @@ def test_isla_checkpoint_round_trip(tmp_path, schema):
 OTHER_RELEASE = "another"
 
 
-def _rewritten(src: Path, dst: Path, version=None, state_dict=None) -> Path:
+def _rewritten(src: Path, dst: Path, version=None, state_dict=None, args=None) -> Path:
     """A copy of the checkpoint ``src`` with its metadata version and/or its weights
-    (``model.pt``) replaced."""
+    (``model.pt``) replaced, and the constructor arguments ``args`` added."""
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
+            if item.filename == "args.json" and args is not None:
+                stored = json.loads(data)
+                stored["__args__"].update(args)
+                data = json.dumps(stored).encode()
             if item.filename == "metadata.json" and version is not None:
                 meta = json.loads(data)
                 meta["mdlus_file_version"] = version
@@ -727,17 +775,23 @@ def _rewritten(src: Path, dst: Path, version=None, state_dict=None) -> Path:
 
 
 @pytest.mark.parametrize(
-    "other", [ISLA._version - 1, ISLA._version + 1], ids=["older", "newer"]
+    "other, release",
+    [(ISLA._version - 1, OTHER_RELEASE), (ISLA._version + 1, OTHER_RELEASE)],
+    ids=["older", "newer"],
 )
 @pytest.mark.parametrize("file_name", list(CHECKPOINTS))
-def test_isla_checkpoint_of_another_version_is_refused(tmp_path, file_name, other):
-    """ISLA keeps no upgrade path. A reference checkpoint relabelled as written by
-    another version (its metadata version and its weights' state-dict version) is
-    refused by ``Module.from_checkpoint`` with an error naming both versions, and by
-    ``Module.load`` into a current model with the state-dict version named; with only
-    its weights' state-dict version other (the metadata current), ``from_checkpoint``
-    refuses it too, and so do ``load_state_dict`` and a DDP-style wrapper. The
-    checkpoint as committed then loads into the same model, its weights bitwise."""
+def test_isla_checkpoint_of_another_version_is_refused(
+    tmp_path, file_name, other, release
+):
+    """ISLA keeps no upgrade path. A reference checkpoint relabelled as written by another
+    version (its metadata version and its weights' state-dict version), older or
+    newer, is refused by ``Module.from_checkpoint`` with an error naming
+    both versions, and by ``Module.load`` into a current model with the state-dict
+    version named; with only its weights' state-dict version other (the metadata
+    current), ``from_checkpoint`` refuses it too, and so do ``load_state_dict`` and a
+    DDP-style wrapper. The checkpoint as committed then loads into the same model, its
+    weights bitwise. The metadata check runs before the stored arguments reach the
+    constructor (an unknown argument among them is never seen)."""
     current = ISLA.__model_checkpoint_version__
     cfg, _ = CHECKPOINTS[file_name]
     src = DATA_DIR / file_name
@@ -745,11 +799,13 @@ def test_isla_checkpoint_of_another_version_is_refused(tmp_path, file_name, othe
         sd = torch.load(io.BytesIO(z.read("model.pt")), weights_only=True)
     assert sd._metadata[""]["version"] == ISLA._version
     sd._metadata[""]["version"] = other
-    old = _rewritten(src, tmp_path / "old.mdlus", OTHER_RELEASE, sd)
+    old = _rewritten(
+        src, tmp_path / "old.mdlus", release, sd, args={"not_an_argument": True}
+    )
     with pytest.raises(
         IOError,
         match=re.escape(
-            f"version {OTHER_RELEASE} is not compatible with current version {current}"
+            f"version {release} is not compatible with current version {current}"
         ),
     ):
         Module.from_checkpoint(str(old))
@@ -771,6 +827,25 @@ def test_isla_checkpoint_of_another_version_is_refused(tmp_path, file_name, othe
         torch.nn.ModuleDict({"module": fresh}).load_state_dict(wrapped)
     fresh.load(str(src))  # the current checkpoint loads
     _assert_dict_close(fresh.state_dict(), sd, atol=0.0, rtol=0.0)
+
+
+def test_a_physicsnemo_2_3_0_checkpoint_is_refused():
+    """A model file of PhysicsNeMo 2.3.0's ISLA (``isla_dtt_physicsnemo_2_3_0.mdlus``,
+    its interior reference checkpoint, metadata version 0.16.0 and state-dict version
+    16) is refused by ``Module.from_checkpoint``, and by ``Module.load`` into a current
+    model, each with an error naming its version."""
+    src = DATA_DIR / "isla_dtt_physicsnemo_2_3_0.mdlus"
+    current = ISLA.__model_checkpoint_version__
+    with pytest.raises(
+        IOError,
+        match=re.escape(
+            f"version 0.16.0 is not compatible with current version {current}"
+        ),
+    ):
+        Module.from_checkpoint(str(src))
+    cfg, _ = CHECKPOINTS["isla_dtt_v1.mdlus"]
+    with pytest.raises(RuntimeError, match="state-dict version 16; ISLA"):
+        ISLA(**cfg).load(str(src))
 
 
 def test_isla_state_dict_of_reordered_fields_is_refused(tmp_path):

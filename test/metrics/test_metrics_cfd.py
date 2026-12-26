@@ -67,14 +67,17 @@ def test_force_coeffs(generate_box, pytestconfig):
     cell_centers = box.cell_centers().points
 
     # forces on a unit cube
-    c_total, c_p, c_f = compute_force_coefficients(
-        box.cell_data["Normals"],
-        box.cell_data["Area"],
-        1.0,
-        cell_centers[:, 0],
-        np.stack([cell_centers[:, 0], cell_centers[:, 1], cell_centers[:, 2]], axis=1),
-        force_direction=np.array([1, 0, 0]),
-    )
+    with pytest.warns(DeprecationWarning, match="surface_force_moment_coefficients"):
+        c_total, c_p, c_f = compute_force_coefficients(
+            box.cell_data["Normals"],
+            box.cell_data["Area"],
+            1.0,
+            cell_centers[:, 0],
+            np.stack(
+                [cell_centers[:, 0], cell_centers[:, 1], cell_centers[:, 2]], axis=1
+            ),
+            force_direction=np.array([1, 0, 0]),
+        )
 
     assert np.allclose(c_total, 8, rtol=1e-3, atol=1e-2)
     assert np.allclose(c_p, 8, rtol=1e-3, atol=1e-2)

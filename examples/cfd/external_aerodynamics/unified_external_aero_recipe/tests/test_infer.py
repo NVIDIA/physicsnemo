@@ -416,16 +416,17 @@ def test_inference_cases_match_plain_reads(tmp_path, multi):
 
 
 def test_allreduce_sums_single_process_is_copy():
-    """Non-distributed: returns an equal-but-distinct dict and unchanged count.
+    """Non-distributed: returns an equal-but-distinct dict and unchanged counts.
 
     This is the branch every single-GPU inference run takes for both the
-    metric totals and the ForceAccumulator totals.
+    metric totals and the ForceAccumulator totals and counts.
     """
     totals = {"b": 2.0, "a": 1.0}
-    out, n = infer._allreduce_sums(totals, 3, "cpu")
+    out, counts = infer._allreduce_sums(totals, (3, 1), "cpu")
     assert out == totals
     assert out is not totals
-    assert n == 3
+    assert counts == (3, 1) and all(type(n) is int for n in counts)
+    assert infer._allreduce_sums(totals, (), "cpu") == (totals, ())
 
 
 ### ---------------------------------------------------------------------------

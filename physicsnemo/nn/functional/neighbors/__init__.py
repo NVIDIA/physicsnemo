@@ -14,11 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .knn import KNN, knn
+from .knn import knn
 from .radius_search import RadiusSearch, radius_search
 
 __all__ = [
-    "KNN",
     "knn",
     "RadiusSearch",
     "radius_search",

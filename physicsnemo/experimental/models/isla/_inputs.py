@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ISLA's input side: the field declarations and the invariants they contribute.
+r"""ISLA's input side: the field declarations and the invariants they contribute.
 
 :func:`_declare` parses and checks one of the constructor's rank-spec declarations.
 :class:`_InputSet` holds one token class's per-token fields and turns them into the
@@ -36,7 +36,7 @@ from physicsnemo.mesh.fields import FieldSchema, FieldSchemaLike, RankSpec
 def _declare(
     kind: str, specs: FieldSchemaLike | None, *, max_rank: int, allow_odd: bool
 ) -> FieldSchema:
-    """Parse and check one of the constructor's field declarations (``None`` is
+    r"""Parse and check one of the constructor's field declarations (``None`` is
     the empty schema).
 
     The grammar is :meth:`~physicsnemo.mesh.fields.FieldSchema.parse` (the ISLA
@@ -54,32 +54,37 @@ def _declare(
                     "broadcast the tensor to the boundary cells and declare it as a "
                     "boundary input"
                 )
+            elif kind == "prior_schema":
+                why = "a prior is a scalar or vector field, added to an output of its rank"
             else:
-                why = (
-                    "see the ISLA module docstring for how higher ranks would enter"
-                )
+                why = "the input invariants of higher ranks grow combinatorially"
             raise NotImplementedError(
                 f"{kind}[{name!r}]: rank {spec.rank} is not supported "
                 f"(maximum {max_rank}; {why})"
             )
         if spec.parity == "odd" and not allow_odd:
+            why = (
+                "a prior is a true scalar or vector field"
+                if kind == "prior_schema"
+                else "input invariants are formed with true vectors only so that they "
+                "are invariant under reflections"
+            )
             raise NotImplementedError(
-                f"{kind}[{name!r}]: pseudotensor (parity='odd') inputs are not supported; "
-                "input invariants are formed with true vectors only so that they are "
-                "invariant under reflections"
+                f"{kind}[{name!r}]: pseudotensor (parity='odd') inputs are not "
+                f"supported; {why}"
             )
     return out
 
 
 def _missing_fields(specs, data: TensorDict) -> list[str]:
-    """The declared dotted names that are not tensor leaves of ``data``, sorted
+    r"""The declared dotted names that are not tensor leaves of ``data``, sorted
     (a name whose prefix is a tensor rather than a group is missing too)."""
     leaves = set(data.keys(include_nested=True, leaves_only=True))
     return sorted(name for name in specs if FieldSchema.key(name) not in leaves)
 
 
 def _schema_layout(fields) -> PackLayout:
-    """A :class:`~tensordict.PackLayout` over ``fields`` (dotted name -> feature
+    r"""A :class:`~tensordict.PackLayout` over ``fields`` (dotted name -> feature
     shape) in the given order, the schema's. :meth:`TensorDict.pack` alone orders
     the columns by key, and a trained weight depends on each column's position. Build
     it once, outside any compiled region: a cached layout is a constant under
@@ -97,7 +102,7 @@ def _schema_layout(fields) -> PackLayout:
 
 
 def _pack(data: TensorDict, layout: PackLayout) -> torch.Tensor:
-    """The leaves of ``data`` named by ``layout``, each flattened after the batch
+    r"""The leaves of ``data`` named by ``layout``, each flattened after the batch
     dimensions and concatenated in the layout's order: ``(*batch, layout.numel)``."""
     return data.select(*layout.keys).pack(layout=layout)[0]
 
@@ -108,7 +113,7 @@ def _pack(data: TensorDict, layout: PackLayout) -> torch.Tensor:
 
 
 def _pair_indices(f: int, symmetric: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    """Index pairs ``(a, b)`` over ``f`` frame vectors: ``a <= b`` for a symmetric
+    r"""Index pairs ``(a, b)`` over ``f`` frame vectors: ``a <= b`` for a symmetric
     tensor (``a^T T b == b^T T a``), all ordered pairs otherwise."""
     if symmetric:
         return torch.triu_indices(f, f)
@@ -118,7 +123,7 @@ def _pair_indices(f: int, symmetric: bool) -> tuple[torch.Tensor, torch.Tensor]:
 
 @dataclass(frozen=True, eq=False)
 class _InputSet:
-    """The per-cell tensor inputs of one boundary condition and the invariants
+    r"""The per-cell tensor inputs of one boundary condition and the invariants
     they contribute.
 
     With ``F = 1 + K`` frame vectors ``{n_hat, g_1..g_K}`` per token, ``P`` rank-1
@@ -182,7 +187,7 @@ class _InputSet:
         return bool(self.specs)
 
     def features(self, fields: TensorDict, frame):
-        """Invariants of one token class.
+        r"""Invariants of one token class.
 
         ``fields`` holds the declared fields over the ``(B, N)`` tokens; ``frame``
         is ``(B, N, F, d)``: the token's true frame vectors ``[n_hat, g_1..g_K]``
@@ -231,7 +236,7 @@ class _InputSet:
 
 
 class _BoundaryCondition(nn.Module):
-    """One named boundary condition's input parameters.
+    r"""One named boundary condition's input parameters.
 
     ``seed`` is the condition's input layer, ``(hidden, 1 + n_seed)`` without a bias.
     It maps the condition's seed ``[1, n.g_k, field invariants, global scalars]`` to
@@ -257,7 +262,7 @@ class _BoundaryCondition(nn.Module):
 
 
 def _contract_vectors(x, y):
-    """Dot products of per-token vector stacks ``x (B, N, P, d)`` and ``y (B, N, F, d)``
+    r"""Dot products of per-token vector stacks ``x (B, N, P, d)`` and ``y (B, N, F, d)``
     -> ``(B, N, P, F)``. Broadcast multiply-and-sum, not einsum: einsum is autocast
     to bf16 and the geometry must stay in the input precision."""
     return (x[:, :, :, None, :] * y[:, :, None, :, :]).sum(-1)

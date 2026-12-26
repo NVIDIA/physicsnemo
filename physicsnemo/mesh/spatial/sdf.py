@@ -16,14 +16,10 @@
 
 """Signed distance field over a triangle surface mesh.
 
-This is a :class:`~physicsnemo.mesh.Mesh`-typed wrapper around the Warp-backed
-:func:`physicsnemo.nn.functional.signed_distance_field` custom op, which runs
-NVIDIA Warp mesh queries (``wp.mesh_query_point_sign_normal`` /
-``wp.mesh_query_point_sign_winding_number``) on CPU and CUDA. Warp launches are
-made stream- and allocator-safe by
-:meth:`physicsnemo.core.function_spec.FunctionSpec.warp_launch_context`, so the
-op composes with torch streams (e.g. datapipe prefetch) without host
-synchronization.
+This is a :class:`~physicsnemo.mesh.Mesh`-typed wrapper around
+:func:`physicsnemo_ops.torch.signed_distance_field`, which runs on CPU and
+CUDA. Neither it nor its backward pass synchronizes with the host, so it
+composes with torch streams (e.g. datapipe prefetch).
 
 :func:`signed_distance_field` returns the signed distance, the closest surface
 point, and the nearest face index for each query. :func:`sdf_normals` turns the
@@ -34,12 +30,12 @@ from __future__ import annotations
 
 import torch
 from jaxtyping import Float, Int
+from physicsnemo_ops.torch import (
+    signed_distance_field as _ops_signed_distance_field,
+)
 
 from physicsnemo.mesh.mesh import Mesh
 from physicsnemo.mesh.utilities._normalization import safe_normalize
-from physicsnemo.nn.functional.geometry.sdf import (
-    signed_distance_field as _warp_signed_distance_field,
-)
 
 # Relative-height threshold below which a face is treated as degenerate and
 # repaired at call time (see ``_repair_degenerate_faces``): a triangle whose
@@ -172,7 +168,7 @@ def _splice_repaired_faces(
     Applies :func:`_repair_degenerate_faces` and rewires only the faces it
     changed: each face's (single) moved vertex is appended as a new private
     vertex and that face's cell slot is remapped to it. Valid faces keep their
-    original, shared vertices bit-identical, so Warp's angle-weighted
+    original, shared vertices bit-identical, so the angle-weighted
     pseudo-normal sign (which consumes the welded topology) is unaffected away
     from the repaired faces. Appended vertices of untouched faces are simply
     never referenced.
@@ -213,9 +209,9 @@ def signed_distance_field(
     r"""Compute the signed distance to a triangle surface mesh.
 
     Returns the signed distance, the closest surface point, and the nearest
-    face index for each query. Delegates to the Warp-backed
-    :func:`physicsnemo.nn.functional.signed_distance_field` op, which runs on
-    CPU and CUDA.
+    face index for each query. Delegates to
+    :func:`physicsnemo_ops.torch.signed_distance_field`, which runs on CPU and
+    CUDA.
 
     Parameters
     ----------
@@ -231,13 +227,12 @@ def signed_distance_field(
         reports queries farther than it as ``NaN`` (both ``sdf`` and
         ``hit_points``) with a hit face of ``-1``.
     use_sign_winding_number : bool, optional
-        If ``True``, sign via the generalized winding number
-        (``wp.mesh_query_point_sign_winding_number``), robust for
+        If ``True``, sign via the generalized winding number, robust for
         non-watertight meshes. If ``False`` (default), sign via the
-        angle-weighted pseudo-normal of the closest mesh feature
-        (``wp.mesh_query_point_sign_normal``), which stays correct at
-        sharp/non-convex edges where a single face normal would flip the sign.
-        The mesh should be watertight for reliable signs in the ``False`` case.
+        angle-weighted pseudo-normal of the closest mesh feature, which stays
+        correct at sharp/non-convex edges where a single face normal would flip
+        the sign. The mesh should be watertight for reliable signs in the
+        ``False`` case.
 
     Returns
     -------
@@ -271,22 +266,22 @@ def signed_distance_field(
 
     ``sdf`` is differentiable with respect to ``mesh.points`` and
     ``query_points``, including through the degenerate-face repair below;
-    ``hit_points`` and ``hit_faces`` carry no gradients. See
-    :func:`physicsnemo.nn.functional.signed_distance_field`.
+    ``hit_points`` and ``hit_faces`` carry no gradients. The gradient holds
+    the closest point fixed (envelope theorem), and queries beyond a finite
+    ``max_dist`` contribute none.
 
-    (Near-)degenerate faces -- repeated vertices or collinear points, which
-    Warp's mesh query would otherwise skip -- are repaired into equivalent
-    thin-but-valid triangles over the same longest edge before the query, so a
-    query nearest to such a face reports the distance to its segment (to
-    within the repair offset) rather than the distance to some farther valid
-    face. See :func:`_repair_degenerate_faces`.
+    (Near-)degenerate faces -- repeated vertices or collinear points -- are
+    repaired into equivalent thin-but-valid triangles over the same longest
+    edge before the query, so a query nearest to such a face reports the
+    distance to its segment to within the repair offset. See
+    :func:`_repair_degenerate_faces`.
     """
     if query_points.shape[-1] != 3:
         raise ValueError("query_points must have last dimension of size 3")
 
-    # A triangle surface in 3D is required: the Warp mesh queries assume
-    # 3-vertex cells with 3D coordinates. Validate here so a mis-typed mesh
-    # fails loudly rather than deep inside the Warp op.
+    # A triangle surface in 3D is required: the SDF assumes 3-vertex cells
+    # with 3D coordinates. Validate here so a mis-typed mesh fails loudly
+    # rather than deep inside the op.
     if mesh.n_spatial_dims != 3:
         raise ValueError(
             "signed_distance_field requires a 3D mesh "
@@ -312,21 +307,167 @@ def signed_distance_field(
     # None -> unbounded exact search; a finite value is a narrow band.
     max_dist_eff = float("inf") if max_dist is None else float(max_dist)
 
-    # Warp's mesh query skips (near-)zero-area triangles, so repair them into
-    # equivalent thin-but-valid faces first (welded topology preserved; see
-    # :func:`_splice_repaired_faces`). float32 up front: the Warp op computes
-    # in float32 anyway, and the repair thresholds are float32-calibrated.
+    # Repair (near-)zero-area triangles into equivalent thin-but-valid faces
+    # first (welded topology preserved; see :func:`_splice_repaired_faces`).
+    # float32 up front: the SDF is computed in float32 anyway, and the repair
+    # thresholds are float32-calibrated.
     points, cells = _splice_repaired_faces(
         mesh.points.to(torch.float32), mesh.cells.to(torch.long)
     )
 
-    return _warp_signed_distance_field(
-        points,
-        cells,
-        query_points,
-        max_dist=max_dist_eff,
-        use_sign_winding_number=use_sign_winding_number,
+    sign = "winding_number" if use_sign_winding_number else "pseudo_normal"
+    return _SignedDistanceField.apply(points, cells, query_points, max_dist_eff, sign)
+
+
+def _closest_point_weights(
+    query: Float[torch.Tensor, "n_queries 3"],
+    tri: Float[torch.Tensor, "n_queries 3 3"],
+) -> Float[torch.Tensor, "n_queries 3"]:
+    """Barycentric weights of the point of each triangle closest to its query.
+
+    Follows Ericson, *Real-Time Collision Detection* (2005), Sec. 5.1.5: the
+    Voronoi region of the query (a corner, an edge, or the face) sets which
+    weights are zero, so a query nearest a corner or an edge gets exact
+    zeros. The face-region weights are ratios of Gram determinants, which
+    cancel on thin faces, so call this in float64.
+    """
+    a, b, c = tri.unbind(dim=1)
+    ab = b - a
+    ac = c - a
+    d1 = (ab * (query - a)).sum(-1)
+    d2 = (ac * (query - a)).sum(-1)
+    d3 = (ab * (query - b)).sum(-1)
+    d4 = (ac * (query - b)).sum(-1)
+    d5 = (ab * (query - c)).sum(-1)
+    d6 = (ac * (query - c)).sum(-1)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    tiny = torch.finfo(query.dtype).tiny
+    zero = torch.zeros_like(d1)
+    one = torch.ones_like(d1)
+
+    # Every denominator is a squared length or area, so it is >= 0.
+    denom = (va + vb + vc).clamp(min=tiny)
+    t_bc = (d4 - d3) / ((d4 - d3) + (d5 - d6)).clamp(min=tiny)
+    t_ac = d2 / (d2 - d6).clamp(min=tiny)
+    t_ab = d1 / (d1 - d3).clamp(min=tiny)
+
+    # The face interior is the default. Ericson tests corner A, corner B,
+    # edge AB, corner C, edge AC, then edge BC, and returns at the first
+    # match, so the regions are applied here in reverse and the first test
+    # wins.
+    weights = torch.stack([va / denom, vb / denom, vc / denom], dim=-1)
+    regions = (
+        ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), (zero, 1.0 - t_bc, t_bc)),
+        ((vb <= 0) & (d2 >= 0) & (d6 <= 0), (1.0 - t_ac, zero, t_ac)),
+        ((d6 >= 0) & (d5 <= d6), (zero, zero, one)),
+        ((vc <= 0) & (d1 >= 0) & (d3 <= 0), (1.0 - t_ab, t_ab, zero)),
+        ((d3 >= 0) & (d4 <= d3), (zero, one, zero)),
+        ((d1 <= 0) & (d2 <= 0), (one, zero, zero)),
     )
+    for in_region, region_weights in regions:
+        weights = torch.where(
+            in_region.unsqueeze(-1), torch.stack(region_weights, dim=-1), weights
+        )
+    return weights
+
+
+class _SignedDistanceField(torch.autograd.Function):
+    r"""The ops signed distance, differentiable in the vertices and the queries.
+
+    Let :math:`c = \sum_k \lambda_k p_k` be the closest point to a query
+    :math:`q` on its nearest face, with vertices :math:`p_k` and barycentric
+    weights :math:`\lambda_k`, and let :math:`s = \pm 1` be the sign. The
+    closest point minimizes the distance, so by the envelope theorem it can
+    be held fixed when differentiating:
+
+    .. math::
+
+        \frac{\partial\,\mathrm{sdf}}{\partial q} = s\,\frac{q - c}{\lVert q - c \rVert},
+        \qquad
+        \frac{\partial\,\mathrm{sdf}}{\partial p_k}
+            = -\lambda_k\,\frac{\partial\,\mathrm{sdf}}{\partial q}.
+
+    The closest point and its weights are recomputed in float64 on the hit
+    face, from the query and the vertices: ``hit_points`` is rounded to the
+    query dtype, and for float16 queries that rounding alone can turn
+    :math:`q - c` by 45 degrees. The sign is computed in float32, so it is
+    unreliable for a query within a few float32 ulps of the surface; such a
+    query uses the unit normal of its face, oriented by the face's winding.
+    Queries beyond ``max_dist`` contribute no gradient. The backward pass is
+    a fixed-shape tensor pass, free of host syncs, and differentiable again.
+    """
+
+    @staticmethod
+    def forward(points, cells, query_points, max_dist, sign):
+        """Run the ops signed distance field."""
+        return _ops_signed_distance_field(
+            points, cells, query_points, max_dist=max_dist, sign=sign
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        """Save what the backward pass needs; only the distance is differentiable."""
+        points, cells, query_points, _max_dist, _sign = inputs
+        sdf, hit_points, hit_faces = output
+        ctx.mark_non_differentiable(hit_points, hit_faces)
+        ctx.save_for_backward(points, cells, query_points, sdf, hit_faces)
+
+    @staticmethod
+    def backward(ctx, grad_sdf, _grad_hit_points, _grad_hit_faces):
+        """Gradients with respect to the vertices and the queries."""
+        points, cells, query_points, sdf, hit_faces = ctx.saved_tensors
+        need_points, _, need_query = ctx.needs_input_grad[:3]
+
+        dtype = torch.float64
+        tiny = torch.finfo(dtype).tiny
+
+        query = query_points.reshape(-1, 3).to(dtype)
+        face = hit_faces.reshape(-1)
+        hit = face >= 0
+        # A miss carries a NaN distance, so its upstream gradient is zeroed.
+        grad = torch.where(hit, grad_sdf.reshape(-1).to(dtype), 0.0)
+
+        corners = cells[face.clamp(min=0)]
+        tri = points.to(dtype)[corners]  # (n_queries, 3, 3)
+        weights = _closest_point_weights(query, tri)
+        closest = (weights.unsqueeze(-1) * tri).sum(dim=1)
+
+        # The face's winding normal.
+        normal = torch.linalg.cross(
+            tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=-1
+        )
+        normal = normal / normal.norm(dim=-1, keepdim=True).clamp(min=tiny)
+
+        offset = query - closest
+        distance = offset.norm(dim=-1)
+        scale = torch.maximum(query.abs().amax(dim=-1), closest.abs().amax(dim=-1))
+        near_surface = distance <= 8.0 * torch.finfo(torch.float32).eps * scale
+        sign = torch.where(torch.signbit(sdf.reshape(-1)), -1.0, 1.0).to(dtype)
+        direction = torch.where(
+            near_surface.unsqueeze(-1),
+            normal,
+            (sign / distance.clamp(min=tiny)).unsqueeze(-1) * offset,
+        )
+        grad_query = torch.where(hit.unsqueeze(-1), grad.unsqueeze(-1) * direction, 0.0)
+
+        grad_points = None
+        if need_points:
+            contributions = -weights.unsqueeze(-1) * grad_query.unsqueeze(1)
+            # A miss's weights come from an arbitrary face; zero its contribution.
+            contributions = torch.where(hit.view(-1, 1, 1), contributions, 0.0)
+            grad_points = torch.zeros(points.shape, dtype=dtype, device=points.device)
+            grad_points.index_add_(0, corners.reshape(-1), contributions.reshape(-1, 3))
+            grad_points = grad_points.to(points.dtype)
+
+        grad_query_points = None
+        if need_query:
+            grad_query_points = grad_query.reshape(query_points.shape).to(
+                query_points.dtype
+            )
+
+        return grad_points, None, grad_query_points, None, None
 
 
 def sdf_normals(

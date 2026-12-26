@@ -24,7 +24,9 @@ whole model under torch.compile, which must stay free of graph breaks."""
 
 import copy
 import logging
+import math
 import pickle
+import warnings
 
 import pytest
 import torch
@@ -157,18 +159,25 @@ def _assert_same(ref, opt, dtype, out_tol, grad_tol, n=700):
     "K,P",
     [
         (0, 0),
-        (0, 1),
-        (0, 3),
-        (1, 0),
-        (2, 0),
-        (3, 0),
-        (4, 0),
-        (1, 1),
-        (1, 2),
-        (1, 3),
         (2, 1),
-        (2, 2),
-        (3, 1),
+        # the rest of the sweep: the slow cases (each kernel specialization compiles
+        # on its first use, so with empty caches each case pays a compile)
+        *(
+            pytest.param(K, P, marks=pytest.mark.slow)
+            for K, P in [
+                (0, 1),
+                (0, 3),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+                (4, 0),
+                (1, 1),
+                (1, 2),
+                (1, 3),
+                (2, 2),
+                (3, 1),
+            ]
+        ),
     ],
 )
 def test_fused_geo_region_matches_eager_region(dtype, K, P, dim, no_tf32_matmul):
@@ -256,12 +265,22 @@ def test_fused_geo_region_matches_eager_region(dtype, K, P, dim, no_tf32_matmul)
 
 @pytest.mark.cuda
 @requires_cuda_triton
+@pytest.mark.parametrize("K,P", [(3, 1), (4, 0)])
+def test_fused_geo_region_four_vectors_by_default(K, P, no_tf32_matmul):
+    """The routine cases of the fused region's fourth per-point vector (K + P = 4) and its
+    weight-index choices for K >= 3 and K >= 4, in float32 at dim 3; the full sweep over
+    K, P, dimension and dtype is slow."""
+    test_fused_geo_region_matches_eager_region(torch.float32, K, P, 3, no_tf32_matmul)
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
 @pytest.mark.slow
 def test_fused_geo_region_offsets_past_int32():
     """Points x slices >= 2**31: the last rows, whose (point, slice) offsets pass int32,
     get the forward outputs and the per-point gradients of the same rows run alone
-    (every row is computed from its own inputs). Needs about 100 GiB of device memory:
-    three (N, S) float32 tensors each way and the backward's per-tile slice partials."""
+    (every row is computed from its own inputs). Skipped below 128 GiB of free device
+    memory: it holds three (N, S) float32 tensors each way, about 52 GB."""
     from physicsnemo.experimental.models.isla._geo_kernel import fused_geo_region
 
     s, tail = 512, 64
@@ -297,6 +316,84 @@ def test_fused_geo_region_offsets_past_int32():
     alone = run(slice(n - tail, None))
     for a, b in zip(whole, alone):
         assert _rel(a, b) < 1e-6, _rel(a, b)
+
+
+def test_the_program_partials_split_into_two_levels_of_about_their_root():
+    """``_program_groups`` splits ``n`` program partials into groups of
+    ``floor(sqrt(n))``, as many whole groups as ``n`` holds: both levels sum about
+    ``sqrt(n)`` terms, and the grid runs at most ``n`` programs, fewer by less than one
+    group."""
+    from physicsnemo.experimental.models.isla._geo_kernel import _program_groups
+
+    for t in (1, 2, 3, 4, 5, 7, 100, 101, 9_472, 99_991, 100_000, 200_000):
+        groups, per_group = _program_groups(t)
+        root = math.isqrt(t)  # floor(sqrt(t))
+        assert per_group == root and root <= groups <= root + 2, (t, groups, per_group)
+        assert t - per_group < groups * per_group <= t, (t, groups, per_group)
+    assert _program_groups(9_472) == (97, 97)
+
+
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize("spread", [False, True])
+def test_fused_geo_region_sums_its_tile_partials_within_their_bound(
+    monkeypatch, spread
+):
+    """The fused backward's per-slice sums over its programs' partials (``_tile_sum``,
+    two levels): one partial per program, at most as many programs as tiles or as the
+    GPU's thread slots hold, and every sum is within ``groups + per_group`` float32 eps
+    of the sum of its terms' magnitudes from the float64 sum of the same partials (the
+    bound of two recursive sums of those lengths)."""
+    from physicsnemo.experimental.models.isla import _geo_kernel as geo_kernel
+
+    seen = []
+    tile_sum = geo_kernel._tile_sum
+
+    def spy(part, groups, per_group):
+        out = tile_sum(part, groups, per_group)
+        seen.append((part.detach().clone(), groups, per_group, out.detach().clone()))
+        return out
+
+    monkeypatch.setattr(geo_kernel, "_tile_sum", spy)
+    b, n, s, dim = 1, 20_011, 128, 3
+    g = torch.Generator().manual_seed(0)
+
+    def mk(*shape, unit=False):
+        t = torch.randn(*shape, generator=g)
+        t = torch.nn.functional.normalize(t, dim=-1) if unit else 0.1 * t
+        return t.to("cuda").requires_grad_()
+
+    r, z = mk(b, n, dim), mk(b, s, dim)
+    nh, ms = mk(b, n, dim, unit=True), mk(b, s, dim, unit=True)
+    d = mk(b, n, 2, dim, unit=True)  # one global direction and one token vector
+    logits = torch.randn(b, n, s, generator=g).to("cuda").requires_grad_()
+    sp = (
+        (0.05 + torch.rand(b, s, generator=g)).to("cuda").requires_grad_()
+        if spread
+        else None
+    )
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(7, 1).to("cuda")
+    outs = geo_kernel.fused_geo_region(
+        lin, logits, r, nh, d, z, ms, 1e-12, n_global=1, spread=sp
+    )
+    sum(
+        (o * torch.randn(o.shape, generator=g).to("cuda")).sum() for o in outs
+    ).backward()
+    n_tiles = -(-n // geo_kernel._bwd_block(s, 1))
+    props = torch.cuda.get_device_properties(0)
+    slots = (
+        props.multi_processor_count
+        * props.max_threads_per_multi_processor
+        // (props.warp_size * geo_kernel._warps(s))
+    )
+    assert len(seen) == (4 if spread else 3)
+    eps = torch.finfo(torch.float32).eps
+    for part, groups, per_group, out in seen:
+        assert part.shape[1] == groups * per_group <= min(n_tiles, slots)
+        exact = part.double().sum(1)
+        bound = (groups + per_group) * eps * part.double().abs().sum(1)
+        assert torch.all((out.double() - exact).abs() <= bound)
 
 
 @pytest.mark.cuda
@@ -403,20 +500,32 @@ def test_torch_compile_fullgraph_matches_eager(geo_kernel, no_tf32_matmul):
     ex = torch._dynamo.explain(opt)(**inputs, prediction_boundaries=["wall"])
     assert ex.graph_break_count == 0, ex.break_reasons
     compiled = torch.compile(opt, fullgraph=True)
-    ### Gradient bar 5e-5: on GB300 blocks.0.assign.v_proj.weight measured 2.1e-5 to 2.3e-5.
+    ### Gradient bar 5e-5: on a Blackwell GPU (compute capability 10.x)
+    ### blocks.0.assign.v_proj.weight measured 2.1e-5 to 2.3e-5.
     _assert_same(ref, compiled, torch.float32, 1e-6, 5e-5, n=300)
 
 
 # --------------------------------------------------------------------------- compiled blocks
-@pytest.mark.slow  # 6 s on CPU, 9 s on GB300: compiled blocks
+@pytest.mark.slow  # compiled blocks
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
 )
-def test_compile_blocks_matches_eager(device):
-    """``compile_blocks=True`` runs each slice block's forward under torch.compile and
-    leaves parameter names, the state dict and the arithmetic unchanged: outputs and
-    gradients match the eager model to float64 roundoff (the compiled blocks reorder
-    floating-point sums only), and the model compiles once."""
+def test_compile_blocks_matches_eager(device, monkeypatch):
+    """``compile_blocks=True`` runs each slice block's forward under torch.compile, and
+    the head frame's routing logits too, and leaves parameter names, the state dict and
+    the arithmetic unchanged: outputs and gradients match the eager model to float64
+    roundoff (the compiled blocks reorder floating-point sums only), and the model
+    compiles once."""
+    from physicsnemo.experimental.models.isla import model as isla_model
+    from physicsnemo.experimental.models.isla._blocks import _cosine_logits
+
+    compiled, built_for = isla_model._compiled, []
+
+    def spy(fn, *args):
+        built_for.append(fn)
+        return compiled(fn, *args)
+
+    monkeypatch.setattr(isla_model, "_compiled", spy)
     ref, opt = _pair(torch.float64, device=device, compile_blocks=True)
     assert set(opt.state_dict()) == set(ref.state_dict())
     inputs, tgt = _boundary(500, device=device, dtype=torch.float64)
@@ -425,6 +534,7 @@ def test_compile_blocks_matches_eager(device):
     assert opt._block_forwards is not None and len(opt._block_forwards) == len(
         opt.blocks
     )
+    assert _cosine_logits in built_for  # the frame's logits, compiled
     assert _rel(o_opt, o_ref) < 1e-9, _rel(o_opt, o_ref)
     total = torch.cat([g.flatten() for g in g_ref.values()]).norm()
     for k, g in g_ref.items():
@@ -435,6 +545,163 @@ def test_compile_blocks_matches_eager(device):
     built = opt._block_forwards
     _run(opt, inputs, tgt)
     assert opt._block_forwards is built
+
+
+@pytest.mark.slow  # Inductor compiles the blocks with CUDA graphs and without
+@pytest.mark.cuda
+@requires_cuda_triton
+@pytest.mark.parametrize("path", ["forward", "query_chunks", "query_chunks_ready"])
+def test_the_compiled_blocks_cuda_graphs_train_as_the_compiled_blocks_bitwise(path):
+    """Where the boundary tokens fill their budget (512 of the case's 700 cells) and
+    require gradients on CUDA, the compiled blocks' forwards and backward passes replay
+    CUDA graphs: over bfloat16 training steps (Inductor's warm-up, the recording, then
+    replays), each after an optimizer step, the outputs and every gradient are those of
+    the same model whose blocks run compiled without graphs, bit for bit, with no graph
+    skipped and no warning of cudagraph trees. So are steps whose gradients are zeroed
+    in place or accumulated over two forwards (the blocks without graphs after the
+    first), and the graphed steps after them. A forward without gradients runs the
+    blocks without graphs. With ``ready`` (as a training loop that overlaps the next
+    case's geometry passes it), from a caller
+    stream of its own, each step's start runs on the second stream and its forest on
+    the aside stream: the same bits."""
+    from torch._dynamo.utils import counters
+
+    inputs, _ = _boundary(700)
+    q = torch.randn(300, 3, generator=torch.Generator().manual_seed(5)).cuda() * 3.0
+    tgt = torch.randn(300, 4, generator=torch.Generator().manual_seed(6)).cuda()
+    spec = {**REF, "interior": True, "n_boundary_tokens": 512, "compile_blocks": True}
+    models = []
+    for _ in range(2):
+        torch.manual_seed(0)
+        models.append(ISLA(**spec).cuda())
+    ### The reference runs the blocks compiled without graphs where gradients are on.
+    models[1]._block_graphs = models[1]._block_callables()
+    opts = [torch.optim.SGD(m.parameters(), lr=1e-2) for m in models]
+    counters.clear()
+
+    def step(m, opt, zero, seed):
+        if zero != "accumulate":
+            m.zero_grad(set_to_none=zero == "none")
+        torch.manual_seed(seed)  # the boundary draw's
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            if path == "forward":
+                chunks, out = None, _flat(outputs(m(**inputs, prediction_points=q)))
+            else:
+                ready = None
+                if path == "query_chunks_ready":
+                    ready = torch.cuda.current_stream().record_event()
+                chunks = m.query_chunks(**inputs, prediction_points=q, ready=ready)
+                out = _flat(outputs(chunks(0, q.shape[0])))
+        torch.nn.functional.mse_loss(out.float(), tgt).backward()
+        if chunks is not None:
+            chunks.backward()
+        grads = {
+            k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None
+        }
+        opt.step()
+        return out.detach().clone(), grads
+
+    ### Gradients set to None (as optimizer.zero_grad() does), zeroed in place, set to
+    ### None again, accumulated over two forwards, and set to None again.
+    schedule = ["none"] * 4 + ["zeros"] * 2 + ["none"] * 2 + ["accumulate", "none"]
+    caller = torch.cuda.Stream() if path == "query_chunks_ready" else None
+    with warnings.catch_warnings(record=True) as record, torch.cuda.stream(caller):
+        for seed, zero in enumerate(schedule):
+            (o, g), (o_ref, g_ref) = (
+                step(m, opt, zero, seed) for m, opt in zip(models, opts)
+            )
+            assert torch.equal(o, o_ref), zero
+            assert g.keys() == g_ref.keys(), zero
+            assert all(torch.equal(g[k], g_ref[k]) for k in g), zero
+    assert not [w for w in record if "CUDAGraphs" in str(w.message)], record
+    assert not counters["inductor"]["cudagraph_skips"], dict(counters["inductor"])
+    graphed = models[0]._block_graphs
+    assert graphed is not None
+    models[0]._block_forwards = None
+    with torch.no_grad():
+        models[0](**inputs, prediction_points=q)
+    assert models[0]._block_forwards is not None
+    assert models[0]._block_graphs is graphed
+
+
+@pytest.mark.slow  # Inductor compiles the blocks with CUDA graphs
+@pytest.mark.cuda
+@requires_cuda_triton
+def test_the_cuda_graphs_pool_is_unavailable_to_the_chunks():
+    """After CUDA-graphed training steps, the memory a step's ``QueryChunks`` plans
+    against (``_free_bytes``) leaves out what the graphs' private pool holds outside
+    the allocator's books, the replays' live tensors included, which
+    ``torch.cuda.memory_allocated`` does not count: what is reserved, less that and
+    less what is allocated, is the default pool's own idle memory, which the chunks
+    can take."""
+    from physicsnemo.experimental.models.isla._second_stream import (
+        aside_stream,
+        second_stream,
+        side_stream,
+    )
+
+    inputs, _ = _boundary(700)
+    q = torch.randn(300, 3, generator=torch.Generator().manual_seed(5)).cuda() * 3.0
+    tgt = torch.randn(300, 4, generator=torch.Generator().manual_seed(6)).cuda()
+    torch.manual_seed(0)
+    spec = {**REF, "interior": True, "n_boundary_tokens": 512, "compile_blocks": True}
+    m = ISLA(**spec).cuda()
+    opt = torch.optim.SGD(m.parameters(), lr=1e-2)
+    for seed in range(4):
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(seed)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            chunks = m.query_chunks(**inputs, prediction_points=q)
+            out = _flat(outputs(chunks(0, q.shape[0])))
+        torch.nn.functional.mse_loss(out.float(), tgt).backward()
+        chunks.backward()
+        opt.step()
+    assert m._block_graphs is not None
+    m.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        chunks = m.query_chunks(**inputs, prediction_points=q)
+    torch.cuda.synchronize()
+    device = torch.cuda.current_device()
+    segments = [s for s in torch.cuda.memory_snapshot() if s["device"] == device]
+    private = [s for s in segments if tuple(s["segment_pool_id"]) != (0, 0)]
+    streams = {
+        s.cuda_stream
+        for s in (
+            second_stream(q.device).stream,
+            side_stream(q.device),
+            aside_stream(q.device),
+        )
+    }
+    free, total = torch.cuda.mem_get_info()
+    reserved = torch.cuda.memory_reserved()
+    room = max(
+        min(free, int(torch.cuda.get_per_process_memory_fraction() * total) - reserved),
+        0,
+    )
+    held = room + reserved - torch.cuda.memory_allocated() - chunks._free_bytes()
+    assert sum(s["total_size"] for s in private) > 0
+    assert held == sum(s["total_size"] - s["allocated_size"] for s in private) + sum(
+        s["total_size"] - s["allocated_size"]
+        for s in segments
+        if tuple(s["segment_pool_id"]) == (0, 0) and s["stream"] in streams
+    )
+    ### The slice states the chunks read are the graphs' outputs, in the private pool.
+    slices = {t.untyped_storage().data_ptr(): t for g in chunks._slices for t in g}
+    in_pool = [
+        p
+        for p in slices
+        if any(s["address"] <= p < s["address"] + s["total_size"] for s in private)
+    ]
+    assert in_pool
+    default_idle = sum(
+        s["total_size"] - s["allocated_size"]
+        for s in segments
+        if tuple(s["segment_pool_id"]) == (0, 0) and s["stream"] not in streams
+    )
+    assert (
+        torch.cuda.memory_reserved() - held - torch.cuda.memory_allocated()
+        == default_idle
+    )
 
 
 def test_a_copy_of_a_model_with_compiled_blocks_runs_its_own_blocks():
@@ -559,15 +826,15 @@ def test_interior_fused_and_compiled_blocks_match_eager():
 ### last tile of tokens to that sum when the token count is not a multiple of the tile
 ### height (4 with 512 slices). The pair exists only in the eager geometry region (the
 ### fused kernel is a leaf of the graph), which a model runs off CUDA, under float16
-### autocast, above three dimensions, with rank-2 inputs or with more than four per-point
-### vectors. The compiled blocks turn mix-order
-### reduction off. These tests run the eager region at a size where it would fuse, in float32 (it never fuses
+### autocast, above three dimensions, with rank-2 inputs or with more than four
+### per-point vectors. The compiled blocks turn mix-order reduction off. These tests
+### run the eager region at a size where it would fuse, in float32 (it never fuses
 ### float64), at token counts that are and are not multiples of 4. ISLA's forward pads
 ### the token axis to a multiple of _TOKEN_ALIGNMENT (32), so the compiled blocks of a
 ### default forward never see such a count; the padding is not the fix, and the tests
 ### turn it off (an alignment of 1) so that the compiled blocks see the input's count.
 ### They are slow: their positive controls compile with Inductor's caches off, and skip
-### where mix-order reduction does not fire (H100 among them).
+### where mix-order reduction does not fire (compute capability 9.0 among them).
 MIX = {**REF, "n_layers": 1, "n_slices": 512}
 
 
@@ -586,7 +853,7 @@ def _record_block_tokens(model):
     return seen
 
 
-@pytest.mark.slow  # 24 s on CPU as the session's first Inductor compile, 3 s after one
+@pytest.mark.slow  # compiled blocks (the session's first Inductor compile is the slowest)
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda, requires_cuda])]
 )
@@ -640,7 +907,9 @@ def _forced_on_error(run, **kw):
         torch._inductor.config.patch(force_disable_caches=True),
     ):
         mp.setattr(
-            model, "_BLOCK_COMPILE_OPTIONS", {"triton.mix_order_reduction": True}
+            model,
+            "_block_compile_options",
+            lambda: {"triton.mix_order_reduction": True},
         )
         ref, opt = _mix_pair(**kw)
         err = run(ref, opt)
@@ -672,9 +941,9 @@ def test_compile_blocks_float32_matches_eager_at_every_token_count(
 
     ref, opt = _mix_pair()
     seen = _record_block_tokens(opt)
-    ### With mix-order reduction on, GB300 measured an output error of 5.7e-5 at n = 12001
-    ### and one mix-order kernel; with it off, 2.7e-7 and none. Gradient bar 1e-4: with it
-    ### off, GB300 measured 5.29e-5 at n = 12003 (blocks.0.assign.weight), float32 sums
+    ### With mix-order reduction on, a Blackwell GPU (compute capability 10.x) measured an
+    ### output error of 5.7e-5 at n = 12001 and one mix-order kernel; with it off, 2.7e-7
+    ### and none. Gradient bar 1e-4: with it off, it measured 5.29e-5 at n = 12003 (blocks.0.assign.weight), float32 sums
     ### over 12003 tokens in another order.
     _assert_same(ref, opt, torch.float32, 5e-6, 1e-4, n=n)
     assert torch._inductor.metrics.codegen_mix_order_reduction == 0

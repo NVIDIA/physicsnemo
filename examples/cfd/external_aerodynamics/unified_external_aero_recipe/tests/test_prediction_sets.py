@@ -77,12 +77,12 @@ SOURCES = {
 MERGED = ["interior", "boundaries.surface_queries"]
 
 
-def _domain() -> DomainMesh:
+def _domain(n_surface: int = N_SURFACE) -> DomainMesh:
     """A volume interior plus a surface point set at the vehicle cell centroids."""
     torch.manual_seed(0)
     vehicle = Mesh(
-        points=torch.randn(12, 3),
-        cells=torch.randint(0, 12, (N_SURFACE, 3)),
+        points=torch.randn(2 * n_surface, 3),
+        cells=torch.randint(0, 2 * n_surface, (n_surface, 3)),
     )
     interior = Mesh(
         points=torch.randn(N_VOLUME, 3),
@@ -95,9 +95,9 @@ def _domain() -> DomainMesh:
     surface = Mesh(
         points=vehicle.cell_centroids,
         point_data={
-            "pressure": torch.randn(N_SURFACE),
-            "wss": torch.randn(N_SURFACE, 3),
-            "sdf": torch.zeros(N_SURFACE),
+            "pressure": torch.randn(n_surface),
+            "wss": torch.randn(n_surface, 3),
+            "sdf": torch.zeros(n_surface),
         },
     )
     return DomainMesh(
@@ -681,6 +681,32 @@ class TestForcesAndExport:
         domain.boundaries["surface_queries"] = shifted
         with pytest.warns(UserWarning, match="aligned"):
             assert ctx.coefficients(domain, pts, pts, None, SOURCES) is None
+
+    def test_forces_score_a_posed_case_and_refuse_shuffled_queries(self):
+        """A pose rotates the surface set and the vehicle apart, so a coordinate
+        near zero keeps rounding on the scale of the largest one. Aligned queries
+        still score in every pose, and queries shifted by one row are refused."""
+        domain = _domain(n_surface=500)
+        ### As a reader returns it, with no cached centroids: the pose computes
+        ### them from the rotated vertices.
+        domain.boundaries["vehicle"] = domain.boundaries["vehicle"].strip_caches()
+        ctx = ForceContext.from_config(
+            OmegaConf.create({"enabled": True}),
+            self.FIELD_TYPES,
+            "cpu",
+            target_sources=SOURCES,
+        )
+        pts = extract_targets(domain, TARGETS, SOURCES)
+        for angle, axis in [(1.0, "x"), (2.0, "y"), (3.0, "z"), (4.0, [1, 2, 3])]:
+            posed = domain.rotate(angle, axis)
+            forces = ctx.coefficients(posed, pts, pts, None, SOURCES)
+            assert forces is not None and forces[0] == forces[1]
+            queries = posed.boundaries["surface_queries"]
+            posed.boundaries["surface_queries"] = Mesh(
+                points=queries.points.roll(1, 0), point_data=queries.point_data
+            )
+            with pytest.warns(UserWarning, match="aligned"):
+                assert ctx.coefficients(posed, pts, pts, None, SOURCES) is None
 
     def test_two_targets_of_one_source_field_raise(self):
         """Two targets on one mesh may not share a source field."""
