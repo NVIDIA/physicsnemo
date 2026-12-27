@@ -162,6 +162,13 @@ def main(cfg: DictConfig) -> None:
 
     domain_mesh, data_mesh, placements = coordinate_distributed_environment(cfg)
 
+    if data_mesh is not None:
+        data_replica_size = data_mesh.size()
+        data_rank = data_mesh.get_local_rank()
+    else:
+        data_replica_size = dist.world_size
+        data_rank = dist.rank
+
     train_dataset = create_domino_dataset(
         cfg,
         phase="train",
@@ -173,7 +180,7 @@ def main(cfg: DictConfig) -> None:
         placements=placements,
     )
     train_sampler = DistributedSampler(
-        train_dataset, num_replicas=data_mesh.size(), rank=data_mesh.get_local_rank()
+        train_dataset, num_replicas=data_replica_size, rank=data_rank
     )
 
     for epoch in range(0, cfg.train.epochs):

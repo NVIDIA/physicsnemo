@@ -55,9 +55,13 @@ from physicsnemo.datapipes.cae.domino_datapipe import (
 
 
 from physicsnemo.models.domino.model import DoMINO
-from physicsnemo.models.domino.utils import sample_points_on_mesh
+from physicsnemo.models.domino.utils.utils import sample_points_on_mesh
 
-from utils import ScalingFactors, get_keys_to_read, coordinate_distributed_environment
+from utils import (
+    coordinate_distributed_environment,
+    get_keys_to_read,
+    load_scaling_factors,
+)
 
 # This is included for GPU memory tracking:
 from pynvml import (
@@ -191,7 +195,7 @@ def inference_on_single_stl(
 
     # Center is a mean of the 3 vertices
     triangle_vertices = stl_coordinates[stl_faces.reshape((-1, 3))]
-    stl_centers = triangle_vertices.mean(dim=-1)
+    stl_centers = triangle_vertices.mean(dim=1)
     ######################################################
     # Area we compute from the cross product of two sides:
     ######################################################
@@ -472,6 +476,13 @@ def main(cfg: DictConfig) -> None:
     # how to set that up, if needed.
     domain_mesh, data_mesh, placements = coordinate_distributed_environment(cfg)
 
+    if data_mesh is not None:
+        data_replica_size = data_mesh.size()
+        data_rank = data_mesh.get_local_rank()
+    else:
+        data_replica_size = dist.world_size
+        data_rank = dist.rank
+
     ######################################################
     # Initialize NVML
     ######################################################
@@ -603,8 +614,8 @@ def main(cfg: DictConfig) -> None:
     ######################################################
     test_sampler = DistributedSampler(
         test_dataloader,
-        num_replicas=data_mesh.size(),
-        rank=data_mesh.get_local_rank(),
+        num_replicas=data_replica_size,
+        rank=data_rank,
         **cfg.train.sampler,
     )
 
