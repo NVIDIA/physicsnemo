@@ -150,6 +150,39 @@ def test_reader_loads_the_domain_boundaries_whole_beside_the_subsampled_surface(
         )
 
 
+def test_allow_pickle_reaches_the_merged_global_data_and_the_domain_boundaries(
+    tmp_path,
+):
+    """``allow_pickle`` also applies to the files this reader loads itself: the
+    case's global data it merges, and the domain boundaries."""
+    boundaries = tunnel_boundaries()
+    ### JSON can't store bytes, so save() pickles them.
+    boundaries["inlet"].global_data.set_non_tensor("tag", b"\x00\x01")
+    case = DomainMesh(
+        interior=Mesh(points=torch.zeros(0, 3)),
+        boundaries={
+            "vehicle": Mesh(points=torch.eye(3), cells=torch.tensor([[0, 1, 2]])),
+            **boundaries,
+        },
+    )
+    case.global_data.set_non_tensor("tag", b"\x02\x03")
+    path = tmp_path / "run_001" / "sample.pdmsh"
+    path.parent.mkdir()
+    case.save(path)
+    pattern = "run_*/*.pdmsh/_tensordict/boundaries/vehicle"
+    merge = dict(pattern=pattern, merge_global_data_from="../../global_data")
+    whole = dict(pattern=pattern, domain_boundaries=["inlet"])
+
+    mesh, _ = MeshReaderWithGlobalData(tmp_path, allow_pickle=True, **merge)[0]
+    assert mesh.global_data.get_non_tensor("tag") == b"\x02\x03"
+    domain, _ = MeshReaderWithGlobalData(tmp_path, allow_pickle=True, **whole)[0]
+    inlet_tag = domain.boundaries["inlet"].global_data.get_non_tensor("tag")
+    assert inlet_tag == b"\x00\x01"
+    for kw in (merge, whole):
+        with pytest.raises(RuntimeError, match="Refusing to load pickled"):
+            MeshReaderWithGlobalData(tmp_path, allow_pickle=False, **kw)[0]
+
+
 def test_surface_mesh_to_domain_mesh_keeps_the_other_boundaries():
     """On a Mesh it is MeshToDomainMesh. On a DomainMesh whose interior is the
     surface, it converts the surface and keeps the other boundaries."""

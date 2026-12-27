@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinates of the query and its hit face, so the recipe's normals change
   for queries closer to the wall than its former fixed band of `1.5e-5` where
   those coordinates are below one unit.
+- `MeshReader` and `DomainMeshReader` take `allow_pickle` and pass it to
+  `Mesh.load()` and `DomainMesh.load()`. With TensorDict 0.16, which refuses
+  pickled values by default, `allow_pickle=True` lets them read trusted mesh
+  files whose non-tensor values JSON cannot store, such as bytes.
 - Adds `physicsnemo.utils.logging.NonBlockingLogger`, which logs scalars from
   the GPU without making the host wait for the GPU, so a training loop can log
   every step without stalling the next one. It packs each call's scalars into

@@ -991,6 +991,7 @@ class MeshReader(_MeshReaderBase):
         subsample_n_cells: int | None = None,
         domain_parallel: dict | None = None,
         device_mesh: "torch.distributed.device_mesh.DeviceMesh | None" = None,
+        allow_pickle: bool | None = None,
     ) -> None:
         """
         Initialize the mesh reader.
@@ -1041,6 +1042,13 @@ class MeshReader(_MeshReaderBase):
         device_mesh : torch.distributed.device_mesh.DeviceMesh, optional
             1-D device mesh for domain-parallel reading; required with
             ``domain_parallel``. Constructed and injected at runtime.
+        allow_pickle : bool or None, optional
+            Passed to :meth:`Mesh.load`. ``True`` loads non-tensor values
+            that a mesh file stores with pickle because JSON cannot hold them,
+            such as bytes. Unpickling can run arbitrary code, so pass ``True``
+            only for files you trust. ``False`` refuses such values, and
+            ``None`` (the default) keeps TensorDict's default, which refuses
+            them from TensorDict 0.16 on. Zarr stores don't use it.
         """
         self._root = Path(path)
         self._pattern = pattern
@@ -1048,6 +1056,7 @@ class MeshReader(_MeshReaderBase):
         self.include_index_in_metadata = include_index_in_metadata
         self.subsample_n_points = subsample_n_points
         self.subsample_n_cells = subsample_n_cells
+        self.allow_pickle = allow_pickle
         self._init_common(domain_parallel, device_mesh)
 
         if not self._root.exists():
@@ -1086,7 +1095,7 @@ class MeshReader(_MeshReaderBase):
             return from_zarr(mesh_path)
         # mode="r": copy-on-write maps, so in-place edits of a sample never
         # reach the dataset files, and readers on Lustre take no write locks.
-        return Mesh.load(mesh_path, mode="r")
+        return Mesh.load(mesh_path, mode="r", allow_pickle=self.allow_pickle)
 
     def _load_domain_parallel(self, index: int) -> ShardedProto:
         """Rank-local read: this rank's share of the (windowed) mesh as a proto."""
@@ -1182,6 +1191,7 @@ class DomainMeshReader(_MeshReaderBase):
         point_sets: dict[str, dict] | None = None,
         domain_parallel: dict | None = None,
         device_mesh: "torch.distributed.device_mesh.DeviceMesh | None" = None,
+        allow_pickle: bool | None = None,
     ) -> None:
         """
         Initialize the domain mesh reader.
@@ -1318,6 +1328,9 @@ class DomainMeshReader(_MeshReaderBase):
         device_mesh : torch.distributed.device_mesh.DeviceMesh, optional
             1-D device mesh for domain-parallel reading; required with
             ``domain_parallel``. Constructed and injected at runtime.
+        allow_pickle : bool or None, optional
+            Passed to :meth:`DomainMesh.load`, and to :meth:`Mesh.load` for
+            ``extra_boundaries``; see :class:`MeshReader`.
         """
         if point_sets is not None and (
             not point_sets
@@ -1360,6 +1373,7 @@ class DomainMeshReader(_MeshReaderBase):
                 )
             interior_n_points_range = (lo, hi)
         self.interior_n_points_range = interior_n_points_range
+        self.allow_pickle = allow_pickle
         self._init_common(domain_parallel, device_mesh)
         self._extra_boundaries = extra_boundaries or {}
 
@@ -1455,7 +1469,8 @@ class DomainMeshReader(_MeshReaderBase):
                     global_data=io_zarr._read_tree(root, "global_data"),
                 )
             return from_zarr(path)
-        return DomainMesh.load(path, mode="r")  # see MeshReader._load_sample
+        # See MeshReader._load_sample for mode="r".
+        return DomainMesh.load(path, mode="r", allow_pickle=self.allow_pickle)
 
     def __len__(self) -> int:
         return len(self._paths)
@@ -1689,7 +1704,9 @@ class DomainMeshReader(_MeshReaderBase):
 
                 new_boundaries[bnd_name] = from_zarr(matches[0])
             else:
-                new_boundaries[bnd_name] = Mesh.load(matches[0], mode="r")
+                new_boundaries[bnd_name] = Mesh.load(
+                    matches[0], mode="r", allow_pickle=self.allow_pickle
+                )
 
         return new_boundaries
 
