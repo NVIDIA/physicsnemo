@@ -27,11 +27,7 @@ from .ensemble_metrics import StreamingStatistic
 Tensor = torch.Tensor
 
 
-# Note: Use @torch.jit.script (not @torch.compile) for functions with data-dependent
-# loops like `for i in range(num)`. torch.compile recompiles for each unique loop
-# bound, causing massive CI slowdowns when tests use varying shapes/bin counts.
-@torch.jit.script
-def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:  # pragma: no cover
+def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:
     """Element-wise multi-dimensional linspace
 
     Replicates the bahaviour of numpy.linspace over all elements of multi-dimensional
@@ -64,10 +60,9 @@ def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:  # pragma: no cov
     return out
 
 
-@torch.jit.script
 def _low_memory_bin_reduction_counts(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-):  # pragma: no cover
+):
     """Computes low-memory bin counts
 
     This function calculates a low-memory bin count of the inputs tensor and adding the
@@ -93,25 +88,18 @@ def _low_memory_bin_reduction_counts(
         PDF bin count tensor [N, ...]
     """
     for j in range(inputs.shape[0]):
-        counts[0] += (inputs[j] < bin_edges[1]).int()
-    for i in range(1, number_of_bins - 1):
-        for j in range(inputs.shape[0]):
-            counts[i] += (inputs[j] < bin_edges[i + 1]).int() - (
-                inputs[j] < bin_edges[i]
-            ).int()
-
-    for j in range(inputs.shape[0]):
-        counts[number_of_bins - 1] += (
-            1 - (inputs[j] < bin_edges[number_of_bins - 1]).int()
-        )
-
+        below = 0
+        for i in range(number_of_bins - 1):
+            below_next = (inputs[j] < bin_edges[i + 1]).int()
+            counts[i] += below_next - below
+            below = below_next
+        counts[number_of_bins - 1] += 1 - below
     return counts
 
 
-@torch.jit.script
 def _high_memory_bin_reduction_counts(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes high-memory bin counts
 
     This function calculates a high-memory bin count of the inputs tensor and adding the
@@ -135,21 +123,18 @@ def _high_memory_bin_reduction_counts(
     Tensor
         PDF bin count tensor [N, ...]
     """
-    counts[0] += torch.count_nonzero(inputs < bin_edges[1], dim=0)
-    for i in range(1, number_of_bins - 1):
-        counts[i] += torch.count_nonzero(
-            inputs < bin_edges[i + 1], dim=0
-        ) - torch.count_nonzero(inputs < bin_edges[i], dim=0)
-    counts[number_of_bins - 1] += inputs.shape[0] - torch.count_nonzero(
-        inputs < bin_edges[number_of_bins - 1], dim=0
-    )
+    below = 0
+    for i in range(number_of_bins - 1):
+        below_next = torch.count_nonzero(inputs < bin_edges[i + 1], dim=0)
+        counts[i] += below_next - below
+        below = below_next
+    counts[number_of_bins - 1] += inputs.shape[0] - below
     return counts
 
 
-@torch.jit.script
 def _low_memory_bin_reduction_cdf(
     inputs: Tensor, bin_edges: Tensor, counts: Tensor, number_of_bins: int
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes low-memory cumulative bin counts
 
     This function calculates a low-memory cumulative bin count of the inputs tensor and adding the
@@ -180,13 +165,12 @@ def _low_memory_bin_reduction_cdf(
     return counts
 
 
-@torch.jit.script
 def _high_memory_bin_reduction_cdf(
     inputs: torch.Tensor,
     bin_edges: torch.Tensor,
     counts: torch.Tensor,
     number_of_bins: int,
-) -> Tensor:  # pragma: no cover
+) -> Tensor:
     """Computes high-memory cumulative bin counts
 
     This function calculates a high-memory cumulative bin countof the inputs tensor and
@@ -383,15 +367,21 @@ def _update_bins_counts(
         old_number_of_bins = bin_edges.shape[0] - 1
         number_of_bins = old_number_of_bins
 
-        lk = torch.max(torch.ceil((bin_edges[0] - low) / dbin_edges)).int().item()
-        start = bin_edges[0] - lk * dbin_edges
+        # Where all samples so far share one value, the bins have zero width, and no
+        # number of them reaches a new value. Such a point adds no bins. Its bins span
+        # the range of all samples instead, and the old ones move to the bin of their value.
+        constant = dbin_edges == 0
+        width = torch.where(constant, torch.inf, dbin_edges)
+
+        lk = torch.max(torch.ceil((bin_edges[0] - low) / width)).int().item()
+        start = torch.where(constant, low, bin_edges[0] - lk * dbin_edges)
         number_of_bins += lk
 
-        uk = torch.max(torch.ceil((high - bin_edges[-1]) / dbin_edges)).int().item()
-        end = bin_edges[-1] + uk * dbin_edges
+        uk = torch.max(torch.ceil((high - bin_edges[-1]) / width)).int().item()
+        end = torch.where(constant, high, bin_edges[-1] + uk * dbin_edges)
         number_of_bins += uk
 
-        bin_edges = linspace(start, end, number_of_bins)
+        new_bin_edges = linspace(start, end, number_of_bins)
         new_counts = torch.zeros(
             (number_of_bins, *bin_edges.shape[1:]),
             dtype=torch.int64,
@@ -399,7 +389,14 @@ def _update_bins_counts(
         )
 
         new_counts[lk : lk + old_number_of_bins] += counts
-        counts = new_counts
+        if cdf:
+            # All samples so far are below the bins added on top.
+            new_counts[lk + old_number_of_bins :] += counts[-1]
+        if torch.any(constant):
+            total = counts[-1] if cdf else counts.sum(dim=0)
+            in_bin = _count_bins(bin_edges[:1], new_bin_edges, cdf=cdf)
+            new_counts = torch.where(constant, total * in_bin, new_counts)
+        bin_edges, counts = new_bin_edges, new_counts
 
     # Count inputs to bins
     partial_counts = _count_bins(input, bin_edges, counts=None, cdf=cdf)
@@ -563,10 +560,10 @@ def cdf(
         where N is the number of bins. If counts is passed, then bins is interpreted to
         be the bin edges for the counts tensor, by default 10
     counts : Union[None, Tensor], optional
-        Existing count tensor to combine results with. Must have dimensions
-        [N, ...] where N is the number of bins. Passing a tensor may also require
-        recomputing the passed bins to make sure inputs and bins are compatible, by
-        default None
+        Existing cumulative counts, before normalization, to combine results with.
+        Must have dimensions [N, ...] where N is the number of bins. Passing a tensor
+        may also require recomputing the passed bins to make sure inputs and bins are
+        compatible, by default None
     verbose : bool, optional
         Verbose printing, by default False
 
