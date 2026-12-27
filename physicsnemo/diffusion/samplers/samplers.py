@@ -28,7 +28,7 @@ from torch.distributed.tensor.placement_types import Replicate
 
 from physicsnemo.diffusion.base import Denoiser
 from physicsnemo.diffusion.noise_schedulers import NoiseScheduler
-from physicsnemo.domain_parallel.shard_tensor import scatter_tensor
+from physicsnemo.domain_parallel import scatter_tensor
 
 from .base import Solver
 from .dpmpp_2m import DPMPlusPlus2M

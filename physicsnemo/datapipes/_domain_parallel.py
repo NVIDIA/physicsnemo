@@ -85,10 +85,8 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import Shard
 
 from physicsnemo.datapipes.keys import NestedKey, key_to_str
+from physicsnemo.distributed.utils import compute_split_shapes
 from physicsnemo.domain_parallel import ShardTensor
-from physicsnemo.domain_parallel._shard_tensor_spec import (
-    compute_sharding_shapes_from_chunking_global_shape,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -332,10 +330,7 @@ def chunk_bounds(global_n: int, device_mesh: DeviceMesh) -> tuple[int, int]:
     tuple[int, int]
         Half-open ``[start, stop)`` range of entries owned by this rank.
     """
-    shapes = compute_sharding_shapes_from_chunking_global_shape(
-        device_mesh, PLACEMENTS, (global_n,)
-    )
-    sizes = [s[0] for s in shapes[0]]
+    sizes = compute_split_shapes(global_n, device_mesh.size(0))
     rank = device_mesh.get_local_rank(0)
     start = sum(sizes[:rank])
     return start, start + sizes[rank]

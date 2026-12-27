@@ -23,6 +23,8 @@ behavior is covered in ``test/domain_parallel/datapipes/``.
 
 import dataclasses
 import logging
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -442,3 +444,41 @@ def test_unsupported_reader_rejects_domain_parallel():
     with pytest.raises(ValueError, match="does not support domain-parallel"):
         _NoDomainParallelReader(domain_parallel={}, device_mesh=_StubMesh(2))
     _NoDomainParallelReader()  # no domain parallelism: fine
+
+
+# Runs in a fresh interpreter whose torch lacks ``_gen_transform_infos``, a
+# private API that ``physicsnemo.domain_parallel`` imports, as a future torch
+# release may. Torch's own modules load first, as they would be updated along
+# with it.
+_MISSING_TORCH_INTERNAL_SNIPPET = """
+import warnings
+
+import torch
+import torch._dynamo
+import torch.distributed.tensor._redistribute as redistribute
+
+del redistribute._gen_transform_infos
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    import physicsnemo.datapipes
+    import physicsnemo.datapipes.cae
+    import physicsnemo.diffusion.samplers
+    import physicsnemo.domain_parallel as dp
+
+assert not dp.ST_AVAILABLE and dp.ShardTensor is None
+assert any("_gen_transform_infos" in str(w.message) for w in caught), caught
+"""
+
+
+def test_missing_torch_internal_turns_domain_parallel_off():
+    """Without a private torch API that ShardTensor needs,
+    ``physicsnemo.domain_parallel`` warns and turns off, and the modules that
+    import it still import."""
+    result = subprocess.run(  # noqa: S603 - interpreter and snippet are test constants
+        [sys.executable, "-c", _MISSING_TORCH_INTERNAL_SNIPPET],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
