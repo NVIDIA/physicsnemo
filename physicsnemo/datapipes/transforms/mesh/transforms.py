@@ -318,6 +318,42 @@ def _compact_points(mesh: Mesh) -> Mesh:
     )
 
 
+def _is_distributed(x: torch.Tensor) -> bool:
+    """Whether ``x`` is a ShardTensor, sharded or replicated across ranks."""
+    return hasattr(x, "device_mesh")
+
+
+def _is_sharded(x: torch.Tensor) -> bool:
+    """Whether ``x`` is a ``Shard(0)`` ShardTensor, as the datapipes shard."""
+    from torch.distributed.tensor.placement_types import Shard
+
+    return tuple(getattr(x, "placements", ())) == (Shard(0),)
+
+
+def _shard_like(
+    indices: Int[torch.Tensor, " k"], like: torch.Tensor
+) -> Int[torch.Tensor, " k"]:
+    """``indices`` split across ranks as ``like`` is, when ``like`` is sharded.
+
+    Every rank draws the same ``indices`` and keeps its ``torch.chunk`` share,
+    so a gather through them stays split instead of being replicated on every
+    rank. Fewer indices than ranks stay a replicated gather, as before, since a
+    split needs at least one index per rank.
+    """
+    if not _is_sharded(like) or indices.shape[0] < like.device_mesh.size():
+        return indices
+    from physicsnemo.datapipes._domain_parallel import chunk_bounds
+
+    start, stop = chunk_bounds(indices.shape[0], like.device_mesh)
+    return type(like).from_local(
+        indices[start:stop],
+        like.device_mesh,
+        like.placements,
+        sharding_shapes="chunk",
+        global_shape=tuple(indices.shape),
+    )
+
+
 @register()
 class SubsampleMesh(MeshTransform):
     r"""Subsample a mesh to a fixed number of cells and/or points.
@@ -326,6 +362,12 @@ class SubsampleMesh(MeshTransform):
     inclusion probability. Cell measures default to geometric measures;
     point measures remain absent unless supplied explicitly. Point sampling
     does not correct cell measures for cells removed indirectly.
+
+    On a domain-parallel mesh, sharded along its cells, or a point cloud
+    sharded along its points, ``n_cells`` and ``n_points`` count the whole
+    mesh and the result stays sharded. Every rank must make the same draw, so
+    the transform needs a seeded generator there. ``compact`` then keeps every
+    point, since the cells hold global vertex ids.
     """
 
     def __init__(
@@ -363,12 +405,24 @@ class SubsampleMesh(MeshTransform):
             generator=self._generator,
         )
 
+    def _draw(self, total: int, k: int, like: torch.Tensor) -> Int[torch.Tensor, " k"]:
+        """``k`` of ``total`` indices, split across ranks as ``like`` is."""
+        if self._generator is None and _is_distributed(like):
+            raise ValueError(
+                "SubsampleMesh on a sharded mesh requires a seed so every rank "
+                "draws the same indices: call set_generator on the dataset (the "
+                "DataLoader does this when given a seed)"
+            )
+        return _shard_like(self._random_indices(total, k, like.device), like)
+
     def __call__(self, mesh: Mesh) -> Mesh:
         if self.n_cells is not None and mesh.n_cells > self.n_cells:
             n_before = mesh.n_cells
-            indices = self._random_indices(n_before, self.n_cells, mesh.cells.device)
-            mesh = mesh.slice_cells(indices)
-            if self.compact:
+            compact = self.compact and not (
+                _is_distributed(mesh.cells) or _is_distributed(mesh.points)
+            )
+            mesh = mesh.slice_cells(self._draw(n_before, self.n_cells, mesh.cells))
+            if compact:
                 mesh = _compact_points(mesh)
             ### Compose this stage's inverse inclusion probability into the
             ### mesh's effective measures.
@@ -377,11 +431,14 @@ class SubsampleMesh(MeshTransform):
             scale_measures(mesh, n_before / self.n_cells)
 
         if self.n_points is not None and mesh.n_points > self.n_points:
-            indices = self._random_indices(
-                mesh.n_points, self.n_points, mesh.points.device
-            )
+            if mesh.n_cells > 0 and _is_distributed(mesh.points):
+                raise NotImplementedError(
+                    "SubsampleMesh(n_points=...) on a sharded mesh with cells is "
+                    "not supported, since it would remap the cells across ranks; "
+                    "use n_cells, or a point cloud"
+                )
             n_before = mesh.n_points
-            mesh = mesh.slice_points(indices)
+            mesh = mesh.slice_points(self._draw(n_before, self.n_points, mesh.points))
             if EFFECTIVE_MEASURE_KEY in mesh.point_data:
                 scale_measures(mesh, n_before / self.n_points, association="points")
 
