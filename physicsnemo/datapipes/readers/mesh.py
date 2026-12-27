@@ -24,13 +24,17 @@ Both use tensorclass .load(path) directly; no conversion from other formats.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import glob as _glob
 import logging
+import mmap
 import operator
+import sys
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
 import numpy as np
 import torch
@@ -204,6 +208,13 @@ def _subsample_mesh_points(
         device=mesh.points.device,
     )
     if mesh.n_cells == 0:
+        if indices.numel() and mesh.points.device.type == "cpu":
+            runs = _indices_to_runs(indices)
+            for leaf in (
+                mesh.points,
+                *mesh.point_data.values(include_nested=True, leaves_only=True),
+            ):
+                _prefetch_rows(leaf, runs)
         result = Mesh(
             points=mesh.points[indices],
             cells=mesh.cells,
@@ -262,6 +273,42 @@ def _subsample_mesh_cells(
     ### in-place update cannot leak into the memmap-backed source.
     scale_measures(mesh, n_total / n_cells)
     return mesh
+
+
+@functools.cache
+def _madvise() -> Callable[[int, int, int], int] | None:
+    """libc's ``madvise``, or ``None`` off Linux or without ``MADV_WILLNEED``."""
+    if not sys.platform.startswith("linux") or not hasattr(mmap, "MADV_WILLNEED"):
+        return None
+    try:
+        madvise = ctypes.CDLL(None, use_errno=True).madvise
+    except (OSError, AttributeError):
+        return None
+    madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    madvise.restype = ctypes.c_int
+    return madvise
+
+
+def _prefetch_rows(t: torch.Tensor, runs: list[tuple[int, int]]) -> None:
+    """Start reading rows ``[a, b)`` of each run of a CPU tensor, one ``madvise`` per run.
+
+    Without it, a gather from a memory-mapped file waits at each page fault
+    for a small read from storage. ``MADV_WILLNEED`` asks the kernel to start
+    reading the run at once. How much one call reads depends on the
+    filesystem, and the gather faults in what is left, as before. It is a
+    hint: the rows are the same either way, and an error, or a filesystem
+    that ignores the hint, leaves the gather to read them.
+    """
+    madvise = _madvise()
+    if madvise is None or t.numel() == 0:
+        return
+    size = t.element_size()
+    row = t.stride(0) * size
+    tail = sum((n - 1) * st for n, st in zip(t.shape[1:], t.stride()[1:])) * size
+    for a, b in runs:
+        lo = t.data_ptr() + a * row
+        start = lo - lo % mmap.PAGESIZE
+        madvise(start, lo + (b - 1 - a) * row + tail + size - start, mmap.MADV_WILLNEED)
 
 
 def _indices_to_runs(indices: torch.Tensor) -> list[tuple[int, int]]:
