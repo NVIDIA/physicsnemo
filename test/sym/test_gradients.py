@@ -186,6 +186,22 @@ def test_gradients_meshless_fd(general_setup):
         assert error < 0.2, f"Meshless FD gradient error too high for {key}: {error}"
 
 
+@pytest.mark.parametrize("method", ["finite_difference", "spectral"])
+def test_batched_mixed_derivatives(device, method):
+    """Check both mixed derivative keys across samples and channels"""
+    grid = {"dx": 1.0} if method == "finite_difference" else {"ell": 2 * np.pi}
+    gradient = GradientCalculator(device=device).get_gradient_module(
+        method, "u", dim=2, order=2, return_mixed_derivs=True, **grid
+    )
+    u = torch.randn(2, 3, 8, 8, device=device)
+    grads = gradient({"u": u})
+    for i in range(2):
+        for j in range(3):
+            single = gradient({"u": u[i : i + 1, j : j + 1]})
+            for key in ("u__x__y", "u__y__x"):
+                torch.testing.assert_close(grads[key][i, j], single[key][0, 0])
+
+
 @pytest.mark.parametrize("general_setup", ["cuda"], indirect=True)
 def test_gradients_finite_difference(general_setup):
     coords, coords_unstructured, grad_u_analytical, model = general_setup

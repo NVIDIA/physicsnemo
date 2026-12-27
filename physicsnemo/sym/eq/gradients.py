@@ -23,6 +23,7 @@ producing derivative entries keyed by the ``u__x`` naming convention.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from itertools import combinations
 from typing import Dict, List, Union
 
@@ -94,6 +95,19 @@ class GradientsAutoDiff(torch.nn.Module):
         return result
 
 
+def _batched_grid_gradient(
+    gradient: Callable[..., torch.Tensor], u: torch.Tensor, **kwargs
+) -> tuple[torch.Tensor, ...]:
+    """Apply a scalar grid operator to each sample and channel"""
+    fields = u.flatten(0, 1)
+    if fields.size(0) == 1:
+        return gradient(fields[0], **kwargs)[:, None, None].unbind(0)
+
+    # Stack by axis so each derivative can be freed independently
+    derivatives = [gradient(field, **kwargs).unbind(0) for field in fields]
+    return tuple(torch.stack(axis).view_as(u) for axis in zip(*derivatives))
+
+
 class GradientsFiniteDifference(torch.nn.Module):
     """Compute spatial derivatives on uniform grids via ``UniformGridGradient``.
 
@@ -133,24 +147,22 @@ class GradientsFiniteDifference(torch.nn.Module):
         from physicsnemo.nn.functional.derivatives import uniform_grid_gradient
 
         u = input_dict[self.invar]
-        field = u[0, 0]
-
         result: Dict[str, torch.Tensor] = {}
 
         if self.order == 1:
-            grads = uniform_grid_gradient(
-                field,
+            grads = _batched_grid_gradient(
+                uniform_grid_gradient,
+                u,
                 spacing=self.dx,
                 derivative_orders=1,
                 include_mixed=False,
             )
             for axis in range(self.dim):
-                result[f"{self.invar}__{_AXIS_NAMES[axis]}"] = (
-                    grads[axis].unsqueeze(0).unsqueeze(0)
-                )
+                result[f"{self.invar}__{_AXIS_NAMES[axis]}"] = grads[axis]
         elif self.order == 2:
-            grads = uniform_grid_gradient(
-                field,
+            grads = _batched_grid_gradient(
+                uniform_grid_gradient,
+                u,
                 spacing=self.dx,
                 derivative_orders=2,
                 include_mixed=self.return_mixed_derivs,
@@ -158,13 +170,13 @@ class GradientsFiniteDifference(torch.nn.Module):
             idx = 0
             for axis in range(self.dim):
                 result[f"{self.invar}__{_AXIS_NAMES[axis]}__{_AXIS_NAMES[axis]}"] = (
-                    grads[idx].unsqueeze(0).unsqueeze(0)
+                    grads[idx]
                 )
                 idx += 1
 
             if self.return_mixed_derivs:
                 for ai, aj in combinations(range(self.dim), 2):
-                    val = grads[idx].unsqueeze(0).unsqueeze(0)
+                    val = grads[idx]
                     result[f"{self.invar}__{_AXIS_NAMES[ai]}__{_AXIS_NAMES[aj]}"] = val
                     result[f"{self.invar}__{_AXIS_NAMES[aj]}__{_AXIS_NAMES[ai]}"] = val
                     idx += 1
@@ -194,24 +206,22 @@ class GradientsSpectral(torch.nn.Module):
         from physicsnemo.nn.functional.derivatives import spectral_grid_gradient
 
         u = input_dict[self.invar]
-        field = u[0, 0]
-
         result: Dict[str, torch.Tensor] = {}
 
         if self.order == 1:
-            grads = spectral_grid_gradient(
-                field,
+            grads = _batched_grid_gradient(
+                spectral_grid_gradient,
+                u,
                 lengths=self.ell[: self.dim],
                 derivative_orders=1,
                 include_mixed=False,
             )
             for axis in range(self.dim):
-                result[f"{self.invar}__{_AXIS_NAMES[axis]}"] = (
-                    grads[axis].unsqueeze(0).unsqueeze(0)
-                )
+                result[f"{self.invar}__{_AXIS_NAMES[axis]}"] = grads[axis]
         elif self.order == 2:
-            grads = spectral_grid_gradient(
-                field,
+            grads = _batched_grid_gradient(
+                spectral_grid_gradient,
+                u,
                 lengths=self.ell[: self.dim],
                 derivative_orders=2,
                 include_mixed=self.return_mixed_derivs,
@@ -219,13 +229,13 @@ class GradientsSpectral(torch.nn.Module):
             idx = 0
             for axis in range(self.dim):
                 result[f"{self.invar}__{_AXIS_NAMES[axis]}__{_AXIS_NAMES[axis]}"] = (
-                    grads[idx].unsqueeze(0).unsqueeze(0)
+                    grads[idx]
                 )
                 idx += 1
 
             if self.return_mixed_derivs:
                 for ai, aj in combinations(range(self.dim), 2):
-                    val = grads[idx].unsqueeze(0).unsqueeze(0)
+                    val = grads[idx]
                     result[f"{self.invar}__{_AXIS_NAMES[ai]}__{_AXIS_NAMES[aj]}"] = val
                     result[f"{self.invar}__{_AXIS_NAMES[aj]}__{_AXIS_NAMES[ai]}"] = val
                     idx += 1
