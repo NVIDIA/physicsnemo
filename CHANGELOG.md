@@ -325,6 +325,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- HealDA's `compute_unified_metadata` (standard and extended) now gives correct
+  features for non-contiguous CUDA inputs, such as a column of a table or an
+  expanded scalar. Its Triton kernel read the wrong elements before.
 
 ### Security
 

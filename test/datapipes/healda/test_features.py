@@ -146,3 +146,26 @@ def test_extended_triton_matches_reference(n):
     assert ref.shape == triton_out.shape == (n, extended.N_FEATURES)
     if n > 0:
         torch.testing.assert_close(ref, triton_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for Triton kernel"
+)
+@pytest.mark.parametrize("n", [1, 137, 10_000])
+@pytest.mark.parametrize("module", [standard, extended], ids=["standard", "extended"])
+def test_triton_accepts_non_contiguous_inputs(module, n):
+    """Strided and zero-stride views give the same features as packed inputs."""
+    pytest.importorskip("triton")
+    data = _make_obs_data(n, torch.device("cuda"), include_lat=module is extended)
+    # Every other element of each table is a decoy that a unit-stride read hits.
+    views = {k: torch.stack([v, v + 1], dim=-1)[:, 0] for k, v in data.items()}
+    views["target_time_sec"] = data["target_time_sec"][:1].expand(n)
+    if n > 1:
+        assert not any(v.is_contiguous() for v in views.values())
+
+    torch.testing.assert_close(
+        module.compute_unified_metadata(**views),
+        module._compute_unified_metadata_reference(**data),
+        atol=1e-5,
+        rtol=1e-5,
+    )
