@@ -188,7 +188,10 @@ def _fused_film_fwd(
     offs_obs_emb = tl.arange(0, OBS_EMBED_PAD)
     offs_channel_emb = tl.arange(0, CHAN_EMBED_PAD)
     offs_hid = tl.arange(0, HIDDEN)
-    offs_mlp = tl.arange(0, MLP_OUT_PAD)
+    # Pad alpha and beta separately while keeping their weights packed in memory.
+    lane = tl.arange(0, MLP_OUT_PAD)
+    offs_mlp = (lane // OUT_PAD) * OUT_DIM + lane % OUT_PAD
+    mask_mlp = (lane % OUT_PAD) < OUT_DIM
 
     # Split `Linear1(cond)` into a sum of segment-local matmuls so forward
     # never has to materialize the concatenated conditioning vector.
@@ -225,10 +228,10 @@ def _fused_film_fwd(
     ln_b = tl.load(LN_B + offs_hid).to(tl.float32)
     w2 = tl.load(
         W2 + offs_hid[:, None] * MLP_OUT + offs_mlp[None, :],
-        mask=offs_mlp[None, :] < MLP_OUT,
+        mask=mask_mlp[None, :],
         other=0.0,
     ).to(COMPUTE_DTYPE)
-    b2 = tl.load(B2 + offs_mlp, mask=offs_mlp < MLP_OUT, other=0.0).to(tl.float32)
+    b2 = tl.load(B2 + offs_mlp, mask=mask_mlp, other=0.0).to(tl.float32)
 
     # ── Load per-row inputs ───────────────────────────────────────
     obs_type = tl.load(OBS_TYPE_ID + rows, mask=rmask, other=0)
@@ -391,7 +394,10 @@ def _fused_film_bwd(
     offs_platform_emb = tl.arange(0, PLATFORM_EMBED_PAD)
     MLP_OUT: tl.constexpr = 2 * OUT_DIM
     MLP_OUT_PAD: tl.constexpr = 2 * OUT_PAD
-    offs_mlp = tl.arange(0, MLP_OUT_PAD)
+    # Pad alpha and beta separately while keeping their weights packed in memory.
+    lane = tl.arange(0, MLP_OUT_PAD)
+    offs_mlp = (lane // OUT_PAD) * OUT_DIM + lane % OUT_PAD
+    mask_mlp = (lane % OUT_PAD) < OUT_DIM
 
     w1 = tl.load(
         W1 + offs_cond[:, None] * HIDDEN + offs_hid[None, :],
@@ -403,7 +409,7 @@ def _fused_film_bwd(
     ln_b = tl.load(LN_B + offs_hid).to(tl.float32)
     w2 = tl.load(
         W2 + offs_hid[:, None] * MLP_OUT + offs_mlp[None, :],
-        mask=offs_mlp[None, :] < MLP_OUT,
+        mask=mask_mlp[None, :],
         other=0.0,
     ).to(COMPUTE_DTYPE)
 
@@ -577,9 +583,9 @@ def _fused_film_bwd(
     tl.atomic_add(
         DW2 + offs_hid[:, None] * MLP_OUT + offs_mlp[None, :],
         dw2_acc,
-        mask=offs_mlp[None, :] < MLP_OUT,
+        mask=mask_mlp[None, :],
     )
-    tl.atomic_add(DB2 + offs_mlp, db2_acc, mask=offs_mlp < MLP_OUT)
+    tl.atomic_add(DB2 + offs_mlp, db2_acc, mask=mask_mlp)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
