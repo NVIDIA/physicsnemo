@@ -24,14 +24,10 @@ from .histogram import cdf as cdf_function
 Tensor = torch.Tensor
 
 
-# Note: Use @torch.jit.script (not @torch.compile) because the sorted() call and
-# subsequent operations depend on input shapes. torch.compile recompiles for each
-# unique shape, causing massive CI slowdowns when tests use varying ensemble sizes.
-@torch.jit.script
 def _kernel_crps_implementation(pred: Tensor, obs: Tensor, biased: bool) -> Tensor:
     """An O(m log m) implementation of the kernel CRPS formulas"""
     skill = torch.abs(pred - obs[..., None]).mean(-1)
-    pred, _ = torch.sort(pred)
+    pred = torch.sort(pred).values
 
     # derivation of fast implementation of spread-portion of CRPS formula when x is sorted
     # sum_(i,j=1)^m |x_i - x_j| = sum_(i<j) |x_i -x_j| + sum_(i > j) |x_i - x_j|

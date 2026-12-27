@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import os
 
 import numpy as np
@@ -219,6 +220,14 @@ def test_histogram(device, input_shape, rtol: float = 1e-3, atol: float = 1e-3):
         rtol=rtol,
         atol=atol,
     )
+
+
+@pytest.mark.parametrize("module", [hist, crps])
+def test_module_loads_without_torchscript(module, monkeypatch):
+    """PyTorch 2.16 removed ``torch.jit.script``."""
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    fresh = importlib.util.module_from_spec(module.__spec__)
+    module.__spec__.loader.exec_module(fresh)
 
 
 def fair_crps(pred, obs, dim=-1):
