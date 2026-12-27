@@ -60,6 +60,13 @@ training:
   # weights as a fraction of the steps so far (for example 0.05), which needs no
   # tuning to the run's length. Set at most one of the two.
   ema_relative_std: null
+  # Automatic loss scaling (torch.amp.GradScaler). null enables it for
+  # precision: "float16" and disables it for "bfloat16" / "float32";
+  # true / false overrides that default explicitly.
+  grad_scaler: null
+  # Max global L2 norm for gradient clipping (torch.nn.utils.clip_grad_norm_).
+  # null disables clipping. With GradScaler, gradients are unscaled first.
+  grad_clip_norm: null
   optimizer:
     weight_decay: 1.0e-4
     betas: [0.9, 0.999]
