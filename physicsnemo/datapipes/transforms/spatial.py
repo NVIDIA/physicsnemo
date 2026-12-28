@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
+from physicsnemo_ops.torch import knn as _ops_knn
 from tensordict import TensorDict
 
 from physicsnemo.datapipes.keys import (
@@ -36,7 +37,6 @@ from physicsnemo.datapipes.keys import (
 )
 from physicsnemo.datapipes.registry import register
 from physicsnemo.datapipes.transforms.base import Transform
-from physicsnemo.nn.functional import knn
 
 
 def _apply_mask(
@@ -408,12 +408,43 @@ class KNearestNeighbors(Transform):
         points = get_leaf(data, self.points_key, what="Points key")
         queries = get_leaf(data, self.queries_key, what="Queries key")
 
-        # Compute k-NN
-        neighbor_indices, neighbor_distances = knn(
-            points=points,
-            queries=queries,
-            k=self.k,
-        )
+        # Compute k-NN: preserve float64 precision via chunked torch.cdist;
+        # use physicsnemo_ops (int32 indices, squared distances) for float32/half.
+        if points.dtype == torch.float64 or queries.dtype == torch.float64:
+            p64 = points.to(torch.float64)
+            q64 = queries.to(torch.float64)
+            idx_chunks, dist_chunks = [], []
+            for start in range(0, q64.shape[0], 4096):
+                d = torch.cdist(
+                    q64[start : start + 4096],
+                    p64,
+                    compute_mode="donot_use_mm_for_euclid_dist",
+                )
+                dists, idxs = torch.topk(
+                    d, k=self.k, dim=-1, largest=False, sorted=True
+                )
+                idx_chunks.append(idxs)
+                dist_chunks.append(dists)
+            neighbor_indices = (
+                torch.cat(idx_chunks, dim=0)
+                if idx_chunks
+                else torch.empty((0, self.k), dtype=torch.long, device=queries.device)
+            )
+            neighbor_distances = (
+                torch.cat(dist_chunks, dim=0).to(points.dtype)
+                if dist_chunks
+                else torch.empty((0, self.k), dtype=points.dtype, device=queries.device)
+            )
+        else:
+            neighbor_indices, neighbor_dists_sq = _ops_knn(
+                points.to(torch.float32),
+                queries.to(torch.float32),
+                self.k,
+            )
+            neighbor_indices = neighbor_indices.to(torch.long)
+            neighbor_distances = (
+                neighbor_dists_sq.clamp_min(0.0).sqrt().to(points.dtype)
+            )
 
         updates = {}
 

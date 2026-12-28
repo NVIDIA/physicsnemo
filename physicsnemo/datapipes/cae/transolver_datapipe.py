@@ -32,6 +32,7 @@ from typing import Iterable, Literal, Optional
 
 import torch
 from omegaconf import DictConfig
+from physicsnemo_ops.torch import signed_distance_field
 from torch.utils.data import Dataset
 
 from physicsnemo.datapipes.cae.cae_dataset import (
@@ -44,7 +45,6 @@ from physicsnemo.models.domino.utils import (
     unnormalize,
     unstandardize,
 )
-from physicsnemo.nn.functional import signed_distance_field
 from physicsnemo.utils import weighted_multinomial
 
 
@@ -311,7 +311,7 @@ class TransolverDataPipe(Dataset):
                 coords,
                 data_dict["stl_faces"].flatten().to(torch.int32),
                 positions,
-                use_sign_winding_number=True,
+                sign="winding_number",
             )
 
             embeddings_inputs.append(sdf.reshape(-1, 1))

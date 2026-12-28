@@ -35,6 +35,8 @@ import torch
 import torch.cuda.nvtx as nvtx
 import torch.distributed as dist
 from omegaconf import DictConfig
+from physicsnemo_ops.torch import knn as _ops_knn
+from physicsnemo_ops.torch import sdf_build, sdf_query, signed_distance_field
 from torch.distributed.tensor.placement_types import Replicate, Shard
 from torch.utils.data import Dataset
 
@@ -55,7 +57,6 @@ from physicsnemo.models.domino.utils import (
     unnormalize,
     unstandardize,
 )
-from physicsnemo.nn.functional import knn, signed_distance_field
 from physicsnemo.utils.profiling import profile
 
 
@@ -472,12 +473,44 @@ class DoMINODataPipe(Dataset):
         # Perform a kNN on the surface to find the neighbor information
         ########################################################################
         if self.config.num_surface_neighbors > 1:
-            # Perform the kNN:
-            neighbor_indices, neighbor_distances = knn(
-                points=full_surface_coordinates,
-                queries=surface_coordinates,
-                k=self.config.num_surface_neighbors,
-            )
+            # Perform the kNN (preserve float64 precision; use physicsnemo_ops otherwise):
+            if (
+                full_surface_coordinates.dtype == torch.float64
+                or surface_coordinates.dtype == torch.float64
+            ):
+                p64 = full_surface_coordinates.to(torch.float64)
+                q64 = surface_coordinates.to(torch.float64)
+                idx_chunks = []
+                for start in range(0, q64.shape[0], 4096):
+                    d = torch.cdist(
+                        q64[start : start + 4096],
+                        p64,
+                        compute_mode="donot_use_mm_for_euclid_dist",
+                    )
+                    _, idxs = torch.topk(
+                        d,
+                        k=self.config.num_surface_neighbors,
+                        dim=-1,
+                        largest=False,
+                        sorted=True,
+                    )
+                    idx_chunks.append(idxs)
+                neighbor_indices = (
+                    torch.cat(idx_chunks, dim=0)
+                    if idx_chunks
+                    else torch.empty(
+                        (0, self.config.num_surface_neighbors),
+                        dtype=torch.long,
+                        device=surface_coordinates.device,
+                    )
+                )
+            else:
+                neighbor_indices, _ = _ops_knn(
+                    full_surface_coordinates.to(torch.float32),
+                    surface_coordinates.to(torch.float32),
+                    self.config.num_surface_neighbors,
+                )
+                neighbor_indices = neighbor_indices.to(torch.long)
             # print(f"Full surface coordinates shape: {full_surface_coordinates.shape}")
             # Pull out the neighbor elements.
             # Note that `neighbor_indices` is the index into the original,
@@ -611,22 +644,26 @@ class DoMINODataPipe(Dataset):
         # because we need to use the (maybe) normalized volume coordinates and grid
         ########################################################################
 
-        # SDF calculation on the volume grid using WARP
-        sdf_grid, _, _ = signed_distance_field(
-            normed_vertices,
-            stl_indices,
-            grid,
-            use_sign_winding_number=True,
+        # SDF calculation on the volume grid and volume coordinates (build once, query twice).
+        volume_sdf_structure = sdf_build(
+            normed_vertices.to(torch.float32), stl_indices.reshape(-1, 3)
         )
+        sdf_grid, _, _ = sdf_query(
+            volume_sdf_structure,
+            grid.to(torch.float32),
+            sign="winding_number",
+        )
+        sdf_grid = sdf_grid.to(grid.dtype)
 
         # Get the SDF of all the selected volume coordinates,
         # And keep the closest point to each one.
-        sdf_nodes, sdf_node_closest_point, _ = signed_distance_field(
-            normed_vertices,
-            stl_indices,
-            volume_coordinates,
-            use_sign_winding_number=True,
+        sdf_nodes, sdf_node_closest_point, _ = sdf_query(
+            volume_sdf_structure,
+            volume_coordinates.to(torch.float32),
+            sign="winding_number",
         )
+        sdf_nodes = sdf_nodes.to(volume_coordinates.dtype)
+        sdf_node_closest_point = sdf_node_closest_point.to(volume_coordinates.dtype)
         sdf_nodes = sdf_nodes.reshape((-1, 1))
 
         # Use the closest point from the mesh to compute the volume encodings:
@@ -720,10 +757,10 @@ class DoMINODataPipe(Dataset):
 
         # Compute signed distance function for the surface grid:
         sdf_surf_grid, _, _ = signed_distance_field(
-            mesh_vertices=normed_vertices,
-            mesh_indices=mesh_indices_flattened,
-            input_points=surf_grid,
-            use_sign_winding_number=True,
+            vertices=normed_vertices,
+            faces=mesh_indices_flattened,
+            points=surf_grid,
+            sign="winding_number",
         )
         return_dict["sdf_surf_grid"] = sdf_surf_grid
         return_dict["surf_grid"] = surf_grid
