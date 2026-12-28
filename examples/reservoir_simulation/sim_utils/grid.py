@@ -28,8 +28,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numpy as np
 import logging
+
+import numpy as np
 
 NUM_MAX_DIMENS = 3
 
@@ -63,7 +64,8 @@ class Grid:
         self._compute_connections()
         self._compute_total_tran(init_data)
 
-    def ijk_from_I_J_K(self, I: int, J: int, K: int) -> int:
+    def ijk_from_I_J_K(self, I: int, J: int, K: int) -> int:  # noqa: E741 - public IJK keywords
+        """Return the one-based global cell number for one-based IJK indices."""
         return I + (J - 1) * self.nx + (K - 1) * self.nx * self.ny
 
     def get_conx_tran(self) -> tuple:
@@ -124,17 +126,6 @@ class Grid:
                         coord[:, i + 1, j + 1],
                     ]
 
-                    # Compute average X, Y from top and base of each pillar
-                    x_vals = [
-                        0.5 * (p[0] + p[3]) for p in pillars
-                    ]  # avg top and base X
-                    y_vals = [
-                        0.5 * (p[1] + p[4]) for p in pillars
-                    ]  # avg top and base Y
-
-                    center_X[i, j, k] = np.mean(x_vals)
-                    center_Y[i, j, k] = np.mean(y_vals)
-
                     # Collect 8 corner Z-values for this cell
                     z000 = zcorn[2 * i, 2 * j, 2 * k]
                     z100 = zcorn[2 * i + 1, 2 * j, 2 * k]
@@ -145,6 +136,29 @@ class Grid:
                     z011 = zcorn[2 * i, 2 * j + 1, 2 * k + 1]
                     z111 = zcorn[2 * i + 1, 2 * j + 1, 2 * k + 1]
 
+                    # A straight pillar's mean X/Y over the cell is its X/Y
+                    # at the midpoint of the two ZCORN depths on that pillar.
+                    pillar_depths = (
+                        (z000, z001),
+                        (z100, z101),
+                        (z010, z011),
+                        (z110, z111),
+                    )
+                    x_vals, y_vals = [], []
+                    for pillar, (top, bottom) in zip(pillars, pillar_depths):
+                        x0, y0, z0, x1, y1, z1 = pillar
+                        dz = z1 - z0
+                        if (x0 == x1 and y0 == y1) or abs(dz) <= np.finfo(float).eps:
+                            # Retain the original reduction for vertical and flat pillars.
+                            x_vals.append(0.5 * (x0 + x1))
+                            y_vals.append(0.5 * (y0 + y1))
+                        else:
+                            fraction = 0.5 * ((top - z0) + (bottom - z0)) / dz
+                            x_vals.append(x0 + fraction * (x1 - x0))
+                            y_vals.append(y0 + fraction * (y1 - y0))
+
+                    center_X[i, j, k] = np.mean(x_vals)
+                    center_Y[i, j, k] = np.mean(y_vals)
                     center_Z[i, j, k] = np.mean(
                         [z000, z100, z010, z110, z001, z101, z011, z111]
                     )
@@ -246,7 +260,7 @@ class Grid:
             conx.append(np.column_stack((idx1.ravel(order="F"), idx2.ravel(order="F"))))
 
         # Stack all connections into a single array
-        conx = np.vstack(conx)
+        conx = np.vstack(conx) if conx else np.empty((0, 2), dtype=int)
 
         # Non-neighboring connections (NNC)
         # NNC1/NNC2 are 1-based ECLIPSE global cell indices
