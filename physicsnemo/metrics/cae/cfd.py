@@ -268,7 +268,8 @@ if PV_AVAILABLE:
         Returns:
         --------
         Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-            Wave numbers and TKE raw and binned.
+            Wave numbers and TKE raw and binned. The raw wave numbers are in cycles per
+            unit length, the binned ones in radians per unit length.
         """
 
         if length is None:
@@ -299,18 +300,16 @@ if PV_AVAILABLE:
         mk = np.sqrt(kx_g**2 + ky_g**2 + kz_g**2)
         E = 0.5 * (uhat * uhat_conj + vhat * vhat_conj + what * what_conj).real
 
-        # Perform binning
-        wave_numbers = np.arange(0, nx + 1) * 2 * np.pi
-        tke_spectrum = np.zeros(wave_numbers.shape)
-
-        # Filter out under-sampled regions
+        # Bin the energy into spherical shells of integer mode number. fftfreq stores
+        # the negative wave numbers in the upper half of each axis, so the shell has to
+        # come from mk rather than from the array indices.
         # https://scicomp.stackexchange.com/questions/21360/computing-turbulent-energy-spectrum-from-isotropic-turbulence-flow-field-in-a-bo
-        for rkx in range(nx):
-            for rky in range(ny):
-                for rkz in range(nz):
-                    rk = int(np.round(np.sqrt(rkx * rkx + rky * rky + rkz * rkz)))
-                    if rk < len(tke_spectrum):
-                        tke_spectrum[rk] += E[rkx, rky, rkz]
+        wave_numbers = np.arange(0, nx + 1) * 2 * np.pi / length
+        shell = np.round(mk * length).astype(int)
+        in_range = shell < len(wave_numbers)
+        tke_spectrum = np.bincount(
+            shell[in_range], weights=E[in_range], minlength=len(wave_numbers)
+        )
 
         E = E.flatten()
         mk = mk.flatten()
