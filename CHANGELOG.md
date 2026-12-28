@@ -325,6 +325,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- `HydroGraphDataset` with `noise_type="pushforward"` now returns the step
+  after the input window as the target. The HydroGraphNet example's one-step
+  pass reads the last `n_time_steps` steps of that window, which held the
+  target step before, so the target increment could be read off the input.
+- `HydroGraphDataset` test samples now give rollout step `r` the inflow and
+  precipitation of step `r + 1`, which training gives a window that starts at
+  that step. They were `n_time_steps - 1` steps later before.
 
 ### Security
 

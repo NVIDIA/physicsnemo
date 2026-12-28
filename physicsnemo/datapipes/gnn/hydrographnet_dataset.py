@@ -576,6 +576,12 @@ class HydroGraphDataset(Dataset):
                 dyn["inflow_hydrograph"],
             )
             target_time = t_idx + self.n_time_steps
+            if self.noise_type == "pushforward":
+                # The pushforward window holds steps t_idx .. t_idx + n_time_steps,
+                # and the one-step pass reads its last n_time_steps steps. The
+                # target is therefore the step after the window, so that it is
+                # not part of the model input.
+                target_time += 1
             prev_time = target_time - 1
             # Compute target differences for water depth and volume.
             target_depth = (
@@ -717,17 +723,17 @@ class HydroGraphDataset(Dataset):
             g = pyg.data.Data(edge_index=edges)
             g.edge_attr = torch.tensor(sd["edge_features"], dtype=torch.float)
             g.x = torch.tensor(node_features, dtype=torch.float)
+            # After rollout step r, the forcing is written into the window that
+            # starts at step r + 1. In training, create_node_features gives a
+            # window the forcing of its first step, so rollout step r uses the
+            # forcing of step r + 1.
             rollout_data = {
                 "inflow": torch.tensor(
-                    dyn["inflow_hydrograph"][
-                        self.n_time_steps : self.n_time_steps + self.rollout_length
-                    ],
+                    dyn["inflow_hydrograph"][1 : 1 + self.rollout_length],
                     dtype=torch.float,
                 ),
                 "precipitation": torch.tensor(
-                    dyn["precipitation"][
-                        self.n_time_steps : self.n_time_steps + self.rollout_length
-                    ],
+                    dyn["precipitation"][1 : 1 + self.rollout_length],
                     dtype=torch.float,
                 ),
                 "water_depth_gt": torch.tensor(
