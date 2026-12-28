@@ -62,19 +62,11 @@ pipeline:
         solution.specific_dissipation_rate: omega
         solution.intermittency: intermittency
         solution.momentum_thickness_reynolds_number: retheta
-    # Scale-only standardization (mean 0): each std is the RMS about 0 of the
-    # field over the release's full.train cases. The fields span decades
-    # across cases, so subtracting a pooled mean would bury small cases.
-    - _target_: ${dp:NormalizeMeshFields}
-      association: point_data
-      fields:
-        velocity: {type: vector, mean: [0.0, 0.0, 0.0], std: 12.0207}
-        pressure: {type: scalar, mean: 0.0, std: 1197.55}
-        nut: {type: scalar, mean: 0.0, std: 0.456675}
-        tke: {type: scalar, mean: 0.0, std: 20.336}
-        omega: {type: scalar, mean: 0.0, std: 422997.0}
-        intermittency: {type: scalar, mean: 0.0, std: 0.958797}
-        retheta: {type: scalar, mean: 0.0, std: 406.074}
+    # Fields are left in SI units. Normalization stats can be added here
+    # with NormalizeMeshFields once they are computed for the release:
+    # - _target_: ${dp:NormalizeMeshFields}
+    #   association: point_data
+    #   fields: {}
     # No terminal MeshToTensorDict / RestructureTensorDict: the volume YAML
     # already produces a DomainMesh natively. Each model YAML's
     # `forward_kwargs:` spec maps DomainMesh paths to its forward kwargs.

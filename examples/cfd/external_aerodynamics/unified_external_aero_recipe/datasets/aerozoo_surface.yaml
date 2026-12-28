@@ -40,14 +40,11 @@ pipeline:
       cell_data:
         solution.gauge_pressure: pressure
         derived.wall_shear_stress: wss
-    # Scale-only standardization (mean 0) with the RMS about 0 over the
-    # release's full.train cases: wall shear from the no_slip faces, pressure
-    # from the interior (the same gauge pressure field).
-    - _target_: ${dp:NormalizeMeshFields}
-      association: cell_data
-      fields:
-        pressure: {type: scalar, mean: 0.0, std: 1197.55}
-        wss: {type: vector, mean: [0.0, 0.0, 0.0], std: 11.2954}
+    # Fields are left in SI units. Normalization stats can be added here
+    # with NormalizeMeshFields once they are computed for the release:
+    # - _target_: ${dp:NormalizeMeshFields}
+    #   association: cell_data
+    #   fields: {}
     - _target_: ${dp:ComputeSurfaceNormals}
       store_as: cell_data
       field_name: normals
