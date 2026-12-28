@@ -143,6 +143,9 @@ class DistributedBlock(physicsnemo.Module):
         # matmul parallelism
         self.input_is_matmul_parallel = input_is_matmul_parallel
         self.output_is_matmul_parallel = output_is_matmul_parallel
+        # Full unsharded channel count. A block that receives an already
+        # sharded activation never sees this size on x.
+        self.dim = dim
 
         # norm layer
         self.norm1 = norm_layer((h, w))
@@ -196,8 +199,14 @@ class DistributedBlock(physicsnemo.Module):
         x = self.drop_path(x)
         x = x + residual
 
-        # Gather output if not model parallel
+        # Gather output if not model parallel. scatter_shapes is set above
+        # only when this block scatters the activation itself. An already
+        # sharded input still has to be gathered from the full channel count.
         if not self.output_is_matmul_parallel:
+            if self.input_is_matmul_parallel:
+                scatter_shapes = compute_split_shapes(
+                    self.dim, DistributedManager().group_size("model_parallel")
+                )
             x = gather_from_parallel_region(
                 x, dim=1, shapes=scatter_shapes, group="model_parallel"
             )
