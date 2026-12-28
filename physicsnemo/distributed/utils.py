@@ -99,8 +99,8 @@ def split_tensor_along_dim(tensor, dim, num_chunks):
         )
     if tensor.shape[dim] < num_chunks:
         raise ValueError(
-            "Error, cannot split dim {dim} of size {tensor.shape[dim]} into \
-        {num_chunks} chunks. Empty slices are currently not supported."
+            f"Error, cannot split dim {dim} of size {tensor.shape[dim]} into "
+            f"{num_chunks} chunks. Empty slices are currently not supported."
         )
 
     # get split
