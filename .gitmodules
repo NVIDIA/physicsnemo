@@ -1,0 +1,3 @@
+[submodule "libs/physicsnemo-core"]
+	path = libs/physicsnemo-core
+	url = https://github.com/NVIDIA/physicsnemo-core.git

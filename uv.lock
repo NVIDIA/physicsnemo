@@ -368,6 +368,9 @@ conflicts = [[
     { package = "nvidia-physicsnemo", extra = "transformer-engine-cu12" },
 ]]
 
+[manifest]
+overrides = [{ name = "nvidia-physicsnemo-core", editable = "libs/physicsnemo-core" }]
+
 [[manifest.dependency-metadata]]
 name = "transformer-engine-torch"
 requires-dist = ["torch>=2.1", "einops", "onnxscript", "onnx", "packaging", "pydantic", "nvdlfw-inspect", "nvidia-cudnn-frontend>=1.28.0"]
@@ -6188,6 +6191,7 @@ dependencies = [
     { name = "importlib-metadata" },
     { name = "jaxtyping" },
     { name = "numpy" },
+    { name = "nvidia-physicsnemo-core" },
     { name = "nvtx" },
     { name = "obstore" },
     { name = "omegaconf" },
@@ -6350,6 +6354,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'cu13'", specifier = "<2.5" },
     { name = "nvidia-dali-cuda120", marker = "extra == 'cu12'", specifier = ">=2.3.0", index = "https://pypi.nvidia.com/" },
     { name = "nvidia-dali-cuda130", marker = "extra == 'cu13'", specifier = ">=2.3.0", index = "https://pypi.nvidia.com/" },
+    { name = "nvidia-physicsnemo-core", editable = "libs/physicsnemo-core" },
     { name = "nvtx", specifier = ">=0.2.16" },
     { name = "obstore", specifier = ">=0.6.0" },
     { name = "omegaconf", specifier = ">=2.3.1" },
@@ -6426,6 +6431,69 @@ dev = [
     { name = "pytest-testmon", specifier = ">=2.2.0" },
     { name = "pytest-timeout", specifier = ">=2.4.0" },
     { name = "ruff", specifier = ">=0.14.8" },
+]
+
+[[package]]
+name = "nvidia-physicsnemo-core"
+source = { editable = "libs/physicsnemo-core" }
+dependencies = [
+    { name = "fsspec" },
+    { name = "gitpython" },
+    { name = "importlib-metadata" },
+    { name = "jaxtyping" },
+    { name = "numpy" },
+    { name = "nvtx" },
+    { name = "obstore" },
+    { name = "packaging" },
+    { name = "requests" },
+    { name = "s3fs" },
+    { name = "tensordict" },
+    { name = "termcolor" },
+    { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-18-nvidia-physicsnemo-cu12' and extra == 'extra-18-nvidia-physicsnemo-cu13') or (extra == 'extra-18-nvidia-physicsnemo-cu12' and extra == 'extra-18-nvidia-physicsnemo-natten-cu13') or (extra == 'extra-18-nvidia-physicsnemo-cu12' and extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu13') or (extra == 'extra-18-nvidia-physicsnemo-cu13' and extra == 'extra-18-nvidia-physicsnemo-natten-cu12') or (extra == 'extra-18-nvidia-physicsnemo-cu13' and extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu12') or (extra == 'extra-18-nvidia-physicsnemo-natten-cu12' and extra == 'extra-18-nvidia-physicsnemo-natten-cu13') or (extra == 'extra-18-nvidia-physicsnemo-natten-cu12' and extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu13') or (extra == 'extra-18-nvidia-physicsnemo-natten-cu13' and extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu12') or (extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu12' and extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu13') or (extra != 'extra-18-nvidia-physicsnemo-cu12' and extra != 'extra-18-nvidia-physicsnemo-cu13' and extra != 'extra-18-nvidia-physicsnemo-natten-cu12' and extra != 'extra-18-nvidia-physicsnemo-natten-cu13' and extra != 'extra-18-nvidia-physicsnemo-transformer-engine-cu12' and extra != 'extra-18-nvidia-physicsnemo-transformer-engine-cu13')" },
+    { name = "torch", version = "2.13.0+cu129", source = { registry = "https://download.pytorch.org/whl/cu129" }, marker = "extra == 'extra-18-nvidia-physicsnemo-cu12' or extra == 'extra-18-nvidia-physicsnemo-natten-cu12' or extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu12'" },
+    { name = "torch", version = "2.13.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-18-nvidia-physicsnemo-cu13' or extra == 'extra-18-nvidia-physicsnemo-natten-cu13' or extra == 'extra-18-nvidia-physicsnemo-transformer-engine-cu13'" },
+    { name = "tqdm" },
+    { name = "treelib" },
+    { name = "urllib3" },
+    { name = "warp-lang" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fsspec", specifier = ">=2026.9.0" },
+    { name = "gitpython", specifier = ">=3.1.62" },
+    { name = "importlib-metadata", specifier = ">=9.0.1" },
+    { name = "jaxtyping", specifier = ">=0.3.11" },
+    { name = "line-profiler", marker = "extra == 'utils-extras'", specifier = ">=5.0.2" },
+    { name = "mlflow", marker = "extra == 'utils-extras'", specifier = ">=3.16.1" },
+    { name = "numpy", specifier = ">=2.2.6" },
+    { name = "nvtx", specifier = ">=0.2.16" },
+    { name = "obstore", specifier = ">=0.6.0" },
+    { name = "packaging", specifier = ">=26.0" },
+    { name = "requests", specifier = ">=2.34.2" },
+    { name = "s3fs", specifier = ">=2026.9.0" },
+    { name = "tensordict", specifier = ">=0.15.3,<0.16.0" },
+    { name = "termcolor", specifier = ">=3.3.0" },
+    { name = "torch", specifier = ">=2.13.0" },
+    { name = "tqdm", specifier = ">=4.70.1" },
+    { name = "treelib", specifier = ">=1.8.0" },
+    { name = "urllib3", specifier = ">=2.8.0" },
+    { name = "wandb", marker = "extra == 'utils-extras'", specifier = ">=0.30.0" },
+    { name = "warp-lang", specifier = ">=1.17.0" },
+]
+provides-extras = ["utils-extras"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "coverage", specifier = ">=7.16.2" },
+    { name = "nvidia-physicsnemo-testing", extras = ["ci"], git = "https://github.com/NVIDIA/physicsnemo-testing?rev=v0.1.3" },
+    { name = "pre-commit", specifier = ">=4.6.2" },
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest-testmon", specifier = ">=2.2.0" },
+    { name = "pytest-timeout", specifier = ">=2.4.0" },
+    { name = "ruff", specifier = ">=0.14.8" },
+    { name = "tensorboard", specifier = ">=2.20.0" },
+    { name = "tzdata", specifier = ">=2025.2" },
 ]
 
 [[package]]

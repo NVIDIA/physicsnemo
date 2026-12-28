@@ -57,7 +57,7 @@ For a new release, the workflow:
 
 1. Captures the exact current `main` SHA.
 2. Creates `2.3.0-rc` locally from that SHA.
-3. Updates `physicsnemo/__init__.py` to `2.3.0`.
+3. Updates `physicsnemo/_framework_version.py` to `2.3.0`.
 4. Finalizes the `2.3.0` changelog heading and release date.
 5. Commits and pushes the RC branch.
 6. Creates a release-tracking issue with the relevant SHAs and checklist.

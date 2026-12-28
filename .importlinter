@@ -5,12 +5,18 @@ exclude_type_checking_imports = True
 contract_types =
     forbidden_import: physicsnemo_ci.prevent_untracked_imports.ForbiddenImportContract
 
+# physicsnemo.core, physicsnemo.utils and physicsnemo.distributed come from
+# nvidia-physicsnemo-core and sit below every layer here; that repo checks their
+# own layering. Run this through pre-commit: its environment has no core
+# installed, so import-linter reads the physicsnemo/ directory of this checkout.
 [importlinter:contract:physicsnemo-modules]
 name = Prevent Upward Imports in the PhysicsNemo Structure
 type = layers
 exhaustive = True
 exhaustive_ignores =
    conftest
+   _framework_version
+   testing
 containers=
    physicsnemo
 layers = 
@@ -19,51 +25,10 @@ layers =
    active_learning | diffusion | sym
    models : datapipes : domain_parallel : optim
    mesh | nn
-   utils
-   distributed 
-   core
 ignore_imports =
    # Deprecated nn.functional aliases of the mesh functionals; remove with
    # physicsnemo/nn/functional/_moved_to_mesh.py when mesh becomes a library.
    physicsnemo.nn.functional._moved_to_mesh -> physicsnemo.mesh.**
-
-[importlinter:contract:physicsnemo-core]
-name = Control Dependencies in PhysicsNeMo core
-type = layers
-exhaustive = True
-containers=
-   physicsnemo.core
-layers = 
-   module
-   registry | meta | function_spec
-   warnings | version_check | filesystem
-
-
-[importlinter:contract:physicsnemo-distributed]
-name = Control Dependencies in PhysicsNeMo distributed
-type = layers
-exhaustive = True
-containers=
-   physicsnemo.distributed
-layers = 
-   fft | autograd
-   mappings
-   utils
-   manager
-   config | fused_all_reduce
-
-[importlinter:contract:physicsnemo-utils]
-name = Control Dependencies in PhysicsNeMo utils
-type = layers
-exhaustive = True
-containers=
-   physicsnemo.utils
-layers = 
-   insolation | zenith_angle
-   profiling
-   checkpoint
-   capture
-   logging | memory | _index_tuple_ops | _small_linalg | weighted_multinomial | _tracing | _chunked_sdpa
 
 [importlinter:contract:physicsnemo-nn]
 name = Control Dependencies in PhysicsNeMo nn
@@ -140,3 +105,6 @@ layers =
 name = Prevent Non-listed external imports in physicsnemo
 type = forbidden_import
 container = physicsnemo
+# physicsnemo.testing is nvidia-physicsnemo-testing, installed next to the linter.
+exclude =
+    testing

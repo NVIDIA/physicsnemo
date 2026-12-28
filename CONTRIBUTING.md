@@ -45,15 +45,12 @@ without human review, will be closed without review.
 - [physicsnemo](physicsnemo) The core python components of the framework live
 here.  They are listed below not alphabetically but in hierarchical order
 (foundational layers first)
-  - [core](physicsnemo/core) Core utilities for `physicsnemo`, including
-  tools for model registration, filesystems, warnings, and optional imports.
-  - [distributed](physicsnemo/distributed) Basic distributed utilities to
-  enable data parallel training, and some advanced functionality such as
-  distributed FFTs and more sophisticated functional calls with autograd enabled.
-  - [utils](physicsnemo/utils) Utility tools common across physicsnemo.
-  Includes profiling tools, logging tools, model checkpointing and restoration
-  tools.  Note that model-specific tools should *not* go here.  Several
-  classes here are slowly being migrated to other locations or deprecated.
+  - `core`, `distributed` and `utils` (`physicsnemo.core`,
+  `physicsnemo.distributed`, `physicsnemo.utils`) are not in this repository.
+  They ship in the `nvidia-physicsnemo-core` package, developed in
+  [NVIDIA/physicsnemo-core](https://github.com/NVIDIA/physicsnemo-core), which
+  is a git submodule at `libs/physicsnemo-core`. That package also owns `physicsnemo/__init__.py`.
+  See [Working on physicsnemo-core](#working-on-physicsnemo-core).
   - [nn](physicsnemo/nn) `physicsnemo` offers a number of GPU-optimized,
   standalone layers and functions through `physicsnemo.nn` and
   `physicsnemo.nn.functional`, with a similar interface to `torch.nn`.
@@ -101,6 +98,58 @@ If you submit changes to the API, we welcome you to update the docs as well.
 - [examples](examples) We have a variety of examples to demonstrate the
 functionality of `physicsnemo` to explore.  Please visit the examples folder
 and README to learn more.
+
+### Working on physicsnemo-core
+
+`physicsnemo.core`, `physicsnemo.distributed` and `physicsnemo.utils` come from
+the `nvidia-physicsnemo-core` package. Its repository,
+[NVIDIA/physicsnemo-core](https://github.com/NVIDIA/physicsnemo-core), is a git
+submodule of this one at `libs/physicsnemo-core`, and `uv sync` installs it from
+there as an editable install. Both packages install into the same `physicsnemo`
+namespace, so imports do not change.
+
+Get the submodule when you clone, and keep it in step when you pull:
+
+```bash
+git clone --recurse-submodules https://github.com/NVIDIA/physicsnemo
+git config submodule.recurse true   # once per clone: pull and checkout update it
+```
+
+In an existing clone, run `git submodule update --init`. Without the submodule,
+`uv sync` fails and says `libs/physicsnemo-core` is not a Python project.
+
+If your change touches only this repository, nothing else is different.
+
+To change core and this repository together:
+
+1. Edit core in `libs/physicsnemo-core/src/physicsnemo/`. The edits take
+   effect here at once. Core's tests are in `libs/physicsnemo-core/test`; this
+   repository's are in `test`.
+
+2. `libs/physicsnemo-core` is a clone of the core repository. Commit there on a
+   branch, push it, and open the core pull request first.
+
+3. To run this repository's CI before the core pull request merges, commit
+   the submodule at your core branch's head (`git add libs/physicsnemo-core`)
+   and open this repository's pull request as a draft.
+
+4. After the core pull request merges, move the submodule to the resulting
+   commit on core's `main` (core squashes on merge, so this is a new hash),
+   commit it, and mark the pull request ready. A pull request here must not
+   merge while the submodule points at a commit that is not on core's `main`.
+
+`git status` shows `libs/physicsnemo-core` as modified when its checkout differs
+from the commit this repository records; `git submodule update` puts it back.
+
+Changes to `physicsnemo/core/`, `physicsnemo/distributed/`, `physicsnemo/utils/`
+or `physicsnemo/__init__.py` in this repository fail the "Split locks" check.
+The version of this package is in `physicsnemo/_framework_version.py`;
+`physicsnemo.__version__` is core's.
+
+Each library has its own repository, and only this one has submodules. Until
+the libraries are released (the first release is 3.0.0), a library depends on
+the others by git commit pin, and `pyproject.toml` here overrides those pins
+with the `libs/` copies. See the "PhysicsNeMo libraries" comment there.
 
 ### Coding Style
 

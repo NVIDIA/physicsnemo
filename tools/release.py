@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-VERSION_PATH = Path("physicsnemo/__init__.py")
+VERSION_PATH = Path("physicsnemo/_framework_version.py")
 CHANGELOG_PATH = Path("CHANGELOG.md")
 
 _VERSION_ASSIGNMENT_RE = re.compile(
