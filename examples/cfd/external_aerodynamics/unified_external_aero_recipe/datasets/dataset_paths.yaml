@@ -20,6 +20,7 @@
 # OmegaConf will raise MissingMandatoryValue at runtime for any
 # path that is still ???.
 
+aerozoo: ???
 airfrans: ???
 drivaer_ml: ???
 highlift_aero_ml: ???
