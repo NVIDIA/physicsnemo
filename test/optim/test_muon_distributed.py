@@ -65,6 +65,41 @@ _LAYOUTS = [
 ]
 
 
+# "stacked": one gather per shape group (distributed_ns=False); "per_param":
+# one gather per parameter (placements such as _StridedShard); "distributed":
+# distributed_ns=True, each rank orthogonalizing its share of a group (groups
+# of 1 and 2 matrices leave ranks idle on 4 ranks).
+_MODES = ("stacked", "per_param", "distributed")
+
+
+def _dtensor_cases(
+    world_size: int, *, include_shardtensor: bool = True
+) -> list[tuple[str, str]]:
+    """Non-redundant ``(layout, mode)`` pairs for *world_size* ranks.
+
+    ``shardtensor_partial_grad`` stays last so a spawned worker defers the
+    heavy :mod:`physicsnemo.domain_parallel` import until the end (and skips it
+    entirely when *include_shardtensor* is False).
+    """
+    cases = []
+    for layout in _LAYOUTS:
+        if layout in ("2d", "hsdp") and (world_size < 4 or world_size % 2):
+            continue
+        if layout == "shardtensor_partial_grad":
+            if include_shardtensor:
+                # Replicated ShardTensor always takes the plain path, so all
+                # modes execute identically.
+                cases.append((layout, "distributed"))
+            continue
+        for mode in _MODES:
+            # _StridedShard already makes _stack_placements return None, so
+            # "per_param" is identical to "stacked".
+            if layout == "strided" and mode == "per_param":
+                continue
+            cases.append((layout, mode))
+    return cases
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -80,6 +115,9 @@ def _init(rank: int, world_size: int, port: int, manager: bool = False) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
+    # Keep concurrent CPU workers from oversubscribing OpenMP threads on tiny
+    # test matrices.
+    torch.set_num_threads(1)
     if manager:
         # The checkpoint utilities read the rank from DistributedManager,
         # which then creates the (gloo, on CPU) process group itself.
@@ -117,7 +155,14 @@ def _patched(obj, name, value):
         setattr(obj, name, old)
 
 
-def _check_dtensor(device: str, layout: str, mode: str) -> None:
+def _check_dtensor(
+    device: str,
+    layout: str,
+    mode: str,
+    *,
+    mesh_1d=None,
+    mesh_2d=None,
+) -> None:
     """DTensor Muon equals unsharded Muon on every rank, for several layouts.
 
     Assumes the default process group exists, on *device*'s backend.
@@ -133,8 +178,15 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
     from torch.distributed.tensor.placement_types import _StridedShard
 
     import physicsnemo.optim.muon as muon_mod
-    from physicsnemo.domain_parallel import ShardTensor
     from physicsnemo.optim import Muon
+
+    shard_tensor_cls = None
+    if layout == "shardtensor_partial_grad":
+        # Lazy import: physicsnemo.domain_parallel registers every op wrapper
+        # at import time, which is slow in freshly spawned workers.
+        from physicsnemo.domain_parallel import ShardTensor
+
+        shard_tensor_cls = ShardTensor
 
     world_size = dist.get_world_size()
     device_type = torch.device(device).type
@@ -157,12 +209,20 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             )
 
         if layout in ("2d", "hsdp"):
-            mesh = init_device_mesh(device_type, (2, world_size // 2))
+            mesh = (
+                mesh_2d
+                if mesh_2d is not None
+                else init_device_mesh(device_type, (2, world_size // 2))
+            )
             placements = {"2d": [Shard(0), Shard(1)], "hsdp": [Replicate(), Shard(0)]}[
                 layout
             ]
         else:
-            mesh = init_device_mesh(device_type, (world_size,))
+            mesh = (
+                mesh_1d
+                if mesh_1d is not None
+                else init_device_mesh(device_type, (world_size,))
+            )
             placements = {
                 "shard0": [Shard(0)],
                 "shard1": [Shard(1)],
@@ -173,8 +233,8 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             }[layout]
 
         def make_param(t):
-            if layout == "shardtensor_partial_grad":
-                return ShardTensor.from_local(t, mesh, placements)
+            if shard_tensor_cls is not None:
+                return shard_tensor_cls.from_local(t, mesh, placements)
             return distribute_tensor(t, mesh, placements)
 
         def make_grad(g):
@@ -183,7 +243,7 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             # Replicated weights whose gradient is a per-rank partial sum, as
             # domain-parallel ops leave it: rank 0 holds the whole gradient.
             local = g if dist.get_rank() == 0 else torch.zeros_like(g)
-            cls = ShardTensor if layout.startswith("shardtensor") else DTensor
+            cls = shard_tensor_cls if shard_tensor_cls is not None else DTensor
             return cls.from_local(local, mesh, [Partial()])
 
         # _StridedShard(0, split_factor=2) needs rows divisible by 2 * ranks.
@@ -254,12 +314,30 @@ def _check_dtensor(device: str, layout: str, mode: str) -> None:
             )
 
 
-def _worker_dtensor(
-    rank: int, world_size: int, port: int, layout: str, mode: str
-) -> None:
+def _worker_dtensor(rank: int, world_size: int, port: int) -> None:
     _init(rank, world_size, port)
     try:
-        _check_dtensor("cpu", layout, mode)
+        from torch.distributed.device_mesh import init_device_mesh
+
+        mesh_1d = init_device_mesh("cpu", (world_size,))
+        mesh_2d = (
+            init_device_mesh("cpu", (2, world_size // 2))
+            if world_size >= 4 and world_size % 2 == 0
+            else None
+        )
+        # Only run shardtensor_partial_grad on 4 ranks (strictly stronger than
+        # 2 ranks, and multigpu_static covers 2-rank NCCL) so the 2-rank worker
+        # avoids importing physicsnemo.domain_parallel altogether.
+        for layout, mode in _dtensor_cases(
+            world_size, include_shardtensor=(world_size == 4)
+        ):
+            try:
+                _check_dtensor("cpu", layout, mode, mesh_1d=mesh_1d, mesh_2d=mesh_2d)
+            except Exception as exc:
+                exc.add_note(
+                    f"case: world_size={world_size}, layout={layout!r}, mode={mode!r}"
+                )
+                raise
     finally:
         dist.destroy_process_group()
 
@@ -382,48 +460,51 @@ def _check_fsdp2(device: str, ckpt_dir: str, distributed_ns: bool) -> None:
     dist.barrier()
 
 
-def _worker_fsdp2(
-    rank: int, world_size: int, port: int, ckpt_dir: str, distributed_ns: bool
-) -> None:
+def _worker_fsdp2(rank: int, world_size: int, port: int, ckpt_dir: str) -> None:
     # The checkpoint utilities read the rank from DistributedManager, which
     # creates the (gloo, on CPU) process group itself.
     _init(rank, world_size, port, manager=True)
     try:
-        _check_fsdp2("cpu", ckpt_dir, distributed_ns)
+        for distributed_ns in (False, True):
+            subdir = os.path.join(ckpt_dir, f"distributed_ns_{distributed_ns}")
+            if rank == 0:
+                os.makedirs(subdir, exist_ok=True)
+            dist.barrier()
+            try:
+                _check_fsdp2("cpu", subdir, distributed_ns)
+            except Exception as exc:
+                exc.add_note(
+                    f"case: world_size={world_size}, distributed_ns={distributed_ns}"
+                )
+                raise
     finally:
         dist.destroy_process_group()
 
 
+# Run all layouts and modes ("stacked", "per_param", "distributed") inside one
+# spawned worker group per world_size to avoid paying cold Python/PyTorch/
+# PhysicsNeMo startup on every (layout, mode) combination.
 @needs_gloo
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("layout", _LAYOUTS)
-# "stacked": one gather per shape group (distributed_ns=False); "per_param":
-# one gather per parameter
-# (placements such as _StridedShard); "distributed": distributed_ns=True, each
-# rank orthogonalizing its share of a group (groups of 1 and 2 matrices leave
-# ranks idle on 4 ranks).
-@pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
-def test_muon_dtensor_matches_unsharded(world_size, layout, mode):
-    if layout in ("2d", "hsdp") and world_size < 4:
-        pytest.skip("2-D mesh needs 4 ranks")
+def test_muon_dtensor_matches_unsharded(world_size):
     mp.spawn(
         _worker_dtensor,
-        args=(world_size, _free_port(), layout, mode),
+        args=(world_size, _free_port()),
         nprocs=world_size,
     )
 
 
 # 1 rank: a degenerate mesh, so loading pre-fills the optimizer state with
 # checkpoint._materialize_optimizer_state_for_dcp. 2 ranks: DCP's
-# broadcast_from_rank0 path.
+# broadcast_from_rank0 path. Both distributed_ns settings share one spawn per
+# world_size.
 @needs_gloo
 @pytest.mark.parametrize("world_size", [1, 2])
-@pytest.mark.parametrize("distributed_ns", [False, True])
-def test_fsdp2_muon_adamw_checkpoint(world_size, distributed_ns):
+def test_fsdp2_muon_adamw_checkpoint(world_size):
     with tempfile.TemporaryDirectory() as d:
         mp.spawn(
             _worker_fsdp2,
-            args=(world_size, _free_port(), d, distributed_ns),
+            args=(world_size, _free_port(), d),
             nprocs=world_size,
         )
 
@@ -451,10 +532,15 @@ def _static_device() -> str:
     return str(DistributedManager().device)
 
 
+_NCCL_DTENSOR_CASES = [
+    pytest.param(layout, mode, id=f"{mode}-{layout}")
+    for layout, mode in _dtensor_cases(4)
+]
+
+
 @pytest.mark.timeout(120)
 @pytest.mark.multigpu_static
-@pytest.mark.parametrize("layout", _LAYOUTS)
-@pytest.mark.parametrize("mode", ["stacked", "per_param", "distributed"])
+@pytest.mark.parametrize(("layout", "mode"), _NCCL_DTENSOR_CASES)
 def test_muon_dtensor_matches_unsharded_nccl(layout, mode):
     if layout in ("2d", "hsdp") and (
         dist.get_world_size() < 4 or dist.get_world_size() % 2
