@@ -17,11 +17,8 @@
 """Right-side spatial padding helpers used by the xDeepONet packed-input
 forward path.
 
-When :class:`~physicsnemo.experimental.models.xdeeponet.DeepONet` is
-constructed with ``auto_pad=True`` it aligns spatial dimensions to a
-multiple (typically 8) so that spectral and convolutional sub-branches
-operate on compatible shapes.  These helpers are dimension-agnostic and
-support 2D, 3D, or 4D spatial layouts.
+Packed models can request an explicit padding floor or the smallest extent
+compatible with their configured spatial branches.
 
 Tensor layouts used here:
 - 2D spatial samples:  ``(B, H, W, T, C)``
@@ -41,6 +38,41 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Shaped
 from torch import Tensor
+
+
+def compute_minimum_right_padding(
+    spatial_shape: Sequence[int],
+    *,
+    alignment: Sequence[int],
+    minimum_shape: Sequence[int],
+) -> tuple[int, ...]:
+    r"""Find the smallest admissible extent on each axis.
+
+    Parameters
+    ----------
+    spatial_shape : Sequence[int]
+        Input grid extents.
+    alignment : Sequence[int]
+        Required positive divisor of each padded extent.
+    minimum_shape : Sequence[int]
+        Lower bound for each padded extent.
+
+    Returns
+    -------
+    tuple[int, ...]
+        Numbers of cells to append to the input axes.
+    """
+    if not (len(spatial_shape) == len(alignment) == len(minimum_shape)):
+        raise ValueError("automatic padding requirements must match spatial rank")
+    pads = []
+    for size, multiple, minimum in zip(spatial_shape, alignment, minimum_shape):
+        if size < 1 or multiple < 1 or minimum < 1:
+            raise ValueError(
+                "automatic padding sizes and requirements must be positive"
+            )
+        extent = max(size, minimum)
+        pads.append(((extent + multiple - 1) // multiple) * multiple - size)
+    return tuple(pads)
 
 
 def compute_right_pad_to_multiple(
