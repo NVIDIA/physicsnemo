@@ -146,7 +146,7 @@ def validate_accuracy(
         Target output tensor file for this model was not found
     """
     # File name / path
-    # Output files should live in test/nn/module/patching_data
+    # Output files should live in test/diffusion/patching_data
 
     # Always use tuples for this comparison / saving
     if isinstance(output, Tensor):

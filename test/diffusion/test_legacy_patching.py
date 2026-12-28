@@ -19,7 +19,7 @@ import torch
 from einops import rearrange, repeat
 
 from physicsnemo.testing.pytest_plugin import requires_module
-from test.nn.module import validate_utils
+from test.diffusion import validate_utils
 
 
 @requires_module(["cftime"])
