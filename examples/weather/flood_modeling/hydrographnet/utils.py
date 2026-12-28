@@ -22,9 +22,15 @@ import torch
 import torch.nn.functional as F
 
 
-def compute_physics_loss(pred, physics_data, graph, delta_t=1200.0):
+def compute_physics_loss(
+    pred, physics_data, graph, delta_t=1200.0, loss_type="one_sided"
+):
     """
     Compute a physics-based continuity loss in the denormalized domain.
+
+    ``loss_type="two_sided"`` selects the water balance of
+    :func:`compute_two_sided_physics_loss`. The rest of this docstring describes the
+    default, ``loss_type="one_sided"``.
 
     For each graph sample, the predicted total volume is computed as:
         predicted_total_volume = past_volume_denorm + volume_std * (sum of predicted volume differences)
@@ -43,15 +49,26 @@ def compute_physics_loss(pred, physics_data, graph, delta_t=1200.0):
 
     Finally, the physics loss is the mean of the sum of term1 and term2 across all graph samples.
 
+    Neither term includes the outflow, so both are zero, and have no gradient, as long as the
+    predicted total volume is within about one step of outflow of the true one.
+
     Args:
         pred (torch.Tensor): Model predictions (expected volume difference).
         physics_data (dict): Dictionary containing various denormalized physics parameters.
         graph (PyGData): Batched PyG graph.
         delta_t (float): Time delta over which the continuity is enforced.
+        loss_type (str): "one_sided" or "two_sided".
 
     Returns:
         torch.Tensor: Mean physics loss across all graph samples.
     """
+    if loss_type == "two_sided":
+        return compute_two_sided_physics_loss(pred, physics_data, graph, delta_t)
+    if loss_type != "one_sided":
+        raise ValueError(
+            f"Invalid loss_type '{loss_type}'. Expected 'one_sided' or 'two_sided'."
+        )
+
     unique_ids = torch.unique(graph.batch)
     predicted_diff = pred[:, 1]  # Predicted volume difference (normalized)
     physics_losses = []
@@ -129,6 +146,56 @@ def compute_physics_loss(pred, physics_data, graph, delta_t=1200.0):
         return torch.stack(physics_losses).mean()
     else:
         return torch.tensor(0.0, device=pred.device)
+
+
+def compute_two_sided_physics_loss(pred, physics_data, graph, delta_t=1200.0):
+    """
+    Compute a continuity loss from the water balance of the whole domain over one step.
+
+    For each graph sample, the predicted change of the total volume,
+        predicted_change = volume_std * (sum of predicted volume differences)
+    is compared with the change that the water balance gives:
+        expected_change = delta_t * (avg_inflow + avg_precipitation * infiltration_area_sum - avg_outflow)
+
+    If physics_data has no "avg_outflow" (the dataset has no outflow files), the change of the
+    total volume in the data takes its place:
+        expected_change = volume_std * (target_volume - past_volume)
+    The two are equal when the water balance of the data closes.
+
+    The physics loss is the mean of ((predicted_change - expected_change) / area_sum) ** 2 across
+    all graph samples. It is zero only if the balance holds, so it has a gradient whether the
+    model gains or loses water, also in a domain with outflow.
+
+    Args:
+        pred (torch.Tensor): Model predictions (expected volume difference).
+        physics_data (dict): Dictionary containing various denormalized physics parameters.
+        graph (PyGData): Batched PyG graph.
+        delta_t (float): Time delta over which the continuity is enforced.
+
+    Returns:
+        torch.Tensor: Mean physics loss across all graph samples.
+    """
+    volume_std = physics_data["volume_std"]
+    # Sum in single precision: under autocast, pred can be in half precision.
+    pred_diff_sum = torch.zeros_like(volume_std).index_add_(
+        0, graph.batch, pred[:, 1].to(volume_std.dtype)
+    )
+    predicted_change = volume_std * pred_diff_sum
+
+    if "avg_outflow" in physics_data:
+        precip_term = (
+            physics_data["avg_precipitation"] * physics_data["infiltration_area_sum"]
+        )
+        expected_change = delta_t * (
+            physics_data["avg_inflow"] + precip_term - physics_data["avg_outflow"]
+        )
+    else:
+        expected_change = volume_std * (
+            physics_data["target_volume"] - physics_data["past_volume"]
+        )
+
+    residual = (predicted_change - expected_change) / physics_data["area_sum"]
+    return (residual**2).mean()
 
 
 def custom_loss(pred, targets):

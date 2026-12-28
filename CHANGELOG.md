@@ -117,6 +117,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `surface_normals_point` against the sign of the vehicle's enclosed volume, since
   a wrong declaration reverses the pressure force without changing any field error.
   It raises for a watertight vehicle and warns for an open one.
+- The HydroGraphNet example can train with a two-sided continuity loss
+  (`physics_loss_type: "two_sided"`), which compares the predicted change of the
+  total volume with the water balance of the step, outflow included. The default
+  one-sided loss leaves the outflow out, so in a domain with outflow it has no
+  gradient while the predicted total volume is within about one step of outflow
+  of the true one. `HydroGraphDataset` now reads the outflow series of the
+  dataset and adds `avg_outflow` and `target_volume` to its physics data.
 
 ### Changed
 

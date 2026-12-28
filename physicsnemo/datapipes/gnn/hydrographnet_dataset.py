@@ -295,6 +295,8 @@ class HydroGraphDataset(Dataset):
         split (str): Split type ("train" or "test").
         rollout_length (int): Number of rollout time steps (used in test mode).
         return_physics (bool): Flag to include physics data in __getitem__ output.
+        outflow_hydrographs (List[np.ndarray]): Outflow (m3/s) of each hydrograph, for the physics
+            data. Empty if the dataset has no outflow files.
     """
 
     def __init__(
@@ -333,6 +335,7 @@ class HydroGraphDataset(Dataset):
         # Placeholders for static and dynamic data, indices, and normalization stats.
         self.static_data = {}
         self.dynamic_data = []
+        self.outflow_hydrographs = []
         self.sample_index = []
         self.hydrograph_ids = []
         self.static_stats = {}
@@ -455,6 +458,27 @@ class HydroGraphDataset(Dataset):
             volume_list.append(volume.flatten())
             precipitation_list.append(precipitation.flatten())
             inflow_list.append(inflow_hydrograph.flatten())
+
+        # Load the outflow of each hydrograph, if the dataset has it. It only enters the physics
+        # data, so it stays in physical units.
+        if self.split == "train" and self.return_physics:
+            outflows = [
+                self.load_outflow_data(
+                    self.data_dir,
+                    dyn["hydro_id"],
+                    self.prefix,
+                    num_steps=dyn["inflow_hydrograph"].shape[0],
+                )
+                for dyn in temp_dynamic_data
+            ]
+            num_missing = sum(outflow is None for outflow in outflows)
+            if num_missing == 0:
+                self.outflow_hydrographs = outflows
+            elif num_missing < len(outflows):
+                raise FileNotFoundError(
+                    f"{num_missing} of {len(outflows)} hydrographs have no outflow file in {self.data_dir}. "
+                    "Provide outflow files for all hydrographs or for none."
+                )
 
         # Compute dynamic normalization statistics for training or load precomputed stats.
         if self.split == "train":
@@ -597,6 +621,7 @@ class HydroGraphDataset(Dataset):
             if need_physics:
                 # Compute physics data in the denormalized domain.
                 past_volume = float(np.sum(dyn["volume"][prev_time, :]))
+                target_volume = float(np.sum(dyn["volume"][target_time, :]))
                 future_volume = (
                     float(np.sum(dyn["volume"][target_time + 1, :]))
                     if (target_time + 1 < dyn["volume"].shape[0])
@@ -652,6 +677,7 @@ class HydroGraphDataset(Dataset):
                         + self.dynamic_stats["precipitation"]["mean"]
                     ),
                     "past_volume": past_volume,
+                    "target_volume": target_volume,
                     "future_volume": future_volume,
                     "avg_inflow": denorm_avg_inflow,
                     "avg_precipitation": denorm_avg_precip,
@@ -679,6 +705,11 @@ class HydroGraphDataset(Dataset):
                     )
                     / 100.0,
                 }
+                if self.outflow_hydrographs:
+                    outflow = self.outflow_hydrographs[hydro_idx]
+                    full_physics_data["avg_outflow"] = float(
+                        (outflow[prev_time] + outflow[target_time]) / 2
+                    )
                 # For pushforward noise without full physics data requested.
                 if not self.return_physics and self.noise_type == "pushforward":
                     physics_data = {
@@ -987,6 +1018,43 @@ class HydroGraphDataset(Dataset):
         )  # Unit conversion
         inflow_hydrograph = inflow_hydrograph[: peak_time_idx + 25]
         return water_depth, inflow_hydrograph, volume, precipitation
+
+    def load_outflow_data(
+        self,
+        folder: str,
+        hydrograph_id: str,
+        prefix: str,
+        num_steps: int,
+        interval: int = 1,
+        skip: int = 72,
+    ) -> Optional[np.ndarray]:
+        """
+        Load the outflow series of a given hydrograph, if the dataset has it.
+
+        ``{prefix}_DS_OuF_{hydrograph_id}.txt`` has the layout of the inflow file
+        ``{prefix}_US_InF_{hydrograph_id}.txt``: one row per time step, with the flow (m3/s) in the
+        second column. For a domain with several outflow boundaries, this is their total.
+
+        Args:
+            folder (str): Directory where the dynamic data files are located.
+            hydrograph_id (str): Identifier for the hydrograph.
+            prefix (str): Prefix for file names.
+            num_steps (int): Number of time steps of the other dynamic data of this hydrograph.
+            interval (int): Sampling interval.
+            skip (int): Number of initial time steps to skip.
+
+        Returns:
+            Optional[np.ndarray]: Outflow of shape (num_steps,), or None if there is no such file.
+        """
+        path = os.path.join(folder, f"{prefix}_DS_OuF_{hydrograph_id}.txt")
+        if not os.path.exists(path):
+            return None
+        outflow = np.loadtxt(path, delimiter="\t")[skip::interval, 1][:num_steps]
+        if outflow.shape[0] != num_steps:
+            raise ValueError(
+                f"{path} has {outflow.shape[0]} time steps after the first {skip}. Expected {num_steps}."
+            )
+        return outflow
 
     def create_node_features(
         self,
