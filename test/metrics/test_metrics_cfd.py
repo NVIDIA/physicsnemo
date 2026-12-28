@@ -111,12 +111,32 @@ def test_compute_tke_spectrum():
     nx, ny, nz = n, n, n
     field = np.random.rand(3, nx, ny, nz)
 
-    # TODO: Add more rigorous mathematical tests
     mk, E, wv, tke = compute_tke_spectrum(field)
     assert mk.shape == (nx * ny * nz,)
     assert E.shape == (nx * ny * nz,)
     assert wv.shape == (n + 1,)
     assert tke.shape == (n + 1,)
+
+    # Parseval: the binned spectrum adds up to the mean kinetic energy
+    np.testing.assert_allclose(tke.sum(), 0.5 * np.mean(np.sum(field**2, axis=0)))
+
+
+@pytest.mark.parametrize("n", [16, 17])
+@pytest.mark.parametrize("length", [None, 1.0])
+def test_compute_tke_spectrum_single_mode(n, length):
+    """A plane wave puts all of its energy at its own wave number."""
+    mode = 3
+    k = 2 * np.pi * mode / (2 * np.pi if length is None else length)
+    y = np.arange(n) * 2 * np.pi * mode / n
+    field = np.zeros((3, n, n, n))
+    field[0] = np.cos(y)[None, :, None]
+
+    _, _, wave_numbers, tke = compute_tke_spectrum(field, length=length)
+
+    expected = np.zeros(n + 1)
+    expected[mode] = 0.25  # mean of cos(k y)^2 / 2
+    np.testing.assert_allclose(tke, expected, atol=1e-12)
+    np.testing.assert_allclose(wave_numbers[mode], k)
 
 
 def test_compute_tke_spectrum_length():

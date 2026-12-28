@@ -325,6 +325,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- `compute_tke_spectrum` now bins each Fourier mode by its wave number. It used
+  the array index, so modes with a negative wave number landed in bins far above
+  their own or were dropped. The wave numbers of the bins now also follow
+  `length`.
 
 ### Security
 
