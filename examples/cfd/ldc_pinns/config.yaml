@@ -15,19 +15,16 @@
 # limitations under the License.
 
 arch:
-  decoder:
+  fully_connected:
+    in_features: 2
     out_features: 3
-    layers: 1
-    layer_size: 32
-
-  fno:
-    in_channels: 2
-    dimension: 2
-    latent_channels: 32
-    fno_layers: 4
-    fno_modes: 12
-    padding: 9
+    num_layers: 6
+    layer_size: 512
 
 scheduler:
   initial_lr: 1.E-3
-  decay_rate: .9995
+  decay_rate: 0.9999871767586216
+
+training:
+  max_steps: 10000
+  seed: 0
