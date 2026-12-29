@@ -295,8 +295,10 @@ class HydroGraphDataset(Dataset):
         split (str): Split type ("train" or "test").
         rollout_length (int): Number of rollout time steps (used in test mode).
         return_physics (bool): Flag to include physics data in __getitem__ output.
+        return_outflow (bool): Flag to add the mean outflow of the step to the physics data (used in
+            train mode, with return_physics). The outflow files are only read if it is set.
         outflow_hydrographs (List[np.ndarray]): Outflow (m3/s) of each hydrograph, for the physics
-            data. Empty if the dataset has no outflow files.
+            data. Empty if return_outflow is False or the dataset has no outflow files.
     """
 
     def __init__(
@@ -313,6 +315,7 @@ class HydroGraphDataset(Dataset):
         split: str = "train",
         rollout_length: Optional[int] = None,
         return_physics: bool = False,
+        return_outflow: bool = False,
     ):
         if split not in {"train", "test"}:
             raise ValueError(f"Invalid split '{split}'. Expected 'train' or 'test'.")
@@ -331,6 +334,7 @@ class HydroGraphDataset(Dataset):
         # rollout_length is only used when split=="test"
         self.rollout_length = rollout_length if rollout_length is not None else 0
         self.return_physics = return_physics
+        self.return_outflow = return_outflow
 
         # Placeholders for static and dynamic data, indices, and normalization stats.
         self.static_data = {}
@@ -459,9 +463,9 @@ class HydroGraphDataset(Dataset):
             precipitation_list.append(precipitation.flatten())
             inflow_list.append(inflow_hydrograph.flatten())
 
-        # Load the outflow of each hydrograph, if the dataset has it. It only enters the physics
-        # data, so it stays in physical units.
-        if self.split == "train" and self.return_physics:
+        # Load the outflow of each hydrograph if it is asked for and the dataset has it. It only
+        # enters the physics data, so it stays in physical units.
+        if self.split == "train" and self.return_physics and self.return_outflow:
             outflows = [
                 self.load_outflow_data(
                     self.data_dir,

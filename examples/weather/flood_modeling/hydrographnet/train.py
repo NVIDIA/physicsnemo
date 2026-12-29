@@ -92,6 +92,7 @@ class MGNTrainer:
             hydrograph_ids_file="train.txt",
             split="train",
             return_physics=self.use_physics_loss,
+            return_outflow=self.physics_loss_type == "two_sided",
         )
         sampler = DistributedSampler(
             dataset,

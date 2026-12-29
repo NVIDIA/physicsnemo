@@ -89,7 +89,7 @@ def _load_batch(data_dir: Path, **kwargs):
         n_time_steps=2,
         k=2,
         return_physics=True,
-        **kwargs,
+        **{"return_outflow": True, **kwargs},
     )
     return next(iter(DataLoader(dataset, batch_size=len(dataset))))
 
@@ -187,3 +187,14 @@ def test_outflow_files_for_all_hydrographs_or_none(tmp_path):
     path.unlink()
     with pytest.raises(FileNotFoundError, match="outflow"):
         _load_batch(tmp_path)
+
+
+@requires_module(["torch_geometric", "scipy", "tqdm"])
+def test_outflow_files_are_not_read_by_default(tmp_path):
+    """A dataset with an incomplete set of outflow files still trains with the one-sided loss."""
+    _write_basin(tmp_path)
+    path = tmp_path / "M80_DS_OuF_001.txt"
+    np.savetxt(path, np.loadtxt(path, delimiter="\t")[:-1], delimiter="\t")
+    (tmp_path / "M80_DS_OuF_002.txt").unlink()
+    _, physics = _load_batch(tmp_path, return_outflow=False)
+    assert "avg_outflow" not in physics

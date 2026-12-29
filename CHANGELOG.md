@@ -122,8 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   total volume with the water balance of the step, outflow included. The default
   one-sided loss leaves the outflow out, so in a domain with outflow it has no
   gradient while the predicted total volume is within about one step of outflow
-  of the true one. `HydroGraphDataset` now reads the outflow series of the
-  dataset and adds `avg_outflow` and `target_volume` to its physics data.
+  of the true one. `HydroGraphDataset` adds `target_volume` to its physics data
+  and, with `return_outflow=True`, reads the outflow series of the dataset and
+  adds `avg_outflow`.
 
 ### Changed
 
