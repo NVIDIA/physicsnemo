@@ -45,6 +45,7 @@ n_time_steps: 2           # Number of time steps in the sliding window.
 
 # Physics loss settings.
 use_physics_loss: true
+physics_loss_type: "one_sided"  # Options: "one_sided", "two_sided" (see README.md).
 delta_t: 1200.0
 physics_loss_weight: 1.0
 

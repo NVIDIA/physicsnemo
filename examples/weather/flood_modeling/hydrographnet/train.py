@@ -66,6 +66,7 @@ class MGNTrainer:
 
         # Physics loss settings.
         self.use_physics_loss = cfg.get("use_physics_loss", False)
+        self.physics_loss_type = cfg.get("physics_loss_type", "one_sided")
         self.delta_t = cfg.get("delta_t", 1200.0)
         self.physics_loss_weight = cfg.get("physics_loss_weight", 1.0)
 
@@ -91,6 +92,7 @@ class MGNTrainer:
             hydrograph_ids_file="train.txt",
             split="train",
             return_physics=self.use_physics_loss,
+            return_outflow=self.physics_loss_type == "two_sided",
         )
         sampler = DistributedSampler(
             dataset,
@@ -238,7 +240,11 @@ class MGNTrainer:
                 }
                 if self.use_physics_loss and physics_data is not None:
                     phy_loss = compute_physics_loss(
-                        pred_one, physics_data, graph, delta_t=self.delta_t
+                        pred_one,
+                        physics_data,
+                        graph,
+                        delta_t=self.delta_t,
+                        loss_type=self.physics_loss_type,
                     )
                     loss = loss + self.physics_loss_weight * phy_loss
                     loss_dict["physics_loss"] = phy_loss
@@ -251,7 +257,11 @@ class MGNTrainer:
                 loss_dict = {"total_loss": loss, "mse_loss": mse_loss}
                 if self.use_physics_loss and physics_data is not None:
                     phy_loss = compute_physics_loss(
-                        pred, physics_data, graph, delta_t=self.delta_t
+                        pred,
+                        physics_data,
+                        graph,
+                        delta_t=self.delta_t,
+                        loss_type=self.physics_loss_type,
                     )
                     loss = loss + self.physics_loss_weight * phy_loss
                     loss_dict["physics_loss"] = phy_loss

@@ -37,7 +37,8 @@ which are added to the previous state using residual connections.
 The model integrates:
 
 - **Physics-informed loss:** Ensures mass conservation using volume continuity
-inequalities.
+inequalities, or the water balance of the domain (see
+[Choosing the Physics Loss](#choosing-the-physics-loss)).
 - **Pushforward trick:** Reduces autoregressive error propagation.
 - **Kolmogorov–Arnold Networks (KAN):** Enhances model interpretability by
 replacing MLPs with spline-based function networks.
@@ -75,6 +76,28 @@ To train HydroGraphNet:
 
 4. Training logs, model checkpoints, and metrics will be saved
 in the directory specified in `config.yaml`.
+
+### Choosing the Physics Loss
+
+`physics_loss_type` in `conf/config.yaml` selects how the predicted total volume
+is constrained:
+
+- `one_sided` (default): the total volume may not grow by more than the inflow
+  and rain of the step, and must leave room to reach the next stored volume.
+  These bounds need no outflow data. In a domain with outflow, the loss is zero,
+  and has no gradient, as long as the predicted total volume is within about one
+  step of outflow of the true one.
+- `two_sided`: the predicted change of the total volume is compared with the
+  water balance of the step, `delta_t * (inflow + rain - outflow)`. This loss
+  has a gradient in every sample, so `physics_loss_weight` may need a smaller
+  value than with `one_sided`.
+
+`two_sided` reads the outflow of hydrograph `<id>` from `<prefix>_DS_OuF_<id>.txt`.
+The dataset on Zenodo has these files. Their layout is that of the inflow files
+`<prefix>_US_InF_<id>.txt`; for a domain with several outflow boundaries, they
+hold the total outflow (m³/s). If a dataset has no such files, the change of the
+total volume in the training data takes the place of the balance. The two are
+equal if the water balance of the data closes.
 
 ## Running Inference
 
