@@ -256,7 +256,7 @@ jobs:
           - [ ] `CHANGELOG.md` contains both the final and next-development sections.
           - [ ] The package version is the requested next development version.
           - [ ] The original RC branch remains unchanged.
-          - [ ] Normal GitHub and Blossom CI pass.
+          - [ ] GitHub CI passes.
           - [ ] Reviewers approve the reconciled changelog and code.
           - [ ] This PR is merged with **Rebase and merge**, not squash.
 

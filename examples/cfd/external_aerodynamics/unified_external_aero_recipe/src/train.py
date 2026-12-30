@@ -1045,6 +1045,7 @@ def main(cfg: DictConfig) -> None:
 
     metric_calculator = MetricCalculator(
         target_config=target_config,
+        n_spatial_dims=dataset_info["metric_spatial_dims"],
         metrics=metrics_list,
         measure_weighted=measure_weighted,
         mask_nonfinite_targets=mask_nonfinite_targets,

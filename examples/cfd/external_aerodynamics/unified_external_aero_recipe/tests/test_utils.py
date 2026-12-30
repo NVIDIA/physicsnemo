@@ -270,6 +270,24 @@ def test_relative_metrics_are_invariant_to_uniform_measure_scale_near_zero():
         assert torch.equal(rescaled[key], base[key])
 
 
+def test_n_spatial_dims_caps_the_per_component_metrics():
+    """A 3-channel vector on a plane (``n_spatial_dims=2``) gets x and y keys
+    only, with the values of the 3-D calculator, whose keys stay as they were;
+    the joint key still covers every channel."""
+    pred, target, m = _measure_case()
+    full = MetricCalculator({"pressure": "scalar", "wss": "vector"})
+    planar = MetricCalculator({"pressure": "scalar", "wss": "vector"}, n_spatial_dims=2)
+    ref, out = full(pred, target, m), planar(pred, target, m)
+    assert sorted(ref.keys()) == sorted(full.expected_keys())
+    assert {k for k in ref.keys() if k.startswith("wss_z_")} == {
+        f"wss_z_{metric}" for metric in full.metric_names
+    }
+    assert sorted(out.keys()) == sorted(planar.expected_keys())
+    assert set(out.keys()) == {k for k in ref.keys() if not k.startswith("wss_z_")}
+    for key in out.keys():
+        assert torch.equal(out[key], ref[key])
+
+
 def test_l2_metric_floors_the_squared_target_energy():
     """The l2 metric is the library's relative L2: ``eps`` floors ``sum target^2``."""
     pred = TensorDict({"pressure": torch.tensor([3e-5, 4e-5])}, batch_size=[])

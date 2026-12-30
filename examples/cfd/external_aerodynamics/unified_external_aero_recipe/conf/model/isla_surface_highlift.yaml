@@ -1,0 +1,94 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ---------------------------------------------------------------------------
+# ISLA (Invariant Slice Attention) -- surface task on HiLift.
+# ---------------------------------------------------------------------------
+# Pair with `dataset=highlift_surface`. isla_surface.yaml is the same model on
+# DrivAerML.
+#
+# The model reads the whole boundary of the flow domain: the wing, the far
+# field and the symmetry plane y = 0. The reader loads the plane beside the
+# wing, from the `symmetry` that tools/build_symmetry_plane.py writes into each
+# case once. The first transform builds the far field from the dataset file's
+# `domain_hemisphere` constants, in the files' raw inches, split into `inlet`
+# and `outlet` by each case's freestream. The dataset's transforms move both
+# with the wing, and its terminal SurfaceMeshToDomainMesh keeps them beside
+# `boundaries.vehicle`. The model predicts at the wing's cells only. The other
+# models read the dataset as before.
+defaults:
+  - override /scheduler@training.scheduler: warmup_cosine
+
+input_type: mesh
+output_type: mesh
+
+dataset_reader_overrides:
+  domain_boundaries: [symmetry]
+
+# `oc.select` reads `domain_hemisphere` from the dataset file once this block
+# joins it (and gives null in the recipe config, which holds none).
+dataset_prepend_transforms:
+  - _target_: ${dp:AddHemisphereBoundaries}
+    radius: ${oc.select:domain_hemisphere.radius}
+    theta_resolution: ${oc.select:domain_hemisphere.theta_resolution}
+    phi_resolution: ${oc.select:domain_hemisphere.phi_resolution}
+# ISLA needs every boundary's normals to point into the fluid. The far field is
+# built that way and the stored wing with its normals into the body, so the
+# wing is reversed, with its `normals` field.
+dataset_append_transforms:
+  - _target_: ${dp:FlipBoundaryOrientation}
+    boundaries: [vehicle]
+    normal_fields: [normals]
+# After the flip the wing's normals point out of the body: tell the force
+# coefficients (src/forces.py).
+dataset_overrides:
+  surface_normals_point: outward
+
+training:
+  optimizer:
+    lr: 3.75e-4   # ISLA trains at a lower rate than the recipe's 3e-3
+
+# The model compiles its own blocks (model.compile_blocks below).
+compile: false
+
+forward_kwargs:
+  boundary_meshes:                    # Mesh[2, 3] each
+    vehicle: boundaries.vehicle       # the subsampled wing surface
+    inlet: boundaries.inlet           # the far field's upstream half
+    outlet: boundaries.outlet         # and its downstream half
+    symmetry: boundaries.symmetry     # the plane y = 0 around the wing's root
+  prediction_boundaries: {literal: [vehicle]}   # names, passed as they are
+  global_data: global_data            # the model selects the leaves it declares
+
+model:
+  _target_: physicsnemo.experimental.models.isla.ISLA
+  output_schema:                 # the dataset's targets, by name and tensor rank
+    pressure: {rank: 0}
+    temperature: {rank: 0}
+    density: {rank: 0}
+    velocity: {rank: 1}
+    tau_wall: {rank: 1}
+  boundary_schemas:              # the boundary conditions by name; none carries per-cell inputs
+    vehicle: {}
+    inlet: {}
+    outlet: {}
+    symmetry: {}
+  global_schema:
+    U_inf: {rank: 1}             # the freestream velocity; the model reads its direction
+  hidden: 512
+  n_layers: 12
+  n_slices: 128
+  compile_blocks: true

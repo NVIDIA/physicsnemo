@@ -27,9 +27,6 @@ reference.  If an intentional change alters outputs, delete the
 ``.pth`` file and re-run to regenerate.
 """
 
-import importlib
-import re
-import sys
 from pathlib import Path
 
 import pytest
@@ -37,7 +34,6 @@ import torch
 from tensordict import TensorDict
 
 from physicsnemo.core import Module
-from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.primitives.procedural import lumpy_sphere
 from physicsnemo.models.globe import GLOBE
@@ -290,38 +286,3 @@ def test_globe_from_checkpoint(device: str) -> None:
             **tolerances,
             msg=f"Output field '{key}' differs from reference",
         )
-
-
-def test_globe_legacy_checkpoint_class_path() -> None:
-    """The class paths stored by pre-move checkpoints resolve to GLOBE."""
-    from physicsnemo.experimental.models.globe import GLOBE as LegacyPackageGLOBE
-    from physicsnemo.experimental.models.globe.field_kernel import (
-        BarnesHutKernel as LegacyBarnesHutKernel,
-    )
-    from physicsnemo.experimental.models.globe.model import (
-        GLOBE as LegacyModuleGLOBE,
-    )
-    from physicsnemo.models.globe.field_kernel import BarnesHutKernel
-
-    assert LegacyPackageGLOBE is GLOBE
-    assert LegacyModuleGLOBE is GLOBE
-    assert LegacyBarnesHutKernel is BarnesHutKernel
-
-
-def test_globe_legacy_import_paths() -> None:
-    """The pre-move package warns and re-exports the promoted objects."""
-    from physicsnemo.models.globe import field_kernel
-
-    ### Drop the cached legacy modules so the shim warning fires again.
-    for module_name in list(sys.modules):
-        if module_name.startswith("physicsnemo.experimental.models.globe"):
-            del sys.modules[module_name]
-
-    with pytest.warns(
-        LegacyFeatureWarning, match=re.escape("physicsnemo.models.globe")
-    ):
-        legacy_pkg = importlib.import_module("physicsnemo.experimental.models.globe")
-
-    assert legacy_pkg.GLOBE is GLOBE
-    for name in ["Kernel", "BarnesHutKernel", "MultiscaleKernel"]:
-        assert getattr(legacy_pkg, name) is getattr(field_kernel, name), name

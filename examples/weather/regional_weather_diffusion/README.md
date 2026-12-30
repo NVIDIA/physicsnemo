@@ -71,13 +71,15 @@ To test the functionality of the training code, you can run the `pytest` test su
 To run the single-GPU tests, run:
 
 ```bash
-pytest test_training.py
+pytest --confcutdir=. test_training.py
 ```
+
+The `--confcutdir=.` option stops `pytest` from loading the PhysicsNeMo repository's root `conftest.py`, which needs the test infrastructure package `nvidia-physicsnemo-testing`; the tests of this example do not use it.
 
 If no tests fail, that indicates that the training environment is functional. It is normal for many tests to be skipped because not all parameter combinations are supported and some tests are meant to be run with multiple GPUs. Multi-GPU tests need to be run using `torchrun`, with tests of 1, 2, and 4 GPUs included. For instance, to run all 2-GPU tests:
 
 ```bash
-torchrun --standalone --nproc_per_node=2 --no-python pytest test_training.py
+torchrun --standalone --nproc_per_node=2 --no-python pytest --confcutdir=. test_training.py
 ```
 
 The multi-GPU tests might produce some clutter because all processes write to the terminal, but the output should be readable.

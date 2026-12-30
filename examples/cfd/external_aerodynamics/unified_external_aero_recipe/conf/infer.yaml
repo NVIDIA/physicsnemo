@@ -26,11 +26,12 @@
 #
 #   # HiLift surface (vanilla GeoTransolver)
 #   python src/infer.py model=geotransolver_surface dataset=highlift_surface \
-#       run_id=<the trained run_id> infer_split=test
+#       run_id=<the trained run_id> train_split=full_train infer_split=full_test
 #
 #   # HiLift volume
 #   python src/infer.py model=geotransolver_volume_highlift \
-#       dataset=highlift_volume run_id=<the trained run_id> infer_split=test
+#       dataset=highlift_volume run_id=<the trained run_id> \
+#       train_split=full_train infer_split=full_test
 defaults:
   - base
   - scheduler@training.scheduler: step_lr   # for the model templates that override it
@@ -95,9 +96,10 @@ compile: false
 training:
   scheduler: null
 
-# Run inference at full mesh resolution.  A large cap turns the reader's
+# Run inference at full mesh resolution up to this cap.  It turns the reader's
 # subsample and the SubsampleMesh transform into no-ops (both resolve
-# `${sampling_resolution}`).  Lower it if a full volume mesh does not fit.
+# `${sampling_resolution}`) for a smaller mesh.  A larger one, such as a
+# HiLiftAeroML wall, is subsampled.  Lower it if a full volume mesh does not fit.
 sampling_resolution: 100000000
 
 # Metrics to report (training space, identical to validation).
@@ -111,9 +113,10 @@ metrics: [l2]
 # mesh's cell count subsamples the surface: effective measures compensate
 # for the dropped area, but the coefficients become estimates with sampling
 # noise and possible bias, including from a sample-dependent moment origin
-# (infer.py warns when it detects this). The traction is -Cp*n + Cf for
-# outward normals and a wall shear stress on the body; the dataset YAML's
-# `surface_normals_point` and `wall_shear_acts_on` declare other conventions.
+# if `moment_center` is null (infer.py warns when it detects subsampling).
+# The traction is -Cp*n + Cf for outward normals and a wall shear stress on
+# the body; the dataset YAML's `surface_normals_point` and
+# `wall_shear_acts_on` declare other conventions.
 # See src/forces.py for the assumptions and these conventions, and
 # physicsnemo.metrics.cae.surface_forces for the math.
 force_coefficients:
@@ -126,11 +129,15 @@ force_coefficients:
   # L_ref for the moment coefficient. null -> use each sample's
   # global_data.L_ref (the same length used to non-dimensionalize geometry).
   reference_length: null
-  # Moment reference point, in the centered + physical-scale body frame
-  # (origin = the CenterMesh area/point centroid). This integration setting
-  # is not shifted when attach_and_save restores output geometry translation.
-  # Predicted and reference moments use the same frame.
-  moment_center: [0.0, 0.0, 0.0]
+  # Moment reference point. null -> the origin of the centered body frame
+  # (the CenterMesh area/point centroid), or the files' origin for a dataset
+  # that does not center. An explicit [x, y, z] is in the case files'
+  # coordinates and units: each sample's stored global_data.center is
+  # subtracted from it. The point stays fixed in the files' frame, so a
+  # transform that rotates or moves the geometry after reading, such as an
+  # augmentation, moves the surface relative to it. Predicted and reference
+  # moments use the same point.
+  moment_center: null
   # Global "up" axis; the drag axis is taken from each sample's U_inf and
   # the lift axis is `up` orthogonalized against drag.
   up_direction: [0.0, 0.0, 1.0]

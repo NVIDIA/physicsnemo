@@ -26,7 +26,7 @@
 # CI/CD Configuration
 .gitlab/ @ktangsali @coreyjadams @nickgeneva
 .github/ @ktangsali @coreyjadams @nickgeneva
-.github/workflows/merge-queue-blossom-passthrough.yml @coreyjadams
+.github/workflows/merge-queue-status-passthrough.yml @coreyjadams
 .pre-commit-config.yaml @ktangsali @coreyjadams @nickgeneva
 
 # Core release/build files

@@ -16,15 +16,11 @@
 
 """Contracts for explicit measures across point and cell representations."""
 
+from importlib.util import find_spec
+
 import pytest
 import torch
 
-from physicsnemo.datapipes.readers.mesh import _subsample_mesh_points
-from physicsnemo.datapipes.transforms.mesh import (
-    MeshToDomainMesh,
-    ScaleMesh,
-    SubsampleMesh,
-)
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.calculus.measure import (
     EFFECTIVE_MEASURE_KEY,
@@ -38,6 +34,13 @@ from physicsnemo.mesh.calculus.measure import (
 )
 from physicsnemo.mesh.primitives.basic import two_triangles_2d
 from physicsnemo.mesh.transformations.geometric import rotation_matrix
+
+# Integration checks with physicsnemo.datapipes only run when that package is
+# installed alongside physicsnemo.mesh.
+requires_datapipes = pytest.mark.skipif(
+    find_spec("physicsnemo.datapipes") is None,
+    reason="needs the physicsnemo.datapipes package",
+)
 
 
 def simplex(dimension, *, spatial_dimension=3):
@@ -76,12 +79,15 @@ def test_nodal_and_sample_integration_are_explicitly_distinct():
     torch.testing.assert_close(point_measures(mesh).sum(), cell_measures(mesh).sum())
 
 
+@requires_datapipes
 @pytest.mark.parametrize("dimension", [1, 2, 3])
 @pytest.mark.parametrize("factor", [-3.0, 0.0, 2.0])
 @pytest.mark.parametrize("transform_fields", [False, True])
 def test_centroid_conversion_commutes_with_uniform_scaling(
     dimension, factor, transform_fields
 ):
+    from physicsnemo.datapipes.transforms.mesh import MeshToDomainMesh, ScaleMesh
+
     source = simplex(dimension)
     source.cell_data["target"] = torch.tensor([7.0])
     scale_measures(source, 2.5)
@@ -124,7 +130,10 @@ def test_cell_measures_scale_on_reduced_precision(dtype):
     )
 
 
+@requires_datapipes
 def test_point_support_is_required_for_anisotropic_surface_scaling():
+    from physicsnemo.datapipes.transforms.mesh import MeshToDomainMesh
+
     domain = MeshToDomainMesh()(simplex(2))
     before = point_measures(domain.interior).clone()
     with pytest.raises(ValueError, match="support geometry"):
@@ -206,7 +215,10 @@ def test_surface_point_measures_transform_on_reduced_precision(dtype):
             move()
 
 
+@requires_datapipes
 def test_rigid_transforms_and_dtype_preserve_point_measures():
+    from physicsnemo.datapipes.transforms.mesh import MeshToDomainMesh
+
     cloud = MeshToDomainMesh()(simplex(2)).interior
     moved = (
         cloud.rotate(0.7, axis="x").translate([1.0, 2.0, 3.0]).to(dtype=torch.float64)
@@ -232,8 +244,12 @@ def test_subdivision_distributes_complete_cell_measures(filter):
         mesh.subdivide(filter=filter)
 
 
+@requires_datapipes
 @pytest.mark.parametrize("reader", [False, True])
 def test_point_sampling_reweights_only_explicit_quadrature(reader):
+    from physicsnemo.datapipes.readers.mesh import _subsample_mesh_points
+    from physicsnemo.datapipes.transforms.mesh import SubsampleMesh
+
     cloud = Mesh(points=torch.randn(10, 3))
     set_point_measures(cloud, torch.ones(10), dimension=0)
     if reader:
@@ -265,7 +281,10 @@ def test_measure_storage_survives_serialization_slice_and_merge(tmp_path):
         Mesh.merge([selected, incompatible])
 
 
+@requires_datapipes
 def test_centroid_conversion_and_vertex_conversion_preserve_existing_measures():
+    from physicsnemo.datapipes.transforms.mesh import MeshToDomainMesh
+
     source = simplex(2)
     set_cell_measures(source, torch.tensor([5.0]))
     set_point_measures(source, torch.tensor([1.0, 2.0, 3.0]), dimension=2)

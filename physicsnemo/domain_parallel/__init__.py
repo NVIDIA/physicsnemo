@@ -36,8 +36,6 @@ This module requires PyTorch >= 2.6.0. Earlier versions are not supported.
 # - 2.6.0+ is supported
 # - 2.5.x and earlier are not supported
 
-import torch
-
 from physicsnemo.core.version_check import check_version_spec
 
 ST_AVAILABLE = check_version_spec("torch", "2.6.0a0", hard_fail=False)
@@ -72,9 +70,9 @@ if ST_AVAILABLE:
 
         register_shard_wrappers()
 
-    # Protect the automatic imports by checking cuda is available.
-    if torch.cuda.is_available():
-        register_custom_ops()
+    # Register on every device: without the handlers, ops on uneven shards
+    # fall back to DTensor and assume an even split.
+    register_custom_ops()
 
 else:
     ShardTensor = None
