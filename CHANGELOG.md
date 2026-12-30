@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.4.0] - 2026-XX-YY
 
 ### Added
+
 - HealDA observation metadata Triton kernels now handle non-contiguous and
   zero-stride CUDA inputs using their actual tensor strides, avoiding
   unnecessary contiguous copies.
