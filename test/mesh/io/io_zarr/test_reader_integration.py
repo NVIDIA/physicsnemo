@@ -30,14 +30,18 @@ from conftest import (
     write_unfinished_store,
 )
 
-from physicsnemo.datapipes.readers.mesh import (
+from physicsnemo.mesh import DomainMesh, Mesh
+from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
+from physicsnemo.mesh.io import from_zarr, to_zarr
+
+# Every test here exercises physicsnemo.datapipes mesh readers, which live in
+# a separate package from mesh. Skip the file when datapipes is not installed.
+pytest.importorskip("physicsnemo.datapipes")
+from physicsnemo.datapipes.readers.mesh import (  # noqa: E402
     DomainMeshReader,
     MeshReader,
     _subsample_mesh,
 )
-from physicsnemo.mesh import DomainMesh, Mesh
-from physicsnemo.mesh.calculus.measure import point_measures, set_point_measures
-from physicsnemo.mesh.io import from_zarr, to_zarr
 
 
 def test_mesh_reader_reads_zarr(tmp_path):

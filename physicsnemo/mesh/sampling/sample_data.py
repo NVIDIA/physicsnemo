@@ -29,7 +29,7 @@ from tensordict import TensorDict
 
 from physicsnemo.mesh.neighbors._adjacency import Adjacency, build_adjacency_from_pairs
 from physicsnemo.mesh.spatial import BVH
-from physicsnemo.nn.functional.neighbors import knn
+from physicsnemo.mesh.utilities._knn import knn
 from physicsnemo.utils._small_linalg import (
     best_base_first,
     normalized_inverse,
@@ -545,9 +545,6 @@ def find_nearest_cells(
     Float[torch.Tensor, "n_queries n_spatial_dims"],
 ]:
     """Find the nearest cell for each query point (by centroid distance).
-
-    Uses :func:`~physicsnemo.nn.functional.neighbors.knn` which auto-dispatches
-    to the optimal backend (cuML on GPU, scipy KDTree on CPU).
 
     Parameters
     ----------

@@ -669,14 +669,6 @@ physicsnemo/nn/functional/interpolation/point_to_grid_interpolation/point_to_gri
 physicsnemo/nn/functional/interpolation/point_to_grid_interpolation/point_to_grid_interpolation.py:PointToGridInterpolation.make_inputs_forward
 physicsnemo/nn/functional/interpolation/point_to_grid_interpolation/point_to_grid_interpolation.py:PointToGridInterpolation.torch_forward
 physicsnemo/nn/functional/interpolation/point_to_grid_interpolation/point_to_grid_interpolation.py:PointToGridInterpolation.warp_forward
-physicsnemo/nn/functional/neighbors/knn/_cuml_impl.py:knn_impl
-physicsnemo/nn/functional/neighbors/knn/_scipy_impl.py:knn_impl
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.compare_forward
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.cuml_forward
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.dispatch
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.make_inputs_forward
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.scipy_forward
-physicsnemo/nn/functional/neighbors/knn/knn.py:KNN.torch_forward
 physicsnemo/nn/functional/neighbors/knn/utils.py:validate_inputs
 physicsnemo/nn/functional/regularization_parameterization/drop_path.py:DropPath.make_inputs_backward
 physicsnemo/nn/functional/regularization_parameterization/drop_path.py:DropPath.make_inputs_forward

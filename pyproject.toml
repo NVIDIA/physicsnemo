@@ -40,6 +40,7 @@ dependencies = [
     "h5py>=3.16.0",
     "cftime>=1.6.6",
     "jaxtyping>=0.3.11",
+    "physicsnemo-ops @ git+https://github.com/NVIDIA/physicsnemo-ops@dd1b00c8269680a2a65e2d47ba2f74736be8fc80",
     "termcolor>=3.3.0",
     "hydra-core>=1.3.7",
     "tensordict[zarr]>=0.15.3,<0.16.0",
@@ -173,8 +174,6 @@ torchvision = [
     { index = "pytorch-cu130", extra = "natten-cu13" },
     { index = "pytorch-cu130", extra = "transformer-engine-cu13" },
 ]
-cuml-cu13 = { index = "nvidia" }
-cuml-cu12 = { index = "nvidia" }
 pylibraft-cu13 = { index = "nvidia" }
 pylibraft-cu12 = { index = "nvidia" }
 nvidia-dali-cuda130 = { index = "nvidia" }
@@ -219,6 +218,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.version]
 path = "physicsnemo/__init__.py"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["physicsnemo"]
@@ -274,7 +276,6 @@ dev = [
 cu13 = [
     "torch>=2.13.0",
     "torchvision>=0.28.0",
-    "cuml-cu13>=26.8.0",
     "pylibraft-cu13>=26.8.0",
     # RAPIDS' stable Numba 0.64 dependency does not support NumPy 2.5.
     "numpy<2.5",
@@ -286,7 +287,6 @@ cu12 = [
     # PyTorch 2.14+ has no CUDA 12.9 wheels; see the pytorch-cu129 index.
     "torch>=2.13.0,<2.14",
     "torchvision>=0.28.0",
-    "cuml-cu12>=26.8.0",
     "pylibraft-cu12>=26.8.0",
     "cupy-cuda12x>=14.2.0",
     "nvidia-dali-cuda120>=2.3.0",

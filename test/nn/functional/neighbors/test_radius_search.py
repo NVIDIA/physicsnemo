@@ -353,29 +353,46 @@ def test_radius_search_backend_backward_parity(device: str, max_points: int | No
     assert qrs_grad_torch is None or torch.all(qrs_grad_torch == 0)
 
 
-# Validate reduced-precision support for the warp backend.
+# Validate reduced-precision support for the warp backend, forward and backward.
 @requires_module("warp")
 @pytest.mark.parametrize("precision", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("max_points", [8, None])
+@pytest.mark.parametrize("batched", [False, True])
 def test_radius_search_reduced_precision(
     device: str,
     precision: torch.dtype,
     max_points: int | None,
+    batched: bool,
 ):
     torch.manual_seed(42)
-    points = torch.randn(88, 3, device=device, requires_grad=True).to(precision)
-    queries = torch.randn(57, 3, device=device, requires_grad=True).to(precision)
+    batch = (2,) if batched else ()
+    points = torch.randn(*batch, 88, 3, device=device).to(precision)
+    queries = torch.randn(*batch, 57, 3, device=device).to(precision)
 
-    _, out_points = radius_search(
-        points,
-        queries,
-        radius=0.5,
-        max_points=max_points,
-        return_dists=False,
-        return_points=True,
-        implementation="warp",
-    )
-    assert out_points.dtype == points.dtype
+    def search(pts: torch.Tensor) -> torch.Tensor:
+        _, out_points = radius_search(
+            pts,
+            queries.to(pts.dtype),
+            radius=0.5,
+            max_points=max_points,
+            return_dists=False,
+            return_points=True,
+            implementation="warp",
+        )
+        return out_points
+
+    pts = points.clone().requires_grad_(True)
+    out_points = search(pts)
+    assert out_points.dtype == precision
+    grad_out = torch.randn_like(out_points)
+    out_points.backward(grad_out)
+    assert pts.grad.dtype == precision
+
+    # Warp casts to float32, so a float32 run on the same coordinates selects
+    # the same neighbors in the same slots and gives the reference gradient.
+    ref = points.float().requires_grad_(True)
+    search(ref).backward(grad_out.float())
+    torch.testing.assert_close(pts.grad, ref.grad.to(precision))
 
 
 # Validate torch.compile support path for warp radius-search.
