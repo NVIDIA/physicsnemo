@@ -163,12 +163,10 @@ class DeepONet(Module):
         Omit the trailing channel axis when predicting a single field. Batch,
         spatial and query axes retain their dimensions.
     decoder_type : Literal["mlp", "conv", "temporal_projection"], optional
-        Decoder choice: ``"mlp"`` queries the trunk at each target
-        timestep and applies an MLP decoder; ``"conv"`` uses a
-        convolutional decoder; ``"temporal_projection"`` queries the
-        trunk once and projects the combined latent to K timesteps via a
-        learned linear head for fast autoregressive bundling.
-        ``"temporal_projection"`` requires a trunk.
+        ``"mlp"`` and ``"conv"`` apply an MLP or convolutional decoder,
+        respectively. ``"temporal_projection"`` requires a trunk and uses
+        its first output to project the combined latent to ``output_window``
+        timesteps via a learned linear head for autoregressive bundling.
         Mixed-case strings are accepted at runtime and lowercased.
     decoder_width : int, optional
         Decoder hidden width.
@@ -216,9 +214,10 @@ class DeepONet(Module):
     -------
     *args : torch.Tensor
         With a trunk, call ``model(x_branch1, x_time)`` for separate inputs.
-        In packed mode (``auto_pad=True``), call ``model(x)`` with shape
-        :math:`(B, S_1, \ldots, S_d, T, C)` with a trunk or
-        :math:`(B, S_1, \ldots, S_d, C)` without one. In trunkless core
+        In packed mode (``auto_pad=True``) with a trunk, call ``model(x)``
+        with shape :math:`(B, S_1, \ldots, S_d, T_{in}, C)`, where
+        :math:`T_{in}` is the number of input timesteps. Without a trunk,
+        the packed shape is :math:`(B, S_1, \ldots, S_d, C)`. In trunkless core
         mode (``auto_pad=False``), ``model(x)`` accepts a spatial field or a
         feature vector of shape :math:`(B, D)`.
     x_branch2 : torch.Tensor, optional
@@ -234,9 +233,14 @@ class DeepONet(Module):
     -------
     torch.Tensor
         With a trunk, a spatial branch returns a tensor of shape
-        :math:`(B, S_1, \ldots, S_d, T, C_{out})` and a vector branch returns
-        :math:`(B, T, C_{out})`. For spatial temporal projection, :math:`T` is
-        the configured output window. Without a trunk, a spatial branch returns
+        :math:`(B, S_1, \ldots, S_d, T_{out}, C_{out})` and a vector branch
+        returns :math:`(B, T_{out}, C_{out})`. For ``"mlp"`` and ``"conv"``,
+        :math:`T_{out}` is the number of query times in ``x_time`` or
+        ``target_times``. In packed mode it defaults to :math:`T_{in}` when
+        ``target_times`` is omitted. For spatial ``"temporal_projection"``,
+        :math:`T_{out}` equals ``output_window`` regardless of the query count.
+
+        Without a trunk, a spatial branch returns
         :math:`(B, S_1, \ldots, S_d, C_{out})` and a core MLP branch returns
         :math:`(B, C_{out})`. In packed time-extension mode the last spatial
         axis holds the requested steps. With ``squeeze_unit_channel=True`` and
