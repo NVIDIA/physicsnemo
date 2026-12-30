@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The reservoir Neural Operator Factory example prepares active-cell field
+  datasets from user-supplied OPM/ECLIPSE simulations with a Norne case profile.
 - `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
   a neighbor graph to use instead of the mesh's own, such as a
   k-nearest-neighbor graph on a point cloud. It and
