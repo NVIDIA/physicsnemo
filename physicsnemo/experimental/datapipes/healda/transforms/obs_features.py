@@ -232,6 +232,14 @@ if triton.available:
         sol_ptr,
         out_ptr,
         N,
+        lon_stride,
+        time_stride,
+        target_stride,
+        height_stride,
+        press_stride,
+        scan_stride,
+        sat_stride,
+        sol_stride,
         BLOCK: tl.constexpr,
     ):
         """Compute unified metadata using a single Triton kernel.
@@ -241,16 +249,28 @@ if triton.available:
 
         pid = tl.program_id(0)
         off = pid * BLOCK + tl.arange(0, BLOCK)
+        # Widen row indices before multiplying by runtime strides to avoid int32 overflow.
+        off_i64 = off.to(tl.int64)
         m = off < N
 
-        lon = tl.load(lon_ptr + off, mask=m, other=0.0).to(tl.float32)
-        time_ns = tl.load(time_ptr + off, mask=m, other=0)
-        target_s = tl.load(target_ptr + off, mask=m, other=0)
-        height = tl.load(height_ptr + off, mask=m, other=0.0).to(tl.float32)
-        pressure = tl.load(press_ptr + off, mask=m, other=0.0).to(tl.float32)
-        scan = tl.load(scan_ptr + off, mask=m, other=0.0).to(tl.float32)
-        sat_zen = tl.load(sat_ptr + off, mask=m, other=0.0).to(tl.float32)
-        sol_zen = tl.load(sol_ptr + off, mask=m, other=0.0).to(tl.float32)
+        lon = tl.load(lon_ptr + off_i64 * lon_stride, mask=m, other=0.0).to(tl.float32)
+        time_ns = tl.load(time_ptr + off_i64 * time_stride, mask=m, other=0)
+        target_s = tl.load(target_ptr + off_i64 * target_stride, mask=m, other=0)
+        height = tl.load(height_ptr + off_i64 * height_stride, mask=m, other=0.0).to(
+            tl.float32
+        )
+        pressure = tl.load(press_ptr + off_i64 * press_stride, mask=m, other=0.0).to(
+            tl.float32
+        )
+        scan = tl.load(scan_ptr + off_i64 * scan_stride, mask=m, other=0.0).to(
+            tl.float32
+        )
+        sat_zen = tl.load(sat_ptr + off_i64 * sat_stride, mask=m, other=0.0).to(
+            tl.float32
+        )
+        sol_zen = tl.load(sol_ptr + off_i64 * sol_stride, mask=m, other=0.0).to(
+            tl.float32
+        )
 
         # Fields are NaN when the observation type doesn't carry that metadata
         # (e.g. satellite obs lack height/pressure, conventional obs lack zenith angles).
@@ -362,6 +382,14 @@ def compute_unified_metadata(
         sol_zenith_angle,
         out,
         N,
+        lon.stride(0),
+        time.stride(0),
+        target_time_sec.stride(0),
+        height.stride(0),
+        pressure.stride(0),
+        scan_angle.stride(0),
+        sat_zenith_angle.stride(0),
+        sol_zenith_angle.stride(0),
         BLOCK=BLOCK,
         num_warps=4,
     )
