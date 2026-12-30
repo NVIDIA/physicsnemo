@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from test.common import validate_checkpoint, validate_forward_accuracy
 
 from physicsnemo import Module
 from physicsnemo.experimental.models.geotransolver_sdf import (
@@ -28,7 +29,6 @@ from physicsnemo.experimental.models.geotransolver_sdf.model import (
     _nearest_within_radii,
 )
 from physicsnemo.nn.module.gale import GALE
-from test.common import validate_checkpoint, validate_forward_accuracy
 
 pytest.importorskip("warp")
 
