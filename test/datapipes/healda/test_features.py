@@ -146,3 +146,146 @@ def test_extended_triton_matches_reference(n):
     assert ref.shape == triton_out.shape == (n, extended.N_FEATURES)
     if n > 0:
         torch.testing.assert_close(ref, triton_out, atol=1e-5, rtol=1e-5)
+
+
+def _make_varying_obs_data(n, device, include_lat=False):
+    """Build observation data with row-varying timestamps as well as float fields."""
+    count = max(n, 1)
+    data = _make_obs_data(count, device, include_lat=include_lat)
+    idx = torch.arange(count, dtype=torch.int64, device=device)
+    data["target_time_sec"] = 1_700_000_000 + idx * 37
+    data["time"] = 1_700_000_100_000_000_000 + idx * (61 * 1_000_000_000)
+    if n == 0:
+        data = {k: v[:0] for k, v in data.items()}
+    return data
+
+
+def _make_strided_view(tensor, stride, offset=0):
+    """Place a 1D tensor into a larger buffer with distinct decoys in skipped slots."""
+    n = tensor.shape[0]
+    if n == 0:
+        buf = torch.zeros(offset + 1, dtype=tensor.dtype, device=tensor.device)
+        return buf[offset:offset:stride]
+    total = offset + n * stride
+    idx = torch.arange(total, dtype=tensor.dtype, device=tensor.device)
+    if tensor.dtype == torch.int64:
+        # Large, row-distinct integer decoys that produce unmistakable time errors.
+        buf = 1_600_000_000 + idx * 997
+    else:
+        # Finite, distinct float decoys so skipped NaN or angle slots stand out.
+        buf = 10_000.0 + idx * 0.5
+    view = buf[offset : offset + n * stride : stride]
+    view.copy_(tensor)
+    return view
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for Triton kernel"
+)
+@pytest.mark.parametrize("n", [0, 1, 137, 10_000])
+@pytest.mark.parametrize("module", [standard, extended], ids=["standard", "extended"])
+def test_triton_distinct_strides_and_offsets(module, n):
+    """Per-tensor prime strides and nonzero storage offsets match the reference."""
+    pytest.importorskip("triton")
+    device = torch.device("cuda")
+    data = _make_varying_obs_data(n, device, include_lat=module is extended)
+
+    layout = {
+        "lon": (2, 1),
+        "time": (3, 2),
+        "target_time_sec": (5, 3),
+        "height": (7, 1),
+        "pressure": (11, 2),
+        "scan_angle": (13, 1),
+        "sat_zenith_angle": (17, 3),
+        "sol_zenith_angle": (19, 2),
+    }
+    if module is extended:
+        layout["lat"] = (23, 4)
+
+    views = {k: _make_strided_view(v, *layout[k]) for k, v in data.items()}
+    for k, (stride, offset) in layout.items():
+        assert views[k].storage_offset() == offset
+        if n > 1:
+            assert views[k].stride(0) == stride
+            assert not views[k].is_contiguous()
+
+    ref = module._compute_unified_metadata_reference(**views)
+    triton_out = module.compute_unified_metadata(**views)
+
+    assert ref.shape == triton_out.shape == (n, module.N_FEATURES)
+    if n > 0:
+        torch.testing.assert_close(ref, triton_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for Triton kernel"
+)
+@pytest.mark.parametrize("n", [0, 1, 137, 10_000])
+@pytest.mark.parametrize("module", [standard, extended], ids=["standard", "extended"])
+def test_triton_mixed_and_zero_stride_inputs(module, n):
+    """Mixed zero-stride expanded, contiguous, and strided views match the reference."""
+    pytest.importorskip("triton")
+    device = torch.device("cuda")
+    base = _make_varying_obs_data(max(n, 1), device, include_lat=module is extended)
+    data = {k: v[:n] for k, v in base.items()}
+
+    views = dict(data)
+    # Zero-stride expanded views (always keep 1 backing element even when n == 0).
+    views["target_time_sec"] = base["target_time_sec"][:1].expand(n)
+    views["time"] = base["time"][:1].expand(n)
+    views["lon"] = base["lon"][:1].expand(n)
+    views["sat_zenith_angle"] = base["sat_zenith_angle"][:1].expand(n)
+    if module is extended:
+        views["lat"] = base["lat"][:1].expand(n)
+    # Strided views with nonzero storage offsets mixed alongside contiguous inputs.
+    views["height"] = _make_strided_view(data["height"], stride=2, offset=1)
+    views["scan_angle"] = _make_strided_view(data["scan_angle"], stride=3, offset=2)
+
+    if n > 1:
+        assert views["target_time_sec"].stride(0) == 0
+        assert views["lon"].stride(0) == 0
+        assert views["pressure"].is_contiguous()
+        assert not views["height"].is_contiguous()
+        assert not views["scan_angle"].is_contiguous()
+
+    ref = module._compute_unified_metadata_reference(**views)
+    triton_out = module.compute_unified_metadata(**views)
+
+    assert ref.shape == triton_out.shape == (n, module.N_FEATURES)
+    if n > 0:
+        torch.testing.assert_close(ref, triton_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for Triton kernel"
+)
+@pytest.mark.parametrize("height_is_nan", [False, True], ids=["conv", "sat"])
+@pytest.mark.parametrize("module", [standard, extended], ids=["standard", "extended"])
+def test_triton_all_zero_stride_inputs(module, height_is_nan):
+    """All inputs expanded with stride 0 handle both conv and sat height branches."""
+    pytest.importorskip("triton")
+    n = 137
+    device = torch.device("cuda")
+    data = _make_varying_obs_data(1, device, include_lat=module is extended)
+    if height_is_nan:
+        data["height"].fill_(float("nan"))
+        data["pressure"].fill_(float("nan"))
+        data["scan_angle"].fill_(12.5)
+        data["sat_zenith_angle"].fill_(25.0)
+        data["sol_zenith_angle"].fill_(45.0)
+    else:
+        data["height"].fill_(1500.0)
+        data["pressure"].fill_(850.0)
+        data["scan_angle"].fill_(float("nan"))
+        data["sat_zenith_angle"].fill_(float("nan"))
+        data["sol_zenith_angle"].fill_(float("nan"))
+
+    views = {k: v[:1].expand(n) for k, v in data.items()}
+    assert all(v.stride(0) == 0 for v in views.values())
+
+    ref = module._compute_unified_metadata_reference(**views)
+    triton_out = module.compute_unified_metadata(**views)
+
+    assert ref.shape == triton_out.shape == (n, module.N_FEATURES)
+    torch.testing.assert_close(ref, triton_out, atol=1e-5, rtol=1e-5)

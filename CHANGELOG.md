@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- HealDA observation metadata Triton kernels now handle non-contiguous and
+  zero-stride CUDA inputs using their actual tensor strides, avoiding
+  unnecessary contiguous copies.
+
 - `physicsnemo.mesh.calculus.compute_gradient_points_lsq` takes `adjacency=`,
   a neighbor graph to use instead of the mesh's own, such as a
   k-nearest-neighbor graph on a point cloud. It and
