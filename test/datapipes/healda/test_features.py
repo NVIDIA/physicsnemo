@@ -203,9 +203,7 @@ def test_triton_distinct_strides_and_offsets(module, n):
     if module is extended:
         layout["lat"] = (23, 4)
 
-    views = {
-        k: _make_strided_view(v, *layout[k]) for k, v in data.items()
-    }
+    views = {k: _make_strided_view(v, *layout[k]) for k, v in data.items()}
     for k, (stride, offset) in layout.items():
         assert views[k].storage_offset() == offset
         if n > 1:
