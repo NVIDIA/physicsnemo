@@ -525,6 +525,37 @@ def test_crps(device, rtol: float = 1e-3, atol: float = 1e-3):
     assert c.shape == z.shape
 
 
+def test_wasserstein_sample_on_edge(device):
+    x = torch.zeros(3, device=device)
+    y = torch.tensor([-5.0, 3.0, 9.0], device=device)
+    # Seven bins of width 2. The observation at 3 belongs in the fifth bin.
+    expected = torch.tensor(16.0 / 3, device=device)
+    for a, b in ((x, y), (y, x), (x, y)):
+        torch.testing.assert_close(w.wasserstein_from_samples(a, b, bins=7), expected)
+
+
+@pytest.mark.parametrize("dtype, value", [(torch.float16, 60000), (torch.int16, 30000)])
+def test_wasserstein_sample_range(device, dtype, value):
+    x = torch.tensor([-value], dtype=dtype, device=device)
+    # The full span is larger than the largest value in the sample dtype.
+    expected = torch.tensor(1.5 * value, device=device)
+    torch.testing.assert_close(w.wasserstein_from_samples(x, -x, bins=4), expected)
+
+
+def test_wasserstein_shared_sample_grid(device):
+    x = torch.tensor([[0.0, 1.0], [0.0, 3.0]], device=device)
+    y = torch.tensor([[4.0, 2.0], [4.0, 2.0], [4.0, 2.0]], device=device)
+    # The absolute CDF gaps sum to 3 and 1.5, with bin widths 1 and 0.5.
+    expected = torch.tensor([3.0, 0.75], device=device)
+    torch.testing.assert_close(w.wasserstein_from_samples(x, y, bins=4), expected)
+    torch.testing.assert_close(w.wasserstein_from_samples(y, x, bins=4), expected)
+
+    # A wider grid supplied by the caller must be preserved.
+    edges = torch.arange(9.0, device=device)[:, None].expand(-1, 2)
+    expected = torch.tensor([4.0, 1.0], device=device)
+    torch.testing.assert_close(w.wasserstein_from_samples(x, y, bins=edges), expected)
+
+
 @pytest.mark.parametrize("mean", [3.0])
 @pytest.mark.parametrize("variance", [0.1])
 def test_wasserstein(device, mean, variance, rtol: float = 1e-3, atol: float = 1e-3):
@@ -538,7 +569,9 @@ def test_wasserstein(device, mean, variance, rtol: float = 1e-3, atol: float = 1
         (10_000, 1), device=device, dtype=torch.float32
     )
 
-    binsx, cdfx = hist.cdf(x, bins=10)
+    samples = torch.cat((x, y))
+    binsx = hist.linspace(samples.amin(dim=0), samples.amax(dim=0), 10)
+    _, cdfx = hist.cdf(x, bins=binsx)
     _, cdfy = hist.cdf(y, bins=binsx)
     w_cdf = w.wasserstein_from_cdf(binsx, cdfx, cdfy)
     w_samples = w.wasserstein_from_samples(x, y)

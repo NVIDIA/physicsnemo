@@ -27,6 +27,20 @@ from .ensemble_metrics import StreamingStatistic
 Tensor = torch.Tensor
 
 
+def _linspace_eager(start: Tensor, stop: Tensor, num: int) -> Tensor:
+    # create a tensor of 'num' steps from 0 to 1
+    steps = torch.arange(num + 1, dtype=torch.float32, device=start.device) / (num)
+
+    # reshape the 'steps' tensor to [-1, *([1]*start.ndim)] to allow for broadcasting
+    for i in range(start.ndim):
+        steps = steps.unsqueeze(-1)
+
+    # the output starts at 'start' and increments until 'stop' in each dimension
+    out = start[None] + steps * (stop - start)[None]
+
+    return out
+
+
 # Note: Use @torch.jit.script (not @torch.compile) for functions with data-dependent
 # loops like `for i in range(num)`. torch.compile recompiles for each unique loop
 # bound, causing massive CI slowdowns when tests use varying shapes/bin counts.
@@ -51,17 +65,7 @@ def linspace(start: Tensor, stop: Tensor, num: int) -> Tensor:  # pragma: no cov
     Tensor
         Tensor of evenly spaced numbers over defined interval [num, *start.shape]
     """
-    # create a tensor of 'num' steps from 0 to 1
-    steps = torch.arange(num + 1, dtype=torch.float32, device=start.device) / (num)
-
-    # reshape the 'steps' tensor to [-1, *([1]*start.ndim)] to allow for broadcasting
-    for i in range(start.ndim):
-        steps = steps.unsqueeze(-1)
-
-    # the output starts at 'start' and increments until 'stop' in each dimension
-    out = start[None] + steps * (stop - start)[None]
-
-    return out
+    return _linspace_eager(start, stop, num)
 
 
 @torch.jit.script
@@ -411,6 +415,21 @@ def _update_bins_counts(
     return bin_edges, counts
 
 
+def _get_bin_edges(*inputs: Tensor, bins: Union[int, Tensor], grid=linspace) -> Tensor:
+    """Choose a common grid, extending supplied edges only when necessary."""
+    if not isinstance(bins, (int, Tensor)):
+        raise ValueError("Input bin type is not supported.")
+    low, high = _get_mins_maxs(*inputs)
+    if isinstance(bins, int):
+        return grid(low, high, bins)
+
+    low = torch.where(low < bins[0], low, bins[0])
+    high = torch.where(high > bins[-1], high, bins[-1])
+    if torch.any(low != bins[0]) | torch.any(high != bins[-1]):
+        return grid(low, high, bins.shape[0] - 1)
+    return bins
+
+
 def _compute_counts_cdf(
     *inputs: Tensor,
     bins: Union[int, Tensor] = 10,
@@ -456,10 +475,7 @@ def _compute_counts_cdf(
     if isinstance(bins, int):
         if verbose:
             print("Bins is passed as an int.")
-        # Compute largest bins needed
-        low, high = _get_mins_maxs(*inputs)
-        number_of_bins = bins
-        bin_edges = linspace(low, high, number_of_bins)
+        bin_edges = _get_bin_edges(*inputs, bins=bins)
 
         # Bin inputs
         counts = None
@@ -475,16 +491,7 @@ def _compute_counts_cdf(
             if verbose:
                 print("No counts are passed.")
 
-            number_of_bins = bin_edges.shape[0] - 1
-            # Get largest bin edges needed from input/args
-            low, high = _get_mins_maxs(*inputs)
-            # Compare against existing bin_edges
-            low = torch.where(low < bin_edges[0], low, bin_edges[0])
-            high = torch.where(high > bin_edges[-1], high, bin_edges[-1])
-
-            # Update, if necessary
-            if torch.any(low != bin_edges[0]) | torch.any(high != bin_edges[-1]):
-                bin_edges = linspace(low, high, number_of_bins)
+            bin_edges = _get_bin_edges(*inputs, bins=bins)
 
             # Bin inputs
             counts = None
