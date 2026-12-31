@@ -325,6 +325,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NormalizeMeshFields(association="global_data")` now also normalizes a
   `DomainMesh`'s own `global_data`, as it did its sub-meshes'. It left the
   domain-level fields in raw units before.
+- `physicsnemo.datapipes.DataLoader(shuffle=True, seed=...)` shuffles a resumed
+  run as the uninterrupted one: `set_epoch(epoch)` now sets the order from the seed
+  and the epoch. A resumed run used to start again from the first epoch's order.
+  Runs that call `set_epoch` see their cases in another order than before.
 
 ### Security
 
