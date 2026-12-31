@@ -26,7 +26,7 @@ Tensor = torch.Tensor
 
 def wasserstein_from_samples(x: Tensor, y: Tensor, bins: int = 10):
     """1-Wasserstein distances between two sets of samples, computed using
-    the discrete CDF.
+    the discrete CDF on a common grid spanning both sets of samples.
 
     Parameters
     ----------
@@ -44,8 +44,36 @@ def wasserstein_from_samples(x: Tensor, y: Tensor, bins: int = 10):
     Tensor
         The 1-Wasserstein distance between the samples x and y.
     """
-    bin_edges, cdf_x = histogram.cdf(x, bins=bins)
-    _, cdf_y = histogram.cdf(y, bins=bin_edges)
+    # Avoid overflowing a narrow sample range and rounding scalar bin
+    # edges to a narrower sample dtype during comparisons.
+    dtype = torch.promote_types(x.dtype, y.dtype)
+    dtype = torch.promote_types(dtype, torch.float32)
+    if x.dtype in (torch.int32, torch.int64) or y.dtype in (torch.int32, torch.int64):
+        if isinstance(bins, int) and not (
+            x.is_floating_point() or y.is_floating_point()
+        ):
+            # Remove a common offset before rounding to floating point.
+            # Shift toward zero so even the full int64 span is safe.
+            low, high = histogram._get_mins_maxs(x, y)
+            offset = low.clamp_min(0) + high.clamp_max(0)
+            x, y = x.to(offset.dtype) - offset, y.to(offset.dtype) - offset
+        # Keep integer samples exact when comparing against supplied edges.
+        if isinstance(bins, Tensor):
+            dtype = torch.promote_types(dtype, bins.dtype)
+        x = x.to(dtype) if x.is_floating_point() else x
+        y = y.to(dtype) if y.is_floating_point() else y
+
+        def grid(low, high, num):
+            return histogram._linspace_eager(low.to(dtype), high.to(dtype), num)
+    else:
+        x, y = x.to(dtype), y.to(dtype)
+        grid = histogram._linspace_eager
+
+    # A second cdf() call can expand the grid without rebinding the first CDF.
+    # A scripted multiply-add can also shift a bin edge after CUDA warm-up.
+    bin_edges = histogram._get_bin_edges(x, y, bins=bins, grid=grid)
+    cdf_x = histogram._count_bins(x, bin_edges, cdf=True) / x.shape[0]
+    cdf_y = histogram._count_bins(y, bin_edges, cdf=True) / y.shape[0]
     return wasserstein_from_cdf(bin_edges, cdf_x, cdf_y)
 
 
