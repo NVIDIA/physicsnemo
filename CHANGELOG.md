@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The LDC PINNs example now trains with `DistributedDataParallel` when launched
+  on several GPUs, samples different points on each rank, and writes logs and
+  plots from rank 0 only. Its model size, step count and learning rate decay
+  are read from `config.yaml`.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.
