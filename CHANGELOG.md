@@ -120,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Share radial bin indices and counts across fields in batched
+  `physicsnemo.metrics.general.power_spectrum` calls to reduce memory use.
 - Mesh LSQ point gradients, and the derivative, divergence, and curl functions
   built on them, run on Warp by default for volumes and planar meshes that are
   not `float64`, where it is faster and gives the same answer.
