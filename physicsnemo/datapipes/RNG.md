@@ -96,8 +96,10 @@ reproduces the same stream as reaching epoch *N* sequentially.  Readers
 instead store the epoch and fold it into each sample's derived seed (see
 [Readers](#readers)), so their per-sample RNG also varies
 deterministically per epoch without relying on a shared,
-sequentially-drawn generator.  The sampler (e.g. torch's
-`DistributedSampler`) applies its own epoch-pure reseeding.
+sequentially-drawn generator.  For `shuffle=True`, the DataLoader
+reseeds its `RandomSampler`'s generator the same way as a transform's.
+A sampler you pass in, such as torch's `DistributedSampler`, applies
+its own reseeding through its `set_epoch`, if it has one.
 
 ## Generator tree
 

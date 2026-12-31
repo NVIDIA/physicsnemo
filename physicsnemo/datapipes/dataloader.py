@@ -207,8 +207,10 @@ class DataLoader:
             if hasattr(dataset, "set_generator"):
                 dataset.set_generator(forks[1])
 
-        # Base seed from which set_epoch reseeds the loader's own shuffle.
-        self._shuffle_seed: int | None = None
+        # The loader's own shuffle, which set_epoch reseeds from this seed.
+        self._shuffle_generator = sampler_generator
+        if sampler_generator is not None:
+            self._shuffle_seed = sampler_generator.initial_seed()
 
         # Handle sampler. Iterable datasets have no indices, so they carry
         # no sampler and ignore shuffle.
@@ -224,8 +226,6 @@ class DataLoader:
             self.sampler = sampler
         elif shuffle:
             self.sampler = RandomSampler(dataset, generator=sampler_generator)
-            if sampler_generator is not None:
-                self._shuffle_seed = sampler_generator.initial_seed()
         else:
             self.sampler = SequentialSampler(dataset)
 
@@ -617,8 +617,8 @@ class DataLoader:
         """
         if hasattr(self.sampler, "set_epoch"):
             self.sampler.set_epoch(epoch)
-        elif self._shuffle_seed is not None:
-            self.sampler.generator.manual_seed(derive_seed(self._shuffle_seed, epoch))
+        elif self._shuffle_generator is not None:
+            self._shuffle_generator.manual_seed(derive_seed(self._shuffle_seed, epoch))
         if hasattr(self.dataset, "set_epoch"):
             self.dataset.set_epoch(epoch)
 
