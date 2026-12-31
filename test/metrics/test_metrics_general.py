@@ -534,12 +534,39 @@ def test_wasserstein_sample_on_edge(device):
         torch.testing.assert_close(w.wasserstein_from_samples(a, b, bins=7), expected)
 
 
-@pytest.mark.parametrize("dtype, value", [(torch.float16, 60000), (torch.int16, 30000)])
+@pytest.mark.parametrize(
+    "dtype, value", [(torch.float16, 60000), (torch.int16, 30000), (torch.int64, 2**62)]
+)
 def test_wasserstein_sample_range(device, dtype, value):
     x = torch.tensor([-value], dtype=dtype, device=device)
     # The full span is larger than the largest value in the sample dtype.
     expected = torch.tensor(1.5 * value, device=device)
     torch.testing.assert_close(w.wasserstein_from_samples(x, -x, bins=4), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_wasserstein_integer_samples(device, dtype):
+    base = 2**24
+    x = torch.tensor([[base], [base + 1]], dtype=dtype, device=device)
+    y = torch.full_like(x, base)
+    edges = torch.arange(base - 1, base + 4, dtype=torch.float64, device=device)[
+        :, None
+    ]
+    expected = torch.tensor([0.5], dtype=edges.dtype, device=device)
+    for a, b in ((x, y), (y.float(), x)):
+        torch.testing.assert_close(
+            w.wasserstein_from_samples(a, b, bins=edges), expected
+        )
+
+
+def test_wasserstein_int64_offset(device):
+    base = 2**53
+    x = torch.tensor([base, base + 1], device=device)
+    y = torch.full_like(x, base)
+    edges = torch.arange(-1, 4, device=device) + base
+    expected = torch.tensor(0.5, device=device)
+    torch.testing.assert_close(w.wasserstein_from_samples(x, y, bins=edges), expected)
+    torch.testing.assert_close(w.wasserstein_from_samples(x, y, bins=2), expected / 2)
 
 
 def test_wasserstein_shared_sample_grid(device):
