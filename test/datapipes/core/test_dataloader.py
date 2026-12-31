@@ -256,6 +256,21 @@ class TestDataLoaderShuffling:
 
         assert indices == list(range(10))
 
+    def test_seeded_shuffle_depends_on_the_epoch_alone(self, numpy_data_dir):
+        """A loader that starts at an epoch, as a resumed run does, shuffles as
+        one that went through the epochs before it."""
+        dataset = dp.Dataset(dp.NumpyReader(numpy_data_dir))
+
+        def order(loader, epoch):
+            loader.set_epoch(epoch)
+            return list(loader.sampler)
+
+        straight = dp.DataLoader(dataset, shuffle=True, seed=42)
+        orders = [order(straight, epoch) for epoch in range(3)]
+        assert orders[0] != orders[1] != orders[2]
+        resumed = dp.DataLoader(dataset, shuffle=True, seed=42)
+        assert order(resumed, 2) == orders[2]
+
 
 # ============================================================================
 # Prefetching

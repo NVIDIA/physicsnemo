@@ -33,7 +33,7 @@ import torch
 from tensordict import TensorDict
 from torch.utils.data import RandomSampler, Sampler, SequentialSampler
 
-from physicsnemo.datapipes._rng import fork_generator
+from physicsnemo.datapipes._rng import derive_seed, fork_generator
 from physicsnemo.datapipes.collate import Collator, get_collator
 from physicsnemo.datapipes.io_pump import BATCH_BOUNDARY, IOPump
 from physicsnemo.datapipes.protocols import (
@@ -206,6 +206,11 @@ class DataLoader:
             sampler_generator = forks[0]
             if hasattr(dataset, "set_generator"):
                 dataset.set_generator(forks[1])
+
+        # The loader's own shuffle, which set_epoch reseeds from this seed.
+        self._shuffle_generator = sampler_generator
+        if sampler_generator is not None:
+            self._shuffle_seed = sampler_generator.initial_seed()
 
         # Handle sampler. Iterable datasets have no indices, so they carry
         # no sampler and ignore shuffle.
@@ -600,8 +605,10 @@ class DataLoader:
 
         Propagates the epoch to the sampler (for
         :class:`~torch.utils.data.distributed.DistributedSampler`),
-        the dataset, reader, and every stochastic transform so all
-        RNG streams are reseeded deterministically.
+        the loader's own seeded shuffle, the dataset, reader, and every
+        stochastic transform so all RNG streams are reseeded
+        deterministically. Each stream depends only on the seed and
+        ``epoch``, so a run resumed at an epoch repeats its order.
 
         Parameters
         ----------
@@ -610,6 +617,8 @@ class DataLoader:
         """
         if hasattr(self.sampler, "set_epoch"):
             self.sampler.set_epoch(epoch)
+        elif self._shuffle_generator is not None:
+            self._shuffle_generator.manual_seed(derive_seed(self._shuffle_seed, epoch))
         if hasattr(self.dataset, "set_epoch"):
             self.dataset.set_epoch(epoch)
 
