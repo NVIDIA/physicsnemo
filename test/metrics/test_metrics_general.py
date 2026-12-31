@@ -834,6 +834,24 @@ def test_entropy(device, rtol: float = 1e-2, atol: float = 1e-2):
         )
 
 
+def test_shared_histogram_indices(device):
+    indices = torch.tensor([0.0, 1.0, 1.0], device=device)
+    weights = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device=device)
+    expected = torch.tensor([[1.0, 5.0], [4.0, 11.0]], device=device)
+    actual = ps._batch_weighted_histogram(indices, num_classes=2, weights=weights)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_power_spectrum_batch(device):
+    x = torch.randn(2, 3, 16, 24, device=device)
+    k, power = ps.power_spectrum(x)
+    assert power.shape == (2, 3, 7)
+    for field, spectrum in zip(x.flatten(0, 1), power.flatten(0, 1)):
+        k_one, power_one = ps.power_spectrum(field.unsqueeze(0))
+        torch.testing.assert_close(k, k_one)
+        torch.testing.assert_close(spectrum, power_one[0])
+
+
 def test_power_spectrum(device):
     # Test the 2D power spectrum routine for correctness using a sine wave
     h, w = 32, 32

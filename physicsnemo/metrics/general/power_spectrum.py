@@ -32,7 +32,8 @@ def _batch_weighted_histogram(
             The number of classes/bins present in data.
             If not provided (set to -1), tensor.max() + 1 is used
         weights: torch.Tensor, optional
-            If provided, use values in weights to produce a weighted histogram
+            If provided, use values in weights to produce a weighted histogram.
+            A shared set of bin indices can broadcast over leading weight dimensions.
 
     Returns:
         hist: torch.Tensor
@@ -41,8 +42,11 @@ def _batch_weighted_histogram(
     """
     maxd = data_tensor.max()
     nc = (maxd + 1) if num_classes <= 0 else num_classes
+    indices = ((data_tensor * nc) // (maxd + 1)).long()
+    if weights is not None and indices.ndim < weights.ndim:
+        indices = indices.expand(*weights.shape[:-1], -1)
     hist = torch.zeros(
-        (*data_tensor.shape[:-1], nc),
+        (*indices.shape[:-1], nc),
         dtype=data_tensor.dtype,
         device=data_tensor.device,
     )
@@ -52,7 +56,7 @@ def _batch_weighted_histogram(
         wts = torch.tensor(1, dtype=hist.dtype, device=hist.device).expand(
             data_tensor.shape
         )
-    hist.scatter_add_(-1, ((data_tensor * nc) // (maxd + 1)).long(), wts)
+    hist.scatter_add_(-1, indices, wts)
     return hist
 
 
@@ -101,12 +105,12 @@ def power_spectrum(x: torch.Tensor) -> Tuple[torch.Tensor]:
     nbins = min(h // 2, w // 2)
     k_bins = torch.linspace(0, k_sort.max() + 1, nbins)
     k_bin_centers = 0.5 * (k_bins[1:] + k_bins[:-1])
-    k_sort_stack = torch.tile(k_sort, dims=(batch, 1))
 
+    # Every field uses the same radial bins and the same count per bin.
     pwr_binned = _batch_weighted_histogram(
-        k_sort_stack, weights=pwr_sort, num_classes=nbins - 1
+        k_sort, weights=pwr_sort, num_classes=nbins - 1
     )
-    count_binned = _batch_weighted_histogram(k_sort_stack, num_classes=nbins - 1)
+    count_binned = _batch_weighted_histogram(k_sort, num_classes=nbins - 1)
 
     power = pwr_binned / count_binned
     k = k_bin_centers
