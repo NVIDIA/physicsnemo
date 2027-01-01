@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The unified external aerodynamics recipe scales the freestream input to
+  GeoTransolver, Transolver, FLARE and AB-UPT while keeping the physical
+  velocity for postprocessing. Set `freestream_reference_speed=1.0` to resume
+  or evaluate a checkpoint trained on raw velocity.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.

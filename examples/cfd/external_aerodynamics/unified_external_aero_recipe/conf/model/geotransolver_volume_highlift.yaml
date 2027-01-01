@@ -37,7 +37,9 @@ forward_kwargs:
     - interior.point_data.sdf
     - interior.point_data.sdf_normals
   local_positions: interior.points
-  global_embedding: global_data.U_inf
+  global_embedding:
+    source: global_data.U_inf
+    divide_by: ${freestream_reference_speed}
 
 model:
   _target_: physicsnemo.models.geotransolver.GeoTransolver

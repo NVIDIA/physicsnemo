@@ -35,9 +35,11 @@ Spec value semantics:
   with dict-valued args like GLOBE's ``boundary_meshes`` and
   ``reference_lengths``).
 - "Modifier" dicts -- dicts containing a ``"source"`` key plus one of the
-  recognized modifier keys (currently only ``"expand_like"``) -- are
+  recognized modifier keys (``"divide_by"``, ``"expand_like"``) -- are
   deferred to a second resolution pass so they may reference other already-
-  resolved kwargs. ``{source: <path>, expand_like: <other_kwarg>}``
+  resolved kwargs. ``divide_by`` scales the input by a fixed reference
+  before any expansion, leaving the stored field in physical units.
+  ``{source: <path>, expand_like: <other_kwarg>}``
   extracts ``source`` and expands the result along axis ``-2`` to match
   the resolved value of ``<other_kwarg>``; this is how a per-sample tensor
   (e.g. a freestream vector) gets broadcast across the per-cell axis of a
@@ -60,6 +62,7 @@ DomainMesh's ``interior.point_data`` by default, or from explicit
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -131,7 +134,7 @@ def walk_path(source: Any, path: str) -> Any:
 ### ---------------------------------------------------------------------------
 
 
-_MODIFIER_KEYS = frozenset({"expand_like"})
+_MODIFIER_KEYS = frozenset({"divide_by", "expand_like"})
 
 
 def _is_modifier_spec(spec: Any) -> bool:
@@ -238,6 +241,21 @@ def _apply_modifier(
     match the resolved value of the referenced kwarg.
     """
     src_value = resolve_spec(mod_spec["source"], source)
+
+    if "divide_by" in mod_spec:
+        divisor = mod_spec["divide_by"]
+        if (
+            type(divisor) not in (int, float)
+            or not math.isfinite(divisor)
+            or divisor <= 0
+        ):
+            raise ValueError(
+                f"divide_by requires a positive finite number, got {divisor!r}"
+            )
+        if not isinstance(src_value, torch.Tensor):
+            raise TypeError("divide_by source must resolve to a tensor")
+        if divisor != 1:
+            src_value = src_value / divisor
 
     if "expand_like" in mod_spec:
         ref_key = mod_spec["expand_like"]

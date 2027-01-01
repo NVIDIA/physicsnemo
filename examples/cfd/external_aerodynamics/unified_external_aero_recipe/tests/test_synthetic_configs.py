@@ -584,6 +584,69 @@ def _output_to_tensordict(
     )
 
 
+@pytest.mark.parametrize("entry", ["train", "infer"])
+@pytest.mark.parametrize(
+    "model,dataset,reference",
+    [
+        ("transolver_surface", "highlift_surface", 2679.5),
+        ("flare_surface", "shift_suv_estate_surface", 38.89),
+        ("geotransolver_surface", "drivaer_ml_surface", 38.89),
+        ("transolver_volume", "drivaer_ml_volume", 38.89),
+        ("flare_volume", "drivaer_ml_volume", 38.89),
+        ("geotransolver_volume", "drivaer_ml_volume", 38.89),
+        ("geotransolver_volume_highlift", "highlift_volume", 2679.5),
+    ],
+)
+def test_freestream_input(entry, model, dataset, reference):
+    """Keep relative speed and direction, including when broadcasting over cells."""
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(
+            config_name=entry, overrides=[f"model={model}", f"dataset={dataset}"]
+        )
+    targets = _load_dataset_targets(dataset)
+    domain = (
+        _volume_domain_mesh(targets)
+        if dataset.endswith("_volume")
+        else _surface_domain_mesh(targets)
+    )
+    spec = OmegaConf.to_container(cfg.forward_kwargs, resolve=True)
+    collate = build_collate_fn("tensors", spec, targets)
+    for speed in (reference, reference / 2):
+        u = torch.tensor([0.8, 0.0, -0.6]) * speed
+        domain.global_data["U_inf"] = u.clone()
+        kwargs = collate([(domain, {})])["forward_kwargs"]
+        if model.startswith("geotransolver"):
+            actual, count = kwargs["global_embedding"], 1
+        else:
+            actual, count = kwargs["fx"], domain.interior.n_points
+        torch.testing.assert_close(actual, (u / reference).expand(1, count, 3))
+        torch.testing.assert_close(domain.global_data["U_inf"], u)
+
+
+@pytest.mark.parametrize("entry", ["train", "infer"])
+def test_raw_freestream_checkpoint(entry):
+    """The same override restores the original input for training and inference."""
+    with initialize_config_dir(
+        config_dir=str(_RECIPE_ROOT / "conf"), version_base=None
+    ):
+        cfg = compose(
+            config_name=entry,
+            overrides=[
+                "model=geotransolver_volume_highlift",
+                "dataset=highlift_volume",
+                "freestream_reference_speed=1.0",
+            ],
+        )
+    targets = _load_dataset_targets(cfg.dataset)
+    domain = _volume_domain_mesh(targets)
+    spec = OmegaConf.to_container(cfg.forward_kwargs, resolve=True)
+    expected = domain.global_data["U_inf"].clone().view(1, 1, 3)
+    batch = build_collate_fn("tensors", spec, targets)([(domain, {})])
+    assert torch.equal(batch["forward_kwargs"]["global_embedding"], expected)
+
+
 @pytest.mark.parametrize(
     "recipe_id,model,dataset,domain,overrides",
     _TENSOR_INPUT_RECIPES,

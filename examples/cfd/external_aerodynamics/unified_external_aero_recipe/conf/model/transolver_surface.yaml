@@ -32,6 +32,7 @@ forward_kwargs:
     - boundaries.vehicle.cell_data.normals
   fx:
     source: global_data.U_inf
+    divide_by: ${freestream_reference_speed}
     expand_like: embedding
 
 model:

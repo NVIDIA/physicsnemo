@@ -28,6 +28,22 @@ profile: false
 augment: false
 benchmark_io: false
 
+# Scale the model input only. A fixed speed leaves differences between cases
+# intact. DrivAerML and SHIFT share a reference for mixed training (m/s).
+# HiLift uses in/s. Keep the raw input for unlisted datasets.
+freestream_reference_speeds:
+  drivaer_ml_surface: 38.89
+  drivaer_ml_surface_by_area: 38.89
+  drivaer_ml_volume: 38.89
+  drivaer_ml_joint_point_sets: 38.89
+  drivaer_ml_surface_point_sets: 38.89
+  drivaer_ml_volume_point_sets: 38.89
+  shift_suv_estate_surface: 38.89
+  shift_suv_fastback_surface: 38.89
+  highlift_surface: 2679.5
+  highlift_volume: 2679.5
+freestream_reference_speed: ${oc.select:freestream_reference_speeds.${dataset},1.0}
+
 # -- Loss and metric weighting -------------------------------------------------
 # Weight each target point by its cell's measure (area on a surface, volume
 # in a volume) in the training loss and the metrics, so they approximate

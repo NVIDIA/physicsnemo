@@ -357,7 +357,12 @@ def test_the_surface_dataset_reads_a_converted_case_into_a_model(converted):
     collate = build_collate_fn(
         input_type="tensors", forward_kwargs_spec=spec, target_config=targets
     )
+    u_inf = sample.global_data["U_inf"].clone()
     batch = collate([(sample, {})])
+    torch.testing.assert_close(
+        batch["forward_kwargs"]["global_embedding"], (u_inf / REF["uRef"]).view(1, 1, 3)
+    )
+    torch.testing.assert_close(sample.global_data["U_inf"], u_inf)
     small = {"n_layers": 1, "n_hidden": 16, "n_head": 2, "slice_num": 4}
     net = hydra.utils.instantiate(
         OmegaConf.merge(cfg.model, small, {"include_local_features": False})
