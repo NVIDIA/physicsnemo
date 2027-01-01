@@ -73,6 +73,24 @@ class NavierStokes(PDE):
         }
 
 
+class MultiInputModel(torch.nn.Module):
+    """Runs the wrapped model on several inputs in one forward call.
+
+    Keeps the boundary and interior points in separate model calls, so the
+    PDE derivatives only go through the interior points, while DDP still sees
+    a single forward and syncs gradients once per step.
+    """
+
+    def __init__(self, model: torch.nn.Module):
+        """Store the model to run on each input."""
+        super().__init__()
+        self.model = model
+
+    def forward(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Return the model output for each input, in the same order."""
+        return tuple(self.model(x) for x in inputs)
+
+
 @hydra.main(version_base="1.3", config_path=".", config_name="config.yaml")
 def ldc_trainer(cfg: DictConfig) -> None:
     """Main function for the LDC PINNs."""
@@ -133,10 +151,10 @@ def ldc_trainer(cfg: DictConfig) -> None:
     ).to(dist.device)
 
     # Distribute model; DDP broadcasts the rank 0 weights to all ranks
-    train_model = model
+    train_model = MultiInputModel(model)
     if dist.world_size > 1:
         train_model = DistributedDataParallel(
-            model,
+            train_model,
             device_ids=[dist.local_rank] if dist.device.type == "cuda" else None,
             output_device=dist.device if dist.device.type == "cuda" else None,
             broadcast_buffers=dist.broadcast_buffers,
@@ -189,11 +207,9 @@ def ldc_trainer(cfg: DictConfig) -> None:
         coords = torch.cat([int_x, int_y], dim=1)
 
         # single forward pass so DDP syncs gradients once per step
-        n_no_slip, n_top_wall = no_slip_xy.shape[0], top_wall_xy.shape[0]
-        out = train_model(torch.cat([no_slip_xy, top_wall_xy, coords], dim=0))
-        no_slip_out = out[:n_no_slip]
-        top_wall_out = out[n_no_slip : n_no_slip + n_top_wall]
-        interior_out = out[n_no_slip + n_top_wall :]
+        no_slip_out, top_wall_out, interior_out = train_model(
+            no_slip_xy, top_wall_xy, coords
+        )
 
         u_no_slip = torch.mean(no_slip_out[:, 0:1] ** 2)
         v_no_slip = torch.mean(no_slip_out[:, 1:2] ** 2)
