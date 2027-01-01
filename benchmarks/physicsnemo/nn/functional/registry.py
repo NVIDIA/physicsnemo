@@ -60,7 +60,7 @@ from physicsnemo.nn.functional.interpolation import (
     GridToPointInterpolation,
     PointToGridInterpolation,
 )
-from physicsnemo.nn.functional.neighbors import KNN, RadiusSearch
+from physicsnemo.nn.functional.neighbors import RadiusSearch
 from physicsnemo.nn.functional.regularization_parameterization import (
     DropPath,
     WeightFact,
@@ -78,7 +78,6 @@ FUNCTIONAL_SPECS: tuple[type[FunctionSpec], ...] = (
     # Normalization.
     SafeNormalize,
     # Neighbor queries.
-    KNN,
     RadiusSearch,
     # Derivatives.
     UniformGridGradient,

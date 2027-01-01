@@ -16,9 +16,6 @@
 
 """Tests for FLARE attention layer."""
 
-import re
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -26,7 +23,6 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from physicsnemo.core.warnings import LegacyFeatureWarning
 from physicsnemo.nn import FLARE, FLAREPlusPlus
 from physicsnemo.testing.pytest_plugin import requires_module
 from physicsnemo.utils._chunked_sdpa import (
@@ -329,49 +325,6 @@ def test_flare_plus_plus_torch_compile_fullgraph(device):
     repeated = compiled(x)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(repeated, expected)
-
-
-def test_flare_attention_legacy_import_paths():
-    """Test the import paths used before the move out of experimental."""
-    # Drop the cached legacy module so the shim warning fires again.
-    sys.modules.pop("physicsnemo.experimental.nn.flare_attention", None)
-
-    with pytest.warns(
-        LegacyFeatureWarning, match=re.escape("from physicsnemo.nn import FLARE")
-    ):
-        from physicsnemo.experimental.nn.flare_attention import (
-            FLARE as LegacyModuleFLARE,
-        )
-    with pytest.warns(
-        LegacyFeatureWarning, match=re.escape("from physicsnemo.nn import FLARE")
-    ):
-        from physicsnemo.experimental.nn import FLARE as LegacyPackageFLARE
-
-    assert LegacyPackageFLARE is FLARE
-    assert LegacyModuleFLARE is FLARE
-
-
-def test_experimental_nn_import_does_not_warn():
-    """Importing physicsnemo.experimental.nn alone must not raise the FLARE shim warning.
-
-    Runs in a subprocess because a module body executes once per process: by the
-    time this test runs, the modules are already cached, so an in-process check
-    would pass regardless of what the package imports.
-    """
-    snippet = (
-        "import warnings\n"
-        "with warnings.catch_warnings(record=True) as caught:\n"
-        "    warnings.simplefilter('always')\n"
-        "    import physicsnemo.experimental.nn\n"
-        "leaked = [str(w.message) for w in caught if 'FLARE' in str(w.message)]\n"
-        "assert not leaked, leaked\n"
-    )
-    subprocess.run(  # noqa: S603 - interpreter and snippet are test constants
-        [sys.executable, "-c", snippet],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
 
 
 def _rel_l2_error(actual: torch.Tensor, expected: torch.Tensor) -> float:

@@ -125,7 +125,7 @@ def test_healda_forward_accuracy(
     assert common.validate_forward_accuracy(
         model,
         in_args,
-        file_name=f"models/healda/data/{ref_file}",
+        file_name=f"experimental/models/healda/data/{ref_file}",
     )
 
 

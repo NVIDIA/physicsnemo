@@ -46,6 +46,7 @@ from physicsnemo.diffusion.metrics.losses import MSEDSMLoss
 from physicsnemo.diffusion.noise_schedulers import RectifiedFlowNoiseScheduler
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.nn import RopeNatten2DSelfAttention
+from physicsnemo.optim import Muon
 from physicsnemo.utils.zenith_angle import zenith_azimuth_angles_from_timestamp
 
 DistributedManager.initialize()
@@ -201,6 +202,9 @@ def test_training(
         cfg.training.perf.torch_compile = torch_compile
         cfg.training.scheduler.name = scheduler
         cfg.training.rundir = rundir
+        # Muon (with AdamW for the non-matrix parameters) selects the DiT's
+        # "blocks." weights; the U-Net has none, so it keeps Adam
+        cfg.training.optimizer.name = "muon" if net_architecture == "dit" else "adam"
     cfg_diffusion.training.loss.sigma_distribution = sigma_distribution
 
     if use_regression:
@@ -277,6 +281,7 @@ def test_training_reference_dit(
     [(1, 2, 2, 1), (2, 1, 1, 2), (1, 2, 1, 2), (2, 1, 2, 1), (1, 1, 1, 1)],
 )
 @pytest.mark.parametrize("scheduler", [None, "CosineAnnealingLR"])
+@pytest.mark.parametrize("optimizer", ["adam", "muon"])
 def test_checkpointing(
     tmp_path: Path,
     cfg_regression: DictConfig,
@@ -290,6 +295,7 @@ def test_checkpointing(
     domain_parallel_size_1: int,
     batch_size_1: int,
     scheduler: str | None,
+    optimizer: Literal["adam", "muon"],
 ):
     """Test that checkpointing works and checkpoints are compatible with different domain parallel sizes."""
     dist = DistributedManager()
@@ -298,6 +304,11 @@ def test_checkpointing(
     if num_procs != dist.world_size:
         pytest.skip(
             f"Skipping: this checkpointing test is only run with {num_procs} processes, current: {dist.world_size}."
+        )
+    if optimizer == "muon" and (net_architecture == "unet" or scheduler is not None):
+        pytest.skip(
+            "Skipping: Muon is tested with the DiT (the U-Net has no Muon "
+            "parameters) and without a scheduler"
         )
 
     rundir = _setup_rundir(tmp_path, num_procs)
@@ -314,6 +325,7 @@ def test_checkpointing(
         cfg.training.batch_size = batch_size_0
         cfg.training.domain_parallel_size = domain_parallel_size_0
         cfg.training.scheduler.name = scheduler
+        cfg.training.optimizer.name = optimizer
         cfg.training.rundir = rundir
 
     if use_regression:
@@ -342,12 +354,14 @@ def test_checkpointing(
     )
 
 
+@pytest.mark.parametrize("optimizer", ["adam", "muon"])
 @pytest.mark.parametrize("force_sharding", [False, True])
 def test_checkpoint_integrity(
     tmp_path: Path,
     cfg_diffusion: DictConfig,
     *,
     force_sharding: bool,
+    optimizer: Literal["adam", "muon"],
     net_architecture: Literal["unet", "dit"] = "dit",
 ):
     """Test that model and optimizer states are intact and sharded correctly after checkpoint save/load."""
@@ -371,6 +385,7 @@ def test_checkpoint_integrity(
         cfg_diffusion.training.force_sharding = force_sharding
     cfg_diffusion.training.rundir = _setup_rundir(tmp_path, dist.world_size)
     cfg_diffusion.training.seed = 0
+    cfg_diffusion.training.optimizer.name = optimizer
 
     # create trainer, train a bit and save checkpoint
     t0 = trainer.Trainer(cfg_diffusion.copy())
@@ -379,6 +394,8 @@ def test_checkpoint_integrity(
     t0.total_steps = 5
     net0 = t0.net
     opt0 = t0.optimizer
+    if optimizer == "muon":
+        assert any(isinstance(opt, Muon) for opt in opt0.optimizers)
     t0.save_checkpoint()
 
     torch.distributed.barrier()
@@ -498,6 +515,25 @@ def test_checkpoint_integrity(
                         )
 
         torch.distributed.barrier()
+
+    if optimizer == "muon":
+        # Muon parameters are replicated over the domain mesh, so the ranks of
+        # a domain group ({0, 1} and {2, 3}) must hold bit-identical shards of
+        # them and of their momentum
+        muon = next(opt for opt in opt1.optimizers if isinstance(opt, Muon))
+        local = [
+            t.to_local() if isinstance(t, DTensor) else t
+            for group in muon.param_groups
+            for p in group["params"]
+            for t in (p, muon.state[p]["momentum_buffer"])
+        ]
+        flat = torch.cat([t.detach().flatten().float() for t in local]).cpu()
+        gathered = [None] * dist.world_size
+        torch.distributed.all_gather_object(gathered, flat)
+        for i, j in [(0, 1), (2, 3)]:
+            assert torch.equal(gathered[i], gathered[j]), (
+                f"Muon parameters or momentum differ between ranks {i} and {j}"
+            )
 
 
 @pytest.mark.parametrize(

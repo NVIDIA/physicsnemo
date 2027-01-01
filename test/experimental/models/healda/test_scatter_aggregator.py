@@ -45,7 +45,7 @@ def test_scatter_aggregator_forward(device):
     assert common.validate_forward_accuracy(
         model,
         (obs_features, batch_idx, pix, bucket_id, nbatch, npix),
-        file_name="models/healda/data/scatter_aggregator_output.pth",
+        file_name="experimental/models/healda/data/scatter_aggregator_output.pth",
         atol=1e-3,
     )
 

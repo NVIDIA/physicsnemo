@@ -273,5 +273,5 @@ def test_multisensor_obs_embedding_forward_accuracy(device):
             offsets,
             npix,
         ),
-        file_name="models/healda/data/point_embed_multisensor_output.pth",
+        file_name="experimental/models/healda/data/point_embed_multisensor_output.pth",
     )
