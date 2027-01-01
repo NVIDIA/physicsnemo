@@ -26,10 +26,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tensordict import TensorDict
-
-from physicsnemo.mesh import DomainMesh, Mesh
-
 from forward_kwargs import (
     extract_target_measure,
     extract_targets,
@@ -37,7 +33,9 @@ from forward_kwargs import (
     resolve_spec,
     walk_path,
 )
+from tensordict import TensorDict
 
+from physicsnemo.mesh import DomainMesh, Mesh
 
 ### ---------------------------------------------------------------------------
 ### Fixtures
@@ -293,6 +291,13 @@ class TestResolveForwardKwargs:
         assert isinstance(result["boundary_meshes"]["vehicle"], Mesh)
         assert isinstance(result["reference_lengths"], dict)
         assert float(result["reference_lengths"]["L_ref"]) == 1.0
+
+    @pytest.mark.parametrize("divisor", [0, -1, float("inf"), float("nan"), True, "2"])
+    def test_invalid_divisor(self, simple_domain, divisor):
+        """Reject invalid references before they reach a model."""
+        spec = {"fx": {"source": "global_data.U_inf", "divide_by": divisor}}
+        with pytest.raises(ValueError, match="divide_by"):
+            resolve_forward_kwargs(spec, simple_domain)
 
     def test_expand_like_two_pass(self, simple_domain):
         ### `embedding` is (10, 3); `fx` source is (3,) which gets padded

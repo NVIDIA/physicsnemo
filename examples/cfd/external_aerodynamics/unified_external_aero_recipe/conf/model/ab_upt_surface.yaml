@@ -42,7 +42,9 @@ forward_kwargs:
   geometry: boundaries.geometry.points
   supernodes: boundaries.supernodes.points
   surface_anchors: boundaries.surface_anchors.points
-  parameters: global_data.U_inf
+  parameters:
+    source: global_data.U_inf
+    divide_by: ${freestream_reference_speed}
   surface_queries: interior.points
 
 model:

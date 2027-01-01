@@ -147,7 +147,10 @@ def native_case(tmp_path):
 def pipeline(root, mode):
     """Compose actual model/dataset YAMLs with small point-set counts."""
     with initialize_config_dir(config_dir=str(ROOT / "conf"), version_base=None):
-        cfg = compose(config_name="train", overrides=[f"model=ab_upt_{mode}"])
+        cfg = compose(
+            config_name="train",
+            overrides=[f"model=ab_upt_{mode}", f"dataset=drivaer_ml_{mode}_point_sets"],
+        )
     ds = OmegaConf.load(ROOT / "datasets" / f"drivaer_ml_{mode}_point_sets.yaml")
     ds.train_datadir = str(root)
     ds.sampling_resolution = 13
@@ -192,9 +195,16 @@ def test_native_pipeline_normalization_and_export(native_case, mode, tmp_path):
     )
     paths = sources or {name: f"interior.point_data.{name}" for name in targets}
     collate = build_collate_fn(
-        "tensors", OmegaConf.to_container(cfg.forward_kwargs), targets, sources
+        "tensors",
+        OmegaConf.to_container(cfg.forward_kwargs, resolve=True),
+        targets,
+        sources,
     )
     batch = collate([(domain, meta)])
+    torch.testing.assert_close(
+        batch["forward_kwargs"]["parameters"],
+        (original.global_data["U_inf"] / 38.89).view(1, 1, 3),
+    )
     normalizer = next(
         t
         for t in dataset.transforms

@@ -35,6 +35,7 @@ forward_kwargs:
     - interior.point_data.sdf_normals
   fx:
     source: global_data.U_inf
+    divide_by: ${freestream_reference_speed}
     expand_like: embedding
 
 model:

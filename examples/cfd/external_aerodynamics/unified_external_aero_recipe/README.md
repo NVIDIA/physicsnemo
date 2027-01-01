@@ -210,7 +210,7 @@ geometric embeddings.
 | Model | `GeoTransolver` (12 layers, 256 hidden, 8 heads) |
 | Attention type | `GALE` (also supports `GALE_FA` for FLARE-based self-attention) |
 | State mixing | `weighted` (learnable sigmoid gate; also supports `concat_project`) |
-| Input | Cell centroids (N×3) + surface normals (N×3) + freestream velocity (1×3) |
+| Input | Cell centroids (N×3) + surface normals (N×3) + scaled freestream velocity (1×3) |
 | Output | Pressure (1) + wall shear stress (3) = 4 channels |
 | Loss | Huber (smooth L1), normalized by total channels |
 | Optimizer | Muon (2D params) + AdamW (other params) |
@@ -260,6 +260,7 @@ The `forward_kwargs:` spec syntax is intentionally minimal:
 | `1.0` (number) | A 0-d float32 tensor literal. |
 | `[a, b, c]` | Each element resolved, then `torch.cat` along the last dim. Used for tensor-input models that want concatenated feature vectors (e.g. `[interior.points, boundaries.vehicle.cell_data.normals]`). |
 | `{a: ..., b: ...}` | Each value resolved, returned as a dict. Used for dict-valued kwargs (e.g. GLOBE's `boundary_meshes: {vehicle: boundaries.vehicle}` and `reference_lengths: {L_ref: 1.0, delta_turb: 0.015}`). |
+| `{source: <path>, divide_by: <number>}` | Divide the tensor by a positive finite reference before any `expand_like` broadcast. The source stays unchanged. |
 | `{source: <path>, expand_like: <other_kwarg>}` | Resolve `source` then expand its axis -2 to match `<other_kwarg>`'s axis -2. Used by Transolver / FLARE-style models that need a per-sample feature (e.g. freestream velocity) broadcast across the per-element axis of another kwarg. |
 | `{concat_point_sets: [<mesh path>, ...]}` | One point-cloud `Mesh` of the listed point sets, merged in order: their points, and the `point_data` fields every set holds. Used by single-decoder models that predict several sets at once (see [Training on several prediction sets](#training-on-several-prediction-sets)). |
 | `{literal: <value>}` | `<value>` as it is, unresolved, when `literal` is the only key (in `{literal: x, note: y}`, `x` reads as a path). Used for constant arguments of the model config (e.g. ISLA's `prediction_boundaries: {literal: [vehicle]}`, a list of names rather than paths). |
@@ -288,8 +289,22 @@ forward_kwargs:
     - interior.points
     - boundaries.vehicle.cell_data.normals
   local_positions: interior.points
-  global_embedding: global_data.U_inf
+  global_embedding:
+    source: global_data.U_inf
+    divide_by: ${freestream_reference_speed}
 ```
+
+GeoTransolver, Transolver, FLARE and AB-UPT use a fixed reference speed
+so the model sees differences in speed and direction across cases.
+HiLift uses 2679.5 in/s. DrivAerML and SHIFT share 38.89 m/s so a mixed
+run uses the same scale for both. The loader uses the primary dataset's
+reference for the whole run. Unlisted datasets default to 1.0. AirfRANS
+keeps its direction and standardized speed inputs. Force integration and
+inference still read the physical `global_data.U_inf`.
+
+Use the same `freestream_reference_speed` for training and inference.
+**For checkpoints trained on raw velocity**, pass
+`freestream_reference_speed=1.0` when resuming or running inference.
 
 Example (GLOBE surface):
 
