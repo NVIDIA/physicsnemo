@@ -20,7 +20,6 @@ import numpy as np
 import torch
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.utils.logging import PythonLogger
-from physicsnemo.models.fno import FNO
 from physicsnemo.models.mlp.fully_connected import FullyConnected
 from sympy import Function, Number, Symbol
 
@@ -34,6 +33,7 @@ from physicsnemo.sym.eq.phy_informer import PhysicsInformer
 from physicsnemo.utils import StaticCaptureEvaluateNoGrad, StaticCaptureTraining
 from omegaconf import DictConfig
 from torch.nn import MSELoss
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim import Adam, lr_scheduler
 
 
@@ -73,6 +73,24 @@ class NavierStokes(PDE):
         }
 
 
+class MultiInputModel(torch.nn.Module):
+    """Runs the wrapped model on several inputs in one forward call.
+
+    Keeps the boundary and interior points in separate model calls, so the
+    PDE derivatives only go through the interior points, while DDP still sees
+    a single forward and syncs gradients once per step.
+    """
+
+    def __init__(self, model: torch.nn.Module):
+        """Store the model to run on each input."""
+        super().__init__()
+        self.model = model
+
+    def forward(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Return the model output for each input, in the same order."""
+        return tuple(self.model(x) for x in inputs)
+
+
 @hydra.main(version_base="1.3", config_path=".", config_name="config.yaml")
 def ldc_trainer(cfg: DictConfig) -> None:
     """Main function for the LDC PINNs."""
@@ -81,7 +99,11 @@ def ldc_trainer(cfg: DictConfig) -> None:
 
     # initialize monitoring
     log = PythonLogger(name="ldc")
-    log.file_logging()
+    if dist.rank == 0:
+        log.file_logging()
+
+    # different collocation points on each rank
+    torch.manual_seed(dist.rank)
 
     # domain geometry using physicsnemo.mesh
     height = 0.1
@@ -122,8 +144,22 @@ def ldc_trainer(cfg: DictConfig) -> None:
         return {"x": x, "y": y, "sdf": sdf}
 
     model = FullyConnected(
-        in_features=2, out_features=3, num_layers=6, layer_size=512
+        in_features=2,
+        out_features=3,
+        num_layers=cfg.arch.fully_connected.num_layers,
+        layer_size=cfg.arch.fully_connected.layer_size,
     ).to(dist.device)
+
+    # Distribute model; DDP broadcasts the rank 0 weights to all ranks
+    train_model = MultiInputModel(model)
+    if dist.world_size > 1:
+        train_model = DistributedDataParallel(
+            train_model,
+            device_ids=[dist.local_rank] if dist.device.type == "cuda" else None,
+            output_device=dist.device if dist.device.type == "cuda" else None,
+            broadcast_buffers=dist.broadcast_buffers,
+            find_unused_parameters=dist.find_unused_parameters,
+        )
 
     ns = NavierStokes(nu=0.01, rho=1.0, dim=2, time=False)
     phy_inf = PhysicsInformer(
@@ -135,7 +171,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
 
     optimizer = Adam(model.parameters(), lr=cfg.scheduler.initial_lr)
     scheduler = lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lambda step: 0.9999871767586216**step
+        optimizer, lr_lambda=lambda step: cfg.scheduler.decay_rate**step
     )
 
     # inference geometry
@@ -147,7 +183,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
         torch.from_numpy(yy).to(torch.float).to(dist.device),
     )
 
-    for i in range(10000):
+    for i in range(cfg.training.max_steps):
         optimizer.zero_grad()
 
         bc_data = sample_boundary(2000, dist.device)
@@ -170,9 +206,10 @@ def ldc_trainer(cfg: DictConfig) -> None:
         int_sdf = int_data["sdf"].unsqueeze(-1)
         coords = torch.cat([int_x, int_y], dim=1)
 
-        no_slip_out = model(no_slip_xy)
-        top_wall_out = model(top_wall_xy)
-        interior_out = model(coords)
+        # single forward pass so DDP syncs gradients once per step
+        no_slip_out, top_wall_out, interior_out = train_model(
+            no_slip_xy, top_wall_xy, coords
+        )
 
         u_no_slip = torch.mean(no_slip_out[:, 0:1] ** 2)
         v_no_slip = torch.mean(no_slip_out[:, 1:2] ** 2)
@@ -207,7 +244,7 @@ def ldc_trainer(cfg: DictConfig) -> None:
         optimizer.step()
         scheduler.step()
 
-        if i % 1000 == 0:
+        if dist.rank == 0 and i % 1000 == 0:
             with torch.no_grad():
                 inf_out = model(
                     torch.cat([xx.reshape(-1, 1), yy.reshape(-1, 1)], dim=1)
