@@ -230,6 +230,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `InteractionNet` now passes both edge endpoints into `EdgeBlock`. The
+  aggregation name was passed positionally, so it bound `node_dim` and
+  turned receiver features off. Checkpoints trained that way still load
+  when the saved width is exactly the legacy layout `2 * F` for the
+  block's feature size `F`: the missing receiver columns are inserted as
+  zeros, and the loaded network matches the checkpoint until those
+  columns are trained. A current checkpoint whose feature size differs
+  from the MLP output size is left as saved.
+- `VFGNLearnedSimulator.forward` adds last-step input noise to targets of
+  shape `(N, predict_length, D)`, and to `(N, D)` when predicting one
+  step. Adding `(N, D)` to noise of shape `(N, 1, D)` had broadcast the
+  target to `(N, N, D)`.
 - The Warp backend of the mesh least-squares gradient now works with
   `torch.compile` through its backward pass, and gives second derivatives that
   agree with its first derivatives.
